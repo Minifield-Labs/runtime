@@ -1,6 +1,6 @@
 # Contributing
 
-Read [architecture](docs/architecture.md) and [the development procedure](docs/procedure.md) before changing a format or dispatch rule. Use the pinned Rust toolchain and locked dependencies. Python converter tooling is an independent package under `tools/converters`.
+Read [architecture](docs/architecture.md), [the development procedure](docs/procedure.md), and [kernel optimization principles](OPTIMIZE.md) before changing a format, kernel, or dispatch rule. Use the pinned Rust toolchain and locked dependencies. Python converter tooling is an independent package under `tools/converters`.
 
 Keep a change focused on one observable behavior or one structural boundary. Use conventional commit subjects. A pull request should explain the concrete problem, the resulting behavior, the checks that ran, and any external assets or hardware those checks required.
 

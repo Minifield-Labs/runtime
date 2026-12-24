@@ -14,6 +14,7 @@ path = "src/main.rs"
 default = []
 wgpu = ["dep:minifield-backend-wgpu"]
 metal = ["dep:minifield-backend-metal"]
+cuda = ["dep:minifield-backend-cuda"]
 
 [dependencies]
 minifield-engine-api = { path = "../engine-api" }
@@ -21,6 +22,7 @@ minifield-executor-core = { path = "../executor-core" }
 minifield-text-tokenizer = { path = "../text-tokenizer" }
 minifield-backend-cpu = { path = "../backend-cpu" }
 minifield-backend-wgpu = { path = "../backend-wgpu", optional = true }
+minifield-backend-cuda = { path = "../backend-cuda", optional = true }
 serde = { version = "=1.0.219", features = ["derive"] }
 serde_json = "=1.0.140"
 sha2 = "=0.10.9"

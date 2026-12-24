@@ -1,0 +1,112 @@
+//! Finite native CUDA entry-point registry. Names are also raw dispatch-counter keys.
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[repr(usize)]
+pub(crate) enum Kernel {
+    Elementwise = 0,
+    RectCopy = 1,
+    Gather = 2,
+    Columns = 3,
+    ArgmaxRows = 4,
+    DenseLinear = 5,
+    PackedGather = 6,
+    PackedLinear = 7,
+    PackedPair = 8,
+    RmsNorm = 9,
+    AddRmsNorm = 10,
+    RmsNormAdd = 11,
+    Rotary = 12,
+    QkNormRope = 13,
+    Attention = 14,
+    CausalConv = 15,
+    ConvHistory = 16,
+    CenteredConv = 17,
+    SigmoidGateHeads = 18,
+    LayerNorm = 19,
+    AddBias = 20,
+    Gelu = 21,
+    Silu = 22,
+    Conv2dStride2 = 23,
+}
+
+impl Kernel {
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) const ALL: [Self; 24] = [
+        Self::Elementwise,
+        Self::RectCopy,
+        Self::Gather,
+        Self::Columns,
+        Self::ArgmaxRows,
+        Self::DenseLinear,
+        Self::PackedGather,
+        Self::PackedLinear,
+        Self::PackedPair,
+        Self::RmsNorm,
+        Self::AddRmsNorm,
+        Self::RmsNormAdd,
+        Self::Rotary,
+        Self::QkNormRope,
+        Self::Attention,
+        Self::CausalConv,
+        Self::ConvHistory,
+        Self::CenteredConv,
+        Self::SigmoidGateHeads,
+        Self::LayerNorm,
+        Self::AddBias,
+        Self::Gelu,
+        Self::Silu,
+        Self::Conv2dStride2,
+    ];
+
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Elementwise => "elementwise",
+            Self::RectCopy => "rect_copy",
+            Self::Gather => "gather",
+            Self::Columns => "columns",
+            Self::ArgmaxRows => "argmax_rows",
+            Self::DenseLinear => "dense_linear",
+            Self::PackedGather => "packed_gather",
+            Self::PackedLinear => "packed_linear",
+            Self::PackedPair => "packed_pair",
+            Self::RmsNorm => "rms_norm",
+            Self::AddRmsNorm => "add_rms_norm",
+            Self::RmsNormAdd => "rms_norm_add",
+            Self::Rotary => "rotary",
+            Self::QkNormRope => "qk_norm_rope",
+            Self::Attention => "attention",
+            Self::CausalConv => "causal_conv",
+            Self::ConvHistory => "conv_history",
+            Self::CenteredConv => "centered_conv",
+            Self::SigmoidGateHeads => "sigmoid_gate_heads",
+            Self::LayerNorm => "layer_norm",
+            Self::AddBias => "add_bias",
+            Self::Gelu => "gelu",
+            Self::Silu => "silu",
+            Self::Conv2dStride2 => "conv2d_3x3_stride2",
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn library_source() -> String {
+    include_str!("kernels.cu").to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Kernel, library_source};
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn every_registered_entry_point_has_one_source_definition_and_unique_name() {
+        let source = library_source();
+        let names: BTreeSet<_> = Kernel::ALL.iter().map(|kernel| kernel.name()).collect();
+        assert_eq!(names.len(), Kernel::ALL.len());
+        for (index, kernel) in Kernel::ALL.iter().enumerate() {
+            assert_eq!(*kernel as usize, index);
+            let definition = format!("extern \"C\" __global__ void {}(", kernel.name());
+            assert_eq!(source.matches(&definition).count(), 1, "{}", kernel.name());
+        }
+    }
+}

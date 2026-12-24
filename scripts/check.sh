@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 usage() {
-    printf '%s\n' 'usage: scripts/check.sh quick|ci|gpu|gpu-metal|wasm|browser [ARGS...]|qualify PROFILE|bench PROFILE' >&2
+    printf '%s\n' 'usage: scripts/check.sh quick|ci|gpu|gpu-metal|gpu-cuda|wasm|browser [ARGS...]|qualify PROFILE|bench PROFILE' >&2
     exit 2
 }
 
@@ -73,6 +73,15 @@ case "$mode" in
         }
         MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test -p minifield-backend-metal \
             --locked --lib --test parity --test packed_tile8 -- --ignored --nocapture --test-threads=1
+        ;;
+    gpu-cuda)
+        [[ $# -eq 0 ]] || usage
+        [[ "$(uname -s)" == "Linux" ]] || {
+            printf '%s\n' 'Native CUDA qualification requires Linux.' >&2
+            exit 1
+        }
+        MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test -p minifield-backend-cuda \
+            --locked --lib --test parity -- --ignored --nocapture --test-threads=1
         ;;
     wasm)
         [[ $# -eq 0 ]] || usage

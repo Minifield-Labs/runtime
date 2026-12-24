@@ -1,0 +1,1318 @@
+//! Checked finite CUDA operations.
+
+use crate::{
+    Bucket, CudaBackend, CudaBuffer, CudaFence, CudaFenceRetirement, CudaReadback, encode_words,
+    kernels::Kernel, p, product,
+};
+use minifield_engine_api::{
+    AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, Conv2dStride2Spec, DType,
+    ExecutorError, FenceRetirement, GatedShortConvSpec, GqaSpec, InferenceOps, PackedHeadSpec,
+    RectCopy2d, ResourceReport, Result, RotarySpec, Shape, TokenId, TokenIds,
+};
+use std::rc::Rc;
+
+#[derive(Clone, Copy)]
+enum Format {
+    Ternary,
+    Nf4,
+    Int8,
+}
+
+impl Format {
+    const fn id(self) -> u32 {
+        match self {
+            Self::Ternary => 0,
+            Self::Nf4 => 1,
+            Self::Int8 => 2,
+        }
+    }
+
+    fn from_code_width(bytes: u64, width: u64) -> Result<Self> {
+        if bytes.checked_mul(4) == Some(width) {
+            Ok(Self::Ternary)
+        } else if bytes.checked_mul(2) == Some(width) {
+            Ok(Self::Nf4)
+        } else if bytes == width {
+            Ok(Self::Int8)
+        } else {
+            Err(ExecutorError::InvalidShape(
+                "CUDA packed codes width does not match Ternary/NF4/INT8",
+            ))
+        }
+    }
+}
+
+enum CudaIds<'a> {
+    Staged(CudaBuffer),
+    Borrowed(&'a CudaBuffer),
+}
+
+impl CudaIds<'_> {
+    fn buffer(&self) -> &CudaBuffer {
+        match self {
+            Self::Staged(b) => b,
+            Self::Borrowed(b) => b,
+        }
+    }
+}
+
+impl CudaBackend {
+    fn shape(b: &CudaBuffer) -> Shape {
+        b.descriptor.layout.shape()
+    }
+
+    fn equal(&self, output: &CudaBuffer, a: &CudaBuffer, b: &CudaBuffer) -> Result<u64> {
+        self.check(a, DType::F32)?;
+        self.check(b, DType::F32)?;
+        if Self::shape(a) != Self::shape(b) {
+            return Err(ExecutorError::InvalidShape(
+                "CUDA elementwise shapes differ",
+            ));
+        }
+        self.output(output, Self::shape(a))?;
+        Self::distinct(output, &[a, b])?;
+        Self::shape(a).element_count()
+    }
+
+    fn packed(&self, codes: &CudaBuffer, scales: &CudaBuffer) -> Result<(u64, u64, Format)> {
+        self.check(codes, DType::U8)?;
+        self.check(scales, DType::F32)?;
+        let c = Self::shape(codes);
+        let s = Self::shape(scales);
+        if c.rank() != 2 || s.rank() != 2 || c.dim(0)? != s.dim(0)? || s.dim(1)? == 0 {
+            return Err(ExecutorError::InvalidShape(
+                "CUDA packed codes/scales shapes differ",
+            ));
+        }
+        let width = product(s.dim(1)?, 128)?;
+        let bytes = c.dim(1)?;
+        let format = Format::from_code_width(bytes, width)?;
+        Ok((c.dim(0)?, width, format))
+    }
+
+    fn packed_input(
+        &self,
+        output: &CudaBuffer,
+        input: &CudaBuffer,
+        codes: &CudaBuffer,
+        scales: &CudaBuffer,
+    ) -> Result<(u64, u64, u64, Format)> {
+        let (rows, width, format) = self.packed(codes, scales)?;
+        self.check(input, DType::F32)?;
+        let shape = Self::shape(input);
+        if shape.rank() != 2 || shape.dim(1)? != width {
+            return Err(ExecutorError::InvalidShape(
+                "CUDA packed input width differs",
+            ));
+        }
+        let tokens = shape.dim(0)?;
+        self.output(output, Shape::new(&[tokens, rows])?)?;
+        Self::distinct(output, &[input, codes, scales])?;
+        Ok((tokens, rows, width, format))
+    }
+
+    #[allow(clippy::float_cmp)]
+    fn ids<'a>(&self, ids: &TokenIds<'a, Self>, count: u64, rows: u64) -> Result<CudaIds<'a>> {
+        match ids {
+            TokenIds::Host(ids) => {
+                if u64::try_from(ids.len())
+                    .map_err(|_| ExecutorError::Overflow("CUDA selector count overflows"))?
+                    != count
+                {
+                    return Err(ExecutorError::InvalidShape(
+                        "CUDA row selector count differs",
+                    ));
+                }
+                if ids.iter().any(|&id| u64::from(id) >= rows) {
+                    return Err(ExecutorError::OutOfBounds(
+                        "CUDA row selector exceeds table",
+                    ));
+                }
+                #[allow(clippy::cast_precision_loss)]
+                let values: Vec<_> = ids.iter().map(|&id| id as f32).collect();
+                if ids
+                    .iter()
+                    .zip(&values)
+                    .any(|(&id, &value)| f64::from(id) != f64::from(value))
+                {
+                    return Err(ExecutorError::ResourceLimit(
+                        "CUDA row selector exceeds exact F32 index range",
+                    ));
+                }
+                Ok(CudaIds::Staged(self.stage_f32(&values)?))
+            }
+            TokenIds::Device(buffer) => {
+                self.check(buffer, DType::F32)?;
+                if Self::shape(buffer) != Shape::new(&[count])? {
+                    return Err(ExecutorError::InvalidShape(
+                        "CUDA device selectors have wrong shape",
+                    ));
+                }
+                Ok(CudaIds::Borrowed(buffer))
+            }
+        }
+    }
+
+    fn rms(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        weight: &CudaBuffer,
+        rows: u64,
+        width: u64,
+        epsilon: f32,
+    ) -> Result<()> {
+        self.check(input, DType::F32)?;
+        self.check(weight, DType::F32)?;
+        self.output(output, Self::shape(input))?;
+        Self::distinct(output, &[input, weight])?;
+        if Self::shape(weight) != Shape::new(&[width])? {
+            return Err(ExecutorError::InvalidShape(
+                "CUDA RMS weight has wrong shape",
+            ));
+        }
+        if !epsilon.is_finite() || epsilon <= 0.0 {
+            return Err(ExecutorError::InvalidArgument(
+                "CUDA RMS epsilon must be finite and positive",
+            ));
+        }
+        if rows == 0 || width == 0 {
+            return Ok(());
+        }
+        self.device.dispatch(
+            Kernel::RmsNorm,
+            &[output, input, weight],
+            &[p(rows)?, p(width)?, epsilon.to_bits()],
+            rows,
+        )
+    }
+
+    fn new_scratch(&self, shape: Shape) -> Result<CudaBuffer> {
+        self.allocate_uninit(shape, DType::F32, AllocationClass::Scratch)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attention(
+        &self,
+        output: &mut CudaBuffer,
+        query: &CudaBuffer,
+        key: &CudaBuffer,
+        value: &CudaBuffer,
+        segments: &CudaBuffer,
+        tokens: u64,
+        key_tokens: u64,
+        offset: u64,
+        spec: GqaSpec,
+        bidirectional: bool,
+    ) -> Result<()> {
+        let heads = u64::from(spec.query_heads().heads());
+        let rows = product(tokens, heads)?;
+        if rows == 0 {
+            return Ok(());
+        }
+        let scores = self.new_scratch(Shape::new(&[rows, key_tokens])?)?;
+        let words = [
+            p(tokens)?,
+            p(heads)?,
+            spec.query_heads().head_dim(),
+            spec.key_value_heads().heads(),
+            p(key_tokens)?,
+            p(offset)?,
+            u32::from(bidirectional),
+            if bidirectional {
+                0
+            } else {
+                spec.window_size().unwrap_or(0)
+            },
+        ];
+        self.device.dispatch(
+            Kernel::Attention,
+            &[output, query, key, value, &scores, segments],
+            &words,
+            rows,
+        )
+    }
+
+    fn stage_rotary_table(
+        &self,
+        tokens: u64,
+        positions: &[u64],
+        spec: RotarySpec,
+    ) -> Result<CudaBuffer> {
+        let half = u64::from(spec.heads().head_dim() / 2);
+        let table_len = usize::try_from(product(tokens, half)?)
+            .map_err(|_| ExecutorError::ResourceLimit("CUDA rotary table exceeds address space"))?;
+        let size = table_len
+            .checked_mul(2)
+            .ok_or(ExecutorError::Overflow("CUDA rotary table size overflows"))?;
+        let mut table = Vec::new();
+        table
+            .try_reserve_exact(size)
+            .map_err(|_| ExecutorError::ResourceLimit("CUDA rotary table allocation failed"))?;
+        table.resize(size, 0.0_f32);
+        let rotary_half = spec.rotary_dim() / 2;
+        let half_usize = usize::try_from(half)
+            .map_err(|_| ExecutorError::ResourceLimit("CUDA rotary half exceeds address space"))?;
+        for (token, &position) in positions.iter().enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            let position_f32 = position as f32;
+            if !position_f32.is_finite() {
+                return Err(ExecutorError::InvalidArgument(
+                    "CUDA rotary position is non-finite",
+                ));
+            }
+            for column in 0..spec.heads().head_dim() / 2 {
+                let index = token * half_usize
+                    + usize::try_from(column).map_err(|_| {
+                        ExecutorError::ResourceLimit("CUDA rotary column exceeds address space")
+                    })?;
+                if column < rotary_half {
+                    let exponent =
+                        -2.0_f64 * f64::from(column) / f64::from(spec.heads().head_dim());
+                    #[allow(clippy::cast_possible_truncation)]
+                    let frequency = f64::from(spec.theta()).powf(exponent) as f32;
+                    let angle = position_f32 * frequency;
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        table[index] = f64::from(angle).cos() as f32;
+                        table[table_len + index] = f64::from(angle).sin() as f32;
+                    }
+                } else {
+                    table[index] = 1.0_f32;
+                    table[table_len + index] = 0.0_f32;
+                }
+            }
+        }
+        self.stage_f32(&table)
+    }
+
+    fn argmax_impl(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        mask: Option<&[u64]>,
+    ) -> Result<()> {
+        self.check(input, DType::F32)?;
+        let s = Self::shape(input);
+        if s.rank() != 2 || s.dim(1)? == 0 || s.dim(1)? > (1 << 24) {
+            return Err(ExecutorError::InvalidShape(
+                "CUDA argmax requires rank two and exact F32 width",
+            ));
+        }
+        let rows = s.dim(0)?;
+        let width = s.dim(1)?;
+        self.output(output, Shape::new(&[rows])?)?;
+        Self::distinct(output, &[input])?;
+        let staged_mask = if let Some(mask) = mask {
+            if u64::try_from(mask.len())
+                .map_err(|_| ExecutorError::Overflow("CUDA mask count overflows"))?
+                != width.div_ceil(64)
+            {
+                return Err(ExecutorError::InvalidShape(
+                    "CUDA argmax mask length differs",
+                ));
+            }
+            let words: Vec<u32> = mask
+                .iter()
+                .flat_map(|v| {
+                    [
+                        u32::try_from(v & 0xffff_ffff).unwrap_or(0),
+                        u32::try_from(v >> 32).unwrap_or(0),
+                    ]
+                })
+                .collect();
+            Some(self.stage_u32(&words)?)
+        } else {
+            None
+        };
+        if rows == 0 {
+            return Ok(());
+        }
+        let mask_buf = staged_mask.as_ref().unwrap_or(input);
+        let masked_flag = u32::from(mask.is_some());
+        self.device.dispatch(
+            Kernel::ArgmaxRows,
+            &[output, input, mask_buf],
+            &[p(rows)?, p(width)?, masked_flag],
+            rows,
+        )
+    }
+}
+
+impl InferenceOps for CudaBackend {
+    type Buffer = CudaBuffer;
+    type Fence = CudaFence;
+    type Readback = CudaReadback;
+    type FenceRetirement = CudaFenceRetirement;
+
+    fn identity(&self) -> BackendIdentity {
+        self.device.identity.get()
+    }
+
+    fn lease(&self) -> BackendLease {
+        self.device.lease.with_identity(self.identity())
+    }
+
+    fn fence_retirement(&self) -> Rc<CudaFenceRetirement> {
+        Rc::clone(&self.retirement)
+    }
+
+    fn poll_retired_fences(&self) -> Result<()> {
+        self.device.reap();
+        self.retirement.poll_retired();
+        Ok(())
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        self.capabilities
+    }
+
+    fn resource_report(&self) -> ResourceReport {
+        self.device.reap();
+        self.device.accounting.borrow().report
+    }
+
+    fn peak_accounted_bytes(&self) -> Result<u64> {
+        Ok(self.device.accounting.borrow().peak)
+    }
+
+    fn advance_generation(&mut self) -> Result<()> {
+        let mut identity = self.identity();
+        identity.generation = identity
+            .generation
+            .checked_add(1)
+            .ok_or(ExecutorError::Overflow("CUDA generation exhausted"))?;
+        self.device.identity.set(identity);
+        Ok(())
+    }
+
+    fn allocate_f32_classified(
+        &mut self,
+        shape: Shape,
+        class: AllocationClass,
+    ) -> Result<CudaBuffer> {
+        self.allocate(shape, DType::F32, class, None)
+    }
+
+    fn allocate_f32_uninit(&mut self, shape: Shape, class: AllocationClass) -> Result<CudaBuffer> {
+        self.allocate_uninit(shape, DType::F32, class)
+    }
+
+    fn upload_f32_classified(
+        &mut self,
+        shape: Shape,
+        values: &[f32],
+        class: AllocationClass,
+    ) -> Result<CudaBuffer> {
+        if shape.element_count()?
+            != u64::try_from(values.len())
+                .map_err(|_| ExecutorError::Overflow("CUDA upload count overflows"))?
+        {
+            return Err(ExecutorError::InvalidShape("CUDA F32 upload count differs"));
+        }
+        self.preflight_allocation(shape, DType::F32)?;
+        let bytes = encode_words(values.iter().map(|value| value.to_bits()))?;
+        self.allocate(shape, DType::F32, class, Some(&bytes))
+    }
+
+    fn upload_u8_classified(
+        &mut self,
+        shape: Shape,
+        bytes: &[u8],
+        class: AllocationClass,
+    ) -> Result<CudaBuffer> {
+        if shape.element_count()?
+            != u64::try_from(bytes.len())
+                .map_err(|_| ExecutorError::Overflow("CUDA upload count overflows"))?
+        {
+            return Err(ExecutorError::InvalidShape("CUDA U8 upload count differs"));
+        }
+        self.allocate(shape, DType::U8, class, Some(bytes))
+    }
+
+    fn fence(&self) -> Result<CudaFence> {
+        Ok(CudaFence::new(
+            Rc::clone(&self.device),
+            self.device.submit()?,
+        ))
+    }
+
+    fn read_f32_async(&self, buffer: &CudaBuffer) -> Result<CudaReadback> {
+        self.check(buffer, DType::F32)?;
+        let bytes = buffer.descriptor.layout.byte_extent();
+        let copy_len = usize::try_from(bytes)
+            .map_err(|_| ExecutorError::ResourceLimit("CUDA readback exceeds address space"))?;
+        let alloc_len = copy_len.max(4);
+        self.device.reap();
+        let pool_bytes = self.device.pool.borrow().total_bytes;
+        let reserved = self.device.accounting.borrow_mut().reserve_buffers(
+            Bucket::Pending,
+            &[bytes, bytes],
+            pool_bytes,
+            self.device.limits,
+        )?;
+        let staging = match self.device.raw.alloc_pinned(alloc_len) {
+            Ok(s) => s,
+            Err(err) => {
+                self.device
+                    .accounting
+                    .borrow_mut()
+                    .subtract(Bucket::Pending, reserved);
+                return Err(err);
+            }
+        };
+        let copy_res = buffer
+            .allocation
+            .raw()
+            .and_then(|src| self.device.raw.copy_dtoh_async(&staging, src, copy_len));
+        if let Err(err) = copy_res {
+            self.device
+                .accounting
+                .borrow_mut()
+                .subtract(Bucket::Pending, reserved);
+            return Err(err);
+        }
+        self.device.retain(&[Rc::clone(&buffer.allocation)]);
+        let submission = match self.device.submit() {
+            Ok(s) => s,
+            Err(err) => {
+                self.device
+                    .accounting
+                    .borrow_mut()
+                    .subtract(Bucket::Pending, reserved);
+                return Err(err);
+            }
+        };
+        Ok(CudaReadback::new(
+            Rc::clone(&self.device),
+            submission,
+            staging,
+            bytes,
+            reserved,
+        ))
+    }
+
+    fn copy(&self, output: &mut CudaBuffer, input: &CudaBuffer) -> Result<()> {
+        self.check(input, input.descriptor.layout.dtype())?;
+        self.check(output, input.descriptor.layout.dtype())?;
+        if Self::shape(input) != Self::shape(output) {
+            return Err(ExecutorError::InvalidShape("CUDA copy shapes differ"));
+        }
+        Self::distinct(output, &[input])?;
+        let bytes = input.descriptor.layout.byte_extent();
+        if bytes == 0 {
+            return Ok(());
+        }
+        let len = usize::try_from(bytes)
+            .map_err(|_| ExecutorError::ResourceLimit("CUDA copy exceeds address space"))?;
+        self.device
+            .raw
+            .copy_dtod(output.allocation.raw()?, input.allocation.raw()?, len)?;
+        self.device
+            .retain(&[Rc::clone(&output.allocation), Rc::clone(&input.allocation)]);
+        Ok(())
+    }
+
+    fn copy_rect_2d(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        r: RectCopy2d,
+    ) -> Result<()> {
+        self.check(input, DType::F32)?;
+        self.check(output, DType::F32)?;
+        Self::distinct(output, &[input])?;
+        r.validate(Self::shape(input), Self::shape(output))?;
+        self.device.dispatch(
+            Kernel::RectCopy,
+            &[output, input],
+            &[
+                p(r.rows())?,
+                p(r.columns())?,
+                p(r.destination_row())?,
+                p(Self::shape(output).dim(1)?)?,
+                p(r.destination_column())?,
+                p(r.source_row())?,
+                p(Self::shape(input).dim(1)?)?,
+                p(r.source_column())?,
+            ],
+            product(r.rows(), r.columns())?,
+        )
+    }
+
+    fn argmax(&self, output: &mut CudaBuffer, input: &CudaBuffer) -> Result<()> {
+        self.argmax_impl(output, input, None)
+    }
+
+    fn argmax_masked(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        mask: &[u64],
+    ) -> Result<()> {
+        self.argmax_impl(output, input, Some(mask))
+    }
+
+    fn gather_rows(
+        &self,
+        output: &mut CudaBuffer,
+        table: &CudaBuffer,
+        ids: TokenIds<'_, Self>,
+    ) -> Result<()> {
+        self.check(table, DType::F32)?;
+        let s = Self::shape(table);
+        let o = Self::shape(output);
+        if s.rank() != 2 || o.rank() != 2 || o.dim(1)? != s.dim(1)? {
+            return Err(ExecutorError::InvalidShape("CUDA gather shape mismatch"));
+        }
+        self.output(output, o)?;
+        Self::distinct(output, &[table])?;
+        let selectors = self.ids(&ids, o.dim(0)?, s.dim(0)?)?;
+        Self::distinct(output, &[selectors.buffer()])?;
+        self.device.dispatch(
+            Kernel::Gather,
+            &[output, table, selectors.buffer()],
+            &[p(o.dim(0)?)?, p(s.dim(1)?)?, p(s.dim(0)?)?],
+            o.element_count()?,
+        )
+    }
+
+    fn gather_columns(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        columns: &[TokenId],
+    ) -> Result<()> {
+        self.check(input, DType::F32)?;
+        let s = Self::shape(input);
+        if s.rank() != 2 {
+            return Err(ExecutorError::InvalidShape(
+                "CUDA column gather requires rank two",
+            ));
+        }
+        let count = u64::try_from(columns.len())
+            .map_err(|_| ExecutorError::Overflow("CUDA column count overflows"))?;
+        self.output(output, Shape::new(&[s.dim(0)?, count])?)?;
+        Self::distinct(output, &[input])?;
+        let width = s.dim(1)?;
+        if columns.iter().any(|&id| u64::from(id) >= width) {
+            return Err(ExecutorError::OutOfBounds(
+                "CUDA column selector exceeds width",
+            ));
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        let ids = self.stage_u32(columns)?;
+        self.device.dispatch(
+            Kernel::Columns,
+            &[output, input, &ids],
+            &[p(s.dim(0)?)?, p(count)?, p(s.dim(1)?)?],
+            product(s.dim(0)?, count)?,
+        )
+    }
+
+    fn packed_gather_rows(
+        &self,
+        output: &mut CudaBuffer,
+        codes: &CudaBuffer,
+        scales: &CudaBuffer,
+        ids: TokenIds<'_, Self>,
+    ) -> Result<()> {
+        let (rows, width, format) = self.packed(codes, scales)?;
+        let o = Self::shape(output);
+        if o.rank() != 2 || o.dim(1)? != width {
+            return Err(ExecutorError::InvalidShape(
+                "CUDA packed gather output shape differs",
+            ));
+        }
+        self.output(output, o)?;
+        Self::distinct(output, &[codes, scales])?;
+        let selectors = self.ids(&ids, o.dim(0)?, rows)?;
+        Self::distinct(output, &[selectors.buffer()])?;
+        self.device.dispatch(
+            Kernel::PackedGather,
+            &[output, codes, scales, selectors.buffer()],
+            &[p(o.dim(0)?)?, p(width)?, p(rows)?, format.id()],
+            product(o.dim(0)?, Self::shape(codes).dim(1)?)?,
+        )
+    }
+
+    fn packed_linear(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        codes: &CudaBuffer,
+        scales: &CudaBuffer,
+    ) -> Result<()> {
+        let (tokens, rows, width, format) = self.packed_input(output, input, codes, scales)?;
+        self.device.dispatch(
+            Kernel::PackedLinear,
+            &[output, input, codes, scales, input],
+            &[p(tokens)?, p(rows)?, p(width)?, format.id(), 0],
+            product(tokens, rows)?,
+        )
+    }
+
+    fn packed_linear_pair(
+        &self,
+        out_a: &mut CudaBuffer,
+        out_b: &mut CudaBuffer,
+        input: &CudaBuffer,
+        ca: &CudaBuffer,
+        sa: &CudaBuffer,
+        cb: &CudaBuffer,
+        sb: &CudaBuffer,
+    ) -> Result<()> {
+        let (tokens, rows, width, format_a) = self.packed_input(out_a, input, ca, sa)?;
+        let other = self.packed_input(out_b, input, cb, sb)?;
+        if (tokens, rows, width) != (other.0, other.1, other.2) {
+            return Err(ExecutorError::InvalidShape(
+                "CUDA packed pair geometry differs",
+            ));
+        }
+        Self::distinct(out_a, &[out_b, cb, sb])?;
+        Self::distinct(out_b, &[ca, sa])?;
+        self.device.dispatch(
+            Kernel::PackedPair,
+            &[out_a, out_b, input, ca, sa, cb, sb],
+            &[
+                p(tokens)?,
+                p(rows)?,
+                p(width)?,
+                format_a.id(),
+                other.3.id(),
+                0,
+            ],
+            product(tokens, rows)?,
+        )
+    }
+
+    fn packed_swiglu_linear(
+        &self,
+        output: &mut CudaBuffer,
+        gate: &CudaBuffer,
+        up: &CudaBuffer,
+        codes: &CudaBuffer,
+        scales: &CudaBuffer,
+    ) -> Result<()> {
+        let (tokens, rows, width, format) = self.packed_input(output, gate, codes, scales)?;
+        self.check(up, DType::F32)?;
+        if Self::shape(gate) != Self::shape(up) {
+            return Err(ExecutorError::InvalidShape("CUDA SwiGLU inputs differ"));
+        }
+        Self::distinct(output, &[up])?;
+        self.device.dispatch(
+            Kernel::PackedLinear,
+            &[output, gate, codes, scales, up],
+            &[p(tokens)?, p(rows)?, p(width)?, format.id(), 1],
+            product(tokens, rows)?,
+        )
+    }
+
+    fn packed_swiglu_pair(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        ca: &CudaBuffer,
+        sa: &CudaBuffer,
+        cb: &CudaBuffer,
+        sb: &CudaBuffer,
+    ) -> Result<()> {
+        let (tokens, rows, width, format_a) = self.packed_input(output, input, ca, sa)?;
+        let (rows_b, width_b, format_b) = self.packed(cb, sb)?;
+        if rows != rows_b || width != width_b {
+            return Err(ExecutorError::InvalidShape(
+                "CUDA packed pair geometry differs",
+            ));
+        }
+        Self::distinct(output, &[cb, sb])?;
+        self.device.dispatch(
+            Kernel::PackedPair,
+            &[output, output, input, ca, sa, cb, sb],
+            &[
+                p(tokens)?,
+                p(rows)?,
+                p(width)?,
+                format_a.id(),
+                format_b.id(),
+                1,
+            ],
+            product(tokens, rows)?,
+        )
+    }
+
+    fn add_row_rms_norm(
+        &self,
+        sum: &mut CudaBuffer,
+        normed: &mut CudaBuffer,
+        left: &CudaBuffer,
+        right: &CudaBuffer,
+        weight: &CudaBuffer,
+        epsilon: f32,
+    ) -> Result<()> {
+        self.equal(sum, left, right)?;
+        self.output(normed, Self::shape(sum))?;
+        Self::distinct(sum, &[normed, weight])?;
+        Self::distinct(normed, &[sum, left, right, weight])?;
+        self.check(weight, DType::F32)?;
+        let shape = Self::shape(sum);
+        if shape.rank() != 2
+            || Self::shape(weight) != Shape::new(&[shape.dim(1)?])?
+            || !epsilon.is_finite()
+            || epsilon <= 0.0
+        {
+            return Err(ExecutorError::InvalidArgument(
+                "CUDA fused RMS geometry/epsilon invalid",
+            ));
+        }
+        let rows = shape.dim(0)?;
+        let width = shape.dim(1)?;
+        if rows == 0 || width == 0 {
+            return Ok(());
+        }
+        self.device.dispatch(
+            Kernel::AddRmsNorm,
+            &[sum, normed, left, right, weight],
+            &[p(rows)?, p(width)?, epsilon.to_bits()],
+            rows,
+        )
+    }
+
+    fn qk_norm_rope(
+        &self,
+        query_out: &mut CudaBuffer,
+        key_out: &mut CudaBuffer,
+        query: &CudaBuffer,
+        key: &CudaBuffer,
+        query_weight: &CudaBuffer,
+        key_weight: &CudaBuffer,
+        positions: &[u64],
+        rope: RotarySpec,
+        key_heads: PackedHeadSpec,
+        epsilon: f32,
+    ) -> Result<()> {
+        if rope.heads().head_dim() != key_heads.head_dim() {
+            return Err(ExecutorError::InvalidShape(
+                "CUDA query/key head dimensions differ",
+            ));
+        }
+        let tokens = rope.heads().validate_packed(Self::shape(query))?;
+        if key_heads.validate_packed(Self::shape(key))? != tokens
+            || positions.len()
+                != usize::try_from(tokens).map_err(|_| {
+                    ExecutorError::ResourceLimit("CUDA token count exceeds address space")
+                })?
+        {
+            return Err(ExecutorError::InvalidShape(
+                "CUDA QK positions/count differ",
+            ));
+        }
+        self.check(query, DType::F32)?;
+        self.check(key, DType::F32)?;
+        self.check(query_weight, DType::F32)?;
+        self.check(key_weight, DType::F32)?;
+        self.output(query_out, Self::shape(query))?;
+        self.output(key_out, Self::shape(key))?;
+        if Self::shape(query_weight) != Shape::new(&[u64::from(rope.heads().head_dim())])?
+            || Self::shape(key_weight) != Shape::new(&[u64::from(key_heads.head_dim())])?
+            || !epsilon.is_finite()
+            || epsilon <= 0.0
+        {
+            return Err(ExecutorError::InvalidArgument(
+                "CUDA QK norm geometry/epsilon invalid",
+            ));
+        }
+        Self::distinct(query_out, &[key_out, query, key, query_weight, key_weight])?;
+        Self::distinct(key_out, &[query, key, query_weight, key_weight])?;
+        if tokens == 0 {
+            return Ok(());
+        }
+        let staged = self.stage_rotary_table(tokens, positions, rope)?;
+        let total_heads = u64::from(rope.heads().heads()) + u64::from(key_heads.heads());
+        self.device.dispatch(
+            Kernel::QkNormRope,
+            &[
+                query_out,
+                key_out,
+                query,
+                key,
+                query_weight,
+                key_weight,
+                &staged,
+            ],
+            &[
+                p(tokens)?,
+                rope.heads().heads(),
+                key_heads.heads(),
+                rope.heads().head_dim(),
+                epsilon.to_bits(),
+            ],
+            product(tokens, total_heads)?,
+        )
+    }
+
+    fn add(&self, output: &mut CudaBuffer, left: &CudaBuffer, right: &CudaBuffer) -> Result<()> {
+        let n = self.equal(output, left, right)?;
+        self.device
+            .dispatch(Kernel::Elementwise, &[output, left, right], &[p(n)?, 0], n)
+    }
+
+    fn multiply(
+        &self,
+        output: &mut CudaBuffer,
+        left: &CudaBuffer,
+        right: &CudaBuffer,
+    ) -> Result<()> {
+        let n = self.equal(output, left, right)?;
+        self.device
+            .dispatch(Kernel::Elementwise, &[output, left, right], &[p(n)?, 1], n)
+    }
+
+    fn linear(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        weight: &CudaBuffer,
+    ) -> Result<()> {
+        self.check(input, DType::F32)?;
+        self.check(weight, DType::F32)?;
+        let i = Self::shape(input);
+        let w = Self::shape(weight);
+        if i.rank() != 2 || w.rank() != 2 || i.dim(1)? != w.dim(1)? {
+            return Err(ExecutorError::InvalidShape(
+                "CUDA linear input/weight geometry differs",
+            ));
+        }
+        let tokens = i.dim(0)?;
+        let rows = w.dim(0)?;
+        let width = i.dim(1)?;
+        self.output(output, Shape::new(&[tokens, rows])?)?;
+        Self::distinct(output, &[input, weight])?;
+        self.device.dispatch(
+            Kernel::DenseLinear,
+            &[output, input, weight],
+            &[p(tokens)?, p(rows)?, p(width)?],
+            product(tokens, rows)?,
+        )
+    }
+
+    fn row_rms_norm(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        weight: &CudaBuffer,
+        epsilon: f32,
+    ) -> Result<()> {
+        let s = Self::shape(input);
+        if s.rank() != 2 {
+            return Err(ExecutorError::InvalidShape(
+                "CUDA row RMS requires rank two",
+            ));
+        }
+        self.rms(output, input, weight, s.dim(0)?, s.dim(1)?, epsilon)
+    }
+
+    fn head_rms_norm(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        weight: &CudaBuffer,
+        heads: PackedHeadSpec,
+        epsilon: f32,
+    ) -> Result<()> {
+        let tokens = heads.validate_packed(Self::shape(input))?;
+        self.rms(
+            output,
+            input,
+            weight,
+            product(tokens, u64::from(heads.heads()))?,
+            u64::from(heads.head_dim()),
+            epsilon,
+        )
+    }
+
+    fn split_half_rotary(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        positions: &[u64],
+        spec: RotarySpec,
+    ) -> Result<()> {
+        self.check(input, DType::F32)?;
+        let tokens = spec.heads().validate_packed(Self::shape(input))?;
+        self.output(output, Self::shape(input))?;
+        Self::distinct(output, &[input])?;
+        if positions.len()
+            != usize::try_from(tokens).map_err(|_| {
+                ExecutorError::ResourceLimit("CUDA positions count exceeds address space")
+            })?
+        {
+            return Err(ExecutorError::InvalidShape(
+                "CUDA rotary positions count differs",
+            ));
+        }
+        if tokens == 0 {
+            return Ok(());
+        }
+        let staged = self.stage_rotary_table(tokens, positions, spec)?;
+        self.device.dispatch(
+            Kernel::Rotary,
+            &[output, input, &staged],
+            &[p(tokens)?, spec.heads().heads(), spec.heads().head_dim()],
+            product(
+                product(tokens, u64::from(spec.heads().heads()))?,
+                u64::from(spec.heads().head_dim() / 2),
+            )?,
+        )
+    }
+
+    fn causal_gqa(
+        &self,
+        output: &mut CudaBuffer,
+        query: &CudaBuffer,
+        key: &CudaBuffer,
+        value: &CudaBuffer,
+        key_cache: &mut CudaBuffer,
+        value_cache: &mut CudaBuffer,
+        cache_len: &mut u64,
+        spec: GqaSpec,
+    ) -> Result<()> {
+        for buffer in [query, key, value, &*key_cache, &*value_cache] {
+            self.check(buffer, DType::F32)?;
+        }
+        let tokens = spec.query_heads().validate_packed(Self::shape(query))?;
+        let width = spec.key_value_heads().packed_width()?;
+        for buffer in [key, value] {
+            if spec
+                .key_value_heads()
+                .validate_packed(Self::shape(buffer))?
+                != tokens
+            {
+                return Err(ExecutorError::InvalidShape("CUDA GQA token counts differ"));
+            }
+        }
+        if Self::shape(key_cache) != Self::shape(value_cache) {
+            return Err(ExecutorError::InvalidShape("CUDA KV cache shapes differ"));
+        }
+        let capacity = spec
+            .key_value_heads()
+            .validate_packed(Self::shape(key_cache))?;
+        let total = cache_len
+            .checked_add(tokens)
+            .ok_or(ExecutorError::Overflow("CUDA KV length overflows"))?;
+        if total > capacity {
+            return Err(ExecutorError::OutOfBounds(
+                "CUDA KV cache capacity exceeded",
+            ));
+        }
+        self.output(output, Self::shape(query))?;
+        Self::distinct(output, &[query, key, value, key_cache, value_cache])?;
+        Self::distinct(key_cache, &[query, key, value, value_cache])?;
+        Self::distinct(value_cache, &[query, key, value])?;
+        if tokens == 0 {
+            return Ok(());
+        }
+        let rows = product(tokens, u64::from(spec.query_heads().heads()))?;
+        let scores = self.new_scratch(Shape::new(&[rows, total])?)?;
+        self.copy_rect_2d(
+            key_cache,
+            key,
+            RectCopy2d::new(0, 0, *cache_len, 0, tokens, width),
+        )?;
+        self.copy_rect_2d(
+            value_cache,
+            value,
+            RectCopy2d::new(0, 0, *cache_len, 0, tokens, width),
+        )?;
+        let words = [
+            p(tokens)?,
+            spec.query_heads().heads(),
+            spec.query_heads().head_dim(),
+            spec.key_value_heads().heads(),
+            p(total)?,
+            p(*cache_len)?,
+            0,
+            spec.window_size().unwrap_or(0),
+        ];
+        self.device.dispatch(
+            Kernel::Attention,
+            &[output, query, key_cache, value_cache, &scores, query],
+            &words,
+            rows,
+        )?;
+        *cache_len = total;
+        Ok(())
+    }
+
+    fn gated_short_convolution(
+        &self,
+        output: &mut CudaBuffer,
+        projection: &CudaBuffer,
+        kernel: &CudaBuffer,
+        history: &mut CudaBuffer,
+        spec: GatedShortConvSpec,
+    ) -> Result<()> {
+        self.check(projection, DType::F32)?;
+        self.check(kernel, DType::F32)?;
+        self.check(history, DType::F32)?;
+        let hidden = u64::from(spec.hidden());
+        let width = u64::from(spec.width());
+        let s = Self::shape(projection);
+        if s.rank() != 2
+            || s.dim(1)? != product(hidden, 3)?
+            || Self::shape(kernel) != Shape::new(&[hidden, width])?
+            || Self::shape(history) != Shape::new(&[width - 1, hidden])?
+        {
+            return Err(ExecutorError::InvalidShape(
+                "CUDA short convolution geometry differs",
+            ));
+        }
+        if s.dim(0)?
+            .checked_add(width)
+            .is_none_or(|n| n > i32::MAX as u64)
+        {
+            return Err(ExecutorError::ResourceLimit(
+                "CUDA convolution signed tap range exceeded",
+            ));
+        }
+        self.output(output, Shape::new(&[s.dim(0)?, hidden])?)?;
+        Self::distinct(output, &[projection, kernel, history])?;
+        Self::distinct(history, &[projection, kernel])?;
+        let tokens = s.dim(0)?;
+        if tokens == 0 {
+            return Ok(());
+        }
+        let next_history = self.new_scratch(Self::shape(history))?;
+        self.device.dispatch(
+            Kernel::CausalConv,
+            &[output, projection, kernel, history],
+            &[p(tokens)?, spec.hidden(), spec.width()],
+            product(tokens, hidden)?,
+        )?;
+        if width > 1 {
+            self.device.dispatch(
+                Kernel::ConvHistory,
+                &[&next_history, projection, history],
+                &[p(tokens)?, spec.hidden(), spec.width() - 1],
+                product(width - 1, hidden)?,
+            )?;
+            self.copy_rect_2d(
+                history,
+                &next_history,
+                RectCopy2d::new(0, 0, 0, 0, width - 1, hidden),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn swiglu(&self, output: &mut CudaBuffer, gate: &CudaBuffer, up: &CudaBuffer) -> Result<()> {
+        let n = self.equal(output, gate, up)?;
+        self.device
+            .dispatch(Kernel::Elementwise, &[output, gate, up], &[p(n)?, 2], n)
+    }
+
+    fn rms_norm_add(
+        &self,
+        output: &mut CudaBuffer,
+        residual: &CudaBuffer,
+        input: &CudaBuffer,
+        weight: &CudaBuffer,
+        epsilon: f32,
+    ) -> Result<()> {
+        self.check(residual, DType::F32)?;
+        self.check(input, DType::F32)?;
+        self.check(weight, DType::F32)?;
+        let shape = Self::shape(input);
+        if shape.rank() != 2 || Self::shape(residual) != shape {
+            return Err(ExecutorError::InvalidShape(
+                "CUDA rms_norm_add input/residual shapes differ",
+            ));
+        }
+        let rows = shape.dim(0)?;
+        let width = shape.dim(1)?;
+        if Self::shape(weight) != Shape::new(&[width])? || !epsilon.is_finite() || epsilon <= 0.0 {
+            return Err(ExecutorError::InvalidArgument(
+                "CUDA rms_norm_add weight/epsilon invalid",
+            ));
+        }
+        self.output(output, shape)?;
+        Self::distinct(output, &[residual, input, weight])?;
+        if rows == 0 || width == 0 {
+            return Ok(());
+        }
+        self.device.dispatch(
+            Kernel::RmsNormAdd,
+            &[output, residual, input, weight],
+            &[p(rows)?, p(width)?, epsilon.to_bits()],
+            rows,
+        )
+    }
+
+    fn sigmoid_gate_heads(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        gate: &CudaBuffer,
+        heads: PackedHeadSpec,
+    ) -> Result<()> {
+        self.check(input, DType::F32)?;
+        self.check(gate, DType::F32)?;
+        let shape = Self::shape(input);
+        let tokens = heads.validate_packed(shape)?;
+        if Self::shape(gate) != Shape::new(&[tokens, u64::from(heads.heads())])? {
+            return Err(ExecutorError::InvalidShape(
+                "CUDA sigmoid_gate_heads gate shape differs",
+            ));
+        }
+        self.output(output, shape)?;
+        Self::distinct(output, &[input, gate])?;
+        let total = shape.element_count()?;
+        if total == 0 {
+            return Ok(());
+        }
+        self.device.dispatch(
+            Kernel::SigmoidGateHeads,
+            &[output, input, gate],
+            &[p(tokens)?, heads.heads(), heads.head_dim()],
+            total,
+        )
+    }
+
+    fn layer_norm(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        weight: &CudaBuffer,
+        bias: &CudaBuffer,
+        epsilon: f32,
+    ) -> Result<()> {
+        self.check(input, DType::F32)?;
+        self.check(weight, DType::F32)?;
+        self.check(bias, DType::F32)?;
+        let shape = Self::shape(input);
+        if shape.rank() != 2 {
+            return Err(ExecutorError::InvalidShape(
+                "CUDA layer_norm requires rank two input",
+            ));
+        }
+        let rows = shape.dim(0)?;
+        let width = shape.dim(1)?;
+        let vec_shape = Shape::new(&[width])?;
+        if Self::shape(weight) != vec_shape
+            || Self::shape(bias) != vec_shape
+            || !epsilon.is_finite()
+            || epsilon <= 0.0
+        {
+            return Err(ExecutorError::InvalidArgument(
+                "CUDA layer_norm weight/bias/epsilon invalid",
+            ));
+        }
+        self.output(output, shape)?;
+        Self::distinct(output, &[input, weight, bias])?;
+        if rows == 0 || width == 0 {
+            return Ok(());
+        }
+        self.device.dispatch(
+            Kernel::LayerNorm,
+            &[output, input, weight, bias],
+            &[p(rows)?, p(width)?, epsilon.to_bits()],
+            rows,
+        )
+    }
+
+    fn add_bias(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        bias: &CudaBuffer,
+    ) -> Result<()> {
+        self.check(input, DType::F32)?;
+        self.check(bias, DType::F32)?;
+        let shape = Self::shape(input);
+        if shape.rank() != 2 {
+            return Err(ExecutorError::InvalidShape(
+                "CUDA add_bias requires rank two input",
+            ));
+        }
+        let rows = shape.dim(0)?;
+        let width = shape.dim(1)?;
+        if Self::shape(bias) != Shape::new(&[width])? {
+            return Err(ExecutorError::InvalidShape(
+                "CUDA add_bias bias shape differs",
+            ));
+        }
+        self.output(output, shape)?;
+        Self::distinct(output, &[input, bias])?;
+        let total = product(rows, width)?;
+        if total == 0 {
+            return Ok(());
+        }
+        self.device.dispatch(
+            Kernel::AddBias,
+            &[output, input, bias],
+            &[p(rows)?, p(width)?],
+            total,
+        )
+    }
+
+    fn gelu(&self, output: &mut CudaBuffer, input: &CudaBuffer) -> Result<()> {
+        self.check(input, DType::F32)?;
+        let shape = Self::shape(input);
+        self.output(output, shape)?;
+        Self::distinct(output, &[input])?;
+        let n = shape.element_count()?;
+        self.device
+            .dispatch(Kernel::Gelu, &[output, input], &[p(n)?], n)
+    }
+
+    fn silu(&self, output: &mut CudaBuffer, input: &CudaBuffer) -> Result<()> {
+        self.check(input, DType::F32)?;
+        let shape = Self::shape(input);
+        self.output(output, shape)?;
+        Self::distinct(output, &[input])?;
+        let n = shape.element_count()?;
+        self.device
+            .dispatch(Kernel::Silu, &[output, input], &[p(n)?], n)
+    }
+
+    fn conv2d_3x3_stride2(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        weight: &CudaBuffer,
+        bias: &CudaBuffer,
+        spec: Conv2dStride2Spec,
+    ) -> Result<()> {
+        self.check(input, DType::F32)?;
+        self.check(weight, DType::F32)?;
+        self.check(bias, DType::F32)?;
+        if Self::shape(input) != spec.input_shape()?
+            || Self::shape(weight) != spec.weight_shape()?
+            || Self::shape(bias) != Shape::new(&[u64::from(spec.out_channels())])?
+        {
+            return Err(ExecutorError::InvalidShape(
+                "CUDA conv2d_3x3_stride2 operand shape differs from spec",
+            ));
+        }
+        let out_shape = spec.output_shape()?;
+        self.output(output, out_shape)?;
+        Self::distinct(output, &[input, weight, bias])?;
+        let total = out_shape.element_count()?;
+        self.device.dispatch(
+            Kernel::Conv2dStride2,
+            &[output, input, weight, bias],
+            &[
+                spec.in_channels(),
+                spec.out_channels(),
+                spec.height(),
+                spec.width(),
+                spec.out_height(),
+                spec.out_width(),
+                u32::from(spec.depthwise()),
+                u32::from(spec.silu()),
+            ],
+            total,
+        )
+    }
+}

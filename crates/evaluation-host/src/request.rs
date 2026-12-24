@@ -32,7 +32,7 @@ impl Request {
             || !matches!(self.task.as_str(), "classifier" | "pointer")
             || !matches!(
                 self.backend.as_str(),
-                "cpu_reference" | "wgpu_metal" | "native_metal"
+                "cpu_reference" | "wgpu_metal" | "native_metal" | "native_cuda"
             )
             || !matches!(self.mode.as_str(), "full" | "cached")
             || !matches!(self.phase.as_str(), "correctness" | "measure")

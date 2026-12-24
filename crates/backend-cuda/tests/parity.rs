@@ -1,0 +1,722 @@
+//! Exhaustive CPU-vs-CUDA hardware parity gate.
+//! Run with: `cargo +1.89.0 test -p minifield-backend-cuda --locked -- --ignored --nocapture --test-threads=1`
+#![cfg(target_os = "linux")]
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::expect_used,
+    clippy::float_cmp,
+    clippy::similar_names,
+    clippy::too_many_lines
+)]
+
+use minifield_backend_cpu::CpuBackend;
+use minifield_backend_cuda::CudaBackend;
+use minifield_engine_api::{
+    AllocationClass, CompletionPoll, Conv2dStride2Spec, EncoderOps, EncoderSegments, ExecutorError,
+    FenceRetirement, GatedShortConvSpec, GqaSpec, InferenceCompletion, InferenceOps,
+    PackedHeadSpec, RectCopy2d, ResourceLimits, RotarySpec, Shape, TokenIds,
+};
+use std::time::{Duration, Instant};
+
+fn limits() -> ResourceLimits {
+    ResourceLimits {
+        max_allocation_bytes: 64 << 20,
+        max_total_bytes: 256 << 20,
+        max_pending_operations: 64,
+    }
+}
+
+fn cuda() -> CudaBackend {
+    CudaBackend::new(77, limits()).expect("real native CUDA device and NVRTC compilation required")
+}
+
+fn wait<C: InferenceCompletion>(mut completion: C) -> C::Output {
+    let start = Instant::now();
+    loop {
+        match completion.poll_step() {
+            CompletionPoll::Ready(result) => return result.expect("completion"),
+            CompletionPoll::Pending => {
+                assert!(
+                    start.elapsed() < Duration::from_secs(20),
+                    "native CUDA completion deadline"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+}
+
+fn read<B: InferenceOps>(backend: &B, buffer: &B::Buffer) -> Vec<f32> {
+    wait(backend.read_f32_async(buffer).expect("readback"))
+}
+
+fn close(left: &[f32], right: &[f32]) {
+    assert_eq!(left.len(), right.len());
+    for (i, (&a, &b)) in left.iter().zip(right.iter()).enumerate() {
+        assert!(
+            a.is_finite() && b.is_finite(),
+            "nonfinite {i}: CPU={a}, CUDA={b}"
+        );
+        assert!(
+            (a - b).abs() <= 3e-4 + 3e-4 * a.abs(),
+            "index {i}: CPU={a}, CUDA={b}"
+        );
+    }
+}
+
+fn synth(count: usize, seed: u64) -> Vec<f32> {
+    let mut state = seed.max(1);
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        let unit = ((state >> 33) as u32 % 10_000) as f32 / 10_000.0;
+        out.push(unit * 2.0 - 1.0);
+    }
+    out
+}
+
+fn synth_bytes(count: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed.max(1);
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        out.push((state >> 40) as u8);
+    }
+    out
+}
+
+#[test]
+#[ignore = "requires real native CUDA device"]
+fn dense_ops_match_cpu() {
+    // Dense linear, RMSNorm, add_row_rms_norm, add, multiply, swiglu, gather_rows, gather_columns,
+    // copy, copy_rect_2d, argmax, argmax_masked.
+    fn exec_dense<B: InferenceOps>(b: &mut B) -> Vec<f32> {
+        let input = b
+            .upload_f32(
+                Shape::new(&[3, 5]).expect("shape"),
+                &[
+                    1., 2., -1., 0.5, 3., -2., 0., 1., 1.5, -1., 0.25, 0.5, 0.75, 1., 1.25,
+                ],
+            )
+            .expect("input");
+        let weight = b
+            .upload_f32(
+                Shape::new(&[2, 5]).expect("shape"),
+                &[0.2, 0.3, -0.5, 1., 0.75, 1., -1., 0.25, 0.5, 0.],
+            )
+            .expect("weight");
+        let mut out = b
+            .allocate_f32(Shape::new(&[3, 2]).expect("shape"))
+            .expect("out");
+        b.linear(&mut out, &input, &weight).expect("linear");
+        let mut result = read(b, &out);
+
+        let norm = b
+            .upload_f32(Shape::new(&[2]).expect("shape"), &[1.5, 0.5])
+            .expect("norm");
+        let mut normalized = b
+            .allocate_f32(Shape::new(&[3, 2]).expect("shape"))
+            .expect("normalized");
+        b.row_rms_norm(&mut normalized, &out, &norm, 1e-5)
+            .expect("rms");
+        result.extend(read(b, &normalized));
+
+        let mut sum = b
+            .allocate_f32(Shape::new(&[3, 2]).expect("shape"))
+            .expect("sum");
+        let mut fused = b
+            .allocate_f32(Shape::new(&[3, 2]).expect("shape"))
+            .expect("fused");
+        b.add_row_rms_norm(&mut sum, &mut fused, &out, &normalized, &norm, 1e-5)
+            .expect("add_row_rms_norm");
+        result.extend(read(b, &sum));
+        result.extend(read(b, &fused));
+
+        let mut act = b
+            .allocate_f32(Shape::new(&[3, 2]).expect("shape"))
+            .expect("act");
+        b.swiglu(&mut act, &out, &normalized).expect("swiglu");
+        result.extend(read(b, &act));
+        b.multiply(&mut act, &out, &normalized).expect("mul");
+        result.extend(read(b, &act));
+        b.add(&mut act, &out, &normalized).expect("add");
+        result.extend(read(b, &act));
+
+        let mut gathered = b
+            .allocate_f32(Shape::new(&[2, 5]).expect("shape"))
+            .expect("gathered");
+        b.gather_rows(&mut gathered, &input, TokenIds::Host(&[2, 0]))
+            .expect("gather");
+        result.extend(read(b, &gathered));
+
+        let mut cols = b
+            .allocate_f32(Shape::new(&[3, 3]).expect("shape"))
+            .expect("cols");
+        b.gather_columns(&mut cols, &input, &[4, 0, 4])
+            .expect("columns");
+        result.extend(read(b, &cols));
+
+        let mut copied = b
+            .allocate_f32(Shape::new(&[3, 3]).expect("shape"))
+            .expect("copy");
+        b.copy(&mut copied, &cols).expect("copy");
+        b.copy_rect_2d(&mut copied, &input, RectCopy2d::new(1, 1, 0, 0, 2, 2))
+            .expect("rect");
+        result.extend(read(b, &copied));
+
+        let mut max_out = b
+            .allocate_f32(Shape::new(&[3]).expect("shape"))
+            .expect("max");
+        b.argmax(&mut max_out, &input).expect("argmax");
+        result.extend(read(b, &max_out));
+        b.argmax_masked(&mut max_out, &input, &[0b01011])
+            .expect("argmax_masked");
+        result.extend(read(b, &max_out));
+
+        // Device token id gather with valid row indices into `out` (3 rows).
+        let dev_ids = b
+            .upload_f32(Shape::new(&[2]).expect("s"), &[2.0, 0.0])
+            .expect("dev_ids");
+        let mut dg2 = b
+            .allocate_f32(Shape::new(&[2, 2]).expect("s"))
+            .expect("dg2");
+        b.gather_rows(&mut dg2, &out, TokenIds::Device(&dev_ids))
+            .expect("dg2");
+        result.extend(read(b, &dg2));
+        result
+    }
+
+    let mut cpu = CpuBackend::new(1, limits());
+    let mut gpu = cuda();
+    close(&exec_dense(&mut cpu), &exec_dense(&mut gpu));
+}
+
+#[test]
+#[ignore = "requires real native CUDA device"]
+fn lfm3_and_voice_ops_match_cpu() {
+    fn exec_voice<B: InferenceOps>(b: &mut B) -> Vec<f32> {
+        let mut out = Vec::new();
+        let shape = Shape::new(&[5, 67]).expect("shape");
+        let w_shape = Shape::new(&[67]).expect("w");
+        let res = b.upload_f32(shape, &synth(5 * 67, 11)).expect("res");
+        let inp = b.upload_f32(shape, &synth(5 * 67, 13)).expect("inp");
+        let w = b.upload_f32(w_shape, &synth(67, 17)).expect("w");
+        let bias = b.upload_f32(w_shape, &synth(67, 19)).expect("bias");
+        let mut dst = b.allocate_f32(shape).expect("dst");
+
+        b.rms_norm_add(&mut dst, &res, &inp, &w, 1e-5)
+            .expect("rms_norm_add");
+        out.extend(read(b, &dst));
+
+        b.layer_norm(&mut dst, &inp, &w, &bias, 1e-5)
+            .expect("layer_norm");
+        out.extend(read(b, &dst));
+
+        b.add_bias(&mut dst, &inp, &bias).expect("add_bias");
+        out.extend(read(b, &dst));
+
+        b.gelu(&mut dst, &inp).expect("gelu");
+        out.extend(read(b, &dst));
+
+        b.silu(&mut dst, &inp).expect("silu");
+        out.extend(read(b, &dst));
+
+        // Sigmoid per-head gate (LFM3 Q=16, D=128).
+        let heads = PackedHeadSpec::new(16, 128).expect("heads");
+        let gate_in_s = Shape::new(&[3, 16 * 128]).expect("s");
+        let gate_s = Shape::new(&[3, 16]).expect("gs");
+        let gate_in = b
+            .upload_f32(gate_in_s, &synth(3 * 16 * 128, 23))
+            .expect("gi");
+        let gate = b.upload_f32(gate_s, &synth(3 * 16, 29)).expect("g");
+        let mut gated = b.allocate_f32(gate_in_s).expect("gated");
+        b.sigmoid_gate_heads(&mut gated, &gate_in, &gate, heads)
+            .expect("sigmoid_gate_heads");
+        out.extend(read(b, &gated));
+
+        // Conv2d 3x3 stride-2: standard + SiLU (audio stem conv_in shape scaled down)
+        // and depthwise without SiLU (conv_mid shape scaled down).
+        for spec in [
+            Conv2dStride2Spec::new(1, 8, 9, 13, false, true).expect("std"),
+            Conv2dStride2Spec::new(8, 8, 5, 7, true, false).expect("dw"),
+            Conv2dStride2Spec::new(3, 5, 8, 8, false, false).expect("even"),
+        ] {
+            let ci_n = usize::try_from(spec.input_shape().expect("s").element_count().expect("n"))
+                .expect("usize");
+            let cw_n = usize::try_from(spec.weight_shape().expect("s").element_count().expect("n"))
+                .expect("usize");
+            let ci = b
+                .upload_f32(spec.input_shape().expect("s"), &synth(ci_n, 31))
+                .expect("ci");
+            let cw = b
+                .upload_f32(spec.weight_shape().expect("s"), &synth(cw_n, 37))
+                .expect("cw");
+            let cb = b
+                .upload_f32(
+                    Shape::new(&[u64::from(spec.out_channels())]).expect("s"),
+                    &synth(spec.out_channels() as usize, 41),
+                )
+                .expect("cb");
+            let mut co = b.allocate_f32(spec.output_shape().expect("s")).expect("co");
+            b.conv2d_3x3_stride2(&mut co, &ci, &cw, &cb, spec)
+                .expect("conv2d");
+            out.extend(read(b, &co));
+        }
+
+        out
+    }
+
+    let mut cpu = CpuBackend::new(2, limits());
+    let mut gpu = cuda();
+    close(&exec_voice(&mut cpu), &exec_voice(&mut gpu));
+}
+
+#[test]
+#[ignore = "requires real native CUDA device"]
+fn partial_rope_and_sliding_window_gqa_across_all_voice_geometries() {
+    let mut cpu = CpuBackend::new(3, limits());
+    let mut gpu = cuda();
+
+    // Test D in {32, 64, 96, 128} with full & 0.5 partial RoPE, and W in {30, 32, 256}.
+    for (q_heads, kv_heads, head_dim, rotary_dim, window, prefill) in [
+        (8_u32, 4_u32, 32_u32, 32_u32, Some(30_u32), 12_usize),
+        (8, 2, 64, 32, Some(30), 34),
+        (8, 4, 96, 96, Some(32), 36),
+        (16, 4, 128, 64, None, 10),
+        (16, 4, 128, 128, Some(256), 10),
+    ] {
+        let q_spec = PackedHeadSpec::new(q_heads, head_dim).expect("qs");
+        let kv_spec = PackedHeadSpec::new(kv_heads, head_dim).expect("kvs");
+        let rope = RotarySpec::new_partial(q_spec, 1_000_000.0, rotary_dim).expect("rope");
+        let gqa_base = GqaSpec::new(q_heads, kv_heads, head_dim).expect("gqa");
+        let gqa = match window {
+            Some(w) => gqa_base.with_window(w).expect("w"),
+            None => gqa_base,
+        };
+
+        let q_w = (q_heads * head_dim) as usize;
+        let kv_w = (kv_heads * head_dim) as usize;
+        let q_vals = synth(prefill * q_w, 43);
+        let k_vals = synth(prefill * kv_w, 47);
+        let v_vals = synth(prefill * kv_w, 53);
+        let qw_vals = synth(head_dim as usize, 59);
+        let kw_vals = synth(head_dim as usize, 61);
+        let q_dec = synth(q_w, 67);
+        let k_dec = synth(kv_w, 71);
+        let v_dec = synth(kv_w, 73);
+        let positions: Vec<u64> = (0..prefill as u64).map(|t| t * 3 + 1).collect();
+
+        let q_s = Shape::new(&[prefill as u64, q_w as u64]).expect("qs");
+        let kv_s = Shape::new(&[prefill as u64, kv_w as u64]).expect("kvs");
+        let qd_s = Shape::new(&[1, q_w as u64]).expect("qds");
+        let kvd_s = Shape::new(&[1, kv_w as u64]).expect("kvds");
+        let w_s = Shape::new(&[u64::from(head_dim)]).expect("ws");
+        let cap_s = Shape::new(&[(prefill + 4) as u64, kv_w as u64]).expect("cap");
+
+        macro_rules! run_case {
+            ($b:expr) => {{
+                let q = $b.upload_f32(q_s, &q_vals).expect("q");
+                let k = $b.upload_f32(kv_s, &k_vals).expect("k");
+                let v = $b.upload_f32(kv_s, &v_vals).expect("v");
+                let qw = $b.upload_f32(w_s, &qw_vals).expect("qw");
+                let kw = $b.upload_f32(w_s, &kw_vals).expect("kw");
+                let mut q_rot = $b.allocate_f32(q_s).expect("qr");
+                $b.split_half_rotary(&mut q_rot, &q, &positions, rope)
+                    .expect("rotary");
+                let mut qo = $b.allocate_f32(q_s).expect("qo");
+                let mut ko = $b.allocate_f32(kv_s).expect("ko");
+                $b.qk_norm_rope(
+                    &mut qo, &mut ko, &q, &k, &qw, &kw, &positions, rope, kv_spec, 1e-5,
+                )
+                .expect("qk_norm_rope");
+
+                let mut kc = $b.allocate_f32(cap_s).expect("kc");
+                let mut vc = $b.allocate_f32(cap_s).expect("vc");
+                let mut len = 0_u64;
+                let mut out_p = $b.allocate_f32(q_s).expect("op");
+                $b.causal_gqa(&mut out_p, &qo, &ko, &v, &mut kc, &mut vc, &mut len, gqa)
+                    .expect("prefill");
+                let qd = $b.upload_f32(qd_s, &q_dec).expect("qd");
+                let kd = $b.upload_f32(kvd_s, &k_dec).expect("kd");
+                let vd = $b.upload_f32(kvd_s, &v_dec).expect("vd");
+                let mut out_d = $b.allocate_f32(qd_s).expect("od");
+                $b.causal_gqa(&mut out_d, &qd, &kd, &vd, &mut kc, &mut vc, &mut len, gqa)
+                    .expect("decode");
+                (
+                    read($b, &q_rot),
+                    read($b, &qo),
+                    read($b, &ko),
+                    read($b, &out_p),
+                    read($b, &out_d),
+                )
+            }};
+        }
+
+        let (cr, cqo, cko, cop, cod) = run_case!(&mut cpu);
+        let (gr, gqo, gko, gop, god) = run_case!(&mut gpu);
+        close(&cr, &gr);
+        close(&cqo, &gqo);
+        close(&cko, &gko);
+        close(&cop, &gop);
+        close(&cod, &god);
+    }
+}
+
+#[test]
+#[ignore = "requires real native CUDA device"]
+fn short_conv_and_encoder_ops_match_cpu() {
+    let mut cpu = CpuBackend::new(4, limits());
+    let mut gpu = cuda();
+
+    for (hidden, width) in [(64_u32, 3_u32), (128, 7)] {
+        let spec = GatedShortConvSpec::new(hidden, width).expect("spec");
+        let pre_s = Shape::new(&[5, u64::from(hidden) * 3]).expect("ps");
+        let dec_s = Shape::new(&[1, u64::from(hidden) * 3]).expect("ds");
+        let ker_s = Shape::new(&[u64::from(hidden), u64::from(width)]).expect("ks");
+        let hist_s = Shape::new(&[u64::from(width - 1), u64::from(hidden)]).expect("hs");
+        let pre_v = synth(5 * hidden as usize * 3, 79);
+        let dec_v = synth(hidden as usize * 3, 83);
+        let ker_v = synth(hidden as usize * width as usize, 89);
+
+        macro_rules! run_conv {
+            ($b:expr) => {{
+                let p = $b.upload_f32(pre_s, &pre_v).expect("p");
+                let d = $b.upload_f32(dec_s, &dec_v).expect("d");
+                let k = $b.upload_f32(ker_s, &ker_v).expect("k");
+                let mut h = $b.allocate_f32(hist_s).expect("h");
+                let mut op = $b
+                    .allocate_f32(Shape::new(&[5, u64::from(hidden)]).expect("s"))
+                    .expect("op");
+                let mut od = $b
+                    .allocate_f32(Shape::new(&[1, u64::from(hidden)]).expect("s"))
+                    .expect("od");
+                $b.gated_short_convolution(&mut op, &p, &k, &mut h, spec)
+                    .expect("pre");
+                $b.gated_short_convolution(&mut od, &d, &k, &mut h, spec)
+                    .expect("dec");
+                (read($b, &op), read($b, &od), read($b, &h))
+            }};
+        }
+
+        let (cop, cod, ch) = run_conv!(&mut cpu);
+        let (gop, god, gh) = run_conv!(&mut gpu);
+        close(&cop, &gop);
+        close(&cod, &god);
+        close(&ch, &gh);
+    }
+
+    // EncoderOps: bidirectional_gqa & centered_gated_convolution with multi-segment + padding.
+    let segs = EncoderSegments::new(vec![1, 1, 1, 0, 2, 2]).expect("segs");
+    let gqa = GqaSpec::new(4, 2, 32).expect("gqa");
+    let conv = GatedShortConvSpec::new(64, 5).expect("conv");
+    let q_v = synth(6 * 128, 97);
+    let k_v = synth(6 * 64, 101);
+    let v_v = synth(6 * 64, 103);
+    let proj_v = synth(6 * 192, 107);
+    let ker_v = synth(64 * 5, 109);
+
+    macro_rules! run_enc {
+        ($b:expr) => {{
+            let q = $b
+                .upload_f32(Shape::new(&[6, 128]).expect("s"), &q_v)
+                .expect("q");
+            let k = $b
+                .upload_f32(Shape::new(&[6, 64]).expect("s"), &k_v)
+                .expect("k");
+            let v = $b
+                .upload_f32(Shape::new(&[6, 64]).expect("s"), &v_v)
+                .expect("v");
+            let mut ao = $b
+                .allocate_f32(Shape::new(&[6, 128]).expect("s"))
+                .expect("ao");
+            $b.bidirectional_gqa(&mut ao, &q, &k, &v, &segs, gqa)
+                .expect("bidir");
+            let proj = $b
+                .upload_f32(Shape::new(&[6, 192]).expect("s"), &proj_v)
+                .expect("proj");
+            let ker = $b
+                .upload_f32(Shape::new(&[64, 5]).expect("s"), &ker_v)
+                .expect("ker");
+            let mut co = $b
+                .allocate_f32(Shape::new(&[6, 64]).expect("s"))
+                .expect("co");
+            $b.centered_gated_convolution(&mut co, &proj, &ker, &segs, conv)
+                .expect("centered");
+            (read($b, &ao), read($b, &co))
+        }};
+    }
+
+    let (ca, cc) = run_enc!(&mut cpu);
+    let (ga, gc) = run_enc!(&mut gpu);
+    close(&ca, &ga);
+    close(&cc, &gc);
+}
+
+#[test]
+#[ignore = "requires real native CUDA device"]
+fn packed_formats_and_all_nine_mixed_pairs_match_cpu() {
+    let mut cpu = CpuBackend::new(5, limits());
+    let mut gpu = cuda();
+
+    let tokens = 3_u64;
+    let rows = 17_u64;
+    let width = 256_u64;
+    let groups = width / 128;
+
+    let inp_v = synth((tokens * width) as usize, 113);
+    let up_v = synth((tokens * width) as usize, 127);
+    let scales_a_v = synth((rows * groups) as usize, 131);
+    let scales_b_v = synth((rows * groups) as usize, 137);
+
+    // Format byte widths: Ternary (width/4), NF4 (width/2), INT8 (width; 0x80/-128 is reserved).
+    let int8_bytes: Vec<u8> = synth_bytes((rows * width) as usize, 151)
+        .into_iter()
+        .map(|b| if b == 0x80 { 0x7f } else { b })
+        .collect();
+    let formats = [
+        (width / 4, synth_bytes((rows * (width / 4)) as usize, 139)),
+        (width / 2, synth_bytes((rows * (width / 2)) as usize, 149)),
+        (width, int8_bytes),
+    ];
+
+    for (idx_a, (bw_a, codes_a_v)) in formats.iter().enumerate() {
+        // Test packed_gather_rows, packed_linear, packed_swiglu_linear for each format.
+        macro_rules! run_single {
+            ($b:expr) => {{
+                let inp = $b
+                    .upload_f32(Shape::new(&[tokens, width]).expect("s"), &inp_v)
+                    .expect("inp");
+                let up = $b
+                    .upload_f32(Shape::new(&[tokens, width]).expect("s"), &up_v)
+                    .expect("up");
+                let ca = $b
+                    .upload_u8_classified(
+                        Shape::new(&[rows, *bw_a]).expect("s"),
+                        codes_a_v,
+                        AllocationClass::Weight,
+                    )
+                    .expect("ca");
+                let sa = $b
+                    .upload_f32_classified(
+                        Shape::new(&[rows, groups]).expect("s"),
+                        &scales_a_v,
+                        AllocationClass::Weight,
+                    )
+                    .expect("sa");
+                let mut g = $b
+                    .allocate_f32(Shape::new(&[2, width]).expect("s"))
+                    .expect("g");
+                $b.packed_gather_rows(&mut g, &ca, &sa, TokenIds::Host(&[16, 3]))
+                    .expect("pg");
+                let mut lin = $b
+                    .allocate_f32(Shape::new(&[tokens, rows]).expect("s"))
+                    .expect("lin");
+                $b.packed_linear(&mut lin, &inp, &ca, &sa).expect("pl");
+                let mut swi = $b
+                    .allocate_f32(Shape::new(&[tokens, rows]).expect("s"))
+                    .expect("swi");
+                $b.packed_swiglu_linear(&mut swi, &inp, &up, &ca, &sa)
+                    .expect("psl");
+                (read($b, &g), read($b, &lin), read($b, &swi))
+            }};
+        }
+        let (cg, cl, cs) = run_single!(&mut cpu);
+        let (gg, gl, gs) = run_single!(&mut gpu);
+        close(&cg, &gg);
+        close(&cl, &gl);
+        close(&cs, &gs);
+
+        for (idx_b, (bw_b, codes_b_v)) in formats.iter().enumerate() {
+            let _ = (idx_a, idx_b);
+            // Reference CPU computes independent packed_linear + swiglu so all 9 mixed format pairs are verified.
+            let c_inp = cpu
+                .upload_f32(Shape::new(&[tokens, width]).expect("s"), &inp_v)
+                .expect("inp");
+            let c_ca = cpu
+                .upload_u8_classified(
+                    Shape::new(&[rows, *bw_a]).expect("s"),
+                    codes_a_v,
+                    AllocationClass::Weight,
+                )
+                .expect("ca");
+            let c_sa = cpu
+                .upload_f32_classified(
+                    Shape::new(&[rows, groups]).expect("s"),
+                    &scales_a_v,
+                    AllocationClass::Weight,
+                )
+                .expect("sa");
+            let c_cb = cpu
+                .upload_u8_classified(
+                    Shape::new(&[rows, *bw_b]).expect("s"),
+                    codes_b_v,
+                    AllocationClass::Weight,
+                )
+                .expect("cb");
+            let c_sb = cpu
+                .upload_f32_classified(
+                    Shape::new(&[rows, groups]).expect("s"),
+                    &scales_b_v,
+                    AllocationClass::Weight,
+                )
+                .expect("sb");
+            let mut c_oa = cpu
+                .allocate_f32(Shape::new(&[tokens, rows]).expect("s"))
+                .expect("oa");
+            let mut c_ob = cpu
+                .allocate_f32(Shape::new(&[tokens, rows]).expect("s"))
+                .expect("ob");
+            cpu.packed_linear(&mut c_oa, &c_inp, &c_ca, &c_sa)
+                .expect("cpu a");
+            cpu.packed_linear(&mut c_ob, &c_inp, &c_cb, &c_sb)
+                .expect("cpu b");
+            let mut c_osp = cpu
+                .allocate_f32(Shape::new(&[tokens, rows]).expect("s"))
+                .expect("osp");
+            cpu.swiglu(&mut c_osp, &c_oa, &c_ob).expect("cpu swiglu");
+
+            let g_inp = gpu
+                .upload_f32(Shape::new(&[tokens, width]).expect("s"), &inp_v)
+                .expect("inp");
+            let g_ca = gpu
+                .upload_u8_classified(
+                    Shape::new(&[rows, *bw_a]).expect("s"),
+                    codes_a_v,
+                    AllocationClass::Weight,
+                )
+                .expect("ca");
+            let g_sa = gpu
+                .upload_f32_classified(
+                    Shape::new(&[rows, groups]).expect("s"),
+                    &scales_a_v,
+                    AllocationClass::Weight,
+                )
+                .expect("sa");
+            let g_cb = gpu
+                .upload_u8_classified(
+                    Shape::new(&[rows, *bw_b]).expect("s"),
+                    codes_b_v,
+                    AllocationClass::Weight,
+                )
+                .expect("cb");
+            let g_sb = gpu
+                .upload_f32_classified(
+                    Shape::new(&[rows, groups]).expect("s"),
+                    &scales_b_v,
+                    AllocationClass::Weight,
+                )
+                .expect("sb");
+            let mut g_oa = gpu
+                .allocate_f32(Shape::new(&[tokens, rows]).expect("s"))
+                .expect("oa");
+            let mut g_ob = gpu
+                .allocate_f32(Shape::new(&[tokens, rows]).expect("s"))
+                .expect("ob");
+            gpu.packed_linear_pair(&mut g_oa, &mut g_ob, &g_inp, &g_ca, &g_sa, &g_cb, &g_sb)
+                .expect("gpu pair");
+            let mut g_osp = gpu
+                .allocate_f32(Shape::new(&[tokens, rows]).expect("s"))
+                .expect("osp");
+            gpu.packed_swiglu_pair(&mut g_osp, &g_inp, &g_ca, &g_sa, &g_cb, &g_sb)
+                .expect("gpu swiglu_pair");
+
+            close(&read(&cpu, &c_oa), &read(&gpu, &g_oa));
+            close(&read(&cpu, &c_ob), &read(&gpu, &g_ob));
+            close(&read(&cpu, &c_osp), &read(&gpu, &g_osp));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires real native CUDA device"]
+fn nan_mask_oob_limits_generation_and_fence_retirement() {
+    let mut gpu = cuda();
+    // NaN poisoning on argmax & unmasked vs masked skip.
+    let logits = gpu
+        .upload_f32(
+            Shape::new(&[2, 4]).expect("s"),
+            &[1.0, f32::NAN, 5.0, 2.0, -1.0, f32::INFINITY, 3.0, 2.0],
+        )
+        .expect("logits");
+    let mut out = gpu.allocate_f32(Shape::new(&[2]).expect("s")).expect("out");
+    gpu.argmax(&mut out, &logits).expect("argmax");
+    let unmasked = read(&gpu, &out);
+    assert!(unmasked[0].is_nan() && unmasked[1].is_nan());
+    // Mask out index 1 (where NaN/Inf sit) -> index 2 wins both rows!
+    gpu.argmax_masked(&mut out, &logits, &[0b1101])
+        .expect("masked");
+    assert_eq!(read(&gpu, &out), vec![2.0, 2.0]);
+    // Empty mask -> NaN.
+    gpu.argmax_masked(&mut out, &logits, &[0])
+        .expect("empty mask");
+    let empty = read(&gpu, &out);
+    assert!(empty[0].is_nan() && empty[1].is_nan());
+
+    // OOB gather rejected.
+    let mut g_out = gpu
+        .allocate_f32(Shape::new(&[1, 4]).expect("s"))
+        .expect("go");
+    assert!(matches!(
+        gpu.gather_rows(&mut g_out, &logits, TokenIds::Host(&[2])),
+        Err(ExecutorError::OutOfBounds(_))
+    ));
+
+    // Stale generation rejected.
+    let buf = gpu
+        .upload_f32(Shape::new(&[4]).expect("s"), &[1.0, 2.0, 3.0, 4.0])
+        .expect("buf");
+    gpu.advance_generation().expect("gen");
+    assert!(matches!(
+        gpu.read_f32_async(&buf),
+        Err(ExecutorError::StaleBuffer)
+    ));
+    drop(buf);
+
+    // Wrong backend rejected.
+    let mut other = CudaBackend::new(78, limits()).expect("other");
+    let other_buf = other
+        .upload_f32(Shape::new(&[4]).expect("s"), &[1.0; 4])
+        .expect("ob");
+    assert!(matches!(
+        gpu.read_f32_async(&other_buf),
+        Err(ExecutorError::WrongBackend)
+    ));
+
+    // Fence retirement works and drains cleanly.
+    let retained = gpu
+        .upload_f32_classified(
+            Shape::new(&[4]).expect("s"),
+            &[1.0; 4],
+            AllocationClass::Weight,
+        )
+        .expect("ret");
+    let fence = gpu.fence().expect("fence");
+    assert!(
+        gpu.fence_retirement().retire(fence, vec![retained]).is_ok(),
+        "retire"
+    );
+    let start = Instant::now();
+    while gpu.fence_retirement().has_unresolved() {
+        gpu.poll_retired_fences().expect("poll");
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // Resource limits enforced.
+    let tight = ResourceLimits {
+        max_allocation_bytes: 64,
+        max_total_bytes: 128,
+        max_pending_operations: 4,
+    };
+    let mut small = CudaBackend::new(79, tight).expect("small");
+    assert!(matches!(
+        small.allocate_f32(Shape::new(&[64]).expect("s")),
+        Err(ExecutorError::ResourceLimit(_))
+    ));
+}

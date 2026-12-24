@@ -50,7 +50,7 @@ pub(crate) fn dispatch_delta(
     }
     if matches!(
         after.evidence["implementation"].as_str(),
-        Some("wgpu_metal" | "native_metal")
+        Some("wgpu_metal" | "native_metal" | "native_cuda")
     ) {
         if delta.contains_key("gpu_dispatches") {
             return Err("raw kernel name collides with the GPU aggregate counter".into());

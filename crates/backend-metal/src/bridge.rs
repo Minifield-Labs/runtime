@@ -120,7 +120,19 @@ mod native {
                 _ => Ok(()),
             }
         }
-        pub fn allocate(&self, length: usize, initial: Option<&[u8]>) -> Result<Buffer> {
+        pub fn allocate(
+            &self,
+            length: usize,
+            initial: Option<&[u8]>,
+            zero_init: bool,
+        ) -> Result<Buffer> {
+            if let Some(bytes) = initial
+                && bytes.len() > length
+            {
+                return Err(ExecutorError::OutOfBounds(
+                    "Metal upload exceeds allocation",
+                ));
+            }
             let buffer = self
                 .gpu
                 .newBufferWithLength_options(length, MTLResourceOptions::StorageModeShared)
@@ -129,20 +141,16 @@ mod native {
                 ))?;
             // SAFETY: this is a newly allocated shared buffer, not yet visible to a
             // command encoder. length is its actual allocation extent. Copy source
-            // has exactly the checked initialization length and cannot overlap.
+            // has at most length bytes and cannot overlap.
             unsafe {
-                std::ptr::write_bytes(buffer.contents().as_ptr().cast::<u8>(), 0, length);
+                let dst = buffer.contents().as_ptr().cast::<u8>();
                 if let Some(bytes) = initial {
-                    if bytes.len() > length {
-                        return Err(ExecutorError::OutOfBounds(
-                            "Metal upload exceeds allocation",
-                        ));
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+                    if bytes.len() < length {
+                        std::ptr::write_bytes(dst.add(bytes.len()), 0, length - bytes.len());
                     }
-                    std::ptr::copy_nonoverlapping(
-                        bytes.as_ptr(),
-                        buffer.contents().as_ptr().cast::<u8>(),
-                        bytes.len(),
-                    );
+                } else if zero_init {
+                    std::ptr::write_bytes(dst, 0, length);
                 }
             }
             Ok(Buffer(buffer))
@@ -346,7 +354,7 @@ mod unsupported {
         pub fn validate_dispatch(&self, _: Kernel, _: Geometry) -> Result<()> {
             unavailable()
         }
-        pub fn allocate(&self, _: usize, _: Option<&[u8]>) -> Result<Buffer> {
+        pub fn allocate(&self, _: usize, _: Option<&[u8]>, _: bool) -> Result<Buffer> {
             unavailable()
         }
         pub fn command(&self) -> Result<Command> {

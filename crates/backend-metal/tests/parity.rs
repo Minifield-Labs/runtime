@@ -741,3 +741,53 @@ fn dependent_dispatches_survive_copy_and_submission_boundaries() {
         .expect("new submission");
     assert_eq!(read(&gpu, &result), [6., 20., 42., 72.]);
 }
+
+#[test]
+#[ignore = "requires real native Metal"]
+fn allocate_f32_uninit_respects_limits_and_generation_while_classified_stays_zeroed() {
+    let mut gpu = MetalBackend::new(
+        91,
+        ResourceLimits {
+            max_allocation_bytes: 64,
+            max_total_bytes: 192,
+            max_pending_operations: 4,
+        },
+    )
+    .expect("native Metal");
+    let shape = Shape::new(&[8]).expect("shape");
+    let zeroed = gpu
+        .allocate_f32_classified(shape, AllocationClass::Scratch)
+        .expect("classified");
+    assert_eq!(read(&gpu, &zeroed), vec![0.0_f32; 8]);
+    assert_eq!(gpu.resource_report().scratch_bytes, 32);
+
+    let mut uninit = gpu
+        .allocate_f32_uninit(shape, AllocationClass::Cache)
+        .expect("uninit");
+    assert_eq!(gpu.resource_report().cache_bytes, 32);
+    let source = gpu
+        .upload_f32_classified(
+            shape,
+            &[1., 2., 3., 4., 5., 6., 7., 8.],
+            AllocationClass::Weight,
+        )
+        .expect("source");
+    gpu.copy(&mut uninit, &source).expect("overwrite uninit");
+    assert_eq!(read(&gpu, &uninit), vec![1., 2., 3., 4., 5., 6., 7., 8.]);
+
+    let before = gpu.resource_report();
+    assert!(matches!(
+        gpu.allocate_f32_uninit(
+            Shape::new(&[17]).expect("oversized"),
+            AllocationClass::Scratch
+        ),
+        Err(ExecutorError::ResourceLimit(_))
+    ));
+    assert_eq!(gpu.resource_report(), before);
+
+    gpu.advance_generation().expect("generation");
+    assert_eq!(
+        gpu.copy(&mut uninit, &source),
+        Err(ExecutorError::StaleBuffer)
+    );
+}

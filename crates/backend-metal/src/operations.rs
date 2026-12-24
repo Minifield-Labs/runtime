@@ -152,7 +152,7 @@ impl MetalBackend {
             .dispatch(Kernel::RmsNorm, &[output, input, weight], &words, rows)
     }
     fn new_scratch(&self, shape: Shape) -> Result<MetalBuffer> {
-        self.allocate(shape, DType::F32, AllocationClass::Scratch, None)
+        self.allocate_uninit(shape, DType::F32, AllocationClass::Scratch)
     }
     #[allow(clippy::too_many_arguments)] // Finite attention operands and geometry.
     pub(crate) fn attention(
@@ -244,6 +244,9 @@ impl InferenceOps for MetalBackend {
     ) -> Result<MetalBuffer> {
         self.allocate(shape, DType::F32, class, None)
     }
+    fn allocate_f32_uninit(&mut self, shape: Shape, class: AllocationClass) -> Result<MetalBuffer> {
+        self.allocate_uninit(shape, DType::F32, class)
+    }
     fn upload_f32_classified(
         &mut self,
         shape: Shape,
@@ -285,7 +288,7 @@ impl InferenceOps for MetalBackend {
     fn read_f32_async(&self, buffer: &MetalBuffer) -> Result<MetalReadback> {
         self.check(buffer, DType::F32)?;
         let bytes = buffer.descriptor.layout.byte_extent();
-        let staging = self.device.alloc(bytes, Bucket::Pending, None)?;
+        let staging = self.device.alloc(bytes, Bucket::Pending, None, false)?;
         let reserved = self.device.accounting.borrow_mut().reserve_buffers(
             Bucket::Pending,
             &[bytes, bytes],

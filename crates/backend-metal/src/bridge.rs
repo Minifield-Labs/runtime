@@ -31,6 +31,7 @@ mod native {
             Geometry::RmsNorm(rows) => ([rows, 1, 1], crate::packed::THREADS),
             Geometry::Simd32(groups) => (groups, crate::packed::SIMD_WIDTH),
             Geometry::Tile8(grid) => (grid.groups(), crate::packed::THREADS),
+            Geometry::Gemv(groups) => (groups, crate::packed::GEMV_THREADS),
             Geometry::AttentionFlash { groups, threads } => (groups, threads),
             Geometry::Argmax(groups) => (groups, crate::packed::THREADS),
         }
@@ -131,6 +132,9 @@ mod native {
                 Geometry::Tile8(_) if !caps.admits_tile8() => Err(ExecutorError::Unsupported(
                     "Metal tile8 pipeline/grid is incompatible",
                 )),
+                Geometry::Gemv(groups) if groups.contains(&0) || !caps.admits_gemv() => Err(
+                    ExecutorError::Unsupported("Metal GEMV group/pipeline is incompatible"),
+                ),
                 Geometry::AttentionFlash { groups, threads }
                     if groups.contains(&0) || !caps.admits_attention_flash(threads) =>
                 {

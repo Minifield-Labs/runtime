@@ -804,11 +804,32 @@ impl InferenceOps for MetalBackend {
         }
         self.output(output, Shape::new(&[i.dim(0)?, w.dim(0)?])?)?;
         Self::distinct(output, &[input, weight])?;
+        let tokens = i.dim(0)?;
+        let rows = w.dim(0)?;
+        let width = i.dim(1)?;
+        let words = [p(tokens)?, p(rows)?, p(width)?];
+        if (1..=7).contains(&tokens)
+            && width >= 64
+            && width % 4 == 0
+            && self
+                .device
+                .raw
+                .pipeline_caps(Kernel::DenseLinearGemv)?
+                .admits_gemv()
+            && let Some(groups) = crate::packed::gemv_groups(tokens, rows, width)
+        {
+            return self.device.encode(
+                Kernel::DenseLinearGemv,
+                &[output, input, weight],
+                &words,
+                Geometry::Gemv(groups),
+            );
+        }
         self.device.dispatch(
             Kernel::DenseLinear,
             &[output, input, weight],
-            &[p(i.dim(0)?)?, p(w.dim(0)?)?, p(i.dim(1)?)?],
-            product(i.dim(0)?, w.dim(0)?)?,
+            &words,
+            product(tokens, rows)?,
         )
     }
     fn row_rms_norm(

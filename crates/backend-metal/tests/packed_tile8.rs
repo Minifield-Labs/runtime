@@ -449,7 +449,7 @@ fn check_single(backend: &mut MetalBackend, case: Case, format: Format, kind: In
     let entry = if case.tiled {
         "packed_linear_tile8"
     } else {
-        "packed_linear"
+        "packed_linear_gemv"
     };
     for fused in [false, true] {
         let mut out = output(backend, case);
@@ -506,7 +506,7 @@ fn check_pair(
     let entry = if case.tiled {
         "packed_pair_tile8"
     } else {
-        "packed_pair"
+        "packed_pair_gemv"
     };
     let context = format!("pair {case:?} {format_a:?}/{format_b:?} {kind:?}");
     let mut out_a = output(backend, case);
@@ -661,4 +661,135 @@ fn tile8_production_ffn_shape_matches_ordered_group_boundary_impulses() {
         Format::Int8,
         InputKind::BoundaryImpulses,
     );
+}
+
+fn check_gemv_single(backend: &mut MetalBackend, case: Case, format: Format, kind: InputKind) {
+    let fixture = PackedFixture::new(case, format, 3);
+    let weights = fixture.upload(backend);
+    let (gate_values, up_values) = inputs(case, kind);
+    let gate = backend
+        .upload_f32(shape(case.tokens, case.width), &gate_values)
+        .expect("gemv input");
+    let up = backend
+        .upload_f32(shape(case.tokens, case.width), &up_values)
+        .expect("gemv up");
+    for fused in [false, true] {
+        let mut out = output(backend, case);
+        let context = format!("gemv single {case:?} {format:?} {kind:?} fused={fused}");
+        let before = backend.dispatch_counts();
+        if fused {
+            backend
+                .packed_swiglu_linear(&mut out, &gate, &up, &weights.codes, &weights.scales)
+                .expect("gemv input-SiLU packed linear");
+        } else {
+            backend
+                .packed_linear(&mut out, &gate, &weights.codes, &weights.scales)
+                .expect("gemv packed linear");
+        }
+        dispatched_once(backend, before, "packed_linear_gemv", &context);
+        let expected = scalar_linear(
+            case,
+            &gate_values,
+            fused.then_some(up_values.as_slice()),
+            &fixture,
+        );
+        let actual = read(backend, &out);
+        close(&expected, &actual, &context);
+    }
+}
+
+fn check_gemv_pair(
+    backend: &mut MetalBackend,
+    case: Case,
+    format_a: Format,
+    format_b: Format,
+    kind: InputKind,
+) {
+    let fixture_a = PackedFixture::new(case, format_a, 3);
+    let fixture_b = PackedFixture::new(case, format_b, 5);
+    let a = fixture_a.upload(backend);
+    let b = fixture_b.upload(backend);
+    let (input_values, _) = inputs(case, kind);
+    let input = backend
+        .upload_f32(shape(case.tokens, case.width), &input_values)
+        .expect("gemv pair input");
+    let expected_a = scalar_linear(case, &input_values, None, &fixture_a);
+    let expected_b = scalar_linear(case, &input_values, None, &fixture_b);
+    let context = format!("gemv pair {case:?} {format_a:?}/{format_b:?} {kind:?}");
+
+    let mut out_a = output(backend, case);
+    let mut out_b = output(backend, case);
+    let before = backend.dispatch_counts();
+    backend
+        .packed_linear_pair(
+            &mut out_a, &mut out_b, &input, &a.codes, &a.scales, &b.codes, &b.scales,
+        )
+        .expect("gemv packed pair");
+    dispatched_once(backend, before, "packed_pair_gemv", &context);
+    close(&expected_a, &read(backend, &out_a), &format!("{context} A"));
+    close(&expected_b, &read(backend, &out_b), &format!("{context} B"));
+
+    let mut fused = output(backend, case);
+    let before = backend.dispatch_counts();
+    backend
+        .packed_swiglu_pair(&mut fused, &input, &a.codes, &a.scales, &b.codes, &b.scales)
+        .expect("gemv packed pair swiglu");
+    dispatched_once(
+        backend,
+        before,
+        "packed_pair_gemv",
+        &format!("{context} swiglu"),
+    );
+    let expected: Vec<_> = expected_a
+        .iter()
+        .zip(&expected_b)
+        .map(|(&gate, &up)| silu(gate) * up)
+        .collect();
+    close(
+        &expected,
+        &read(backend, &fused),
+        &format!("{context} swiglu"),
+    );
+}
+
+#[test]
+#[ignore = "requires real native Metal and admitted GEMV pipelines"]
+fn gemv_decode_and_wide_vocab_all_formats_and_pairs_match_scalar() {
+    let mut backend = metal();
+    // Sweep decode tokens T=1, 4, 7, narrow/tail rows N=1, 17, 33, and K=128, 256, 384, 1024.
+    for (tokens, rows, width) in [(1, 1, 128), (1, 17, 256), (4, 33, 384), (7, 512, 1024)] {
+        let case = Case {
+            tokens,
+            rows,
+            width,
+            tiled: false,
+        };
+        let kind = if rows >= 512 {
+            InputKind::Sparse
+        } else {
+            InputKind::Dense
+        };
+        for format in FORMATS {
+            check_gemv_single(&mut backend, case, format, kind);
+        }
+        if rows <= 33 {
+            for format_a in FORMATS {
+                for format_b in FORMATS {
+                    check_gemv_pair(&mut backend, case, format_a, format_b, kind);
+                }
+            }
+        }
+    }
+    // Wide LM-head shape (N=12000 > 8192) routes to GEMV even for T=1 and T=8.
+    for tokens in [1, 8] {
+        let case = Case {
+            tokens,
+            rows: 12_000,
+            width: 128,
+            tiled: false,
+        };
+        for format in FORMATS {
+            check_gemv_single(&mut backend, case, format, InputKind::Sparse);
+        }
+    }
 }

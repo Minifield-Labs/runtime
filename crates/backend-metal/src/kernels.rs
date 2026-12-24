@@ -11,9 +11,12 @@ pub(crate) enum Kernel {
     ArgmaxBlocksSimd,
     ArgmaxFinalSimd,
     DenseLinear,
+    DenseLinearGemv,
     PackedGather,
     PackedLinear,
+    PackedLinearGemv,
     PackedPair,
+    PackedPairGemv,
     RmsNorm,
     RmsNormSimd,
     RmsNormSimd32,
@@ -32,7 +35,7 @@ pub(crate) enum Kernel {
 
 impl Kernel {
     #[cfg(any(target_os = "macos", test))]
-    pub(crate) const ALL: [Self; 26] = [
+    pub(crate) const ALL: [Self; 29] = [
         Self::Elementwise,
         Self::RectCopy,
         Self::Gather,
@@ -42,9 +45,12 @@ impl Kernel {
         Self::ArgmaxBlocksSimd,
         Self::ArgmaxFinalSimd,
         Self::DenseLinear,
+        Self::DenseLinearGemv,
         Self::PackedGather,
         Self::PackedLinear,
+        Self::PackedLinearGemv,
         Self::PackedPair,
+        Self::PackedPairGemv,
         Self::RmsNorm,
         Self::RmsNormSimd,
         Self::RmsNormSimd32,
@@ -72,9 +78,12 @@ impl Kernel {
             Self::ArgmaxBlocksSimd => "argmax_blocks_simd",
             Self::ArgmaxFinalSimd => "argmax_final_simd",
             Self::DenseLinear => "dense_linear",
+            Self::DenseLinearGemv => "dense_linear_gemv",
             Self::PackedGather => "packed_gather",
             Self::PackedLinear => "packed_linear",
+            Self::PackedLinearGemv => "packed_linear_gemv",
             Self::PackedPair => "packed_pair",
+            Self::PackedPairGemv => "packed_pair_gemv",
             Self::RmsNorm => "rms_norm",
             Self::RmsNormSimd => "rms_norm_simd",
             Self::RmsNormSimd32 => "rms_norm_simd32",
@@ -106,8 +115,9 @@ pub(crate) fn library_source() -> String {
     let flash = include_str!("shaders/attention_flash.metal");
     let argmax = include_str!("shaders/argmax_simd.metal");
     let fused = include_str!("shaders/fused_ops.metal");
+    let gemv = include_str!("shaders/packed_gemv.metal");
     let mut source = String::with_capacity(
-        baseline.len() + tiled.len() + flash.len() + argmax.len() + fused.len() + 4,
+        baseline.len() + tiled.len() + flash.len() + argmax.len() + fused.len() + gemv.len() + 5,
     );
     source.push_str(baseline);
     source.push('\n');
@@ -118,6 +128,8 @@ pub(crate) fn library_source() -> String {
     source.push_str(argmax);
     source.push('\n');
     source.push_str(fused);
+    source.push('\n');
+    source.push_str(gemv);
     source
 }
 
@@ -177,6 +189,9 @@ mod tests {
         assert!(names.contains("argmax_blocks_simd"));
         assert!(names.contains("argmax_final_simd"));
         assert!(names.contains("causal_conv_step"));
-        assert_eq!(names.len(), legacy.len() + tiled.len() + 9);
+        assert!(names.contains("packed_linear_gemv"));
+        assert!(names.contains("packed_pair_gemv"));
+        assert!(names.contains("dense_linear_gemv"));
+        assert_eq!(names.len(), legacy.len() + tiled.len() + 12);
     }
 }

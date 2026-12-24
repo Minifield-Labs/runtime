@@ -8,6 +8,8 @@ pub(crate) const TILE_N: u64 = 32;
 #[cfg(test)]
 const TILE_K: usize = 32;
 pub(crate) const THREADS: usize = 256;
+pub(crate) const GEMV_THREADS: usize = 128;
+pub(crate) const GEMV_ROWS_PER_GROUP: u64 = 16;
 pub(crate) const SIMD_WIDTH: usize = 32;
 pub(crate) const SCALE_GROUP: u64 = 128;
 #[cfg(test)]
@@ -75,6 +77,13 @@ impl Mode {
             Self::Pair | Self::PairSwiGlu => Kernel::PackedPairTile8,
         }
     }
+
+    pub(crate) const fn gemv_kernel(self) -> Kernel {
+        match self {
+            Self::Single | Self::InputSwiGlu => Kernel::PackedLinearGemv,
+            Self::Pair | Self::PairSwiGlu => Kernel::PackedPairGemv,
+        }
+    }
 }
 
 /// Observed compiled limits. Source-array totals aren't an allocation lower bound.
@@ -118,6 +127,12 @@ impl PipelineCaps {
             && self.max_threads >= SIMD_WIDTH
             && self.static_bytes <= self.device_threadgroup_bytes
     }
+
+    pub(crate) const fn admits_gemv(self) -> bool {
+        self.execution_width == SIMD_WIDTH
+            && self.max_threads >= GEMV_THREADS
+            && self.static_bytes <= self.device_threadgroup_bytes
+    }
 }
 
 /// Only checked selection constructs this complete, positive 2D grid.
@@ -150,10 +165,23 @@ impl Tile8Grid {
     }
 }
 
+pub(crate) fn gemv_groups(tokens: u64, rows: u64, width: u64) -> Option<[usize; 3]> {
+    if tokens == 0 || rows == 0 || width == 0 {
+        return None;
+    }
+    for (left, right) in [(tokens, width), (rows, width), (tokens, rows)] {
+        u32::try_from(left.checked_mul(right)?).ok()?;
+    }
+    let row_groups = usize::try_from(rows.div_ceil(GEMV_ROWS_PER_GROUP)).ok()?;
+    let token_groups = usize::try_from(tokens).ok()?;
+    Some([row_groups, token_groups, 1])
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Geometry {
     Linear(usize),
     Tile8(Tile8Grid),
+    Gemv([usize; 3]),
     RmsNorm(usize),
     Simd32([usize; 3]),
     AttentionFlash { groups: [usize; 3], threads: usize },
@@ -164,6 +192,10 @@ impl Geometry {
     pub(crate) const fn matches_kernel(self, kernel: Kernel) -> bool {
         match self {
             Self::Tile8(_) => kernel.is_tile8(),
+            Self::Gemv(_) => matches!(
+                kernel,
+                Kernel::PackedLinearGemv | Kernel::PackedPairGemv | Kernel::DenseLinearGemv
+            ),
             Self::RmsNorm(_) => matches!(kernel, Kernel::RmsNormSimd | Kernel::AddRmsNormSimd),
             Self::Simd32(_) => matches!(kernel, Kernel::RmsNormSimd32 | Kernel::QkNormRopeSimd),
             Self::AttentionFlash { .. } => matches!(kernel, Kernel::AttentionFlashSimd),
@@ -175,7 +207,10 @@ impl Geometry {
                 !kernel.is_tile8()
                     && !matches!(
                         kernel,
-                        Kernel::RmsNormSimd
+                        Kernel::PackedLinearGemv
+                            | Kernel::PackedPairGemv
+                            | Kernel::DenseLinearGemv
+                            | Kernel::RmsNormSimd
                             | Kernel::AddRmsNormSimd
                             | Kernel::RmsNormSimd32
                             | Kernel::QkNormRopeSimd
@@ -192,15 +227,29 @@ impl Geometry {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Plan {
     Scalar(Kernel),
+    Gemv(Kernel, [usize; 3]),
     Tile8(Kernel, Tile8Grid),
 }
 
 impl Plan {
-    fn select(mode: Mode, tokens: u64, rows: u64, width: u64, caps: PipelineCaps) -> Self {
-        if caps.admits_tile8()
+    fn select(
+        mode: Mode,
+        tokens: u64,
+        rows: u64,
+        width: u64,
+        tile8_caps: PipelineCaps,
+        gemv_caps: PipelineCaps,
+    ) -> Self {
+        if tile8_caps.admits_tile8()
             && let Some(grid) = Tile8Grid::for_shape(tokens, rows, width)
         {
             return Self::Tile8(mode.tiled_kernel(), grid);
+        }
+        if gemv_caps.admits_gemv()
+            && width % SCALE_GROUP == 0
+            && let Some(groups) = gemv_groups(tokens, rows, width)
+        {
+            return Self::Gemv(mode.gemv_kernel(), groups);
         }
         Self::Scalar(mode.scalar_kernel())
     }
@@ -217,9 +266,13 @@ impl Device {
         let [tokens, rows, width] = shape;
         // Validation of every tensor, alias and parameter precedes this helper.
         // Limits were queried from these exact pipeline objects at construction.
-        let caps = self.raw.pipeline_caps(mode.tiled_kernel())?;
-        match Plan::select(mode, tokens, rows, width, caps) {
+        let tile8_caps = self.raw.pipeline_caps(mode.tiled_kernel())?;
+        let gemv_caps = self.raw.pipeline_caps(mode.gemv_kernel())?;
+        match Plan::select(mode, tokens, rows, width, tile8_caps, gemv_caps) {
             Plan::Scalar(kernel) => self.dispatch(kernel, buffers, words, product(tokens, rows)?),
+            Plan::Gemv(kernel, groups) => {
+                self.encode(kernel, buffers, words, Geometry::Gemv(groups))
+            }
             Plan::Tile8(kernel, grid) => self.encode(kernel, buffers, words, Geometry::Tile8(grid)),
         }
     }
@@ -275,17 +328,26 @@ mod tests {
             Mode::Pair,
             Mode::PairSwiGlu,
         ] {
-            for tokens in 0..8 {
-                assert_eq!(
-                    Plan::select(mode, tokens, 33, 128, caps()),
-                    Plan::Scalar(mode.scalar_kernel())
-                );
+            assert_eq!(
+                Plan::select(mode, 0, 33, 128, caps(), caps()),
+                Plan::Scalar(mode.scalar_kernel())
+            );
+            for tokens in 1..8 {
+                assert!(matches!(
+                    Plan::select(mode, tokens, 33, 128, caps(), caps()),
+                    Plan::Gemv(kernel, _) if kernel == mode.gemv_kernel()
+                ));
             }
             for tokens in [8, 9] {
                 assert!(
-                    matches!(Plan::select(mode, tokens, 33, 128, caps()), Plan::Tile8(kernel, _) if kernel == mode.tiled_kernel())
+                    matches!(Plan::select(mode, tokens, 33, 128, caps(), caps()), Plan::Tile8(kernel, _) if kernel == mode.tiled_kernel())
                 );
             }
+            // Wide vocab LM head (rows > 8192) routes to GEMV even for T >= 8.
+            assert!(matches!(
+                Plan::select(mode, 8, 12000, 1024, caps(), caps()),
+                Plan::Gemv(kernel, _) if kernel == mode.gemv_kernel()
+            ));
         }
     }
 
@@ -293,6 +355,7 @@ mod tests {
     fn compiled_limits_use_actual_allocation_and_exact_thread_boundary() {
         assert!(caps().admits_tile8());
         assert!(caps().admits_rms_norm());
+        assert!(caps().admits_gemv());
         for incompatible in [
             PipelineCaps {
                 execution_width: 16,
@@ -303,7 +366,7 @@ mod tests {
                 ..caps()
             },
             PipelineCaps {
-                max_threads: 255,
+                max_threads: 127,
                 ..caps()
             },
             PipelineCaps {
@@ -312,8 +375,9 @@ mod tests {
             },
         ] {
             assert!(!incompatible.admits_rms_norm());
+            assert!(!incompatible.admits_gemv());
             assert_eq!(
-                Plan::select(Mode::Pair, 9, 33, 128, incompatible),
+                Plan::select(Mode::Pair, 9, 33, 128, incompatible, incompatible),
                 Plan::Scalar(Kernel::PackedPair)
             );
         }

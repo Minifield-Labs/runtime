@@ -1378,3 +1378,45 @@ fn fused_norms_rope_conv_and_packed_gather_match_cpu() {
     assert!(counts.get("qk_norm_rope_simd").copied().unwrap_or(0) > 0);
     assert!(counts.get("causal_conv_step").copied().unwrap_or(0) > 0);
 }
+
+#[test]
+#[ignore = "requires real native Metal"]
+fn dense_linear_gemv_matches_cpu() {
+    let mut cpu = CpuBackend::new(1, limits());
+    let mut gpu = metal();
+
+    for (tokens, rows, width) in [
+        (1_usize, 1_usize, 64_usize),
+        (1, 15, 128),
+        (4, 16, 260),
+        (7, 17, 128),
+        (1, 65, 1024),
+    ] {
+        let in_vals = flash_synth(tokens * width, 11);
+        let w_vals = flash_synth(rows * width, 23);
+        let in_shape = Shape::new(&[tokens as u64, width as u64]).expect("in");
+        let w_shape = Shape::new(&[rows as u64, width as u64]).expect("w");
+        let out_shape = Shape::new(&[tokens as u64, rows as u64]).expect("out");
+
+        let c_in = cpu.upload_f32(in_shape, &in_vals).expect("c_in");
+        let c_w = cpu.upload_f32(w_shape, &w_vals).expect("c_w");
+        let mut c_out = cpu.allocate_f32(out_shape).expect("c_out");
+        cpu.linear(&mut c_out, &c_in, &c_w).expect("cpu linear");
+
+        let g_in = gpu.upload_f32(in_shape, &in_vals).expect("g_in");
+        let g_w = gpu.upload_f32(w_shape, &w_vals).expect("g_w");
+        let mut g_out = gpu.allocate_f32(out_shape).expect("g_out");
+        gpu.linear(&mut g_out, &g_in, &g_w).expect("gpu linear");
+
+        close(&read(&cpu, &c_out), &read(&gpu, &g_out));
+    }
+
+    assert_eq!(gpu.dispatch_counts().get("dense_linear_gemv"), Some(&5));
+    assert_eq!(
+        gpu.dispatch_counts()
+            .get("dense_linear")
+            .copied()
+            .unwrap_or(0),
+        0
+    );
+}

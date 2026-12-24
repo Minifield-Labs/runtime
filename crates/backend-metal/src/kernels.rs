@@ -16,10 +16,14 @@ pub(crate) enum Kernel {
     PackedPair,
     RmsNorm,
     RmsNormSimd,
+    RmsNormSimd32,
+    AddRmsNormSimd,
     Rotary,
+    QkNormRopeSimd,
     Attention,
     AttentionFlashSimd,
     CausalConv,
+    CausalConvStep,
     ConvHistory,
     CenteredConv,
     PackedLinearTile8,
@@ -28,7 +32,7 @@ pub(crate) enum Kernel {
 
 impl Kernel {
     #[cfg(any(target_os = "macos", test))]
-    pub(crate) const ALL: [Self; 22] = [
+    pub(crate) const ALL: [Self; 26] = [
         Self::Elementwise,
         Self::RectCopy,
         Self::Gather,
@@ -43,10 +47,14 @@ impl Kernel {
         Self::PackedPair,
         Self::RmsNorm,
         Self::RmsNormSimd,
+        Self::RmsNormSimd32,
+        Self::AddRmsNormSimd,
         Self::Rotary,
+        Self::QkNormRopeSimd,
         Self::Attention,
         Self::AttentionFlashSimd,
         Self::CausalConv,
+        Self::CausalConvStep,
         Self::ConvHistory,
         Self::CenteredConv,
         Self::PackedLinearTile8,
@@ -69,10 +77,14 @@ impl Kernel {
             Self::PackedPair => "packed_pair",
             Self::RmsNorm => "rms_norm",
             Self::RmsNormSimd => "rms_norm_simd",
+            Self::RmsNormSimd32 => "rms_norm_simd32",
+            Self::AddRmsNormSimd => "add_rms_norm_simd",
             Self::Rotary => "rotary",
+            Self::QkNormRopeSimd => "qk_norm_rope_simd",
             Self::Attention => "attention",
             Self::AttentionFlashSimd => "attention_flash_simd",
             Self::CausalConv => "causal_conv",
+            Self::CausalConvStep => "causal_conv_step",
             Self::ConvHistory => "conv_history",
             Self::CenteredConv => "centered_conv",
             Self::PackedLinearTile8 => "packed_linear_tile8",
@@ -93,8 +105,10 @@ pub(crate) fn library_source() -> String {
     let tiled = include_str!("shaders/packed_tile8.metal");
     let flash = include_str!("shaders/attention_flash.metal");
     let argmax = include_str!("shaders/argmax_simd.metal");
-    let mut source =
-        String::with_capacity(baseline.len() + tiled.len() + flash.len() + argmax.len() + 3);
+    let fused = include_str!("shaders/fused_ops.metal");
+    let mut source = String::with_capacity(
+        baseline.len() + tiled.len() + flash.len() + argmax.len() + fused.len() + 4,
+    );
     source.push_str(baseline);
     source.push('\n');
     source.push_str(tiled);
@@ -102,6 +116,8 @@ pub(crate) fn library_source() -> String {
     source.push_str(flash);
     source.push('\n');
     source.push_str(argmax);
+    source.push('\n');
+    source.push_str(fused);
     source
 }
 
@@ -153,10 +169,14 @@ mod tests {
             &[Kernel::PackedLinearTile8, Kernel::PackedPairTile8]
         );
         assert!(names.contains("rms_norm_simd"));
+        assert!(names.contains("rms_norm_simd32"));
+        assert!(names.contains("add_rms_norm_simd"));
+        assert!(names.contains("qk_norm_rope_simd"));
         assert!(names.contains("attention_flash_simd"));
         assert!(names.contains("argmax_rows_simd"));
         assert!(names.contains("argmax_blocks_simd"));
         assert!(names.contains("argmax_final_simd"));
-        assert_eq!(names.len(), legacy.len() + tiled.len() + 5);
+        assert!(names.contains("causal_conv_step"));
+        assert_eq!(names.len(), legacy.len() + tiled.len() + 9);
     }
 }

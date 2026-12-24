@@ -103,16 +103,43 @@ kernel void dense_linear(device float *out [[buffer(0)]], device const float *in
     out[index] = sum;
 }
 
-// Params: [selected_rows,width,table_rows,format].
+// Params: [selected_rows,width,table_rows,format]. One thread decodes one packed byte.
 kernel void packed_gather(device float *out [[buffer(0)]], device const uchar *codes [[buffer(1)]],
                           device const float *scales [[buffer(2)]], device const float *ids [[buffer(3)]],
                           constant Params &p [[buffer(8)]], uint index [[thread_position_in_grid]]) {
     uint width = p.v[1];
-    if (index >= p.v[0] * width) return;
-    float raw = ids[index / width];
-    if (!isfinite(raw) || raw < 0 || raw >= 4294967296.0f) { out[index] = NAN; return; }
-    uint row = uint(raw);
-    out[index] = (raw != float(row) || row >= p.v[2]) ? NAN : weight(codes, scales, row, index % width, width, p.v[3]);
+    uint format = p.v[3];
+    uint per_byte = (format == 0u) ? 4u : ((format == 1u) ? 2u : 1u);
+    uint bytes_per_row = width / per_byte;
+    if (index >= p.v[0] * bytes_per_row) return;
+    uint out_row = index / bytes_per_row;
+    uint byte_col = index % bytes_per_row;
+    uint col_base = byte_col * per_byte;
+    device float *dst = out + out_row * width + col_base;
+
+    float raw = ids[out_row];
+    if (!isfinite(raw) || raw < 0.0f || raw >= 4294967296.0f) {
+        for (uint c = 0; c < per_byte; c++) dst[c] = NAN;
+        return;
+    }
+    uint src_row = uint(raw);
+    if (raw != float(src_row) || src_row >= p.v[2]) {
+        for (uint c = 0; c < per_byte; c++) dst[c] = NAN;
+        return;
+    }
+    uchar packed = codes[src_row * bytes_per_row + byte_col];
+    float scale = scales[src_row * (width / 128u) + col_base / 128u];
+    if (format == 0u) {
+        dst[0] = float(int(packed & 3u) - 1) * scale;
+        dst[1] = float(int((packed >> 2u) & 3u) - 1) * scale;
+        dst[2] = float(int((packed >> 4u) & 3u) - 1) * scale;
+        dst[3] = float(int((packed >> 6u) & 3u) - 1) * scale;
+    } else if (format == 1u) {
+        dst[0] = NF4[packed & 15u] * scale;
+        dst[1] = NF4[(packed >> 4u) & 15u] * scale;
+    } else {
+        dst[0] = float(packed < 128u ? int(packed) : int(packed) - 256) * scale;
+    }
 }
 
 // Params: [tokens,output_rows,input_width,format,fused_activation].
@@ -165,7 +192,8 @@ kernel void rms_norm(device float *out [[buffer(0)]], device const float *in [[b
 }
 
 // Same parameters as rms_norm. Host admits a complete 256-thread group per
-// row only for a compiled SIMD width of 32. Small widths retain scalar dispatch.
+// row only for a compiled SIMD width of 32. Uses 1-barrier dual-SIMD reduction
+// and float4 vectorization when width % 4 == 0.
 kernel void rms_norm_simd(device float *out [[buffer(0)]], device const float *in [[buffer(1)]],
                           device const float *weights [[buffer(2)]], constant Params &p [[buffer(8)]],
                           uint row [[threadgroup_position_in_grid]],
@@ -174,23 +202,39 @@ kernel void rms_norm_simd(device float *out [[buffer(0)]], device const float *i
                           uint lane [[thread_index_in_simdgroup]]) {
     uint width = p.v[1];
     threadgroup float partials[8];
-    threadgroup float inverse_rms;
-    float sum = 0;
-    for (uint column = tid; column < width; column += 256) {
-        float value = in[row * width + column];
-        sum += value * value;
+    device const float *row_in = in + row * width;
+    device float *row_out = out + row * width;
+    float sum = 0.0f;
+    if ((width & 3u) == 0u) {
+        uint width4 = width >> 2;
+        device const float4 *in4 = (device const float4 *)row_in;
+        for (uint column = tid; column < width4; column += 256u) {
+            float4 v = in4[column];
+            sum += (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
+        }
+    } else {
+        for (uint column = tid; column < width; column += 256u) {
+            float value = row_in[column];
+            sum += value * value;
+        }
     }
     sum = simd_sum(sum);
     if (lane == 0) partials[group] = sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-        float total = 0;
-        for (uint i = 0; i < 8; i++) total += partials[i];
-        inverse_rms = rsqrt(total / float(width) + as_type<float>(p.v[2]));
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint column = tid; column < width; column += 256) {
-        out[row * width + column] = in[row * width + column] * inverse_rms * weights[column];
+    float total = simd_sum(lane < 8 ? partials[lane] : 0.0f);
+    float inverse_rms = rsqrt(total / float(width) + as_type<float>(p.v[2]));
+    if ((width & 3u) == 0u) {
+        uint width4 = width >> 2;
+        device const float4 *in4 = (device const float4 *)row_in;
+        device const float4 *w4 = (device const float4 *)weights;
+        device float4 *out4 = (device float4 *)row_out;
+        for (uint column = tid; column < width4; column += 256u) {
+            out4[column] = in4[column] * inverse_rms * w4[column];
+        }
+    } else {
+        for (uint column = tid; column < width; column += 256u) {
+            row_out[column] = row_in[column] * inverse_rms * weights[column];
+        }
     }
 }
 

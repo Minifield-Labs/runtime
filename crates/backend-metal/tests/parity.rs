@@ -709,8 +709,13 @@ fn cooperative_rms_matches_cpu_at_group_boundaries() {
     let counts = gpu.dispatch_counts();
     assert_eq!(
         counts.get("rms_norm"),
-        Some(&2),
-        "small-row scalar fallback"
+        Some(&1),
+        "non-SIMD32 small-row scalar fallback"
+    );
+    assert_eq!(
+        counts.get("rms_norm_simd32"),
+        Some(&1),
+        "narrow 1-SIMD pipeline admission"
     );
     assert_eq!(
         counts.get("rms_norm_simd"),
@@ -1129,4 +1134,247 @@ fn simd_argmax_matches_cpu_across_widths_masks_ties_and_nonfinite() {
     assert!(counts.get("argmax_rows_simd").copied().unwrap_or(0) > 0);
     assert!(counts.get("argmax_blocks_simd").copied().unwrap_or(0) > 0);
     assert!(counts.get("argmax_final_simd").copied().unwrap_or(0) > 0);
+}
+
+fn run_fused_add_rms<B: InferenceOps>(b: &mut B, rows: usize, width: usize) -> Vec<f32> {
+    let shape = Shape::new(&[rows as u64, width as u64]).expect("shape");
+    let left = b
+        .upload_f32(shape, &flash_synth(rows * width, 3))
+        .expect("left");
+    let right = b
+        .upload_f32(shape, &flash_synth(rows * width, 7))
+        .expect("right");
+    let weight = b
+        .upload_f32(
+            Shape::new(&[width as u64]).expect("w"),
+            &(0..width)
+                .map(|i| 0.5 + (i % 13) as f32 * 0.125)
+                .collect::<Vec<_>>(),
+        )
+        .expect("weight");
+    let mut sum = b.allocate_f32(shape).expect("sum");
+    let mut normed = b.allocate_f32(shape).expect("normed");
+    b.add_row_rms_norm(&mut sum, &mut normed, &left, &right, &weight, 1e-5)
+        .expect("add_row_rms_norm");
+    let mut out = read(b, &sum);
+    out.extend(read(b, &normed));
+    out
+}
+
+fn run_fused_qk_rope<B: InferenceOps>(
+    b: &mut B,
+    tokens: usize,
+    q_heads: u32,
+    kv_heads: u32,
+    head_dim: u32,
+    positions: &[u64],
+) -> Vec<f32> {
+    let q_spec = PackedHeadSpec::new(q_heads, head_dim).expect("q spec");
+    let k_spec = PackedHeadSpec::new(kv_heads, head_dim).expect("k spec");
+    let q_w = usize::try_from(q_spec.packed_width().expect("qw")).expect("qw");
+    let k_w = usize::try_from(k_spec.packed_width().expect("kw")).expect("kw");
+    let d = usize::try_from(head_dim).expect("d");
+    let q = b
+        .upload_f32(
+            Shape::new(&[tokens as u64, q_w as u64]).expect("q"),
+            &flash_synth(tokens * q_w, 5),
+        )
+        .expect("q");
+    let k = b
+        .upload_f32(
+            Shape::new(&[tokens as u64, k_w as u64]).expect("k"),
+            &flash_synth(tokens * k_w, 9),
+        )
+        .expect("k");
+    let qw = b
+        .upload_f32(
+            Shape::new(&[u64::from(head_dim)]).expect("qw"),
+            &(0..d)
+                .map(|i| 0.75 + (i % 7) as f32 * 0.1)
+                .collect::<Vec<_>>(),
+        )
+        .expect("qw");
+    let kw = b
+        .upload_f32(
+            Shape::new(&[u64::from(head_dim)]).expect("kw"),
+            &(0..d)
+                .map(|i| 0.6 + (i % 9) as f32 * 0.1)
+                .collect::<Vec<_>>(),
+        )
+        .expect("kw");
+    let mut qo = b
+        .allocate_f32(Shape::new(&[tokens as u64, q_w as u64]).expect("qo"))
+        .expect("qo");
+    let mut ko = b
+        .allocate_f32(Shape::new(&[tokens as u64, k_w as u64]).expect("ko"))
+        .expect("ko");
+    b.qk_norm_rope(
+        &mut qo,
+        &mut ko,
+        &q,
+        &k,
+        &qw,
+        &kw,
+        positions,
+        RotarySpec::new(q_spec, 10000.0).expect("rope"),
+        k_spec,
+        1e-5,
+    )
+    .expect("qk_norm_rope");
+    let mut out = read(b, &qo);
+    out.extend(read(b, &ko));
+    out
+}
+
+fn run_conv_sequence<B: InferenceOps>(b: &mut B, hidden: u32, width: u32) -> Vec<f32> {
+    let spec = GatedShortConvSpec::new(hidden, width).expect("conv spec");
+    let h = usize::try_from(hidden).expect("h");
+    let w = usize::try_from(width).expect("w");
+    let kernel = b
+        .upload_f32(
+            Shape::new(&[u64::from(hidden), u64::from(width)]).expect("k"),
+            &flash_synth(h * w, 13),
+        )
+        .expect("k");
+    let mut history = b
+        .upload_f32(
+            Shape::new(&[u64::from(width - 1), u64::from(hidden)]).expect("hist"),
+            &flash_synth((w - 1) * h, 17),
+        )
+        .expect("hist");
+    let mut out_all = Vec::new();
+    // 4 consecutive T=1 decode steps.
+    for step in 0..4_usize {
+        let proj = b
+            .upload_f32(
+                Shape::new(&[1, u64::from(hidden * 3)]).expect("proj"),
+                &flash_synth(3 * h, 30 + step),
+            )
+            .expect("proj");
+        let mut out = b
+            .allocate_f32(Shape::new(&[1, u64::from(hidden)]).expect("out"))
+            .expect("out");
+        b.gated_short_convolution(&mut out, &proj, &kernel, &mut history, spec)
+            .expect("t1 conv");
+        out_all.extend(read(b, &out));
+        out_all.extend(read(b, &history));
+    }
+    // Follow with a T=5 prefill chunk.
+    let proj = b
+        .upload_f32(
+            Shape::new(&[5, u64::from(hidden * 3)]).expect("proj5"),
+            &flash_synth(5 * 3 * h, 99),
+        )
+        .expect("proj5");
+    let mut out = b
+        .allocate_f32(Shape::new(&[5, u64::from(hidden)]).expect("out5"))
+        .expect("out5");
+    b.gated_short_convolution(&mut out, &proj, &kernel, &mut history, spec)
+        .expect("t5 conv");
+    out_all.extend(read(b, &out));
+    out_all.extend(read(b, &history));
+    out_all
+}
+
+#[test]
+#[ignore = "requires real native Metal"]
+fn fused_norms_rope_conv_and_packed_gather_match_cpu() {
+    let mut cpu = CpuBackend::new(1, limits());
+    let mut gpu = metal();
+
+    for width in [256_usize, 1024, 1025] {
+        close(
+            &run_fused_add_rms(&mut cpu, 3, width),
+            &run_fused_add_rms(&mut gpu, 3, width),
+        );
+    }
+
+    // Head RMSNorm at D=64 exercises rms_norm_simd32.
+    let h_spec = PackedHeadSpec::new(4, 64).expect("h64");
+    let h_vals = flash_synth(2 * 256, 4);
+    let h_w = (0..64)
+        .map(|i| 0.5 + (i % 9) as f32 * 0.1)
+        .collect::<Vec<_>>();
+    let c_in = cpu
+        .upload_f32(Shape::new(&[2, 256]).expect("s"), &h_vals)
+        .expect("in");
+    let c_w = cpu
+        .upload_f32(Shape::new(&[64]).expect("w"), &h_w)
+        .expect("w");
+    let mut c_o = cpu
+        .allocate_f32(Shape::new(&[2, 256]).expect("o"))
+        .expect("o");
+    cpu.head_rms_norm(&mut c_o, &c_in, &c_w, h_spec, 1e-5)
+        .expect("cpu head rms");
+    let g_in = gpu
+        .upload_f32(Shape::new(&[2, 256]).expect("s"), &h_vals)
+        .expect("in");
+    let g_w = gpu
+        .upload_f32(Shape::new(&[64]).expect("w"), &h_w)
+        .expect("w");
+    let mut g_o = gpu
+        .allocate_f32(Shape::new(&[2, 256]).expect("o"))
+        .expect("o");
+    gpu.head_rms_norm(&mut g_o, &g_in, &g_w, h_spec, 1e-5)
+        .expect("gpu head rms");
+    close(&read(&cpu, &c_o), &read(&gpu, &g_o));
+
+    // Fused QK norm + RoPE across D=32, 64, 128 at T=1 and T=5.
+    for head_dim in [32_u32, 64, 128] {
+        close(
+            &run_fused_qk_rope(&mut cpu, 1, 4, 2, head_dim, &[7]),
+            &run_fused_qk_rope(&mut gpu, 1, 4, 2, head_dim, &[7]),
+        );
+        close(
+            &run_fused_qk_rope(&mut cpu, 5, 4, 2, head_dim, &[0, 1, 2, 10, 11]),
+            &run_fused_qk_rope(&mut gpu, 5, 4, 2, head_dim, &[0, 1, 2, 10, 11]),
+        );
+    }
+
+    // Blit-free gated short convolution (T=1 step + T>1 prefill).
+    close(
+        &run_conv_sequence(&mut cpu, 64, 3),
+        &run_conv_sequence(&mut gpu, 64, 3),
+    );
+
+    // Byte-level packed_gather invalid/OOB device ids -> all-NaN rows across all 3 formats.
+    for (format, bytes_per_row) in [(0_u32, 64_u64), (1, 128), (2, 256)] {
+        let stream: Vec<u8> = (0..3 * usize::try_from(bytes_per_row).expect("b"))
+            .map(|i| match format {
+                0 => 0x24,
+                1 => u8::try_from(i % 256).expect("b"),
+                _ => 5,
+            })
+            .collect();
+        let codes = gpu
+            .upload_u8_classified(
+                Shape::new(&[3, bytes_per_row]).expect("c"),
+                &stream,
+                AllocationClass::Weight,
+            )
+            .expect("c");
+        let scales = gpu
+            .upload_f32(Shape::new(&[3, 2]).expect("s"), &[0.5; 6])
+            .expect("s");
+        let ids = gpu
+            .upload_f32(
+                Shape::new(&[4]).expect("ids"),
+                &[1.0, f32::NAN, f32::INFINITY, 3.0],
+            )
+            .expect("ids");
+        let mut out = gpu
+            .allocate_f32(Shape::new(&[4, 256]).expect("out"))
+            .expect("out");
+        gpu.packed_gather_rows(&mut out, &codes, &scales, TokenIds::Device(&ids))
+            .expect("gather");
+        let vals = read(&gpu, &out);
+        assert!(vals[..256].iter().all(|v| v.is_finite()));
+        assert!(vals[256..].iter().all(|v| v.is_nan()));
+    }
+
+    let counts = gpu.dispatch_counts();
+    assert!(counts.get("add_rms_norm_simd").copied().unwrap_or(0) > 0);
+    assert!(counts.get("rms_norm_simd32").copied().unwrap_or(0) > 0);
+    assert!(counts.get("qk_norm_rope_simd").copied().unwrap_or(0) > 0);
+    assert!(counts.get("causal_conv_step").copied().unwrap_or(0) > 0);
 }

@@ -112,6 +112,12 @@ impl PipelineCaps {
             && self.max_threads >= THREADS
             && self.static_bytes <= self.device_threadgroup_bytes
     }
+
+    pub(crate) const fn admits_simd32(self) -> bool {
+        self.execution_width == SIMD_WIDTH
+            && self.max_threads >= SIMD_WIDTH
+            && self.static_bytes <= self.device_threadgroup_bytes
+    }
 }
 
 /// Only checked selection constructs this complete, positive 2D grid.
@@ -149,6 +155,7 @@ pub(crate) enum Geometry {
     Linear(usize),
     Tile8(Tile8Grid),
     RmsNorm(usize),
+    Simd32([usize; 3]),
     AttentionFlash { groups: [usize; 3], threads: usize },
     Argmax([usize; 3]),
 }
@@ -157,7 +164,8 @@ impl Geometry {
     pub(crate) const fn matches_kernel(self, kernel: Kernel) -> bool {
         match self {
             Self::Tile8(_) => kernel.is_tile8(),
-            Self::RmsNorm(_) => matches!(kernel, Kernel::RmsNormSimd),
+            Self::RmsNorm(_) => matches!(kernel, Kernel::RmsNormSimd | Kernel::AddRmsNormSimd),
+            Self::Simd32(_) => matches!(kernel, Kernel::RmsNormSimd32 | Kernel::QkNormRopeSimd),
             Self::AttentionFlash { .. } => matches!(kernel, Kernel::AttentionFlashSimd),
             Self::Argmax(_) => matches!(
                 kernel,
@@ -168,6 +176,9 @@ impl Geometry {
                     && !matches!(
                         kernel,
                         Kernel::RmsNormSimd
+                            | Kernel::AddRmsNormSimd
+                            | Kernel::RmsNormSimd32
+                            | Kernel::QkNormRopeSimd
                             | Kernel::AttentionFlashSimd
                             | Kernel::ArgmaxRowsSimd
                             | Kernel::ArgmaxBlocksSimd
@@ -447,6 +458,11 @@ mod tests {
         assert!(!Geometry::Argmax([2, 1, 1]).matches_kernel(Kernel::ArgmaxRows));
         assert!(!Geometry::Linear(2).matches_kernel(Kernel::ArgmaxRowsSimd));
         assert!(caps().admits_argmax());
+        assert!(Geometry::RmsNorm(3).matches_kernel(Kernel::AddRmsNormSimd));
+        assert!(Geometry::Simd32([4, 2, 1]).matches_kernel(Kernel::RmsNormSimd32));
+        assert!(Geometry::Simd32([4, 2, 1]).matches_kernel(Kernel::QkNormRopeSimd));
+        assert!(!Geometry::Simd32([4, 2, 1]).matches_kernel(Kernel::RmsNorm));
+        assert!(caps().admits_simd32());
     }
 
     #[test]

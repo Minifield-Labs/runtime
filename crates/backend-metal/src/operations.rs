@@ -148,6 +148,25 @@ impl MetalBackend {
                 Geometry::RmsNorm(groups),
             );
         }
+        if rows != 0
+            && (32..=255).contains(&width)
+            && width % 32 == 0
+            && self
+                .device
+                .raw
+                .pipeline_caps(Kernel::RmsNormSimd32)?
+                .admits_simd32()
+        {
+            let groups = usize::try_from(rows).map_err(|_| {
+                ExecutorError::ResourceLimit("Metal RMS grid exceeds address space")
+            })?;
+            return self.device.encode(
+                Kernel::RmsNormSimd32,
+                &[output, input, weight],
+                &words,
+                Geometry::Simd32([groups, 1, 1]),
+            );
+        }
         self.device
             .dispatch(Kernel::RmsNorm, &[output, input, weight], &words, rows)
     }
@@ -511,7 +530,7 @@ impl InferenceOps for MetalBackend {
             Kernel::PackedGather,
             &[output, codes, scales, selectors.buffer()],
             &[p(o.dim(0)?)?, p(width)?, p(rows)?, format.id()],
-            o.element_count()?,
+            product(o.dim(0)?, Self::shape(codes).dim(1)?)?,
         )
     }
     fn packed_linear(
@@ -639,6 +658,28 @@ impl InferenceOps for MetalBackend {
                 "Metal fused RMS geometry/epsilon invalid",
             ));
         }
+        let rows = shape.dim(0)?;
+        let width = shape.dim(1)?;
+        if rows == 0 {
+            return Ok(());
+        }
+        if cooperative_rms_width(width)
+            && self
+                .device
+                .raw
+                .pipeline_caps(Kernel::AddRmsNormSimd)?
+                .admits_rms_norm()
+        {
+            let groups = usize::try_from(rows).map_err(|_| {
+                ExecutorError::ResourceLimit("Metal fused RMS grid exceeds address space")
+            })?;
+            return self.device.encode(
+                Kernel::AddRmsNormSimd,
+                &[sum, normed, left, right, weight],
+                &[p(rows)?, p(width)?, epsilon.to_bits()],
+                Geometry::RmsNorm(groups),
+            );
+        }
         self.add(sum, left, right)?;
         self.row_rms_norm(normed, sum, weight, epsilon)
     }
@@ -684,6 +725,46 @@ impl InferenceOps for MetalBackend {
         }
         Self::distinct(query_out, &[key_out, query, key, query_weight, key_weight])?;
         Self::distinct(key_out, &[query, key, query_weight, key_weight])?;
+        if tokens == 0 {
+            return Ok(());
+        }
+        let head_dim = rope.heads().head_dim();
+        if matches!(head_dim, 32 | 64 | 128)
+            && self
+                .device
+                .raw
+                .pipeline_caps(Kernel::QkNormRopeSimd)?
+                .admits_simd32()
+        {
+            let staged = self.stage_rotary_table(tokens, positions, rope)?;
+            let total_heads = u64::from(rope.heads().heads()) + u64::from(key_heads.heads());
+            let grid_x = usize::try_from(total_heads).map_err(|_| {
+                ExecutorError::ResourceLimit("Metal QK norm/RoPE grid exceeds address space")
+            })?;
+            let grid_y = usize::try_from(tokens).map_err(|_| {
+                ExecutorError::ResourceLimit("Metal QK norm/RoPE grid exceeds address space")
+            })?;
+            return self.device.encode(
+                Kernel::QkNormRopeSimd,
+                &[
+                    query_out,
+                    key_out,
+                    query,
+                    key,
+                    query_weight,
+                    key_weight,
+                    &staged,
+                ],
+                &[
+                    p(tokens)?,
+                    rope.heads().heads(),
+                    key_heads.heads(),
+                    head_dim,
+                    epsilon.to_bits(),
+                ],
+                Geometry::Simd32([grid_x, grid_y, 1]),
+            );
+        }
         let mut q = self.new_scratch(Self::shape(query))?;
         let mut k = self.new_scratch(Self::shape(key))?;
         self.head_rms_norm(&mut q, query, query_weight, rope.heads(), epsilon)?;
@@ -783,43 +864,7 @@ impl InferenceOps for MetalBackend {
                 "Metal rotary positions count differs",
             ));
         }
-        let half = u64::from(spec.heads().head_dim() / 2);
-        let table_len = usize::try_from(product(tokens, half)?).map_err(|_| {
-            ExecutorError::ResourceLimit("Metal rotary table exceeds address space")
-        })?;
-        let size = table_len
-            .checked_mul(2)
-            .ok_or(ExecutorError::Overflow("Metal rotary table size overflows"))?;
-        let mut table = Vec::new();
-        table
-            .try_reserve_exact(size)
-            .map_err(|_| ExecutorError::ResourceLimit("Metal rotary table allocation failed"))?;
-        table.resize(size, 0.0_f32);
-        // The portable contract rounds frequency and trig at explicit F64-to-F32
-        // boundaries. This is parameter preparation; rotation runs on Metal.
-        for (token, &position) in positions.iter().enumerate() {
-            #[allow(clippy::cast_precision_loss)]
-            let position_f32 = position as f32;
-            for column in 0..spec.heads().head_dim() / 2 {
-                let exponent = -2.0_f64 * f64::from(column) / f64::from(spec.heads().head_dim());
-                #[allow(clippy::cast_possible_truncation)]
-                let frequency = f64::from(spec.theta()).powf(exponent) as f32;
-                let angle = position_f32 * frequency;
-                let index = token
-                    * usize::try_from(half).map_err(|_| {
-                        ExecutorError::ResourceLimit("Metal rotary half exceeds address space")
-                    })?
-                    + usize::try_from(column).map_err(|_| {
-                        ExecutorError::ResourceLimit("Metal rotary column exceeds address space")
-                    })?;
-                #[allow(clippy::cast_possible_truncation)]
-                {
-                    table[index] = f64::from(angle).cos() as f32;
-                    table[table_len + index] = f64::from(angle).sin() as f32;
-                }
-            }
-        }
-        let staged = self.stage_f32(&table)?;
+        let staged = self.stage_rotary_table(tokens, positions, spec)?;
         self.device.dispatch(
             Kernel::Rotary,
             &[output, input, &staged],
@@ -960,19 +1005,37 @@ impl InferenceOps for MetalBackend {
         self.output(output, Shape::new(&[s.dim(0)?, hidden])?)?;
         Self::distinct(output, &[projection, kernel, history])?;
         Self::distinct(history, &[projection, kernel])?;
-        let mut snapshot = self.new_scratch(Self::shape(history))?;
-        self.copy(&mut snapshot, history)?;
-        self.device.dispatch(
-            Kernel::CausalConv,
-            &[output, projection, kernel, &snapshot],
-            &[p(s.dim(0)?)?, spec.hidden(), spec.width()],
-            product(s.dim(0)?, hidden)?,
-        )?;
-        self.device.dispatch(
-            Kernel::ConvHistory,
-            &[history, projection, &snapshot],
-            &[p(s.dim(0)?)?, spec.hidden(), spec.width() - 1],
-            product(width - 1, hidden)?,
+        let tokens = s.dim(0)?;
+        if tokens == 0 {
+            return Ok(());
+        }
+        let next_history = self.new_scratch(Self::shape(history))?;
+        if tokens == 1 {
+            self.device.dispatch(
+                Kernel::CausalConvStep,
+                &[output, &next_history, projection, kernel, history],
+                &[spec.hidden(), spec.width()],
+                hidden,
+            )?;
+        } else {
+            self.device.dispatch(
+                Kernel::CausalConv,
+                &[output, projection, kernel, history],
+                &[p(tokens)?, spec.hidden(), spec.width()],
+                product(tokens, hidden)?,
+            )?;
+            self.device.dispatch(
+                Kernel::ConvHistory,
+                &[&next_history, projection, history],
+                &[p(tokens)?, spec.hidden(), spec.width() - 1],
+                product(width - 1, hidden)?,
+            )?;
+        }
+        // Copy shifted history in compute so the active compute encoder stays unbroken.
+        self.copy_rect_2d(
+            history,
+            &next_history,
+            RectCopy2d::new(0, 0, 0, 0, width - 1, hidden),
         )
     }
     fn swiglu(&self, output: &mut MetalBuffer, gate: &MetalBuffer, up: &MetalBuffer) -> Result<()> {
@@ -982,6 +1045,50 @@ impl InferenceOps for MetalBackend {
     }
 }
 impl MetalBackend {
+    fn stage_rotary_table(
+        &self,
+        tokens: u64,
+        positions: &[u64],
+        spec: RotarySpec,
+    ) -> Result<MetalBuffer> {
+        let half = u64::from(spec.heads().head_dim() / 2);
+        let table_len = usize::try_from(product(tokens, half)?).map_err(|_| {
+            ExecutorError::ResourceLimit("Metal rotary table exceeds address space")
+        })?;
+        let size = table_len
+            .checked_mul(2)
+            .ok_or(ExecutorError::Overflow("Metal rotary table size overflows"))?;
+        let mut table = Vec::new();
+        table
+            .try_reserve_exact(size)
+            .map_err(|_| ExecutorError::ResourceLimit("Metal rotary table allocation failed"))?;
+        table.resize(size, 0.0_f32);
+        // The portable contract rounds frequency and trig at explicit F64-to-F32
+        // boundaries. This is parameter preparation; rotation runs on Metal.
+        for (token, &position) in positions.iter().enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            let position_f32 = position as f32;
+            for column in 0..spec.heads().head_dim() / 2 {
+                let exponent = -2.0_f64 * f64::from(column) / f64::from(spec.heads().head_dim());
+                #[allow(clippy::cast_possible_truncation)]
+                let frequency = f64::from(spec.theta()).powf(exponent) as f32;
+                let angle = position_f32 * frequency;
+                let index = token
+                    * usize::try_from(half).map_err(|_| {
+                        ExecutorError::ResourceLimit("Metal rotary half exceeds address space")
+                    })?
+                    + usize::try_from(column).map_err(|_| {
+                        ExecutorError::ResourceLimit("Metal rotary column exceeds address space")
+                    })?;
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    table[index] = f64::from(angle).cos() as f32;
+                    table[table_len + index] = f64::from(angle).sin() as f32;
+                }
+            }
+        }
+        self.stage_f32(&table)
+    }
     fn argmax_impl(
         &self,
         output: &mut MetalBuffer,

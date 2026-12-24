@@ -995,34 +995,97 @@ impl MetalBackend {
                 "Metal argmax requires rank two and exact F32 width",
             ));
         }
-        self.output(output, Shape::new(&[s.dim(0)?])?)?;
+        let rows = s.dim(0)?;
+        let width = s.dim(1)?;
+        self.output(output, Shape::new(&[rows])?)?;
         Self::distinct(output, &[input])?;
-        let words = if let Some(mask) = mask {
+        let staged_mask = if let Some(mask) = mask {
             if u64::try_from(mask.len())
                 .map_err(|_| ExecutorError::Overflow("Metal mask count overflows"))?
-                != s.dim(1)?.div_ceil(64)
+                != width.div_ceil(64)
             {
                 return Err(ExecutorError::InvalidShape(
                     "Metal argmax mask length differs",
                 ));
             }
-            mask.iter()
+            let words: Vec<u32> = mask
+                .iter()
                 .flat_map(|v| {
                     [
                         u32::try_from(v & 0xffff_ffff).unwrap_or(0),
                         u32::try_from(v >> 32).unwrap_or(0),
                     ]
                 })
-                .collect::<Vec<_>>()
+                .collect();
+            Some(self.stage_u32(&words)?)
         } else {
-            vec![0]
+            None
         };
-        let staged = self.stage_u32(&words)?;
+        if rows == 0 {
+            return Ok(());
+        }
+        // Unmasked argmax never reads the mask binding; pass `input` as a valid dummy.
+        let mask_buf = staged_mask.as_ref().unwrap_or(input);
+        let masked_flag = u32::from(mask.is_some());
+        if width >= 4096
+            && self
+                .device
+                .raw
+                .pipeline_caps(Kernel::ArgmaxBlocksSimd)?
+                .admits_argmax()
+            && self
+                .device
+                .raw
+                .pipeline_caps(Kernel::ArgmaxFinalSimd)?
+                .admits_argmax()
+        {
+            let num_blocks = width.div_ceil(1024);
+            let rows_usize = usize::try_from(rows).map_err(|_| {
+                ExecutorError::ResourceLimit("Metal argmax grid exceeds address space")
+            })?;
+            let blocks_usize = usize::try_from(num_blocks).map_err(|_| {
+                ExecutorError::ResourceLimit("Metal argmax grid exceeds address space")
+            })?;
+            let partials = self.allocate_uninit(
+                Shape::new(&[product(product(rows, num_blocks)?, 8)?])?,
+                DType::U8,
+                AllocationClass::Scratch,
+            )?;
+            self.device.encode(
+                Kernel::ArgmaxBlocksSimd,
+                &[&partials, input, mask_buf],
+                &[p(rows)?, p(width)?, masked_flag, p(num_blocks)?],
+                Geometry::Argmax([blocks_usize, rows_usize, 1]),
+            )?;
+            return self.device.encode(
+                Kernel::ArgmaxFinalSimd,
+                &[output, &partials],
+                &[p(rows)?, p(width)?, p(num_blocks)?],
+                Geometry::Argmax([rows_usize, 1, 1]),
+            );
+        }
+        if width >= 256
+            && self
+                .device
+                .raw
+                .pipeline_caps(Kernel::ArgmaxRowsSimd)?
+                .admits_argmax()
+        {
+            let rows_usize = usize::try_from(rows).map_err(|_| {
+                ExecutorError::ResourceLimit("Metal argmax grid exceeds address space")
+            })?;
+            return self.device.encode(
+                Kernel::ArgmaxRowsSimd,
+                &[output, input, mask_buf],
+                &[p(rows)?, p(width)?, masked_flag],
+                Geometry::Argmax([rows_usize, 1, 1]),
+            );
+        }
         self.device.dispatch(
             Kernel::ArgmaxRows,
-            &[output, input, &staged],
-            &[p(s.dim(0)?)?, p(s.dim(1)?)?, u32::from(mask.is_some())],
-            s.dim(0)?,
+            &[output, input, mask_buf],
+            &[p(rows)?, p(width)?, masked_flag],
+            rows,
         )
     }
 }

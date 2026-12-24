@@ -106,6 +106,12 @@ impl PipelineCaps {
             && self.max_threads >= threads
             && self.static_bytes <= self.device_threadgroup_bytes
     }
+
+    pub(crate) const fn admits_argmax(self) -> bool {
+        self.execution_width == SIMD_WIDTH
+            && self.max_threads >= THREADS
+            && self.static_bytes <= self.device_threadgroup_bytes
+    }
 }
 
 /// Only checked selection constructs this complete, positive 2D grid.
@@ -144,6 +150,7 @@ pub(crate) enum Geometry {
     Tile8(Tile8Grid),
     RmsNorm(usize),
     AttentionFlash { groups: [usize; 3], threads: usize },
+    Argmax([usize; 3]),
 }
 
 impl Geometry {
@@ -152,9 +159,20 @@ impl Geometry {
             Self::Tile8(_) => kernel.is_tile8(),
             Self::RmsNorm(_) => matches!(kernel, Kernel::RmsNormSimd),
             Self::AttentionFlash { .. } => matches!(kernel, Kernel::AttentionFlashSimd),
+            Self::Argmax(_) => matches!(
+                kernel,
+                Kernel::ArgmaxRowsSimd | Kernel::ArgmaxBlocksSimd | Kernel::ArgmaxFinalSimd
+            ),
             Self::Linear(_) => {
                 !kernel.is_tile8()
-                    && !matches!(kernel, Kernel::RmsNormSimd | Kernel::AttentionFlashSimd)
+                    && !matches!(
+                        kernel,
+                        Kernel::RmsNormSimd
+                            | Kernel::AttentionFlashSimd
+                            | Kernel::ArgmaxRowsSimd
+                            | Kernel::ArgmaxBlocksSimd
+                            | Kernel::ArgmaxFinalSimd
+                    )
             }
         }
     }
@@ -423,6 +441,12 @@ mod tests {
         assert!(!caps().admits_attention_flash(0));
         assert!(!caps().admits_attention_flash(48));
         assert!(!caps().admits_attention_flash(288));
+        assert!(Geometry::Argmax([4, 2, 1]).matches_kernel(Kernel::ArgmaxBlocksSimd));
+        assert!(Geometry::Argmax([2, 1, 1]).matches_kernel(Kernel::ArgmaxRowsSimd));
+        assert!(Geometry::Argmax([2, 1, 1]).matches_kernel(Kernel::ArgmaxFinalSimd));
+        assert!(!Geometry::Argmax([2, 1, 1]).matches_kernel(Kernel::ArgmaxRows));
+        assert!(!Geometry::Linear(2).matches_kernel(Kernel::ArgmaxRowsSimd));
+        assert!(caps().admits_argmax());
     }
 
     #[test]

@@ -124,6 +124,9 @@ mod native {
                         "Metal flash attention group/pipeline is incompatible",
                     ))
                 }
+                Geometry::Argmax(groups) if groups.contains(&0) || !caps.admits_argmax() => Err(
+                    ExecutorError::Unsupported("Metal argmax group/pipeline is incompatible"),
+                ),
                 _ => Ok(()),
             }
         }
@@ -263,6 +266,20 @@ mod native {
                             },
                             MTLSize {
                                 width: threads,
+                                height: 1,
+                                depth: 1,
+                            },
+                        );
+                    }
+                    Geometry::Argmax(groups) => {
+                        encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                            MTLSize {
+                                width: groups[0],
+                                height: groups[1],
+                                depth: groups[2],
+                            },
+                            MTLSize {
+                                width: crate::packed::THREADS,
                                 height: 1,
                                 depth: 1,
                             },

@@ -7,6 +7,9 @@ pub(crate) enum Kernel {
     Gather,
     Columns,
     ArgmaxRows,
+    ArgmaxRowsSimd,
+    ArgmaxBlocksSimd,
+    ArgmaxFinalSimd,
     DenseLinear,
     PackedGather,
     PackedLinear,
@@ -25,12 +28,15 @@ pub(crate) enum Kernel {
 
 impl Kernel {
     #[cfg(any(target_os = "macos", test))]
-    pub(crate) const ALL: [Self; 19] = [
+    pub(crate) const ALL: [Self; 22] = [
         Self::Elementwise,
         Self::RectCopy,
         Self::Gather,
         Self::Columns,
         Self::ArgmaxRows,
+        Self::ArgmaxRowsSimd,
+        Self::ArgmaxBlocksSimd,
+        Self::ArgmaxFinalSimd,
         Self::DenseLinear,
         Self::PackedGather,
         Self::PackedLinear,
@@ -54,6 +60,9 @@ impl Kernel {
             Self::Gather => "gather",
             Self::Columns => "columns",
             Self::ArgmaxRows => "argmax_rows",
+            Self::ArgmaxRowsSimd => "argmax_rows_simd",
+            Self::ArgmaxBlocksSimd => "argmax_blocks_simd",
+            Self::ArgmaxFinalSimd => "argmax_final_simd",
             Self::DenseLinear => "dense_linear",
             Self::PackedGather => "packed_gather",
             Self::PackedLinear => "packed_linear",
@@ -83,12 +92,16 @@ pub(crate) fn library_source() -> String {
     let baseline = include_str!("kernels.metal");
     let tiled = include_str!("shaders/packed_tile8.metal");
     let flash = include_str!("shaders/attention_flash.metal");
-    let mut source = String::with_capacity(baseline.len() + tiled.len() + flash.len() + 2);
+    let argmax = include_str!("shaders/argmax_simd.metal");
+    let mut source =
+        String::with_capacity(baseline.len() + tiled.len() + flash.len() + argmax.len() + 3);
     source.push_str(baseline);
     source.push('\n');
     source.push_str(tiled);
     source.push('\n');
     source.push_str(flash);
+    source.push('\n');
+    source.push_str(argmax);
     source
 }
 
@@ -141,6 +154,9 @@ mod tests {
         );
         assert!(names.contains("rms_norm_simd"));
         assert!(names.contains("attention_flash_simd"));
-        assert_eq!(names.len(), legacy.len() + tiled.len() + 2);
+        assert!(names.contains("argmax_rows_simd"));
+        assert!(names.contains("argmax_blocks_simd"));
+        assert!(names.contains("argmax_final_simd"));
+        assert_eq!(names.len(), legacy.len() + tiled.len() + 5);
     }
 }

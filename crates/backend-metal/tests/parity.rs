@@ -1011,3 +1011,122 @@ fn flash_attention_causal_and_bidirectional_match_cpu_across_dims_groups_and_len
         "admitted shapes must not fall back to scalar attention"
     );
 }
+
+fn run_argmax_case<B: InferenceOps>(
+    b: &mut B,
+    rows: usize,
+    width: usize,
+    data: &[f32],
+    mask: Option<&[u64]>,
+) -> Vec<f32> {
+    let input = b
+        .upload_f32(
+            Shape::new(&[rows as u64, width as u64]).expect("shape"),
+            data,
+        )
+        .expect("input");
+    let mut out = b
+        .allocate_f32(Shape::new(&[rows as u64]).expect("out"))
+        .expect("out");
+    if let Some(mask) = mask {
+        b.argmax_masked(&mut out, &input, mask).expect("masked");
+    } else {
+        b.argmax(&mut out, &input).expect("argmax");
+    }
+    read(b, &out)
+}
+
+fn assert_argmax_eq(expected: &[f32], actual: &[f32], label: &str) {
+    assert_eq!(expected.len(), actual.len(), "{label}");
+    for (i, (&e, &a)) in expected.iter().zip(actual).enumerate() {
+        if e.is_nan() {
+            assert!(a.is_nan(), "{label} row {i}: expected NaN, got {a}");
+        } else {
+            assert_eq!(e, a, "{label} row {i}: expected {e}, got {a}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires real native Metal"]
+fn simd_argmax_matches_cpu_across_widths_masks_ties_and_nonfinite() {
+    let mut cpu = CpuBackend::new(1, limits());
+    let mut gpu = metal();
+
+    // Multi-row sweep across single-pass (256, 1025) and two-pass (4096, 42030) widths.
+    for (rows, width) in [(3_usize, 256_usize), (2, 1025), (2, 4096), (2, 42030)] {
+        let mut data: Vec<f32> = (0..rows * width)
+            .map(|i| -5.0 + ((i * 37 % 997) as f32) * 0.01)
+            .collect();
+        // Inject exact ties across different SIMD groups and 1024-elem blocks.
+        data[width - 1] = 12.5;
+        data[137] = 12.5;
+        if width > 2050 {
+            data[2050] = 12.5;
+        }
+        // Second row: all negative with -0.0 / +0.0 tie.
+        for x in &mut data[width..2 * width] {
+            *x = -1.0;
+        }
+        data[width + 19] = -0.0;
+        data[width + 200] = 0.0;
+
+        let expected = run_argmax_case(&mut cpu, rows, width, &data, None);
+        let actual = run_argmax_case(&mut gpu, rows, width, &data, None);
+        assert_argmax_eq(&expected, &actual, "unmasked");
+
+        // Mask allowing only every 3rd word + last column.
+        let mut mask = vec![0_u64; width.div_ceil(64)];
+        for (w_idx, word) in mask.iter_mut().enumerate() {
+            if w_idx % 3 == 0 {
+                *word = 0x5555_5555_5555_5555;
+            }
+        }
+        let last = width - 1;
+        mask[last / 64] |= 1_u64 << (last % 64);
+        let expected = run_argmax_case(&mut cpu, rows, width, &data, Some(&mask));
+        let actual = run_argmax_case(&mut gpu, rows, width, &data, Some(&mask));
+        assert_argmax_eq(&expected, &actual, "masked");
+
+        // Single allowed candidate at the very last column.
+        let mut last_only = vec![0_u64; width.div_ceil(64)];
+        last_only[last / 64] = 1_u64 << (last % 64);
+        let expected = run_argmax_case(&mut cpu, rows, width, &data, Some(&last_only));
+        let actual = run_argmax_case(&mut gpu, rows, width, &data, Some(&last_only));
+        assert_argmax_eq(&expected, &actual, "last_only");
+
+        // Empty mask -> NaN.
+        let empty_mask = vec![0_u64; width.div_ceil(64)];
+        let actual = run_argmax_case(&mut gpu, rows, width, &data, Some(&empty_mask));
+        assert!(
+            actual.iter().all(|v| v.is_nan()),
+            "empty_mask width={width}: expected NaN, got {actual:?}"
+        );
+    }
+
+    // Non-finite poisoning (NaN, +Inf, -Inf) at allowed vs masked-out positions.
+    for width in [1025_usize, 5000_usize] {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut data = vec![-2.0_f32; width];
+            data[width - 3] = 3.5;
+            data[77] = bad;
+            // Allowed non-finite -> NaN.
+            let actual = run_argmax_case(&mut gpu, 1, width, &data, None);
+            assert!(
+                actual.len() == 1 && actual[0].is_nan(),
+                "allowed_nonfinite width={width}: expected NaN, got {actual:?}"
+            );
+
+            // Masked-out non-finite -> must NOT poison!
+            let mut mask = vec![u64::MAX; width.div_ceil(64)];
+            mask[77 / 64] &= !(1_u64 << (77 % 64));
+            let actual = run_argmax_case(&mut gpu, 1, width, &data, Some(&mask));
+            assert_eq!(actual, vec![(width - 3) as f32], "masked_nonfinite");
+        }
+    }
+
+    let counts = gpu.dispatch_counts();
+    assert!(counts.get("argmax_rows_simd").copied().unwrap_or(0) > 0);
+    assert!(counts.get("argmax_blocks_simd").copied().unwrap_or(0) > 0);
+    assert!(counts.get("argmax_final_simd").copied().unwrap_or(0) > 0);
+}

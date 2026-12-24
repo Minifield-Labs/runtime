@@ -66,48 +66,31 @@ impl EncoderOps for WgpuBackend {
         let dim = u64::from(spec.query_heads().head_dim());
         #[allow(clippy::cast_precision_loss)]
         let scale = 1.0_f32 / (dim as f32).sqrt();
-        // Bound score storage independently of context length. Every block writes disjoint rows.
-        let row_elements = heads
-            .checked_mul(tokens)
-            .ok_or(ExecutorError::Overflow("encoder score row size overflows"))?;
-        let block = (16 * 1024 * 1024 / row_elements).clamp(1, tokens);
-        let score_bytes = block
-            .checked_mul(row_elements)
-            .and_then(|n| n.checked_mul(4))
-            .ok_or(ExecutorError::Overflow("encoder score bytes overflow"))?;
-        let scores = self.device.alloc_storage(score_bytes)?;
+        let groups = tokens
+            .checked_mul(heads)
+            .ok_or(ExecutorError::Overflow("encoder GQA grid overflows"))?;
         let segment_buffer = self.stage_segments(segments)?;
-        let mut base = 0;
-        while base < tokens {
-            let count = block.min(tokens - base);
-            let groups = count
-                .checked_mul(heads)
-                .ok_or(ExecutorError::Overflow("encoder GQA grid overflows"))?;
-            self.device.dispatch(
-                Kernel::EncoderGqa,
-                &[
-                    query.wgpu_buffer()?,
-                    key.wgpu_buffer()?,
-                    value.wgpu_buffer()?,
-                    &segment_buffer.buffer,
-                    &scores.buffer,
-                    output.wgpu_buffer()?,
-                ],
-                &params(&[
-                    param32(heads)?,
-                    param32(dim)?,
-                    param32(tokens)?,
-                    spec.group_size(),
-                    param32(base)?,
-                    scale.to_bits(),
-                    param32(groups)?,
-                    0,
-                ]),
-                flat_grid(groups)?,
-            )?;
-            base += count;
-        }
-        Ok(())
+        self.device.dispatch(
+            Kernel::EncoderGqa,
+            &[
+                query.wgpu_buffer()?,
+                key.wgpu_buffer()?,
+                value.wgpu_buffer()?,
+                &segment_buffer.buffer,
+                output.wgpu_buffer()?,
+            ],
+            &params(&[
+                param32(heads)?,
+                param32(dim)?,
+                param32(tokens)?,
+                spec.group_size(),
+                0,
+                scale.to_bits(),
+                param32(groups)?,
+                0,
+            ]),
+            flat_grid(groups)?,
+        )
     }
 
     fn centered_gated_convolution(

@@ -602,7 +602,6 @@ impl Kernel {
     /// Storage-buffer bindings after the uniform params binding.
     pub const fn storage_bindings(self) -> u32 {
         match self {
-            Self::EncoderGqa => 6,
             Self::Fill => 1,
             Self::ArgmaxFinal | Self::Copy2d | Self::RepackTernaryLut2 => 2,
             Self::Argmax
@@ -621,7 +620,8 @@ impl Kernel {
             | Self::PackedGather
             | Self::PackedGatherNf4
             | Self::PackedGatherInt8 => 4,
-            Self::AddNorm
+            Self::EncoderGqa
+            | Self::AddNorm
             | Self::ConvStep
             | Self::PackedGemv
             | Self::PackedGemvNf4

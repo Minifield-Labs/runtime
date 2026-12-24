@@ -38,7 +38,7 @@ Hosted CI covers portable checks and WASM compilation. Hardware release evidence
 
 **Quantization quality:** compare the quantized artifact with a dense/training reference on frozen evaluation data. Report task accuracy, rejection and false rejection where relevant, plus logit/argmax diagnostics. Runtime parity can't establish model quality.
 
-**Performance:** use the same assets, prompts, context, precision, adapter, and power conditions. Separate initialization, warmup, cached-base prefill, steady inference, and wall time. Record sample counts and dispersion before interpreting small differences.
+**Performance:** use the same assets, prompts, context, precision, adapter, and power conditions. Separate initialization, warmup, cached-base prefill, steady inference, and wall time. Record sample counts and dispersion before interpreting small differences. For kernel optimization branches, build and copy the baseline `minifield-eval` release binary to a temporary path outside Git before making edits, so matched A/B comparisons run against the same frozen inputs and hardware state without rebuilding `main`.
 
 ## Bundle qualification
 

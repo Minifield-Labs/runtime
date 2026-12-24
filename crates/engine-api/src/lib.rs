@@ -24,8 +24,9 @@ pub use assets::{
     validate_asset_manifest,
 };
 pub use backend::{
-    BackendCapabilities, BackendIdentity, BackendKind, BackendLease, GatedShortConvSpec, GqaSpec,
-    OperationKind, OperationSet, PackedHeadSpec, PrecisionPolicy, RectCopy2d, RotarySpec,
+    BackendCapabilities, BackendIdentity, BackendKind, BackendLease, Conv2dStride2Spec,
+    GatedShortConvSpec, GqaSpec, OperationKind, OperationSet, PackedHeadSpec, PrecisionPolicy,
+    RectCopy2d, RotarySpec,
 };
 pub use encoder::{EncoderOps, EncoderSegments};
 pub use error::{ExecutorError, Result};

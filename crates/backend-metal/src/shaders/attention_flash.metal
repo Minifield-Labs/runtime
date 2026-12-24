@@ -18,6 +18,7 @@ inline void attn_flash_run(device float *out_row,
                            uint token,
                            uint kv_head,
                            uint kv_heads,
+                           uint start,
                            uint visible_tokens,
                            uint dimension,
                            bool bidirectional,
@@ -37,7 +38,7 @@ inline void attn_flash_run(device float *out_row,
     float m = -INFINITY;
     float l = 0.0f;
     Vec acc = Vec(0.0f);
-    uint src = 0;
+    uint src = start;
 
     if (!bidirectional) {
         for (; src + 3 < visible_tokens; src += 4) {
@@ -114,7 +115,7 @@ inline void attn_flash_run(device float *out_row,
     out_vec[lane] = (l > 0.0f && isfinite(m)) ? (acc / l) : Vec(NAN);
 }
 
-// Params: [query_tokens,query_heads,head_dimension,kv_heads,key_tokens,cache_offset,bidirectional].
+// Params: [query_tokens,query_heads,head_dimension,kv_heads,key_tokens,cache_offset,bidirectional,window_size].
 // Grid: (kv_heads, query_tokens, 1), Threadgroup: (group_size * 32, 1, 1).
 kernel void attention_flash_simd(device float *out [[buffer(0)]],
                                  device const float *query [[buffer(1)]],
@@ -131,6 +132,7 @@ kernel void attention_flash_simd(device float *out [[buffer(0)]],
     uint kv_heads = p.v[3];
     uint key_tokens = p.v[4];
     bool bidirectional = p.v[6] != 0;
+    uint window = p.v[7];
 
     // Schedule heaviest causal query tokens first to eliminate tail imbalance.
     uint token = (!bidirectional && tokens > 1) ? (tokens - 1 - group.y) : group.y;
@@ -139,21 +141,22 @@ kernel void attention_flash_simd(device float *out [[buffer(0)]],
     uint head = kv_head * group_size + simd_id;
     uint q_row = token * heads + head;
     uint visible_tokens = bidirectional ? key_tokens : p.v[5] + token + 1;
+    uint start = (!bidirectional && window > 0 && visible_tokens > window) ? (visible_tokens - window) : 0;
 
     device float *out_row = out + q_row * dimension;
     device const float *q_ptr = query + q_row * dimension;
 
     if (dimension == 32) {
         attn_flash_run<float>(out_row, q_ptr, key, value, segments,
-                              token, kv_head, kv_heads, visible_tokens,
+                              token, kv_head, kv_heads, start, visible_tokens,
                               dimension, bidirectional, lane);
     } else if (dimension == 64) {
         attn_flash_run<float2>(out_row, q_ptr, key, value, segments,
-                               token, kv_head, kv_heads, visible_tokens,
+                               token, kv_head, kv_heads, start, visible_tokens,
                                dimension, bidirectional, lane);
     } else {
         attn_flash_run<float4>(out_row, q_ptr, key, value, segments,
-                               token, kv_head, kv_heads, visible_tokens,
+                               token, kv_head, kv_heads, start, visible_tokens,
                                dimension, bidirectional, lane);
     }
 }

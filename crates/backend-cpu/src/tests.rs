@@ -2,8 +2,8 @@
 
 use super::{CpuBackend, CpuCompletion};
 use minifield_engine_api::{
-    AllocationClass, CompletionPoll, ExecutorError, FenceRetirement, InferenceCompletion,
-    InferenceOps, ResourceLimits, Shape, TokenIds,
+    AllocationClass, CompletionPoll, Conv2dStride2Spec, ExecutorError, FenceRetirement, GqaSpec,
+    InferenceCompletion, InferenceOps, PackedHeadSpec, ResourceLimits, RotarySpec, Shape, TokenIds,
 };
 use std::rc::Rc;
 
@@ -380,4 +380,419 @@ fn gather_columns_preserves_caller_order_duplicates_and_rows() {
             .gather_columns(&mut wrong_rows, &input, &[0, 1])
             .is_err()
     );
+}
+
+fn assert_close(got: &[f32], want: &[f32], tol: f32) {
+    assert_eq!(got.len(), want.len());
+    for (index, (&a, &b)) in got.iter().zip(want.iter()).enumerate() {
+        assert!(
+            a.is_finite() && b.is_finite() && (a - b).abs() <= tol,
+            "index {index}: got {a}, want {b}, tol {tol}"
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::similar_names, clippy::too_many_lines)]
+fn partial_rope_rotates_prefix_and_preserves_zero_tail() {
+    let heads = PackedHeadSpec::new(2, 8).expect("heads");
+    assert!(RotarySpec::new_partial(heads, 10_000.0, 0).is_err());
+    assert!(RotarySpec::new_partial(heads, 10_000.0, 3).is_err());
+    assert!(RotarySpec::new_partial(heads, 10_000.0, 10).is_err());
+
+    let full = RotarySpec::new(heads, 10_000.0).expect("full");
+    assert_eq!(full.rotary_dim(), 8);
+    let partial = RotarySpec::new_partial(heads, 10_000.0, 4).expect("partial");
+    assert_eq!(partial.rotary_dim(), 4);
+
+    let mut backend = CpuBackend::new(13, limits());
+    #[allow(clippy::cast_precision_loss)]
+    let values: Vec<f32> = (0..32).map(|i| (i as f32 - 15.5) * 0.25).collect();
+    let input = backend
+        .upload_f32(Shape::new(&[2, 16]).expect("shape"), &values)
+        .expect("input");
+    let mut out_full = backend
+        .allocate_f32(Shape::new(&[2, 16]).expect("shape"))
+        .expect("out_full");
+    let mut out_partial = backend
+        .allocate_f32(Shape::new(&[2, 16]).expect("shape"))
+        .expect("out_partial");
+    backend
+        .split_half_rotary(&mut out_full, &input, &[3, 7], full)
+        .expect("full rope");
+    backend
+        .split_half_rotary(&mut out_partial, &input, &[3, 7], partial)
+        .expect("partial rope");
+
+    for token in 0..2 {
+        for head in 0..2 {
+            let base = token * 16 + head * 8;
+            // Rotated prefix cols 0..2 and 4..6 must match full RoPE exactly (same inv_freq denominator head_dim).
+            for col in [0, 1, 4, 5] {
+                assert_eq!(
+                    out_partial.as_slice()[base + col].to_bits(),
+                    out_full.as_slice()[base + col].to_bits()
+                );
+            }
+            // Unrotated tail cols 2..4 and 6..8 must pass through unchanged.
+            for col in [2, 3, 6, 7] {
+                assert_eq!(
+                    out_partial.as_slice()[base + col].to_bits(),
+                    values[base + col].to_bits()
+                );
+            }
+        }
+    }
+
+    // Verify qk_norm_rope also honors partial rotary_dim.
+    let kv_heads = PackedHeadSpec::new(1, 8).expect("kv_heads");
+    let key_in = backend
+        .upload_f32(Shape::new(&[2, 8]).expect("shape"), &values[..16])
+        .expect("key");
+    let qw = backend
+        .upload_f32(Shape::new(&[8]).expect("shape"), &[1.0; 8])
+        .expect("qw");
+    let kw = backend
+        .upload_f32(Shape::new(&[8]).expect("shape"), &[1.0; 8])
+        .expect("kw");
+    let mut q_fused = backend
+        .allocate_f32(Shape::new(&[2, 16]).expect("shape"))
+        .expect("qf");
+    let mut k_fused = backend
+        .allocate_f32(Shape::new(&[2, 8]).expect("shape"))
+        .expect("kf");
+    backend
+        .qk_norm_rope(
+            &mut q_fused,
+            &mut k_fused,
+            &input,
+            &key_in,
+            &qw,
+            &kw,
+            &[3, 7],
+            partial,
+            kv_heads,
+            1e-5,
+        )
+        .expect("qk_norm_rope");
+
+    let mut q_norm = backend
+        .allocate_f32(Shape::new(&[2, 16]).expect("shape"))
+        .expect("qn");
+    let mut k_norm = backend
+        .allocate_f32(Shape::new(&[2, 8]).expect("shape"))
+        .expect("kn");
+    let mut q_ref = backend
+        .allocate_f32(Shape::new(&[2, 16]).expect("shape"))
+        .expect("qr");
+    let mut k_ref = backend
+        .allocate_f32(Shape::new(&[2, 8]).expect("shape"))
+        .expect("kr");
+    backend
+        .head_rms_norm(&mut q_norm, &input, &qw, heads, 1e-5)
+        .expect("q_norm");
+    backend
+        .head_rms_norm(&mut k_norm, &key_in, &kw, kv_heads, 1e-5)
+        .expect("k_norm");
+    backend
+        .split_half_rotary(&mut q_ref, &q_norm, &[3, 7], partial)
+        .expect("q_ref");
+    backend
+        .split_half_rotary(
+            &mut k_ref,
+            &k_norm,
+            &[3, 7],
+            RotarySpec::new_partial(kv_heads, 10_000.0, 4).expect("k_rope"),
+        )
+        .expect("k_ref");
+    assert_close(q_fused.as_slice(), q_ref.as_slice(), 1e-6);
+    assert_close(k_fused.as_slice(), k_ref.as_slice(), 1e-6);
+}
+
+#[test]
+fn sliding_window_causal_gqa_excludes_tokens_outside_window() {
+    let base_spec = GqaSpec::new(2, 1, 4).expect("spec");
+    assert_eq!(base_spec.window_size(), None);
+    assert!(base_spec.with_window(0).is_err());
+    let spec = base_spec.with_window(2).expect("windowed");
+    assert_eq!(spec.window_size(), Some(2));
+
+    let mut backend = CpuBackend::new(14, limits());
+    // 4 tokens: token 0 has a huge key/value that would dominate if visible at token 2 or 3.
+    let q_data = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, // t=0
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, // t=1
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, // t=2
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, // t=3
+    ];
+    let k_data = [
+        20.0, 20.0, 0.0, 0.0, // t=0 (huge score, outside window for t>=2)
+        1.0, 0.0, 0.0, 0.0, // t=1
+        0.0, 1.0, 0.0, 0.0, // t=2
+        0.5, 0.5, 0.0, 0.0, // t=3
+    ];
+    let v_data = [
+        999.0, 999.0, 999.0, 999.0, // t=0
+        1.0, 2.0, 3.0, 4.0, // t=1
+        5.0, 6.0, 7.0, 8.0, // t=2
+        9.0, 10.0, 11.0, 12.0, // t=3
+    ];
+
+    let q_pre = backend
+        .upload_f32(Shape::new(&[3, 8]).expect("q"), &q_data[..24])
+        .expect("q_pre");
+    let k_pre = backend
+        .upload_f32(Shape::new(&[3, 4]).expect("k"), &k_data[..12])
+        .expect("k_pre");
+    let v_pre = backend
+        .upload_f32(Shape::new(&[3, 4]).expect("v"), &v_data[..12])
+        .expect("v_pre");
+    let mut kc = backend
+        .allocate_f32(Shape::new(&[6, 4]).expect("kc"))
+        .expect("kc");
+    let mut vc = backend
+        .allocate_f32(Shape::new(&[6, 4]).expect("vc"))
+        .expect("vc");
+    let mut out_pre = backend
+        .allocate_f32(Shape::new(&[3, 8]).expect("out"))
+        .expect("out_pre");
+    let mut cache_len = 0_u64;
+    backend
+        .causal_gqa(
+            &mut out_pre,
+            &q_pre,
+            &k_pre,
+            &v_pre,
+            &mut kc,
+            &mut vc,
+            &mut cache_len,
+            spec,
+        )
+        .expect("prefill");
+    assert_eq!(cache_len, 3);
+    // Token 2 only sees tokens {1, 2}, so every output element must lie in [1, 8].
+    for &val in &out_pre.as_slice()[16..24] {
+        assert!((1.0..=8.0).contains(&val), "leaked token 0 into t=2: {val}");
+    }
+
+    // Incremental decode for token 3: only sees tokens {2, 3}, so every output lies in [5, 12].
+    let q_dec = backend
+        .upload_f32(Shape::new(&[1, 8]).expect("q"), &q_data[24..32])
+        .expect("q_dec");
+    let k_dec = backend
+        .upload_f32(Shape::new(&[1, 4]).expect("k"), &k_data[12..16])
+        .expect("k_dec");
+    let v_dec = backend
+        .upload_f32(Shape::new(&[1, 4]).expect("v"), &v_data[12..16])
+        .expect("v_dec");
+    let mut out_dec = backend
+        .allocate_f32(Shape::new(&[1, 8]).expect("out"))
+        .expect("out_dec");
+    backend
+        .causal_gqa(
+            &mut out_dec,
+            &q_dec,
+            &k_dec,
+            &v_dec,
+            &mut kc,
+            &mut vc,
+            &mut cache_len,
+            spec,
+        )
+        .expect("decode");
+    assert_eq!(cache_len, 4);
+    for &val in out_dec.as_slice() {
+        assert!(
+            (5.0..=12.0).contains(&val),
+            "leaked older token into t=3: {val}"
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::similar_names, clippy::too_many_lines)]
+fn rms_norm_add_layer_norm_bias_gate_gelu_silu_and_conv2d() {
+    let mut backend = CpuBackend::new(15, limits());
+
+    // 1. rms_norm_add == residual + row_rms_norm(input, weight, eps)
+    let res = backend
+        .upload_f32(
+            Shape::new(&[2, 4]).expect("s"),
+            &[1.0, -2.0, 0.5, 3.0, -1.0, 0.0, 2.0, 4.0],
+        )
+        .expect("res");
+    let inp = backend
+        .upload_f32(
+            Shape::new(&[2, 4]).expect("s"),
+            &[0.5, 1.5, -1.0, 2.0, 3.0, -0.5, 1.0, -2.0],
+        )
+        .expect("inp");
+    let w = backend
+        .upload_f32(Shape::new(&[4]).expect("s"), &[1.2, 0.8, 1.5, 0.5])
+        .expect("w");
+    let mut norm_tmp = backend
+        .allocate_f32(Shape::new(&[2, 4]).expect("s"))
+        .expect("tmp");
+    let mut ref_out = backend
+        .allocate_f32(Shape::new(&[2, 4]).expect("s"))
+        .expect("ref");
+    let mut fused_out = backend
+        .allocate_f32(Shape::new(&[2, 4]).expect("s"))
+        .expect("fused");
+    backend
+        .row_rms_norm(&mut norm_tmp, &inp, &w, 1e-5)
+        .expect("rms");
+    backend.add(&mut ref_out, &res, &norm_tmp).expect("add");
+    backend
+        .rms_norm_add(&mut fused_out, &res, &inp, &w, 1e-5)
+        .expect("rms_norm_add");
+    assert_close(fused_out.as_slice(), ref_out.as_slice(), 1e-6);
+
+    // 2. sigmoid_gate_heads
+    let heads = PackedHeadSpec::new(2, 2).expect("heads");
+    let gate = backend
+        .upload_f32(Shape::new(&[2, 2]).expect("s"), &[0.0, 2.0, -2.0, 1.0])
+        .expect("gate");
+    let mut gated = backend
+        .allocate_f32(Shape::new(&[2, 4]).expect("s"))
+        .expect("gated");
+    backend
+        .sigmoid_gate_heads(&mut gated, &inp, &gate, heads)
+        .expect("gate_heads");
+    let sig = |x: f32| 1.0 / (1.0 + (-x).exp());
+    let expected_gated = [
+        0.5 * sig(0.0),
+        1.5 * sig(0.0),
+        -sig(2.0),
+        2.0 * sig(2.0),
+        3.0 * sig(-2.0),
+        -0.5 * sig(-2.0),
+        1.0 * sig(1.0),
+        -2.0 * sig(1.0),
+    ];
+    assert_close(gated.as_slice(), &expected_gated, 1e-6);
+
+    // 3. layer_norm
+    let bias = backend
+        .upload_f32(Shape::new(&[4]).expect("s"), &[0.1, -0.2, 0.3, -0.4])
+        .expect("bias");
+    let ln_in = backend
+        .upload_f32(Shape::new(&[1, 4]).expect("s"), &[1.0, 2.0, 3.0, 4.0])
+        .expect("ln_in");
+    let mut ln_out = backend
+        .allocate_f32(Shape::new(&[1, 4]).expect("s"))
+        .expect("ln_out");
+    backend
+        .layer_norm(&mut ln_out, &ln_in, &w, &bias, 1e-5)
+        .expect("layer_norm");
+    // mean = 2.5, var = 1.25
+    let inv_std = (1.25_f32 + 1e-5_f32).sqrt().recip();
+    let expected_ln = [
+        (1.0 - 2.5) * inv_std * 1.2 + 0.1,
+        (2.0 - 2.5) * inv_std * 0.8 - 0.2,
+        (3.0 - 2.5) * inv_std * 1.5 + 0.3,
+        (4.0 - 2.5) * inv_std * 0.5 - 0.4,
+    ];
+    assert_close(ln_out.as_slice(), &expected_ln, 1e-6);
+
+    // 4. add_bias
+    let mut biased = backend
+        .allocate_f32(Shape::new(&[2, 4]).expect("s"))
+        .expect("biased");
+    backend
+        .add_bias(&mut biased, &inp, &bias)
+        .expect("add_bias");
+    assert_close(
+        biased.as_slice(),
+        &[0.6, 1.3, -0.7, 1.6, 3.1, -0.7, 1.3, -2.4],
+        1e-6,
+    );
+
+    // 5. gelu (covers Taylor |x|<=2, continued-fraction 2<|x|<6, and asymptotic |x|>=6)
+    let gelu_xs = [-8.0_f32, -3.0, -1.0, 0.0, 0.5, 1.0, 3.0, 8.0];
+    let gelu_in = backend
+        .upload_f32(Shape::new(&[8]).expect("s"), &gelu_xs)
+        .expect("gelu_in");
+    let mut gelu_out = backend
+        .allocate_f32(Shape::new(&[8]).expect("s"))
+        .expect("gelu_out");
+    backend.gelu(&mut gelu_out, &gelu_in).expect("gelu");
+    let expected_gelu = [
+        0.0_f32,
+        -0.004_049_688_5,
+        -0.158_655_26,
+        0.0,
+        0.345_731_23,
+        0.841_344_7,
+        2.995_950_2,
+        8.0,
+    ];
+    assert_close(gelu_out.as_slice(), &expected_gelu, 1e-5);
+
+    // 6. silu
+    let mut silu_out = backend
+        .allocate_f32(Shape::new(&[8]).expect("s"))
+        .expect("silu_out");
+    backend.silu(&mut silu_out, &gelu_in).expect("silu");
+    let expected_silu: Vec<f32> = gelu_xs.iter().map(|&x| x / (1.0 + (-x).exp())).collect();
+    assert_close(silu_out.as_slice(), &expected_silu, 1e-6);
+
+    // 7. conv2d_3x3_stride2 (standard + SiLU and depthwise without SiLU)
+    assert!(Conv2dStride2Spec::new(0, 1, 4, 4, false, false).is_err());
+    assert!(Conv2dStride2Spec::new(2, 3, 4, 4, true, false).is_err());
+
+    let std_spec = Conv2dStride2Spec::new(1, 1, 3, 3, false, true).expect("std_spec");
+    assert_eq!(std_spec.out_height(), 2);
+    assert_eq!(std_spec.out_width(), 2);
+    let c_in = backend
+        .upload_f32(
+            std_spec.input_shape().expect("s"),
+            &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+        )
+        .expect("c_in");
+    let c_w = backend
+        .upload_f32(std_spec.weight_shape().expect("s"), &[1.0; 9])
+        .expect("c_w");
+    let c_b = backend
+        .upload_f32(Shape::new(&[1]).expect("s"), &[0.5])
+        .expect("c_b");
+    let mut c_out = backend
+        .allocate_f32(std_spec.output_shape().expect("s"))
+        .expect("c_out");
+    backend
+        .conv2d_3x3_stride2(&mut c_out, &c_in, &c_w, &c_b, std_spec)
+        .expect("conv2d std");
+    // (oh=0,ow=0): sum(1,2,4,5)+0.5=12.5; (0,1): sum(2,3,5,6)+0.5=16.5;
+    // (1,0): sum(4,5,7,8)+0.5=24.5; (1,1): sum(5,6,8,9)+0.5=28.5
+    let raw_std = [12.5_f32, 16.5, 24.5, 28.5];
+    let want_std: Vec<f32> = raw_std.iter().map(|&x| x / (1.0 + (-x).exp())).collect();
+    assert_close(c_out.as_slice(), &want_std, 1e-5);
+
+    let dw_spec = Conv2dStride2Spec::new(2, 2, 2, 2, true, false).expect("dw_spec");
+    assert_eq!(dw_spec.out_height(), 1);
+    assert_eq!(dw_spec.out_width(), 1);
+    let dw_in = backend
+        .upload_f32(
+            dw_spec.input_shape().expect("s"),
+            &[1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0],
+        )
+        .expect("dw_in");
+    // Center tap (kh=1, kw=1) is 1.0 for ch0 and 2.0 for ch1, all others 0.
+    let mut dw_w_vals = vec![0.0_f32; 18];
+    dw_w_vals[4] = 1.0;
+    dw_w_vals[9 + 4] = 2.0;
+    let dw_w = backend
+        .upload_f32(dw_spec.weight_shape().expect("s"), &dw_w_vals)
+        .expect("dw_w");
+    let dw_b = backend
+        .upload_f32(Shape::new(&[2]).expect("s"), &[0.25, -1.0])
+        .expect("dw_b");
+    let mut dw_out = backend
+        .allocate_f32(dw_spec.output_shape().expect("s"))
+        .expect("dw_out");
+    backend
+        .conv2d_3x3_stride2(&mut dw_out, &dw_in, &dw_w, &dw_b, dw_spec)
+        .expect("conv2d dw");
+    // (oh=0,ow=0) center tap lands at (ih=0,iw=0): ch0 = 1.0*1.0 + 0.25 = 1.25; ch1 = 10.0*2.0 - 1.0 = 19.0
+    assert_close(dw_out.as_slice(), &[1.25, 19.0], 1e-6);
 }

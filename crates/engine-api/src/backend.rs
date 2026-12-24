@@ -96,6 +96,13 @@ pub enum OperationKind {
     QkNormRope,
     Argmax,
     GatherColumns,
+    RmsNormAdd,
+    SigmoidGateHeads,
+    LayerNorm,
+    AddBias,
+    Gelu,
+    Silu,
+    Conv2dStride2,
 }
 
 impl OperationKind {
@@ -277,14 +284,24 @@ impl PackedHeadSpec {
 }
 
 /// Explicit split-half `RoPE` descriptor. The first and second contiguous halves rotate together.
+///
+/// When `rotary_dim < heads.head_dim()`, zero-tail LFM3 partial rotary applies:
+/// pairs `(col, col + head_dim / 2)` for `col < rotary_dim / 2` rotate with
+/// `inv_freq = 1 / theta^(2 * col / head_dim)`, while pairs with `col >= rotary_dim / 2`
+/// pass through unchanged (`cos = 1.0, sin = 0.0`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RotarySpec {
     heads: PackedHeadSpec,
     theta: f32,
+    rotary_dim: u32,
 }
 
 impl RotarySpec {
     pub fn new(heads: PackedHeadSpec, theta: f32) -> Result<Self> {
+        Self::new_partial(heads, theta, heads.head_dim())
+    }
+
+    pub fn new_partial(heads: PackedHeadSpec, theta: f32, rotary_dim: u32) -> Result<Self> {
         if heads.head_dim() % 2 != 0 {
             return Err(ExecutorError::InvalidShape(
                 "split-half RoPE requires an even head dimension",
@@ -295,7 +312,16 @@ impl RotarySpec {
                 "RoPE theta must be finite and positive",
             ));
         }
-        Ok(Self { heads, theta })
+        if rotary_dim == 0 || rotary_dim > heads.head_dim() || rotary_dim % 2 != 0 {
+            return Err(ExecutorError::InvalidArgument(
+                "RoPE rotary_dim must be even and in 1..=head_dim",
+            ));
+        }
+        Ok(Self {
+            heads,
+            theta,
+            rotary_dim,
+        })
     }
 
     #[must_use]
@@ -306,14 +332,22 @@ impl RotarySpec {
     pub const fn theta(self) -> f32 {
         self.theta
     }
+    #[must_use]
+    pub const fn rotary_dim(self) -> u32 {
+        self.rotary_dim
+    }
 }
 
 /// Causal grouped-query attention descriptor. Each key/value head serves a contiguous group
 /// of query heads; repeated physical KV buffers are deliberately unsupported.
+///
+/// When `window_size` is `Some(w)`, a causal query at position `q_pos` attends only to
+/// `start..=q_pos` where `start = (q_pos + 1).saturating_sub(u64::from(w))`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GqaSpec {
     query_heads: PackedHeadSpec,
     key_value_heads: PackedHeadSpec,
+    window_size: Option<u32>,
 }
 
 impl GqaSpec {
@@ -328,6 +362,19 @@ impl GqaSpec {
         Ok(Self {
             query_heads,
             key_value_heads,
+            window_size: None,
+        })
+    }
+
+    pub fn with_window(self, window: u32) -> Result<Self> {
+        if window == 0 {
+            return Err(ExecutorError::InvalidArgument(
+                "GQA sliding window must be nonzero",
+            ));
+        }
+        Ok(Self {
+            window_size: Some(window),
+            ..self
         })
     }
 
@@ -342,6 +389,110 @@ impl GqaSpec {
     #[must_use]
     pub const fn group_size(self) -> u32 {
         self.query_heads.heads() / self.key_value_heads.heads()
+    }
+    #[must_use]
+    pub const fn window_size(self) -> Option<u32> {
+        self.window_size
+    }
+}
+
+/// Checked 3x3 stride-2 padding-1 2D convolution descriptor in NCHW layout.
+///
+/// Maps `[in_channels, height, width]` to `[out_channels, (height + 1) / 2, (width + 1) / 2]`.
+/// Supports standard (`depthwise = false`, weight `[out_channels, in_channels, 3, 3]`) and
+/// depthwise (`depthwise = true`, `in_channels == out_channels`, weight `[out_channels, 1, 3, 3]`)
+/// forms, with `[out_channels]` bias and optional `SiLU` activation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Conv2dStride2Spec {
+    in_channels: u32,
+    out_channels: u32,
+    height: u32,
+    width: u32,
+    depthwise: bool,
+    silu: bool,
+}
+
+impl Conv2dStride2Spec {
+    pub fn new(
+        in_channels: u32,
+        out_channels: u32,
+        height: u32,
+        width: u32,
+        depthwise: bool,
+        silu: bool,
+    ) -> Result<Self> {
+        if in_channels == 0 || out_channels == 0 || height == 0 || width == 0 {
+            return Err(ExecutorError::InvalidArgument(
+                "Conv2d channels and spatial dimensions must be nonzero",
+            ));
+        }
+        if depthwise && in_channels != out_channels {
+            return Err(ExecutorError::InvalidShape(
+                "depthwise Conv2d requires in_channels == out_channels",
+            ));
+        }
+        Ok(Self {
+            in_channels,
+            out_channels,
+            height,
+            width,
+            depthwise,
+            silu,
+        })
+    }
+
+    #[must_use]
+    pub const fn in_channels(self) -> u32 {
+        self.in_channels
+    }
+    #[must_use]
+    pub const fn out_channels(self) -> u32 {
+        self.out_channels
+    }
+    #[must_use]
+    pub const fn height(self) -> u32 {
+        self.height
+    }
+    #[must_use]
+    pub const fn width(self) -> u32 {
+        self.width
+    }
+    #[must_use]
+    pub const fn depthwise(self) -> bool {
+        self.depthwise
+    }
+    #[must_use]
+    pub const fn silu(self) -> bool {
+        self.silu
+    }
+    #[must_use]
+    pub const fn out_height(self) -> u32 {
+        self.height.div_ceil(2)
+    }
+    #[must_use]
+    pub const fn out_width(self) -> u32 {
+        self.width.div_ceil(2)
+    }
+
+    pub fn input_shape(self) -> Result<Shape> {
+        Shape::new(&[
+            u64::from(self.in_channels),
+            u64::from(self.height),
+            u64::from(self.width),
+        ])
+    }
+
+    pub fn output_shape(self) -> Result<Shape> {
+        Shape::new(&[
+            u64::from(self.out_channels),
+            u64::from(self.out_height()),
+            u64::from(self.out_width()),
+        ])
+    }
+
+    pub fn weight_shape(self) -> Result<Shape> {
+        let group_in = if self.depthwise { 1 } else { self.in_channels };
+        Shape::new(&[u64::from(self.out_channels), u64::from(group_in), 3, 3])
     }
 }
 

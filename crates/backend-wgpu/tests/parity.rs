@@ -1803,3 +1803,144 @@ fn sync_floor_probe() {
         );
     }
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn partial_rope_and_sliding_window_gqa_match_cpu() {
+    let Some(mut gpu) = gpu() else { return };
+    let mut cpu = cpu();
+
+    // Partial RoPE (head_dim=128, rotary_dim=64) for both split_half_rotary and qk_norm_rope.
+    let q_heads = PackedHeadSpec::new(4, 128).expect("q_heads");
+    let kv_heads = PackedHeadSpec::new(2, 128).expect("kv_heads");
+    let rope = RotarySpec::new_partial(q_heads, 1_000_000.0, 64).expect("rope");
+    let positions = [0_u64, 3, 17, 42];
+    let q_shape = Shape::new(&[4, 512]).expect("q_shape");
+    let k_shape = Shape::new(&[4, 256]).expect("k_shape");
+    let w_shape = Shape::new(&[128]).expect("w_shape");
+    let q_data = values(101, 4 * 512);
+    let k_data = values(103, 4 * 256);
+    let qw_data = values(107, 128);
+    let kw_data = values(109, 128);
+
+    let c_q = cpu.upload_f32(q_shape, &q_data).expect("c_q");
+    let c_k = cpu.upload_f32(k_shape, &k_data).expect("c_k");
+    let c_qw = cpu.upload_f32(w_shape, &qw_data).expect("c_qw");
+    let c_kw = cpu.upload_f32(w_shape, &kw_data).expect("c_kw");
+    let mut c_rot = cpu.allocate_f32(q_shape).expect("c_rot");
+    cpu.split_half_rotary(&mut c_rot, &c_q, &positions, rope)
+        .expect("cpu rope");
+    let mut c_qo = cpu.allocate_f32(q_shape).expect("c_qo");
+    let mut c_ko = cpu.allocate_f32(k_shape).expect("c_ko");
+    cpu.qk_norm_rope(
+        &mut c_qo, &mut c_ko, &c_q, &c_k, &c_qw, &c_kw, &positions, rope, kv_heads, 1e-5,
+    )
+    .expect("cpu qk");
+
+    let g_q = gpu.upload_f32(q_shape, &q_data).expect("g_q");
+    let g_k = gpu.upload_f32(k_shape, &k_data).expect("g_k");
+    let g_qw = gpu.upload_f32(w_shape, &qw_data).expect("g_qw");
+    let g_kw = gpu.upload_f32(w_shape, &kw_data).expect("g_kw");
+    let mut g_rot = gpu.allocate_f32(q_shape).expect("g_rot");
+    gpu.split_half_rotary(&mut g_rot, &g_q, &positions, rope)
+        .expect("gpu rope");
+    let mut g_qo = gpu.allocate_f32(q_shape).expect("g_qo");
+    let mut g_ko = gpu.allocate_f32(k_shape).expect("g_ko");
+    gpu.qk_norm_rope(
+        &mut g_qo, &mut g_ko, &g_q, &g_k, &g_qw, &g_kw, &positions, rope, kv_heads, 1e-5,
+    )
+    .expect("gpu qk");
+
+    assert_close(&read(&gpu, &g_rot), c_rot.as_slice(), 1e-4, 1e-4);
+    assert_close(&read(&gpu, &g_qo), c_qo.as_slice(), 1e-4, 1e-4);
+    assert_close(&read(&gpu, &g_ko), c_ko.as_slice(), 1e-4, 1e-4);
+
+    // Sliding-window causal GQA across both batched prefill (GqaBatch) and single-token decode (Gqa).
+    let spec = GqaSpec::new(4, 2, 32)
+        .expect("spec")
+        .with_window(3)
+        .expect("window");
+    let q_pre_s = Shape::new(&[6, 128]).expect("qp");
+    let kv_pre_s = Shape::new(&[6, 64]).expect("kvp");
+    let q_dec_s = Shape::new(&[1, 128]).expect("qd");
+    let kv_dec_s = Shape::new(&[1, 64]).expect("kvd");
+    let cache_s = Shape::new(&[10, 64]).expect("cache");
+    let q_pre = values(113, 6 * 128);
+    let k_pre = values(127, 6 * 64);
+    let v_pre = values(131, 6 * 64);
+    let q_dec = values(137, 128);
+    let k_dec = values(139, 64);
+    let v_dec = values(149, 64);
+
+    let mut c_kc = cpu.allocate_f32(cache_s).expect("c_kc");
+    let mut c_vc = cpu.allocate_f32(cache_s).expect("c_vc");
+    let mut c_len = 0_u64;
+    let mut c_out_p = cpu.allocate_f32(q_pre_s).expect("c_out_p");
+    let cq = cpu.upload_f32(q_pre_s, &q_pre).expect("cq");
+    let ck = cpu.upload_f32(kv_pre_s, &k_pre).expect("ck");
+    let cv = cpu.upload_f32(kv_pre_s, &v_pre).expect("cv");
+    cpu.causal_gqa(
+        &mut c_out_p,
+        &cq,
+        &ck,
+        &cv,
+        &mut c_kc,
+        &mut c_vc,
+        &mut c_len,
+        spec,
+    )
+    .expect("cpu prefill");
+    let mut c_out_d = cpu.allocate_f32(q_dec_s).expect("c_out_d");
+    let cqd = cpu.upload_f32(q_dec_s, &q_dec).expect("cqd");
+    let ckd = cpu.upload_f32(kv_dec_s, &k_dec).expect("ckd");
+    let cvd = cpu.upload_f32(kv_dec_s, &v_dec).expect("cvd");
+    cpu.causal_gqa(
+        &mut c_out_d,
+        &cqd,
+        &ckd,
+        &cvd,
+        &mut c_kc,
+        &mut c_vc,
+        &mut c_len,
+        spec,
+    )
+    .expect("cpu decode");
+
+    let mut g_kc = gpu.allocate_f32(cache_s).expect("g_kc");
+    let mut g_vc = gpu.allocate_f32(cache_s).expect("g_vc");
+    let mut g_len = 0_u64;
+    let mut g_out_p = gpu.allocate_f32(q_pre_s).expect("g_out_p");
+    let gq = gpu.upload_f32(q_pre_s, &q_pre).expect("gq");
+    let gk = gpu.upload_f32(kv_pre_s, &k_pre).expect("gk");
+    let gv = gpu.upload_f32(kv_pre_s, &v_pre).expect("gv");
+    gpu.causal_gqa(
+        &mut g_out_p,
+        &gq,
+        &gk,
+        &gv,
+        &mut g_kc,
+        &mut g_vc,
+        &mut g_len,
+        spec,
+    )
+    .expect("gpu prefill");
+    let mut g_out_d = gpu.allocate_f32(q_dec_s).expect("g_out_d");
+    let gqd = gpu.upload_f32(q_dec_s, &q_dec).expect("gqd");
+    let gkd = gpu.upload_f32(kv_dec_s, &k_dec).expect("gkd");
+    let gvd = gpu.upload_f32(kv_dec_s, &v_dec).expect("gvd");
+    gpu.causal_gqa(
+        &mut g_out_d,
+        &gqd,
+        &gkd,
+        &gvd,
+        &mut g_kc,
+        &mut g_vc,
+        &mut g_len,
+        spec,
+    )
+    .expect("gpu decode");
+
+    assert_eq!(c_len, g_len);
+    assert_close(&read(&gpu, &g_out_p), c_out_p.as_slice(), 1e-4, 1e-4);
+    assert_close(&read(&gpu, &g_out_d), c_out_d.as_slice(), 1e-4, 1e-4);
+}

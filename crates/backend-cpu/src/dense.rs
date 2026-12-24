@@ -2,7 +2,8 @@
 
 use super::{CpuBackend, CpuBuffer};
 use minifield_engine_api::{
-    BufferAccess, ExecutorError, OperationKind, RectCopy2d, Result, Shape, TokenId, TokenIds,
+    BufferAccess, ExecutorError, OperationKind, PackedHeadSpec, RectCopy2d, Result, Shape, TokenId,
+    TokenIds,
 };
 
 impl CpuBackend {
@@ -471,4 +472,172 @@ impl CpuBackend {
         }
         Ok(())
     }
+
+    /// Per-head sigmoid output gate:
+    /// `output[t, h * head_dim + c] = input[t, h * head_dim + c] * sigmoid(gate[t, h])`.
+    pub fn sigmoid_gate_heads(
+        &self,
+        output: &mut CpuBuffer,
+        input: &CpuBuffer,
+        gate: &CpuBuffer,
+        heads: PackedHeadSpec,
+    ) -> Result<()> {
+        self.check_operation(OperationKind::SigmoidGateHeads)?;
+        self.check_f32_buffer(input)?;
+        self.check_f32_buffer(gate)?;
+        let input_shape = input.descriptor.layout.shape();
+        let tokens = heads.validate_packed(input_shape)?;
+        if gate.descriptor.layout.shape() != Shape::new(&[tokens, u64::from(heads.heads())])? {
+            return Err(ExecutorError::InvalidShape(
+                "sigmoid gate must have shape [tokens, heads]",
+            ));
+        }
+        self.check_output_shape(output, input_shape)?;
+        let token_count = usize::try_from(tokens)
+            .map_err(|_| ExecutorError::Overflow("sigmoid gate token count exceeds usize"))?;
+        let head_count = usize::try_from(heads.heads())
+            .map_err(|_| ExecutorError::Overflow("sigmoid gate head count exceeds usize"))?;
+        let head_dim = usize::try_from(heads.head_dim())
+            .map_err(|_| ExecutorError::Overflow("sigmoid gate head dimension exceeds usize"))?;
+        let packed_width = usize::try_from(heads.packed_width()?)
+            .map_err(|_| ExecutorError::Overflow("sigmoid gate packed width exceeds usize"))?;
+        for token in 0..token_count {
+            for head in 0..head_count {
+                let g = gate.values[token * head_count + head];
+                let scale = 1.0_f32 / (1.0_f32 + (-g).exp());
+                let base = token * packed_width + head * head_dim;
+                for col in 0..head_dim {
+                    let value = input.values[base + col] * scale;
+                    if !value.is_finite() {
+                        return Err(ExecutorError::BackendFailure(
+                            "sigmoid_gate_heads produced a non-finite value",
+                        ));
+                    }
+                    output.values[base + col] = value;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Broadcast `[N]` bias onto `[T, N]` input: `output[t, c] = input[t, c] + bias[c]`.
+    pub fn add_bias(
+        &self,
+        output: &mut CpuBuffer,
+        input: &CpuBuffer,
+        bias: &CpuBuffer,
+    ) -> Result<()> {
+        self.check_operation(OperationKind::AddBias)?;
+        self.check_f32_buffer(input)?;
+        self.check_f32_buffer(bias)?;
+        let input_shape = input.descriptor.layout.shape();
+        let bias_shape = bias.descriptor.layout.shape();
+        if input_shape.rank() != 2 || bias_shape.rank() != 1 {
+            return Err(ExecutorError::InvalidShape(
+                "add_bias requires rank-two input and rank-one bias",
+            ));
+        }
+        let rows = usize::try_from(input_shape.dim(0)?)
+            .map_err(|_| ExecutorError::Overflow("add_bias row count exceeds usize"))?;
+        let width = usize::try_from(input_shape.dim(1)?)
+            .map_err(|_| ExecutorError::Overflow("add_bias width exceeds usize"))?;
+        let bias_width = usize::try_from(bias_shape.dim(0)?)
+            .map_err(|_| ExecutorError::Overflow("add_bias bias width exceeds usize"))?;
+        if width != bias_width {
+            return Err(ExecutorError::InvalidShape(
+                "add_bias input width differs from bias width",
+            ));
+        }
+        self.check_output_shape(output, input_shape)?;
+        for row in 0..rows {
+            let start = row.checked_mul(width).ok_or(ExecutorError::Overflow(
+                "add_bias row offset overflows usize",
+            ))?;
+            for col in 0..width {
+                let value = input.values[start + col] + bias.values[col];
+                if !value.is_finite() {
+                    return Err(ExecutorError::BackendFailure(
+                        "add_bias produced a non-finite value",
+                    ));
+                }
+                output.values[start + col] = value;
+            }
+        }
+        Ok(())
+    }
+
+    /// Exact-erf GELU elementwise over equal contiguous layouts:
+    /// `0.5 * x * (1.0 + erf(x / sqrt(2)))`.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn gelu(&self, output: &mut CpuBuffer, input: &CpuBuffer) -> Result<()> {
+        self.check_operation(OperationKind::Gelu)?;
+        self.check_f32_buffer(input)?;
+        self.check_output_shape(output, input.descriptor.layout.shape())?;
+        for (destination, &x) in output.values.iter_mut().zip(&input.values) {
+            let xd = f64::from(x);
+            let result =
+                (0.5_f64 * xd * (1.0_f64 + erf_f64(xd * std::f64::consts::FRAC_1_SQRT_2))) as f32;
+            if !result.is_finite() {
+                return Err(ExecutorError::BackendFailure(
+                    "GELU produced a non-finite value",
+                ));
+            }
+            *destination = result;
+        }
+        Ok(())
+    }
+
+    /// Elementwise `SiLU` over equal contiguous layouts: `x / (1.0 + exp(-x))`.
+    pub fn silu(&self, output: &mut CpuBuffer, input: &CpuBuffer) -> Result<()> {
+        self.check_operation(OperationKind::Silu)?;
+        self.check_f32_buffer(input)?;
+        self.check_output_shape(output, input.descriptor.layout.shape())?;
+        for (destination, &x) in output.values.iter_mut().zip(&input.values) {
+            let result = x / (1.0_f32 + (-x).exp());
+            if !result.is_finite() {
+                return Err(ExecutorError::BackendFailure(
+                    "SiLU produced a non-finite value",
+                ));
+            }
+            *destination = result;
+        }
+        Ok(())
+    }
+}
+
+/// High-precision error function `erf(x)` in f64 (max error < 1e-14).
+///
+/// Uses the Maclaurin series for `|x| <= 2.0` and Laplace's continued fraction
+/// for `erfc(|x|)` on `(2.0, 6.0)`.
+fn erf_f64(x: f64) -> f64 {
+    if !x.is_finite() {
+        return x.signum();
+    }
+    let ax = x.abs();
+    if ax == 0.0 {
+        return 0.0;
+    }
+    let mag = if ax <= 2.0 {
+        let neg_x2 = -(ax * ax);
+        let mut term = ax;
+        let mut sum = ax;
+        for n in 1_u32..=40 {
+            term *= neg_x2 / f64::from(n);
+            sum += term / f64::from(2 * n + 1);
+            if term.abs() <= 1e-17 * sum.abs() {
+                break;
+            }
+        }
+        (2.0 / std::f64::consts::PI.sqrt()) * sum
+    } else if ax < 6.0 {
+        let mut cf = 0.0_f64;
+        for k in (1_u32..=48).rev() {
+            cf = (0.5 * f64::from(k)) / (ax + cf);
+        }
+        let erfc = (-(ax * ax)).exp() / (std::f64::consts::PI.sqrt() * (ax + cf));
+        1.0 - erfc
+    } else {
+        1.0
+    };
+    if x.is_sign_negative() { -mag } else { mag }
 }

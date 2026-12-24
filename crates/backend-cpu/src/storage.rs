@@ -169,7 +169,14 @@ impl CpuBackend {
             .with(OperationKind::PackedSwigluPair)
             .with(OperationKind::AddRowRmsNorm)
             .with(OperationKind::QkNormRope)
-            .with(OperationKind::Argmax);
+            .with(OperationKind::Argmax)
+            .with(OperationKind::RmsNormAdd)
+            .with(OperationKind::SigmoidGateHeads)
+            .with(OperationKind::LayerNorm)
+            .with(OperationKind::AddBias)
+            .with(OperationKind::Gelu)
+            .with(OperationKind::Silu)
+            .with(OperationKind::Conv2dStride2);
         let capabilities = BackendCapabilities {
             dtypes: DTypeSet::only(DType::F32).with(DType::U8),
             operations,

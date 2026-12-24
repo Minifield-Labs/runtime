@@ -2,9 +2,9 @@
 
 use super::{CpuBackend, CpuBuffer, CpuCompletion, CpuFenceRetirement};
 use minifield_engine_api::{
-    AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, FenceRetirement,
-    GatedShortConvSpec, GqaSpec, InferenceOps, PackedHeadSpec, RectCopy2d, ResourceReport, Result,
-    RotarySpec, Shape, TokenId, TokenIds,
+    AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, Conv2dStride2Spec,
+    FenceRetirement, GatedShortConvSpec, GqaSpec, InferenceOps, PackedHeadSpec, RectCopy2d,
+    ResourceReport, Result, RotarySpec, Shape, TokenId, TokenIds,
 };
 use std::rc::Rc;
 
@@ -323,5 +323,65 @@ impl InferenceOps for CpuBackend {
             key_value_heads,
             epsilon,
         )
+    }
+
+    fn rms_norm_add(
+        &self,
+        output: &mut Self::Buffer,
+        residual: &Self::Buffer,
+        input: &Self::Buffer,
+        weight: &Self::Buffer,
+        epsilon: f32,
+    ) -> Result<()> {
+        CpuBackend::rms_norm_add(self, output, residual, input, weight, epsilon)
+    }
+
+    fn sigmoid_gate_heads(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        gate: &Self::Buffer,
+        heads: PackedHeadSpec,
+    ) -> Result<()> {
+        CpuBackend::sigmoid_gate_heads(self, output, input, gate, heads)
+    }
+
+    fn layer_norm(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        weight: &Self::Buffer,
+        bias: &Self::Buffer,
+        epsilon: f32,
+    ) -> Result<()> {
+        CpuBackend::layer_norm(self, output, input, weight, bias, epsilon)
+    }
+
+    fn add_bias(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        bias: &Self::Buffer,
+    ) -> Result<()> {
+        CpuBackend::add_bias(self, output, input, bias)
+    }
+
+    fn gelu(&self, output: &mut Self::Buffer, input: &Self::Buffer) -> Result<()> {
+        CpuBackend::gelu(self, output, input)
+    }
+
+    fn silu(&self, output: &mut Self::Buffer, input: &Self::Buffer) -> Result<()> {
+        CpuBackend::silu(self, output, input)
+    }
+
+    fn conv2d_3x3_stride2(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        weight: &Self::Buffer,
+        bias: &Self::Buffer,
+        spec: Conv2dStride2Spec,
+    ) -> Result<()> {
+        CpuBackend::conv2d_3x3_stride2(self, output, input, weight, bias, spec)
     }
 }

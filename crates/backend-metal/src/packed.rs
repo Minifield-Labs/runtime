@@ -98,6 +98,14 @@ impl PipelineCaps {
             && self.max_threads >= THREADS
             && self.static_bytes <= self.device_threadgroup_bytes
     }
+
+    pub(crate) const fn admits_attention_flash(self, threads: usize) -> bool {
+        self.execution_width == SIMD_WIDTH
+            && threads > 0
+            && threads % SIMD_WIDTH == 0
+            && self.max_threads >= threads
+            && self.static_bytes <= self.device_threadgroup_bytes
+    }
 }
 
 /// Only checked selection constructs this complete, positive 2D grid.
@@ -135,6 +143,7 @@ pub(crate) enum Geometry {
     Linear(usize),
     Tile8(Tile8Grid),
     RmsNorm(usize),
+    AttentionFlash { groups: [usize; 3], threads: usize },
 }
 
 impl Geometry {
@@ -142,7 +151,11 @@ impl Geometry {
         match self {
             Self::Tile8(_) => kernel.is_tile8(),
             Self::RmsNorm(_) => matches!(kernel, Kernel::RmsNormSimd),
-            Self::Linear(_) => !kernel.is_tile8() && !matches!(kernel, Kernel::RmsNormSimd),
+            Self::AttentionFlash { .. } => matches!(kernel, Kernel::AttentionFlashSimd),
+            Self::Linear(_) => {
+                !kernel.is_tile8()
+                    && !matches!(kernel, Kernel::RmsNormSimd | Kernel::AttentionFlashSimd)
+            }
         }
     }
 }
@@ -398,6 +411,18 @@ mod tests {
         assert!(Geometry::RmsNorm(3).matches_kernel(Kernel::RmsNormSimd));
         assert!(!Geometry::RmsNorm(3).matches_kernel(Kernel::RmsNorm));
         assert!(!Geometry::Linear(3).matches_kernel(Kernel::RmsNormSimd));
+        let flash = Geometry::AttentionFlash {
+            groups: [2, 4, 1],
+            threads: 64,
+        };
+        assert!(flash.matches_kernel(Kernel::AttentionFlashSimd));
+        assert!(!flash.matches_kernel(Kernel::Attention));
+        assert!(!Geometry::Linear(4).matches_kernel(Kernel::AttentionFlashSimd));
+        assert!(caps().admits_attention_flash(64));
+        assert!(caps().admits_attention_flash(256));
+        assert!(!caps().admits_attention_flash(0));
+        assert!(!caps().admits_attention_flash(48));
+        assert!(!caps().admits_attention_flash(288));
     }
 
     #[test]

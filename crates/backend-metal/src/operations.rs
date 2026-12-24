@@ -154,6 +154,45 @@ impl MetalBackend {
     fn new_scratch(&self, shape: Shape) -> Result<MetalBuffer> {
         self.allocate_uninit(shape, DType::F32, AllocationClass::Scratch)
     }
+    fn attention_flash_geometry(
+        &self,
+        tokens: u64,
+        key_tokens: u64,
+        spec: GqaSpec,
+    ) -> Result<Option<Geometry>> {
+        let head_dim = spec.query_heads().head_dim();
+        let query_heads = spec.query_heads().heads();
+        let kv_heads = spec.key_value_heads().heads();
+        if tokens == 0
+            || key_tokens == 0
+            || !matches!(head_dim, 32 | 64 | 128)
+            || kv_heads == 0
+            || query_heads % kv_heads != 0
+        {
+            return Ok(None);
+        }
+        let group_size = query_heads / kv_heads;
+        if !(1..=8).contains(&group_size) {
+            return Ok(None);
+        }
+        let threads = usize::try_from(u64::from(group_size) * 32).map_err(|_| {
+            ExecutorError::ResourceLimit("Metal flash attention threads exceed address space")
+        })?;
+        let caps = self.device.raw.pipeline_caps(Kernel::AttentionFlashSimd)?;
+        if !caps.admits_attention_flash(threads) {
+            return Ok(None);
+        }
+        let grid_x = usize::try_from(kv_heads).map_err(|_| {
+            ExecutorError::ResourceLimit("Metal flash attention grid exceeds address space")
+        })?;
+        let grid_y = usize::try_from(tokens).map_err(|_| {
+            ExecutorError::ResourceLimit("Metal flash attention grid exceeds address space")
+        })?;
+        Ok(Some(Geometry::AttentionFlash {
+            groups: [grid_x, grid_y, 1],
+            threads,
+        }))
+    }
     #[allow(clippy::too_many_arguments)] // Finite attention operands and geometry.
     pub(crate) fn attention(
         &self,
@@ -169,19 +208,28 @@ impl MetalBackend {
         bidirectional: bool,
     ) -> Result<()> {
         let heads = u64::from(spec.query_heads().heads());
+        let words = [
+            p(tokens)?,
+            p(heads)?,
+            spec.query_heads().head_dim(),
+            spec.key_value_heads().heads(),
+            p(key_tokens)?,
+            p(offset)?,
+            u32::from(bidirectional),
+        ];
+        if let Some(geometry) = self.attention_flash_geometry(tokens, key_tokens, spec)? {
+            return self.device.encode(
+                Kernel::AttentionFlashSimd,
+                &[output, query, key, value, segments],
+                &words,
+                geometry,
+            );
+        }
         let scores = self.new_scratch(Shape::new(&[product(tokens, heads)?, key_tokens])?)?;
         self.device.dispatch(
             Kernel::Attention,
             &[output, query, key, value, &scores, segments],
-            &[
-                p(tokens)?,
-                p(heads)?,
-                spec.query_heads().head_dim(),
-                spec.key_value_heads().heads(),
-                p(key_tokens)?,
-                p(offset)?,
-                u32::from(bidirectional),
-            ],
+            &words,
             product(tokens, heads)?,
         )
     }
@@ -830,12 +878,16 @@ impl InferenceOps for MetalBackend {
         Self::distinct(output, &[query, key, value, key_cache, value_cache])?;
         Self::distinct(key_cache, &[query, key, value, value_cache])?;
         Self::distinct(value_cache, &[query, key, value])?;
-        let segments = self.stage_u32(&[1])?;
-        // Scores must be admitted before either cache is changed.
-        let scores = self.new_scratch(Shape::new(&[
-            product(tokens, u64::from(spec.query_heads().heads()))?,
-            total,
-        ])?)?;
+        let flash = self.attention_flash_geometry(tokens, total, spec)?;
+        // Scores must be admitted before either cache is changed on the scalar fallback.
+        let scores = if flash.is_some() {
+            None
+        } else {
+            Some(self.new_scratch(Shape::new(&[
+                product(tokens, u64::from(spec.query_heads().heads()))?,
+                total,
+            ])?)?)
+        };
         self.copy_rect_2d(
             key_cache,
             key,
@@ -846,20 +898,31 @@ impl InferenceOps for MetalBackend {
             value,
             RectCopy2d::new(0, 0, *cache_len, 0, tokens, width),
         )?;
-        self.device.dispatch(
-            Kernel::Attention,
-            &[output, query, key_cache, value_cache, &scores, &segments],
-            &[
-                p(tokens)?,
-                spec.query_heads().heads(),
-                spec.query_heads().head_dim(),
-                spec.key_value_heads().heads(),
-                p(total)?,
-                p(*cache_len)?,
-                0,
-            ],
-            product(tokens, u64::from(spec.query_heads().heads()))?,
-        )?;
+        let words = [
+            p(tokens)?,
+            spec.query_heads().heads(),
+            spec.query_heads().head_dim(),
+            spec.key_value_heads().heads(),
+            p(total)?,
+            p(*cache_len)?,
+            0,
+        ];
+        // Causal attention never reads segments; pass `query` as a valid dummy binding.
+        if let Some(geometry) = flash {
+            self.device.encode(
+                Kernel::AttentionFlashSimd,
+                &[output, query, key_cache, value_cache, query],
+                &words,
+                geometry,
+            )?;
+        } else if let Some(scores) = scores.as_ref() {
+            self.device.dispatch(
+                Kernel::Attention,
+                &[output, query, key_cache, value_cache, scores, query],
+                &words,
+                product(tokens, u64::from(spec.query_heads().heads()))?,
+            )?;
+        }
         *cache_len = total;
         Ok(())
     }

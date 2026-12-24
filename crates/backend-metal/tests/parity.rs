@@ -791,3 +791,223 @@ fn allocate_f32_uninit_respects_limits_and_generation_while_classified_stays_zer
         Err(ExecutorError::StaleBuffer)
     );
 }
+
+fn flash_synth(len: usize, seed: usize) -> Vec<f32> {
+    (0..len)
+        .map(|i| (((i * 13 + seed * 7) % 41) as f32 - 20.0) * 0.03125)
+        .collect()
+}
+
+fn run_causal_prefill_and_decode<B: InferenceOps>(
+    b: &mut B,
+    spec: GqaSpec,
+    prefill_tokens: usize,
+    decode_steps: usize,
+) -> Vec<f32> {
+    let q_width = usize::try_from(spec.query_heads().packed_width().expect("q width"))
+        .expect("q width usize");
+    let kv_width = usize::try_from(spec.key_value_heads().packed_width().expect("kv width"))
+        .expect("kv width usize");
+    let capacity = u64::try_from(prefill_tokens + decode_steps).expect("cap");
+    let mut kc = b
+        .allocate_f32(Shape::new(&[capacity, kv_width as u64]).expect("kc"))
+        .expect("kc");
+    let mut vc = b
+        .allocate_f32(Shape::new(&[capacity, kv_width as u64]).expect("vc"))
+        .expect("vc");
+    let mut cache_len = 0_u64;
+    let mut results = Vec::new();
+
+    // Prefill in two chunks to exercise both offset=0 and non-zero cache_offset.
+    let first_chunk = (prefill_tokens / 3).max(1);
+    let second_chunk = prefill_tokens - first_chunk;
+    for (chunk_idx, chunk) in [first_chunk, second_chunk].into_iter().enumerate() {
+        if chunk == 0 {
+            continue;
+        }
+        let q = b
+            .upload_f32(
+                Shape::new(&[chunk as u64, q_width as u64]).expect("q"),
+                &flash_synth(chunk * q_width, chunk_idx + 1),
+            )
+            .expect("q");
+        let k = b
+            .upload_f32(
+                Shape::new(&[chunk as u64, kv_width as u64]).expect("k"),
+                &flash_synth(chunk * kv_width, chunk_idx + 11),
+            )
+            .expect("k");
+        let v = b
+            .upload_f32(
+                Shape::new(&[chunk as u64, kv_width as u64]).expect("v"),
+                &flash_synth(chunk * kv_width, chunk_idx + 21),
+            )
+            .expect("v");
+        let mut out = b
+            .allocate_f32(Shape::new(&[chunk as u64, q_width as u64]).expect("out"))
+            .expect("out");
+        b.causal_gqa(&mut out, &q, &k, &v, &mut kc, &mut vc, &mut cache_len, spec)
+            .expect("causal prefill");
+        results.extend(read(b, &out));
+    }
+
+    // Single-token decode steps across awkward total lengths.
+    for step in 0..decode_steps {
+        let q = b
+            .upload_f32(
+                Shape::new(&[1, q_width as u64]).expect("q"),
+                &flash_synth(q_width, 100 + step),
+            )
+            .expect("q");
+        let k = b
+            .upload_f32(
+                Shape::new(&[1, kv_width as u64]).expect("k"),
+                &flash_synth(kv_width, 200 + step),
+            )
+            .expect("k");
+        let v = b
+            .upload_f32(
+                Shape::new(&[1, kv_width as u64]).expect("v"),
+                &flash_synth(kv_width, 300 + step),
+            )
+            .expect("v");
+        let mut out = b
+            .allocate_f32(Shape::new(&[1, q_width as u64]).expect("out"))
+            .expect("out");
+        b.causal_gqa(&mut out, &q, &k, &v, &mut kc, &mut vc, &mut cache_len, spec)
+            .expect("causal decode");
+        results.extend(read(b, &out));
+    }
+    results
+}
+
+fn run_bidirectional_flash<B: EncoderOps>(
+    b: &mut B,
+    spec: GqaSpec,
+    tokens: usize,
+    seg_ids: Vec<u32>,
+) -> Vec<f32> {
+    let q_width = usize::try_from(spec.query_heads().packed_width().expect("q width"))
+        .expect("q width usize");
+    let kv_width = usize::try_from(spec.key_value_heads().packed_width().expect("kv width"))
+        .expect("kv width usize");
+    let q = b
+        .upload_f32(
+            Shape::new(&[tokens as u64, q_width as u64]).expect("q"),
+            &flash_synth(tokens * q_width, 7),
+        )
+        .expect("q");
+    let k = b
+        .upload_f32(
+            Shape::new(&[tokens as u64, kv_width as u64]).expect("k"),
+            &flash_synth(tokens * kv_width, 17),
+        )
+        .expect("k");
+    let v = b
+        .upload_f32(
+            Shape::new(&[tokens as u64, kv_width as u64]).expect("v"),
+            &flash_synth(tokens * kv_width, 29),
+        )
+        .expect("v");
+    let mut out = b
+        .allocate_f32(Shape::new(&[tokens as u64, q_width as u64]).expect("out"))
+        .expect("out");
+    let segments = EncoderSegments::new(seg_ids).expect("segments");
+    b.bidirectional_gqa(&mut out, &q, &k, &v, &segments, spec)
+        .expect("bidirectional gqa");
+    read(b, &out)
+}
+
+#[test]
+#[ignore = "requires real native Metal"]
+fn flash_attention_causal_and_bidirectional_match_cpu_across_dims_groups_and_lengths() {
+    let mut cpu = CpuBackend::new(1, limits());
+    let mut gpu = metal();
+
+    // Sweep head_dim in {32, 64, 128} and G in {1, 2, 4, 8}.
+    for head_dim in [32_u32, 64, 128] {
+        for group_size in [1_u32, 2, 4, 8] {
+            let kv_heads = 2_u32;
+            let spec = GqaSpec::new(kv_heads * group_size, kv_heads, head_dim).expect("spec");
+            let expected = run_causal_prefill_and_decode(&mut cpu, spec, 17, 5);
+            let actual = run_causal_prefill_and_decode(&mut gpu, spec, 17, 5);
+            close(&expected, &actual);
+        }
+    }
+
+    // Long causal length (257) at LFM2-like geometry (D=64, G=2).
+    let lfm2_spec = GqaSpec::new(4, 2, 64).expect("lfm2 spec");
+    close(
+        &run_causal_prefill_and_decode(&mut cpu, lfm2_spec, 255, 2),
+        &run_causal_prefill_and_decode(&mut gpu, lfm2_spec, 255, 2),
+    );
+
+    // Bidirectional across awkward lengths {1, 3, 4, 5, 17, 65} with multi-segment + padding 0.
+    for tokens in [1_usize, 3, 4, 5, 17, 65] {
+        let seg_ids: Vec<u32> = (0..tokens)
+            .map(|i| {
+                if tokens == 1 || i < tokens / 2 {
+                    1
+                } else if i + 1 < tokens {
+                    2
+                } else {
+                    0
+                }
+            })
+            .collect();
+        close(
+            &run_bidirectional_flash(&mut cpu, lfm2_spec, tokens, seg_ids.clone()),
+            &run_bidirectional_flash(&mut gpu, lfm2_spec, tokens, seg_ids),
+        );
+    }
+
+    // Masked infinity values in padding / foreign segments must never contaminate active rows.
+    let inf_spec = GqaSpec::new(4, 2, 64).expect("inf spec");
+    let q_vals = flash_synth(5 * 256, 3);
+    let mut k_vals = flash_synth(5 * 128, 5);
+    let mut v_vals = flash_synth(5 * 128, 9);
+    for token in [3_usize, 4] {
+        for i in 0..128 {
+            k_vals[token * 128 + i] = f32::INFINITY;
+            v_vals[token * 128 + i] = f32::INFINITY;
+        }
+    }
+    let q = gpu
+        .upload_f32(Shape::new(&[5, 256]).expect("q"), &q_vals)
+        .expect("q");
+    let k = gpu
+        .upload_f32(Shape::new(&[5, 128]).expect("k"), &k_vals)
+        .expect("k");
+    let v = gpu
+        .upload_f32(Shape::new(&[5, 128]).expect("v"), &v_vals)
+        .expect("v");
+    let mut out = gpu
+        .allocate_f32(Shape::new(&[5, 256]).expect("out"))
+        .expect("out");
+    let segs = EncoderSegments::new(vec![1, 1, 1, 2, 0]).expect("segs");
+    gpu.bidirectional_gqa(&mut out, &q, &k, &v, &segs, inf_spec)
+        .expect("masked inf");
+    let gpu_out = read(&gpu, &out);
+    // Token 4 is padding segment 0 -> exact zeros.
+    assert!(gpu_out[4 * 256..5 * 256].iter().all(|&x| x == 0.0));
+    // Active segment 1 tokens (0, 1, 2) must be finite (no NaN from segment 2/0 infinities).
+    for token in [0_usize, 1, 2] {
+        assert!(
+            gpu_out[token * 256..(token + 1) * 256]
+                .iter()
+                .all(|x| x.is_finite()),
+            "token {token} contaminated by masked infinity"
+        );
+    }
+
+    let counts = gpu.dispatch_counts();
+    assert!(
+        counts.get("attention_flash_simd").copied().unwrap_or(0) > 0,
+        "flash attention must be dispatched"
+    );
+    assert_eq!(
+        counts.get("attention").copied().unwrap_or(0),
+        0,
+        "admitted shapes must not fall back to scalar attention"
+    );
+}

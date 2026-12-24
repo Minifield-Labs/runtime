@@ -117,6 +117,13 @@ mod native {
                 Geometry::Tile8(_) if !caps.admits_tile8() => Err(ExecutorError::Unsupported(
                     "Metal tile8 pipeline/grid is incompatible",
                 )),
+                Geometry::AttentionFlash { groups, threads }
+                    if groups.contains(&0) || !caps.admits_attention_flash(threads) =>
+                {
+                    Err(ExecutorError::Unsupported(
+                        "Metal flash attention group/pipeline is incompatible",
+                    ))
+                }
                 _ => Ok(()),
             }
         }
@@ -242,6 +249,20 @@ mod native {
                             },
                             MTLSize {
                                 width: crate::packed::THREADS,
+                                height: 1,
+                                depth: 1,
+                            },
+                        );
+                    }
+                    Geometry::AttentionFlash { groups, threads } => {
+                        encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                            MTLSize {
+                                width: groups[0],
+                                height: groups[1],
+                                depth: groups[2],
+                            },
+                            MTLSize {
+                                width: threads,
                                 height: 1,
                                 depth: 1,
                             },

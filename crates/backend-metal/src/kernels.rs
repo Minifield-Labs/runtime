@@ -15,6 +15,7 @@ pub(crate) enum Kernel {
     RmsNormSimd,
     Rotary,
     Attention,
+    AttentionFlashSimd,
     CausalConv,
     ConvHistory,
     CenteredConv,
@@ -24,7 +25,7 @@ pub(crate) enum Kernel {
 
 impl Kernel {
     #[cfg(any(target_os = "macos", test))]
-    pub(crate) const ALL: [Self; 18] = [
+    pub(crate) const ALL: [Self; 19] = [
         Self::Elementwise,
         Self::RectCopy,
         Self::Gather,
@@ -38,6 +39,7 @@ impl Kernel {
         Self::RmsNormSimd,
         Self::Rotary,
         Self::Attention,
+        Self::AttentionFlashSimd,
         Self::CausalConv,
         Self::ConvHistory,
         Self::CenteredConv,
@@ -60,6 +62,7 @@ impl Kernel {
             Self::RmsNormSimd => "rms_norm_simd",
             Self::Rotary => "rotary",
             Self::Attention => "attention",
+            Self::AttentionFlashSimd => "attention_flash_simd",
             Self::CausalConv => "causal_conv",
             Self::ConvHistory => "conv_history",
             Self::CenteredConv => "centered_conv",
@@ -79,10 +82,13 @@ pub(crate) fn library_source() -> String {
     // the scalar and cooperative native bodies. Neither source imports WGPU.
     let baseline = include_str!("kernels.metal");
     let tiled = include_str!("shaders/packed_tile8.metal");
-    let mut source = String::with_capacity(baseline.len() + tiled.len() + 1);
+    let flash = include_str!("shaders/attention_flash.metal");
+    let mut source = String::with_capacity(baseline.len() + tiled.len() + flash.len() + 2);
     source.push_str(baseline);
     source.push('\n');
     source.push_str(tiled);
+    source.push('\n');
+    source.push_str(flash);
     source
 }
 
@@ -134,6 +140,7 @@ mod tests {
             &[Kernel::PackedLinearTile8, Kernel::PackedPairTile8]
         );
         assert!(names.contains("rms_norm_simd"));
-        assert_eq!(names.len(), legacy.len() + tiled.len() + 1);
+        assert!(names.contains("attention_flash_simd"));
+        assert_eq!(names.len(), legacy.len() + tiled.len() + 2);
     }
 }

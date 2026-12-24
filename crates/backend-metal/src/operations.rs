@@ -148,11 +148,69 @@ impl MetalBackend {
                 Geometry::RmsNorm(groups),
             );
         }
+        if rows != 0
+            && (32..=255).contains(&width)
+            && width % 32 == 0
+            && self
+                .device
+                .raw
+                .pipeline_caps(Kernel::RmsNormSimd32)?
+                .admits_simd32()
+        {
+            let groups = usize::try_from(rows).map_err(|_| {
+                ExecutorError::ResourceLimit("Metal RMS grid exceeds address space")
+            })?;
+            return self.device.encode(
+                Kernel::RmsNormSimd32,
+                &[output, input, weight],
+                &words,
+                Geometry::Simd32([groups, 1, 1]),
+            );
+        }
         self.device
             .dispatch(Kernel::RmsNorm, &[output, input, weight], &words, rows)
     }
     fn new_scratch(&self, shape: Shape) -> Result<MetalBuffer> {
-        self.allocate(shape, DType::F32, AllocationClass::Scratch, None)
+        self.allocate_uninit(shape, DType::F32, AllocationClass::Scratch)
+    }
+    fn attention_flash_geometry(
+        &self,
+        tokens: u64,
+        key_tokens: u64,
+        spec: GqaSpec,
+    ) -> Result<Option<Geometry>> {
+        let head_dim = spec.query_heads().head_dim();
+        let query_heads = spec.query_heads().heads();
+        let kv_heads = spec.key_value_heads().heads();
+        if tokens == 0
+            || key_tokens == 0
+            || !matches!(head_dim, 32 | 64 | 128)
+            || kv_heads == 0
+            || query_heads % kv_heads != 0
+        {
+            return Ok(None);
+        }
+        let group_size = query_heads / kv_heads;
+        if !(1..=8).contains(&group_size) {
+            return Ok(None);
+        }
+        let threads = usize::try_from(u64::from(group_size) * 32).map_err(|_| {
+            ExecutorError::ResourceLimit("Metal flash attention threads exceed address space")
+        })?;
+        let caps = self.device.raw.pipeline_caps(Kernel::AttentionFlashSimd)?;
+        if !caps.admits_attention_flash(threads) {
+            return Ok(None);
+        }
+        let grid_x = usize::try_from(kv_heads).map_err(|_| {
+            ExecutorError::ResourceLimit("Metal flash attention grid exceeds address space")
+        })?;
+        let grid_y = usize::try_from(tokens).map_err(|_| {
+            ExecutorError::ResourceLimit("Metal flash attention grid exceeds address space")
+        })?;
+        Ok(Some(Geometry::AttentionFlash {
+            groups: [grid_x, grid_y, 1],
+            threads,
+        }))
     }
     #[allow(clippy::too_many_arguments)] // Finite attention operands and geometry.
     pub(crate) fn attention(
@@ -169,19 +227,28 @@ impl MetalBackend {
         bidirectional: bool,
     ) -> Result<()> {
         let heads = u64::from(spec.query_heads().heads());
+        let words = [
+            p(tokens)?,
+            p(heads)?,
+            spec.query_heads().head_dim(),
+            spec.key_value_heads().heads(),
+            p(key_tokens)?,
+            p(offset)?,
+            u32::from(bidirectional),
+        ];
+        if let Some(geometry) = self.attention_flash_geometry(tokens, key_tokens, spec)? {
+            return self.device.encode(
+                Kernel::AttentionFlashSimd,
+                &[output, query, key, value, segments],
+                &words,
+                geometry,
+            );
+        }
         let scores = self.new_scratch(Shape::new(&[product(tokens, heads)?, key_tokens])?)?;
         self.device.dispatch(
             Kernel::Attention,
             &[output, query, key, value, &scores, segments],
-            &[
-                p(tokens)?,
-                p(heads)?,
-                spec.query_heads().head_dim(),
-                spec.key_value_heads().heads(),
-                p(key_tokens)?,
-                p(offset)?,
-                u32::from(bidirectional),
-            ],
+            &words,
             product(tokens, heads)?,
         )
     }
@@ -244,6 +311,9 @@ impl InferenceOps for MetalBackend {
     ) -> Result<MetalBuffer> {
         self.allocate(shape, DType::F32, class, None)
     }
+    fn allocate_f32_uninit(&mut self, shape: Shape, class: AllocationClass) -> Result<MetalBuffer> {
+        self.allocate_uninit(shape, DType::F32, class)
+    }
     fn upload_f32_classified(
         &mut self,
         shape: Shape,
@@ -285,7 +355,7 @@ impl InferenceOps for MetalBackend {
     fn read_f32_async(&self, buffer: &MetalBuffer) -> Result<MetalReadback> {
         self.check(buffer, DType::F32)?;
         let bytes = buffer.descriptor.layout.byte_extent();
-        let staging = self.device.alloc(bytes, Bucket::Pending, None)?;
+        let staging = self.device.alloc(bytes, Bucket::Pending, None, false)?;
         let reserved = self.device.accounting.borrow_mut().reserve_buffers(
             Bucket::Pending,
             &[bytes, bytes],
@@ -460,7 +530,7 @@ impl InferenceOps for MetalBackend {
             Kernel::PackedGather,
             &[output, codes, scales, selectors.buffer()],
             &[p(o.dim(0)?)?, p(width)?, p(rows)?, format.id()],
-            o.element_count()?,
+            product(o.dim(0)?, Self::shape(codes).dim(1)?)?,
         )
     }
     fn packed_linear(
@@ -588,6 +658,28 @@ impl InferenceOps for MetalBackend {
                 "Metal fused RMS geometry/epsilon invalid",
             ));
         }
+        let rows = shape.dim(0)?;
+        let width = shape.dim(1)?;
+        if rows == 0 {
+            return Ok(());
+        }
+        if cooperative_rms_width(width)
+            && self
+                .device
+                .raw
+                .pipeline_caps(Kernel::AddRmsNormSimd)?
+                .admits_rms_norm()
+        {
+            let groups = usize::try_from(rows).map_err(|_| {
+                ExecutorError::ResourceLimit("Metal fused RMS grid exceeds address space")
+            })?;
+            return self.device.encode(
+                Kernel::AddRmsNormSimd,
+                &[sum, normed, left, right, weight],
+                &[p(rows)?, p(width)?, epsilon.to_bits()],
+                Geometry::RmsNorm(groups),
+            );
+        }
         self.add(sum, left, right)?;
         self.row_rms_norm(normed, sum, weight, epsilon)
     }
@@ -633,6 +725,46 @@ impl InferenceOps for MetalBackend {
         }
         Self::distinct(query_out, &[key_out, query, key, query_weight, key_weight])?;
         Self::distinct(key_out, &[query, key, query_weight, key_weight])?;
+        if tokens == 0 {
+            return Ok(());
+        }
+        let head_dim = rope.heads().head_dim();
+        if matches!(head_dim, 32 | 64 | 128)
+            && self
+                .device
+                .raw
+                .pipeline_caps(Kernel::QkNormRopeSimd)?
+                .admits_simd32()
+        {
+            let staged = self.stage_rotary_table(tokens, positions, rope)?;
+            let total_heads = u64::from(rope.heads().heads()) + u64::from(key_heads.heads());
+            let grid_x = usize::try_from(total_heads).map_err(|_| {
+                ExecutorError::ResourceLimit("Metal QK norm/RoPE grid exceeds address space")
+            })?;
+            let grid_y = usize::try_from(tokens).map_err(|_| {
+                ExecutorError::ResourceLimit("Metal QK norm/RoPE grid exceeds address space")
+            })?;
+            return self.device.encode(
+                Kernel::QkNormRopeSimd,
+                &[
+                    query_out,
+                    key_out,
+                    query,
+                    key,
+                    query_weight,
+                    key_weight,
+                    &staged,
+                ],
+                &[
+                    p(tokens)?,
+                    rope.heads().heads(),
+                    key_heads.heads(),
+                    head_dim,
+                    epsilon.to_bits(),
+                ],
+                Geometry::Simd32([grid_x, grid_y, 1]),
+            );
+        }
         let mut q = self.new_scratch(Self::shape(query))?;
         let mut k = self.new_scratch(Self::shape(key))?;
         self.head_rms_norm(&mut q, query, query_weight, rope.heads(), epsilon)?;
@@ -672,11 +804,49 @@ impl InferenceOps for MetalBackend {
         }
         self.output(output, Shape::new(&[i.dim(0)?, w.dim(0)?])?)?;
         Self::distinct(output, &[input, weight])?;
+        let tokens = i.dim(0)?;
+        let rows = w.dim(0)?;
+        let width = i.dim(1)?;
+        let words = [p(tokens)?, p(rows)?, p(width)?];
+        if tokens >= 8
+            && rows >= 8
+            && width >= 32
+            && self
+                .device
+                .raw
+                .pipeline_caps(Kernel::DenseLinearMma)?
+                .admits_gemv()
+            && let Some(groups) = crate::packed::mma_groups(tokens, rows, width)
+        {
+            return self.device.encode(
+                Kernel::DenseLinearMma,
+                &[output, input, weight],
+                &words,
+                Geometry::Mma(groups),
+            );
+        }
+        if (1..=7).contains(&tokens)
+            && width >= 64
+            && width % 4 == 0
+            && self
+                .device
+                .raw
+                .pipeline_caps(Kernel::DenseLinearGemv)?
+                .admits_gemv()
+            && let Some(groups) = crate::packed::gemv_groups(tokens, rows, width)
+        {
+            return self.device.encode(
+                Kernel::DenseLinearGemv,
+                &[output, input, weight],
+                &words,
+                Geometry::Gemv(groups),
+            );
+        }
         self.device.dispatch(
             Kernel::DenseLinear,
             &[output, input, weight],
-            &[p(i.dim(0)?)?, p(w.dim(0)?)?, p(i.dim(1)?)?],
-            product(i.dim(0)?, w.dim(0)?)?,
+            &words,
+            product(tokens, rows)?,
         )
     }
     fn row_rms_norm(
@@ -732,43 +902,7 @@ impl InferenceOps for MetalBackend {
                 "Metal rotary positions count differs",
             ));
         }
-        let half = u64::from(spec.heads().head_dim() / 2);
-        let table_len = usize::try_from(product(tokens, half)?).map_err(|_| {
-            ExecutorError::ResourceLimit("Metal rotary table exceeds address space")
-        })?;
-        let size = table_len
-            .checked_mul(2)
-            .ok_or(ExecutorError::Overflow("Metal rotary table size overflows"))?;
-        let mut table = Vec::new();
-        table
-            .try_reserve_exact(size)
-            .map_err(|_| ExecutorError::ResourceLimit("Metal rotary table allocation failed"))?;
-        table.resize(size, 0.0_f32);
-        // The portable contract rounds frequency and trig at explicit F64-to-F32
-        // boundaries. This is parameter preparation; rotation runs on Metal.
-        for (token, &position) in positions.iter().enumerate() {
-            #[allow(clippy::cast_precision_loss)]
-            let position_f32 = position as f32;
-            for column in 0..spec.heads().head_dim() / 2 {
-                let exponent = -2.0_f64 * f64::from(column) / f64::from(spec.heads().head_dim());
-                #[allow(clippy::cast_possible_truncation)]
-                let frequency = f64::from(spec.theta()).powf(exponent) as f32;
-                let angle = position_f32 * frequency;
-                let index = token
-                    * usize::try_from(half).map_err(|_| {
-                        ExecutorError::ResourceLimit("Metal rotary half exceeds address space")
-                    })?
-                    + usize::try_from(column).map_err(|_| {
-                        ExecutorError::ResourceLimit("Metal rotary column exceeds address space")
-                    })?;
-                #[allow(clippy::cast_possible_truncation)]
-                {
-                    table[index] = f64::from(angle).cos() as f32;
-                    table[table_len + index] = f64::from(angle).sin() as f32;
-                }
-            }
-        }
-        let staged = self.stage_f32(&table)?;
+        let staged = self.stage_rotary_table(tokens, positions, spec)?;
         self.device.dispatch(
             Kernel::Rotary,
             &[output, input, &staged],
@@ -827,12 +961,16 @@ impl InferenceOps for MetalBackend {
         Self::distinct(output, &[query, key, value, key_cache, value_cache])?;
         Self::distinct(key_cache, &[query, key, value, value_cache])?;
         Self::distinct(value_cache, &[query, key, value])?;
-        let segments = self.stage_u32(&[1])?;
-        // Scores must be admitted before either cache is changed.
-        let scores = self.new_scratch(Shape::new(&[
-            product(tokens, u64::from(spec.query_heads().heads()))?,
-            total,
-        ])?)?;
+        let flash = self.attention_flash_geometry(tokens, total, spec)?;
+        // Scores must be admitted before either cache is changed on the scalar fallback.
+        let scores = if flash.is_some() {
+            None
+        } else {
+            Some(self.new_scratch(Shape::new(&[
+                product(tokens, u64::from(spec.query_heads().heads()))?,
+                total,
+            ])?)?)
+        };
         self.copy_rect_2d(
             key_cache,
             key,
@@ -843,20 +981,31 @@ impl InferenceOps for MetalBackend {
             value,
             RectCopy2d::new(0, 0, *cache_len, 0, tokens, width),
         )?;
-        self.device.dispatch(
-            Kernel::Attention,
-            &[output, query, key_cache, value_cache, &scores, &segments],
-            &[
-                p(tokens)?,
-                spec.query_heads().heads(),
-                spec.query_heads().head_dim(),
-                spec.key_value_heads().heads(),
-                p(total)?,
-                p(*cache_len)?,
-                0,
-            ],
-            product(tokens, u64::from(spec.query_heads().heads()))?,
-        )?;
+        let words = [
+            p(tokens)?,
+            spec.query_heads().heads(),
+            spec.query_heads().head_dim(),
+            spec.key_value_heads().heads(),
+            p(total)?,
+            p(*cache_len)?,
+            0,
+        ];
+        // Causal attention never reads segments; pass `query` as a valid dummy binding.
+        if let Some(geometry) = flash {
+            self.device.encode(
+                Kernel::AttentionFlashSimd,
+                &[output, query, key_cache, value_cache, query],
+                &words,
+                geometry,
+            )?;
+        } else if let Some(scores) = scores.as_ref() {
+            self.device.dispatch(
+                Kernel::Attention,
+                &[output, query, key_cache, value_cache, scores, query],
+                &words,
+                product(tokens, u64::from(spec.query_heads().heads()))?,
+            )?;
+        }
         *cache_len = total;
         Ok(())
     }
@@ -894,19 +1043,37 @@ impl InferenceOps for MetalBackend {
         self.output(output, Shape::new(&[s.dim(0)?, hidden])?)?;
         Self::distinct(output, &[projection, kernel, history])?;
         Self::distinct(history, &[projection, kernel])?;
-        let mut snapshot = self.new_scratch(Self::shape(history))?;
-        self.copy(&mut snapshot, history)?;
-        self.device.dispatch(
-            Kernel::CausalConv,
-            &[output, projection, kernel, &snapshot],
-            &[p(s.dim(0)?)?, spec.hidden(), spec.width()],
-            product(s.dim(0)?, hidden)?,
-        )?;
-        self.device.dispatch(
-            Kernel::ConvHistory,
-            &[history, projection, &snapshot],
-            &[p(s.dim(0)?)?, spec.hidden(), spec.width() - 1],
-            product(width - 1, hidden)?,
+        let tokens = s.dim(0)?;
+        if tokens == 0 {
+            return Ok(());
+        }
+        let next_history = self.new_scratch(Self::shape(history))?;
+        if tokens == 1 {
+            self.device.dispatch(
+                Kernel::CausalConvStep,
+                &[output, &next_history, projection, kernel, history],
+                &[spec.hidden(), spec.width()],
+                hidden,
+            )?;
+        } else {
+            self.device.dispatch(
+                Kernel::CausalConv,
+                &[output, projection, kernel, history],
+                &[p(tokens)?, spec.hidden(), spec.width()],
+                product(tokens, hidden)?,
+            )?;
+            self.device.dispatch(
+                Kernel::ConvHistory,
+                &[&next_history, projection, history],
+                &[p(tokens)?, spec.hidden(), spec.width() - 1],
+                product(width - 1, hidden)?,
+            )?;
+        }
+        // Copy shifted history in compute so the active compute encoder stays unbroken.
+        self.copy_rect_2d(
+            history,
+            &next_history,
+            RectCopy2d::new(0, 0, 0, 0, width - 1, hidden),
         )
     }
     fn swiglu(&self, output: &mut MetalBuffer, gate: &MetalBuffer, up: &MetalBuffer) -> Result<()> {
@@ -916,6 +1083,50 @@ impl InferenceOps for MetalBackend {
     }
 }
 impl MetalBackend {
+    fn stage_rotary_table(
+        &self,
+        tokens: u64,
+        positions: &[u64],
+        spec: RotarySpec,
+    ) -> Result<MetalBuffer> {
+        let half = u64::from(spec.heads().head_dim() / 2);
+        let table_len = usize::try_from(product(tokens, half)?).map_err(|_| {
+            ExecutorError::ResourceLimit("Metal rotary table exceeds address space")
+        })?;
+        let size = table_len
+            .checked_mul(2)
+            .ok_or(ExecutorError::Overflow("Metal rotary table size overflows"))?;
+        let mut table = Vec::new();
+        table
+            .try_reserve_exact(size)
+            .map_err(|_| ExecutorError::ResourceLimit("Metal rotary table allocation failed"))?;
+        table.resize(size, 0.0_f32);
+        // The portable contract rounds frequency and trig at explicit F64-to-F32
+        // boundaries. This is parameter preparation; rotation runs on Metal.
+        for (token, &position) in positions.iter().enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            let position_f32 = position as f32;
+            for column in 0..spec.heads().head_dim() / 2 {
+                let exponent = -2.0_f64 * f64::from(column) / f64::from(spec.heads().head_dim());
+                #[allow(clippy::cast_possible_truncation)]
+                let frequency = f64::from(spec.theta()).powf(exponent) as f32;
+                let angle = position_f32 * frequency;
+                let index = token
+                    * usize::try_from(half).map_err(|_| {
+                        ExecutorError::ResourceLimit("Metal rotary half exceeds address space")
+                    })?
+                    + usize::try_from(column).map_err(|_| {
+                        ExecutorError::ResourceLimit("Metal rotary column exceeds address space")
+                    })?;
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    table[index] = f64::from(angle).cos() as f32;
+                    table[table_len + index] = f64::from(angle).sin() as f32;
+                }
+            }
+        }
+        self.stage_f32(&table)
+    }
     fn argmax_impl(
         &self,
         output: &mut MetalBuffer,
@@ -929,34 +1140,97 @@ impl MetalBackend {
                 "Metal argmax requires rank two and exact F32 width",
             ));
         }
-        self.output(output, Shape::new(&[s.dim(0)?])?)?;
+        let rows = s.dim(0)?;
+        let width = s.dim(1)?;
+        self.output(output, Shape::new(&[rows])?)?;
         Self::distinct(output, &[input])?;
-        let words = if let Some(mask) = mask {
+        let staged_mask = if let Some(mask) = mask {
             if u64::try_from(mask.len())
                 .map_err(|_| ExecutorError::Overflow("Metal mask count overflows"))?
-                != s.dim(1)?.div_ceil(64)
+                != width.div_ceil(64)
             {
                 return Err(ExecutorError::InvalidShape(
                     "Metal argmax mask length differs",
                 ));
             }
-            mask.iter()
+            let words: Vec<u32> = mask
+                .iter()
                 .flat_map(|v| {
                     [
                         u32::try_from(v & 0xffff_ffff).unwrap_or(0),
                         u32::try_from(v >> 32).unwrap_or(0),
                     ]
                 })
-                .collect::<Vec<_>>()
+                .collect();
+            Some(self.stage_u32(&words)?)
         } else {
-            vec![0]
+            None
         };
-        let staged = self.stage_u32(&words)?;
+        if rows == 0 {
+            return Ok(());
+        }
+        // Unmasked argmax never reads the mask binding; pass `input` as a valid dummy.
+        let mask_buf = staged_mask.as_ref().unwrap_or(input);
+        let masked_flag = u32::from(mask.is_some());
+        if width >= 4096
+            && self
+                .device
+                .raw
+                .pipeline_caps(Kernel::ArgmaxBlocksSimd)?
+                .admits_argmax()
+            && self
+                .device
+                .raw
+                .pipeline_caps(Kernel::ArgmaxFinalSimd)?
+                .admits_argmax()
+        {
+            let num_blocks = width.div_ceil(1024);
+            let rows_usize = usize::try_from(rows).map_err(|_| {
+                ExecutorError::ResourceLimit("Metal argmax grid exceeds address space")
+            })?;
+            let blocks_usize = usize::try_from(num_blocks).map_err(|_| {
+                ExecutorError::ResourceLimit("Metal argmax grid exceeds address space")
+            })?;
+            let partials = self.allocate_uninit(
+                Shape::new(&[product(product(rows, num_blocks)?, 8)?])?,
+                DType::U8,
+                AllocationClass::Scratch,
+            )?;
+            self.device.encode(
+                Kernel::ArgmaxBlocksSimd,
+                &[&partials, input, mask_buf],
+                &[p(rows)?, p(width)?, masked_flag, p(num_blocks)?],
+                Geometry::Argmax([blocks_usize, rows_usize, 1]),
+            )?;
+            return self.device.encode(
+                Kernel::ArgmaxFinalSimd,
+                &[output, &partials],
+                &[p(rows)?, p(width)?, p(num_blocks)?],
+                Geometry::Argmax([rows_usize, 1, 1]),
+            );
+        }
+        if width >= 256
+            && self
+                .device
+                .raw
+                .pipeline_caps(Kernel::ArgmaxRowsSimd)?
+                .admits_argmax()
+        {
+            let rows_usize = usize::try_from(rows).map_err(|_| {
+                ExecutorError::ResourceLimit("Metal argmax grid exceeds address space")
+            })?;
+            return self.device.encode(
+                Kernel::ArgmaxRowsSimd,
+                &[output, input, mask_buf],
+                &[p(rows)?, p(width)?, masked_flag],
+                Geometry::Argmax([rows_usize, 1, 1]),
+            );
+        }
         self.device.dispatch(
             Kernel::ArgmaxRows,
-            &[output, input, &staged],
-            &[p(s.dim(0)?)?, p(s.dim(1)?)?, u32::from(mask.is_some())],
-            s.dim(0)?,
+            &[output, input, mask_buf],
+            &[p(rows)?, p(width)?, masked_flag],
+            rows,
         )
     }
 }

@@ -144,7 +144,13 @@ impl Device {
         self.accounting.borrow_mut().report.pending_operations =
             u32::try_from(pending.len()).unwrap_or(u32::MAX);
     }
-    fn alloc(&self, bytes: u64, bucket: Bucket, initial: Option<&[u8]>) -> Result<Rc<Allocation>> {
+    fn alloc(
+        &self,
+        bytes: u64,
+        bucket: Bucket,
+        initial: Option<&[u8]>,
+        zero_init: bool,
+    ) -> Result<Rc<Allocation>> {
         self.reap();
         let physical = bytes.max(4);
         let length = usize::try_from(physical)
@@ -152,7 +158,7 @@ impl Device {
         self.accounting
             .borrow_mut()
             .add(bucket, physical, self.limits)?;
-        match self.raw.allocate(length, initial) {
+        match self.raw.allocate(length, initial, zero_init) {
             Ok(raw) => Ok(Rc::new(Allocation {
                 raw,
                 bytes: physical,
@@ -439,12 +445,13 @@ impl MetalBackend {
         )?;
         Ok(layout)
     }
-    fn allocate(
+    fn allocate_inner(
         &self,
         shape: Shape,
         dtype: DType,
         class: AllocationClass,
         initial: Option<&[u8]>,
+        zero_init: bool,
     ) -> Result<MetalBuffer> {
         let layout = self.preflight_allocation(shape, dtype)?;
         let id = self
@@ -455,9 +462,12 @@ impl MetalBackend {
             .ok_or(ExecutorError::Overflow(
                 "Metal allocation identity exhausted",
             ))?;
-        let allocation =
-            self.device
-                .alloc(layout.byte_extent(), Bucket::Classified(class), initial)?;
+        let allocation = self.device.alloc(
+            layout.byte_extent(),
+            Bucket::Classified(class),
+            initial,
+            zero_init,
+        )?;
         self.device.allocation_id.set(id);
         let identity = self.device.identity.get();
         Ok(MetalBuffer {
@@ -470,6 +480,23 @@ impl MetalBackend {
             lease: self.device.lease.with_identity(identity),
             allocation,
         })
+    }
+    fn allocate(
+        &self,
+        shape: Shape,
+        dtype: DType,
+        class: AllocationClass,
+        initial: Option<&[u8]>,
+    ) -> Result<MetalBuffer> {
+        self.allocate_inner(shape, dtype, class, initial, true)
+    }
+    fn allocate_uninit(
+        &self,
+        shape: Shape,
+        dtype: DType,
+        class: AllocationClass,
+    ) -> Result<MetalBuffer> {
+        self.allocate_inner(shape, dtype, class, None, false)
     }
     fn stage_u32(&self, values: &[u32]) -> Result<MetalBuffer> {
         let count = u64::try_from(values.len())

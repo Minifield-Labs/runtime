@@ -25,6 +25,18 @@ mod native {
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {}
 
+    const fn threadgroup_dispatch(geometry: Geometry) -> ([usize; 3], usize) {
+        match geometry {
+            Geometry::Linear(_) => ([0, 0, 0], 0),
+            Geometry::RmsNorm(rows) => ([rows, 1, 1], crate::packed::THREADS),
+            Geometry::Simd32(groups) => (groups, crate::packed::SIMD_WIDTH),
+            Geometry::Tile8(grid) => (grid.groups(), crate::packed::THREADS),
+            Geometry::Gemv(groups) | Geometry::Mma(groups) => (groups, crate::packed::GEMV_THREADS),
+            Geometry::AttentionFlash { groups, threads } => (groups, threads),
+            Geometry::Argmax(groups) => (groups, crate::packed::THREADS),
+        }
+    }
+
     pub struct Device {
         gpu: Retained<ProtocolObject<dyn MTLDevice>>,
         queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
@@ -114,13 +126,45 @@ mod native {
                 Geometry::RmsNorm(rows) if rows == 0 || !caps.admits_rms_norm() => Err(
                     ExecutorError::Unsupported("Metal RMS group/pipeline is incompatible"),
                 ),
+                Geometry::Simd32(groups) if groups.contains(&0) || !caps.admits_simd32() => Err(
+                    ExecutorError::Unsupported("Metal SIMD32 group/pipeline is incompatible"),
+                ),
                 Geometry::Tile8(_) if !caps.admits_tile8() => Err(ExecutorError::Unsupported(
                     "Metal tile8 pipeline/grid is incompatible",
                 )),
+                Geometry::Gemv(groups) | Geometry::Mma(groups)
+                    if groups.contains(&0) || !caps.admits_gemv() =>
+                {
+                    Err(ExecutorError::Unsupported(
+                        "Metal GEMV/MMA group/pipeline is incompatible",
+                    ))
+                }
+                Geometry::AttentionFlash { groups, threads }
+                    if groups.contains(&0) || !caps.admits_attention_flash(threads) =>
+                {
+                    Err(ExecutorError::Unsupported(
+                        "Metal flash attention group/pipeline is incompatible",
+                    ))
+                }
+                Geometry::Argmax(groups) if groups.contains(&0) || !caps.admits_argmax() => Err(
+                    ExecutorError::Unsupported("Metal argmax group/pipeline is incompatible"),
+                ),
                 _ => Ok(()),
             }
         }
-        pub fn allocate(&self, length: usize, initial: Option<&[u8]>) -> Result<Buffer> {
+        pub fn allocate(
+            &self,
+            length: usize,
+            initial: Option<&[u8]>,
+            zero_init: bool,
+        ) -> Result<Buffer> {
+            if let Some(bytes) = initial
+                && bytes.len() > length
+            {
+                return Err(ExecutorError::OutOfBounds(
+                    "Metal upload exceeds allocation",
+                ));
+            }
             let buffer = self
                 .gpu
                 .newBufferWithLength_options(length, MTLResourceOptions::StorageModeShared)
@@ -129,20 +173,16 @@ mod native {
                 ))?;
             // SAFETY: this is a newly allocated shared buffer, not yet visible to a
             // command encoder. length is its actual allocation extent. Copy source
-            // has exactly the checked initialization length and cannot overlap.
+            // has at most length bytes and cannot overlap.
             unsafe {
-                std::ptr::write_bytes(buffer.contents().as_ptr().cast::<u8>(), 0, length);
+                let dst = buffer.contents().as_ptr().cast::<u8>();
                 if let Some(bytes) = initial {
-                    if bytes.len() > length {
-                        return Err(ExecutorError::OutOfBounds(
-                            "Metal upload exceeds allocation",
-                        ));
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+                    if bytes.len() < length {
+                        std::ptr::write_bytes(dst.add(bytes.len()), 0, length - bytes.len());
                     }
-                    std::ptr::copy_nonoverlapping(
-                        bytes.as_ptr(),
-                        buffer.contents().as_ptr().cast::<u8>(),
-                        bytes.len(),
-                    );
+                } else if zero_init {
+                    std::ptr::write_bytes(dst, 0, length);
                 }
             }
             Ok(Buffer(buffer))
@@ -204,36 +244,16 @@ mod native {
                             },
                         );
                     }
-                    Geometry::RmsNorm(rows) => {
-                        // The RMS pipeline is admitted for eight complete 32-lane
-                        // SIMD groups. Every lane reaches both shared barriers.
+                    other => {
+                        let (groups, threads) = threadgroup_dispatch(other);
                         encoder.dispatchThreadgroups_threadsPerThreadgroup(
                             MTLSize {
-                                width: rows,
-                                height: 1,
-                                depth: 1,
+                                width: groups[0],
+                                height: groups[1],
+                                depth: groups[2],
                             },
                             MTLSize {
-                                width: crate::packed::THREADS,
-                                height: 1,
-                                depth: 1,
-                            },
-                        );
-                    }
-                    Geometry::Tile8(grid) => {
-                        let [columns, tokens, depth] = grid.groups();
-                        // SAFETY: the preflight admitted this exact pipeline's
-                        // execution width, fixed 256-thread capacity and actual
-                        // static storage. Full groups are essential: even tail
-                        // threads must reach both shared-memory barriers.
-                        encoder.dispatchThreadgroups_threadsPerThreadgroup(
-                            MTLSize {
-                                width: columns,
-                                height: tokens,
-                                depth,
-                            },
-                            MTLSize {
-                                width: crate::packed::THREADS,
+                                width: threads,
                                 height: 1,
                                 depth: 1,
                             },
@@ -346,7 +366,7 @@ mod unsupported {
         pub fn validate_dispatch(&self, _: Kernel, _: Geometry) -> Result<()> {
             unavailable()
         }
-        pub fn allocate(&self, _: usize, _: Option<&[u8]>) -> Result<Buffer> {
+        pub fn allocate(&self, _: usize, _: Option<&[u8]>, _: bool) -> Result<Buffer> {
             unavailable()
         }
         pub fn command(&self) -> Result<Command> {

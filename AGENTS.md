@@ -24,4 +24,7 @@ This repository is part of Minifield Labs and must work as a standalone clone.
 
 - Read `docs/architecture.md` and `docs/procedure.md` for active boundaries and checks. Keep Rust crates under `crates/`, independent offline tools under `tools/`, and browser hosting under `web/`.
 - Core inference configuration is typed. Parse environment variables in hosts only. Model files describe representations; runtime dispatch chooses compatible kernels.
-- Run `scripts/check.sh ci` before merge. GPU changes need `scripts/check.sh gpu`; browser changes need actual browser qualification. Never count a skipped hardware check as a pass.
+- Run `scripts/check.sh ci` before merge. GPU changes need `scripts/check.sh gpu` (WebGPU) and `scripts/check.sh gpu-metal` (native Metal on macOS); browser changes need actual browser qualification. Never count a skipped hardware check as a pass.
+- Land one cohesive conventional commit per kernel or dispatch change, passing the affected hardware gate, `clippy -D warnings`, and `fmt` before moving to the next. Keep a kernel only if matched benchmarks show improved latency or peak memory with exact discrete parity; revert or gate it behind an opt-in option otherwise.
+- Before porting an external kernel, verify permissive license compatibility and target hardware tier (for example Metal 3 vs Metal 4), record what was skipped and why in the pull request, and update `THIRD_PARTY.md` on the same branch.
+- For ordinary local Rust builds and tests, pass `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_DEV_SPLIT_DEBUGINFO=off CARGO_PROFILE_TEST_SPLIT_DEBUGINFO=off` so compiler intermediates and `.dSYM` bundles don't accumulate.

@@ -12,11 +12,14 @@ pub(crate) enum Kernel {
     ArgmaxFinalSimd,
     DenseLinear,
     DenseLinearGemv,
+    DenseLinearMma,
     PackedGather,
     PackedLinear,
     PackedLinearGemv,
+    PackedLinearMma,
     PackedPair,
     PackedPairGemv,
+    PackedPairMma,
     RmsNorm,
     RmsNormSimd,
     RmsNormSimd32,
@@ -35,7 +38,7 @@ pub(crate) enum Kernel {
 
 impl Kernel {
     #[cfg(any(target_os = "macos", test))]
-    pub(crate) const ALL: [Self; 29] = [
+    pub(crate) const ALL: [Self; 32] = [
         Self::Elementwise,
         Self::RectCopy,
         Self::Gather,
@@ -46,11 +49,14 @@ impl Kernel {
         Self::ArgmaxFinalSimd,
         Self::DenseLinear,
         Self::DenseLinearGemv,
+        Self::DenseLinearMma,
         Self::PackedGather,
         Self::PackedLinear,
         Self::PackedLinearGemv,
+        Self::PackedLinearMma,
         Self::PackedPair,
         Self::PackedPairGemv,
+        Self::PackedPairMma,
         Self::RmsNorm,
         Self::RmsNormSimd,
         Self::RmsNormSimd32,
@@ -79,11 +85,14 @@ impl Kernel {
             Self::ArgmaxFinalSimd => "argmax_final_simd",
             Self::DenseLinear => "dense_linear",
             Self::DenseLinearGemv => "dense_linear_gemv",
+            Self::DenseLinearMma => "dense_linear_mma",
             Self::PackedGather => "packed_gather",
             Self::PackedLinear => "packed_linear",
             Self::PackedLinearGemv => "packed_linear_gemv",
+            Self::PackedLinearMma => "packed_linear_mma",
             Self::PackedPair => "packed_pair",
             Self::PackedPairGemv => "packed_pair_gemv",
+            Self::PackedPairMma => "packed_pair_mma",
             Self::RmsNorm => "rms_norm",
             Self::RmsNormSimd => "rms_norm_simd",
             Self::RmsNormSimd32 => "rms_norm_simd32",
@@ -116,8 +125,16 @@ pub(crate) fn library_source() -> String {
     let argmax = include_str!("shaders/argmax_simd.metal");
     let fused = include_str!("shaders/fused_ops.metal");
     let gemv = include_str!("shaders/packed_gemv.metal");
+    let mma = include_str!("shaders/mma_gemm.metal");
     let mut source = String::with_capacity(
-        baseline.len() + tiled.len() + flash.len() + argmax.len() + fused.len() + gemv.len() + 5,
+        baseline.len()
+            + tiled.len()
+            + flash.len()
+            + argmax.len()
+            + fused.len()
+            + gemv.len()
+            + mma.len()
+            + 6,
     );
     source.push_str(baseline);
     source.push('\n');
@@ -130,6 +147,8 @@ pub(crate) fn library_source() -> String {
     source.push_str(fused);
     source.push('\n');
     source.push_str(gemv);
+    source.push('\n');
+    source.push_str(mma);
     source
 }
 
@@ -192,6 +211,9 @@ mod tests {
         assert!(names.contains("packed_linear_gemv"));
         assert!(names.contains("packed_pair_gemv"));
         assert!(names.contains("dense_linear_gemv"));
-        assert_eq!(names.len(), legacy.len() + tiled.len() + 12);
+        assert!(names.contains("packed_linear_mma"));
+        assert!(names.contains("packed_pair_mma"));
+        assert!(names.contains("dense_linear_mma"));
+        assert_eq!(names.len(), legacy.len() + tiled.len() + 15);
     }
 }

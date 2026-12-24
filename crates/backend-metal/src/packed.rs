@@ -10,6 +10,7 @@ const TILE_K: usize = 32;
 pub(crate) const THREADS: usize = 256;
 pub(crate) const GEMV_THREADS: usize = 128;
 pub(crate) const GEMV_ROWS_PER_GROUP: u64 = 16;
+pub(crate) const MMA_TILE: u64 = 32;
 pub(crate) const SIMD_WIDTH: usize = 32;
 pub(crate) const SCALE_GROUP: u64 = 128;
 #[cfg(test)]
@@ -82,6 +83,13 @@ impl Mode {
         match self {
             Self::Single | Self::InputSwiGlu => Kernel::PackedLinearGemv,
             Self::Pair | Self::PairSwiGlu => Kernel::PackedPairGemv,
+        }
+    }
+
+    pub(crate) const fn mma_kernel(self) -> Kernel {
+        match self {
+            Self::Single | Self::InputSwiGlu => Kernel::PackedLinearMma,
+            Self::Pair | Self::PairSwiGlu => Kernel::PackedPairMma,
         }
     }
 }
@@ -177,11 +185,24 @@ pub(crate) fn gemv_groups(tokens: u64, rows: u64, width: u64) -> Option<[usize; 
     Some([row_groups, token_groups, 1])
 }
 
+pub(crate) fn mma_groups(tokens: u64, rows: u64, width: u64) -> Option<[usize; 3]> {
+    if tokens == 0 || rows == 0 || width == 0 {
+        return None;
+    }
+    for (left, right) in [(tokens, width), (rows, width), (tokens, rows)] {
+        u32::try_from(left.checked_mul(right)?).ok()?;
+    }
+    let row_groups = usize::try_from(rows.div_ceil(MMA_TILE)).ok()?;
+    let token_groups = usize::try_from(tokens.div_ceil(MMA_TILE)).ok()?;
+    Some([row_groups, token_groups, 1])
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Geometry {
     Linear(usize),
     Tile8(Tile8Grid),
     Gemv([usize; 3]),
+    Mma([usize; 3]),
     RmsNorm(usize),
     Simd32([usize; 3]),
     AttentionFlash { groups: [usize; 3], threads: usize },
@@ -195,6 +216,10 @@ impl Geometry {
             Self::Gemv(_) => matches!(
                 kernel,
                 Kernel::PackedLinearGemv | Kernel::PackedPairGemv | Kernel::DenseLinearGemv
+            ),
+            Self::Mma(_) => matches!(
+                kernel,
+                Kernel::PackedLinearMma | Kernel::PackedPairMma | Kernel::DenseLinearMma
             ),
             Self::RmsNorm(_) => matches!(kernel, Kernel::RmsNormSimd | Kernel::AddRmsNormSimd),
             Self::Simd32(_) => matches!(kernel, Kernel::RmsNormSimd32 | Kernel::QkNormRopeSimd),
@@ -210,6 +235,9 @@ impl Geometry {
                         Kernel::PackedLinearGemv
                             | Kernel::PackedPairGemv
                             | Kernel::DenseLinearGemv
+                            | Kernel::PackedLinearMma
+                            | Kernel::PackedPairMma
+                            | Kernel::DenseLinearMma
                             | Kernel::RmsNormSimd
                             | Kernel::AddRmsNormSimd
                             | Kernel::RmsNormSimd32
@@ -229,6 +257,7 @@ enum Plan {
     Scalar(Kernel),
     Gemv(Kernel, [usize; 3]),
     Tile8(Kernel, Tile8Grid),
+    Mma(Kernel, [usize; 3]),
 }
 
 impl Plan {
@@ -237,9 +266,19 @@ impl Plan {
         tokens: u64,
         rows: u64,
         width: u64,
+        mma_caps: PipelineCaps,
         tile8_caps: PipelineCaps,
         gemv_caps: PipelineCaps,
     ) -> Self {
+        if mma_caps.admits_gemv()
+            && tokens >= TILE_T
+            && rows >= TILE_N
+            && width >= SCALE_GROUP
+            && width % SCALE_GROUP == 0
+            && let Some(groups) = mma_groups(tokens, rows, width)
+        {
+            return Self::Mma(mode.mma_kernel(), groups);
+        }
         if tile8_caps.admits_tile8()
             && let Some(grid) = Tile8Grid::for_shape(tokens, rows, width)
         {
@@ -266,14 +305,16 @@ impl Device {
         let [tokens, rows, width] = shape;
         // Validation of every tensor, alias and parameter precedes this helper.
         // Limits were queried from these exact pipeline objects at construction.
+        let mma_caps = self.raw.pipeline_caps(mode.mma_kernel())?;
         let tile8_caps = self.raw.pipeline_caps(mode.tiled_kernel())?;
         let gemv_caps = self.raw.pipeline_caps(mode.gemv_kernel())?;
-        match Plan::select(mode, tokens, rows, width, tile8_caps, gemv_caps) {
+        match Plan::select(mode, tokens, rows, width, mma_caps, tile8_caps, gemv_caps) {
             Plan::Scalar(kernel) => self.dispatch(kernel, buffers, words, product(tokens, rows)?),
             Plan::Gemv(kernel, groups) => {
                 self.encode(kernel, buffers, words, Geometry::Gemv(groups))
             }
             Plan::Tile8(kernel, grid) => self.encode(kernel, buffers, words, Geometry::Tile8(grid)),
+            Plan::Mma(kernel, groups) => self.encode(kernel, buffers, words, Geometry::Mma(groups)),
         }
     }
 }
@@ -329,23 +370,28 @@ mod tests {
             Mode::PairSwiGlu,
         ] {
             assert_eq!(
-                Plan::select(mode, 0, 33, 128, caps(), caps()),
+                Plan::select(mode, 0, 33, 128, caps(), caps(), caps()),
                 Plan::Scalar(mode.scalar_kernel())
             );
             for tokens in 1..8 {
                 assert!(matches!(
-                    Plan::select(mode, tokens, 33, 128, caps(), caps()),
+                    Plan::select(mode, tokens, 33, 128, caps(), caps(), caps()),
                     Plan::Gemv(kernel, _) if kernel == mode.gemv_kernel()
                 ));
             }
             for tokens in [8, 9] {
-                assert!(
-                    matches!(Plan::select(mode, tokens, 33, 128, caps(), caps()), Plan::Tile8(kernel, _) if kernel == mode.tiled_kernel())
-                );
+                assert!(matches!(
+                    Plan::select(mode, tokens, 33, 128, caps(), caps(), caps()),
+                    Plan::Mma(kernel, _) if kernel == mode.mma_kernel()
+                ));
             }
-            // Wide vocab LM head (rows > 8192) routes to GEMV even for T >= 8.
+            // Wide vocab LM head (rows > 8192) routes to MMA for T >= 8 and GEMV for T=1.
             assert!(matches!(
-                Plan::select(mode, 8, 12000, 1024, caps(), caps()),
+                Plan::select(mode, 8, 12000, 1024, caps(), caps(), caps()),
+                Plan::Mma(kernel, _) if kernel == mode.mma_kernel()
+            ));
+            assert!(matches!(
+                Plan::select(mode, 1, 12000, 1024, caps(), caps(), caps()),
                 Plan::Gemv(kernel, _) if kernel == mode.gemv_kernel()
             ));
         }
@@ -377,7 +423,15 @@ mod tests {
             assert!(!incompatible.admits_rms_norm());
             assert!(!incompatible.admits_gemv());
             assert_eq!(
-                Plan::select(Mode::Pair, 9, 33, 128, incompatible, incompatible),
+                Plan::select(
+                    Mode::Pair,
+                    9,
+                    33,
+                    128,
+                    incompatible,
+                    incompatible,
+                    incompatible
+                ),
                 Plan::Scalar(Kernel::PackedPair)
             );
         }

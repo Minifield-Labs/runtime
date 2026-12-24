@@ -447,7 +447,7 @@ fn check_single(backend: &mut MetalBackend, case: Case, format: Format, kind: In
         .upload_f32(shape(case.tokens, case.width), &up_values)
         .expect("independent input-SiLU up");
     let entry = if case.tiled {
-        "packed_linear_tile8"
+        "packed_linear_mma"
     } else {
         "packed_linear_gemv"
     };
@@ -504,7 +504,7 @@ fn check_pair(
     let expected_b = scalar_linear(case, &input_values, None, &fixture_b);
     assert_ne!(expected_a, expected_b, "independent pair outputs");
     let entry = if case.tiled {
-        "packed_pair_tile8"
+        "packed_pair_mma"
     } else {
         "packed_pair_gemv"
     };
@@ -780,16 +780,21 @@ fn gemv_decode_and_wide_vocab_all_formats_and_pairs_match_scalar() {
             }
         }
     }
-    // Wide LM-head shape (N=12000 > 8192) routes to GEMV even for T=1 and T=8.
-    for tokens in [1, 8] {
-        let case = Case {
-            tokens,
-            rows: 12_000,
-            width: 128,
-            tiled: false,
-        };
-        for format in FORMATS {
-            check_gemv_single(&mut backend, case, format, InputKind::Sparse);
-        }
+    // Wide LM-head shape (N=12000 > 8192): T=1 routes to GEMV, T=8 routes to MMA.
+    let gemv_vocab = Case {
+        tokens: 1,
+        rows: 12_000,
+        width: 128,
+        tiled: false,
+    };
+    let mma_vocab = Case {
+        tokens: 8,
+        rows: 12_000,
+        width: 128,
+        tiled: true,
+    };
+    for format in FORMATS {
+        check_gemv_single(&mut backend, gemv_vocab, format, InputKind::Sparse);
+        check_single(&mut backend, mma_vocab, format, InputKind::Sparse);
     }
 }

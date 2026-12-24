@@ -808,6 +808,23 @@ impl InferenceOps for MetalBackend {
         let rows = w.dim(0)?;
         let width = i.dim(1)?;
         let words = [p(tokens)?, p(rows)?, p(width)?];
+        if tokens >= 8
+            && rows >= 8
+            && width >= 32
+            && self
+                .device
+                .raw
+                .pipeline_caps(Kernel::DenseLinearMma)?
+                .admits_gemv()
+            && let Some(groups) = crate::packed::mma_groups(tokens, rows, width)
+        {
+            return self.device.encode(
+                Kernel::DenseLinearMma,
+                &[output, input, weight],
+                &words,
+                Geometry::Mma(groups),
+            );
+        }
         if (1..=7).contains(&tokens)
             && width >= 64
             && width % 4 == 0

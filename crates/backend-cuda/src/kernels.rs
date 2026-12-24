@@ -27,11 +27,17 @@ pub(crate) enum Kernel {
     Gelu = 21,
     Silu = 22,
     Conv2dStride2 = 23,
+    AttentionFlashWarp = 24,
+    AttentionFlashSplitk = 25,
+    AttentionFlashReduce = 26,
+    ArgmaxRowsWarp = 27,
+    ArgmaxBlocksWarp = 28,
+    ArgmaxFinalWarp = 29,
 }
 
 impl Kernel {
     #[cfg(any(target_os = "linux", test))]
-    pub(crate) const ALL: [Self; 24] = [
+    pub(crate) const ALL: [Self; 30] = [
         Self::Elementwise,
         Self::RectCopy,
         Self::Gather,
@@ -56,6 +62,12 @@ impl Kernel {
         Self::Gelu,
         Self::Silu,
         Self::Conv2dStride2,
+        Self::AttentionFlashWarp,
+        Self::AttentionFlashSplitk,
+        Self::AttentionFlashReduce,
+        Self::ArgmaxRowsWarp,
+        Self::ArgmaxBlocksWarp,
+        Self::ArgmaxFinalWarp,
     ];
 
     pub(crate) const fn name(self) -> &'static str {
@@ -84,13 +96,28 @@ impl Kernel {
             Self::Gelu => "gelu",
             Self::Silu => "silu",
             Self::Conv2dStride2 => "conv2d_3x3_stride2",
+            Self::AttentionFlashWarp => "attention_flash_warp",
+            Self::AttentionFlashSplitk => "attention_flash_splitk",
+            Self::AttentionFlashReduce => "attention_flash_reduce",
+            Self::ArgmaxRowsWarp => "argmax_rows_warp",
+            Self::ArgmaxBlocksWarp => "argmax_blocks_warp",
+            Self::ArgmaxFinalWarp => "argmax_final_warp",
         }
     }
 }
 
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn library_source() -> String {
-    include_str!("kernels.cu").to_owned()
+    let baseline = include_str!("kernels.cu");
+    let flash = include_str!("shaders/attention_flash.cu");
+    let argmax = include_str!("shaders/argmax_warp.cu");
+    let mut source = String::with_capacity(baseline.len() + flash.len() + argmax.len() + 2);
+    source.push_str(baseline);
+    source.push('\n');
+    source.push_str(flash);
+    source.push('\n');
+    source.push_str(argmax);
+    source
 }
 
 #[cfg(test)]

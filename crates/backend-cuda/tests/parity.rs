@@ -720,3 +720,171 @@ fn nan_mask_oob_limits_generation_and_fence_retirement() {
         Err(ExecutorError::ResourceLimit(_))
     ));
 }
+
+#[test]
+#[ignore = "requires real native CUDA device"]
+fn splitk_flash_decoding_and_large_vocab_argmax_match_cpu() {
+    let mut cpu = CpuBackend::new(6, limits());
+    let mut gpu = cuda();
+
+    // 1. T=1 long-context Split-K FlashDecoding (visible >= 256) for D in {32, 64, 96, 128}
+    //    both full causal (visible=300) and sliding-window (W=256, visible=300 -> start=44, effective=256).
+    for (q_heads, kv_heads, head_dim, window) in [
+        (8_u32, 4_u32, 32_u32, None),
+        (8, 2, 64, Some(256_u32)),
+        (8, 4, 96, None),
+        (16, 4, 128, Some(256)),
+    ] {
+        let base = GqaSpec::new(q_heads, kv_heads, head_dim).expect("gqa");
+        let spec = match window {
+            Some(w) => base.with_window(w).expect("w"),
+            None => base,
+        };
+        let prefill = 299_usize;
+        let q_w = (q_heads * head_dim) as usize;
+        let kv_w = (kv_heads * head_dim) as usize;
+        let k_hist = synth(prefill * kv_w, 163);
+        let v_hist = synth(prefill * kv_w, 167);
+        let q_dec = synth(q_w, 173);
+        let k_dec = synth(kv_w, 179);
+        let v_dec = synth(kv_w, 181);
+
+        let cap_s = Shape::new(&[320, kv_w as u64]).expect("cap");
+        let hist_s = Shape::new(&[prefill as u64, kv_w as u64]).expect("hist");
+        let qd_s = Shape::new(&[1, q_w as u64]).expect("qd");
+        let kvd_s = Shape::new(&[1, kv_w as u64]).expect("kvd");
+
+        // CPU
+        let mut c_kc = cpu.allocate_f32(cap_s).expect("c_kc");
+        let mut c_vc = cpu.allocate_f32(cap_s).expect("c_vc");
+        let c_kh = cpu.upload_f32(hist_s, &k_hist).expect("ckh");
+        let c_vh = cpu.upload_f32(hist_s, &v_hist).expect("cvh");
+        cpu.copy_rect_2d(
+            &mut c_kc,
+            &c_kh,
+            RectCopy2d::new(0, 0, 0, 0, prefill as u64, kv_w as u64),
+        )
+        .expect("cp_k");
+        cpu.copy_rect_2d(
+            &mut c_vc,
+            &c_vh,
+            RectCopy2d::new(0, 0, 0, 0, prefill as u64, kv_w as u64),
+        )
+        .expect("cp_v");
+        let c_q = cpu.upload_f32(qd_s, &q_dec).expect("cq");
+        let c_k = cpu.upload_f32(kvd_s, &k_dec).expect("ck");
+        let c_v = cpu.upload_f32(kvd_s, &v_dec).expect("cv");
+        let mut c_out = cpu.allocate_f32(qd_s).expect("co");
+        let mut c_len = prefill as u64;
+        cpu.causal_gqa(
+            &mut c_out, &c_q, &c_k, &c_v, &mut c_kc, &mut c_vc, &mut c_len, spec,
+        )
+        .expect("cpu splitk");
+
+        // CUDA
+        gpu.reset_dispatch_counts();
+        let mut g_kc = gpu.allocate_f32(cap_s).expect("g_kc");
+        let mut g_vc = gpu.allocate_f32(cap_s).expect("g_vc");
+        let g_kh = gpu.upload_f32(hist_s, &k_hist).expect("gkh");
+        let g_vh = gpu.upload_f32(hist_s, &v_hist).expect("gvh");
+        gpu.copy_rect_2d(
+            &mut g_kc,
+            &g_kh,
+            RectCopy2d::new(0, 0, 0, 0, prefill as u64, kv_w as u64),
+        )
+        .expect("gcp_k");
+        gpu.copy_rect_2d(
+            &mut g_vc,
+            &g_vh,
+            RectCopy2d::new(0, 0, 0, 0, prefill as u64, kv_w as u64),
+        )
+        .expect("gcp_v");
+        let g_q = gpu.upload_f32(qd_s, &q_dec).expect("gq");
+        let g_k = gpu.upload_f32(kvd_s, &k_dec).expect("gk");
+        let g_v = gpu.upload_f32(kvd_s, &v_dec).expect("gv");
+        let mut g_out = gpu.allocate_f32(qd_s).expect("go");
+        let mut g_len = prefill as u64;
+        gpu.causal_gqa(
+            &mut g_out, &g_q, &g_k, &g_v, &mut g_kc, &mut g_vc, &mut g_len, spec,
+        )
+        .expect("gpu splitk");
+
+        assert_eq!(
+            gpu.dispatch_counts().get("attention_flash_splitk"),
+            Some(&1)
+        );
+        assert_eq!(
+            gpu.dispatch_counts().get("attention_flash_reduce"),
+            Some(&1)
+        );
+        close(&read(&cpu, &c_out), &read(&gpu, &g_out));
+    }
+
+    // 2. Large-vocab argmax: medium (512 -> argmax_rows_warp) and V=128000 (two-pass argmax_blocks_warp + argmax_final_warp)
+    //    testing ties (including -0.0 == +0.0), masked-out NaN/Inf isolation, and empty mask -> NaN.
+    for width in [512_usize, 128_000_usize] {
+        let mut row0 = vec![-10.0_f32; width];
+        let mut row1 = vec![-5.0_f32; width];
+        let mut row2 = vec![-1.0_f32; width];
+        // Row 0: exact tie at indices 123 and width-7 -> must pick lowest index 123.
+        row0[123] = 4.25;
+        row0[width - 7] = 4.25;
+        // Row 1: masked-out NaN at index 5 and +Inf at index width-1; valid max at index 300.
+        row1[5] = f32::NAN;
+        row1[width - 1] = f32::INFINITY;
+        row1[300] = 9.5;
+        // Row 2: negative-zero vs positive-zero tie at indices 10 and 20 -> must pick 10.
+        row2[10] = -0.0;
+        row2[20] = 0.0;
+
+        let mut data = Vec::with_capacity(3 * width);
+        data.extend_from_slice(&row0);
+        data.extend_from_slice(&row1);
+        data.extend_from_slice(&row2);
+
+        let shape = Shape::new(&[3, width as u64]).expect("s");
+        let out_s = Shape::new(&[3]).expect("os");
+
+        // Mask allowing everything except indices 5 and width-1.
+        let mut mask = vec![u64::MAX; width.div_ceil(64)];
+        mask[0] &= !(1_u64 << 5);
+        let last = width - 1;
+        mask[last / 64] &= !(1_u64 << (last % 64));
+
+        // Finite CPU reference (replace masked-out NaN/Inf with finite sentinel for CPU upload).
+        let mut cpu_data = data.clone();
+        cpu_data[width + 5] = 999.0;
+        cpu_data[width + last] = 999.0;
+        let c_in = cpu.upload_f32(shape, &cpu_data).expect("cin");
+        let mut c_out = cpu.allocate_f32(out_s).expect("cout");
+        cpu.argmax_masked(&mut c_out, &c_in, &mask).expect("cmask");
+
+        gpu.reset_dispatch_counts();
+        let g_in = gpu.upload_f32(shape, &data).expect("gin");
+        let mut g_out = gpu.allocate_f32(out_s).expect("gout");
+        gpu.argmax_masked(&mut g_out, &g_in, &mask).expect("gmask");
+
+        if width >= 4096 {
+            assert_eq!(gpu.dispatch_counts().get("argmax_blocks_warp"), Some(&1));
+            assert_eq!(gpu.dispatch_counts().get("argmax_final_warp"), Some(&1));
+        } else {
+            assert_eq!(gpu.dispatch_counts().get("argmax_rows_warp"), Some(&1));
+        }
+        assert_eq!(read(&cpu, &c_out), vec![123.0, 300.0, 10.0]);
+        assert_eq!(read(&gpu, &g_out), vec![123.0, 300.0, 10.0]);
+
+        // Unmasked: row 1 MUST poison to NaN!
+        gpu.argmax(&mut g_out, &g_in).expect("gunmasked");
+        let unmasked = read(&gpu, &g_out);
+        assert_eq!(unmasked[0], 123.0);
+        assert!(unmasked[1].is_nan());
+        assert_eq!(unmasked[2], 10.0);
+
+        // Empty mask: all rows -> NaN.
+        let zero_mask = vec![0_u64; width.div_ceil(64)];
+        gpu.argmax_masked(&mut g_out, &g_in, &zero_mask)
+            .expect("gempty");
+        let empty = read(&gpu, &g_out);
+        assert!(empty.iter().all(|v| v.is_nan()));
+    }
+}

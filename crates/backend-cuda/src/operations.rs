@@ -191,7 +191,21 @@ impl CudaBackend {
         self.allocate_uninit(shape, DType::F32, AllocationClass::Scratch)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn flash_attention_admitted(spec: GqaSpec) -> Option<(u32, u32, u32)> {
+        let head_dim = spec.query_heads().head_dim();
+        let query_heads = spec.query_heads().heads();
+        let kv_heads = spec.key_value_heads().heads();
+        if !matches!(head_dim, 32 | 64 | 96 | 128) || kv_heads == 0 || query_heads % kv_heads != 0 {
+            return None;
+        }
+        let group_size = query_heads / kv_heads;
+        if !(1..=8).contains(&group_size) {
+            return None;
+        }
+        Some((kv_heads, group_size, head_dim))
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(crate) fn attention(
         &self,
         output: &mut CudaBuffer,
@@ -210,6 +224,72 @@ impl CudaBackend {
         if rows == 0 {
             return Ok(());
         }
+        let window = if bidirectional {
+            0
+        } else {
+            spec.window_size().unwrap_or(0)
+        };
+        if let Some((kv_heads, group_size, head_dim)) = Self::flash_attention_admitted(spec) {
+            // Split-K FlashDecoding for T=1 long-context causal decode.
+            if !bidirectional && tokens == 1 {
+                let visible = offset
+                    .checked_add(1)
+                    .ok_or(ExecutorError::Overflow("CUDA visible length overflows"))?;
+                let start = if window > 0 && visible > u64::from(window) {
+                    visible - u64::from(window)
+                } else {
+                    0
+                };
+                let effective = visible - start;
+                if effective >= 256 {
+                    let splits = u32::try_from(effective.div_ceil(32).min(8)).unwrap_or(8);
+                    let slot_stride = u64::from(head_dim) + 2;
+                    let partials =
+                        self.new_scratch(Shape::new(&[u64::from(splits), heads, slot_stride])?)?;
+                    self.device.launch(
+                        Kernel::AttentionFlashSplitk,
+                        &[&partials, query, key, value],
+                        &[
+                            spec.query_heads().heads(),
+                            head_dim,
+                            kv_heads,
+                            p(start)?,
+                            p(visible)?,
+                            splits,
+                        ],
+                        [kv_heads, splits, 1],
+                        [group_size * 32, 1, 1],
+                        0,
+                    )?;
+                    return self.device.launch(
+                        Kernel::AttentionFlashReduce,
+                        &[output, &partials],
+                        &[spec.query_heads().heads(), head_dim, splits],
+                        [spec.query_heads().heads(), 1, 1],
+                        [32, 1, 1],
+                        0,
+                    );
+                }
+            }
+            let words = [
+                p(tokens)?,
+                p(heads)?,
+                head_dim,
+                kv_heads,
+                p(key_tokens)?,
+                p(offset)?,
+                u32::from(bidirectional),
+                window,
+            ];
+            return self.device.launch(
+                Kernel::AttentionFlashWarp,
+                &[output, query, key, value, segments],
+                &words,
+                [kv_heads, p(tokens)?, 1],
+                [group_size * 32, 1, 1],
+                0,
+            );
+        }
         let scores = self.new_scratch(Shape::new(&[rows, key_tokens])?)?;
         let words = [
             p(tokens)?,
@@ -219,11 +299,7 @@ impl CudaBackend {
             p(key_tokens)?,
             p(offset)?,
             u32::from(bidirectional),
-            if bidirectional {
-                0
-            } else {
-                spec.window_size().unwrap_or(0)
-            },
+            window,
         ];
         self.device.dispatch(
             Kernel::Attention,
@@ -330,6 +406,40 @@ impl CudaBackend {
         }
         let mask_buf = staged_mask.as_ref().unwrap_or(input);
         let masked_flag = u32::from(mask.is_some());
+        if width >= 4096 {
+            let num_blocks = width.div_ceil(1024);
+            let partials = self.allocate_uninit(
+                Shape::new(&[product(product(rows, num_blocks)?, 8)?])?,
+                DType::U8,
+                AllocationClass::Scratch,
+            )?;
+            self.device.launch(
+                Kernel::ArgmaxBlocksWarp,
+                &[&partials, input, mask_buf],
+                &[p(rows)?, p(width)?, masked_flag, p(num_blocks)?],
+                [p(num_blocks)?, p(rows)?, 1],
+                [256, 1, 1],
+                0,
+            )?;
+            return self.device.launch(
+                Kernel::ArgmaxFinalWarp,
+                &[output, &partials],
+                &[p(rows)?, p(width)?, p(num_blocks)?],
+                [p(rows)?, 1, 1],
+                [256, 1, 1],
+                0,
+            );
+        }
+        if width >= 256 {
+            return self.device.launch(
+                Kernel::ArgmaxRowsWarp,
+                &[output, input, mask_buf],
+                &[p(rows)?, p(width)?, masked_flag],
+                [p(rows)?, 1, 1],
+                [256, 1, 1],
+                0,
+            );
+        }
         self.device.dispatch(
             Kernel::ArgmaxRows,
             &[output, input, mask_buf],
@@ -1013,8 +1123,6 @@ impl InferenceOps for CudaBackend {
         if tokens == 0 {
             return Ok(());
         }
-        let rows = product(tokens, u64::from(spec.query_heads().heads()))?;
-        let scores = self.new_scratch(Shape::new(&[rows, total])?)?;
         self.copy_rect_2d(
             key_cache,
             key,
@@ -1025,21 +1133,18 @@ impl InferenceOps for CudaBackend {
             value,
             RectCopy2d::new(0, 0, *cache_len, 0, tokens, width),
         )?;
-        let words = [
-            p(tokens)?,
-            spec.query_heads().heads(),
-            spec.query_heads().head_dim(),
-            spec.key_value_heads().heads(),
-            p(total)?,
-            p(*cache_len)?,
-            0,
-            spec.window_size().unwrap_or(0),
-        ];
-        self.device.dispatch(
-            Kernel::Attention,
-            &[output, query, key_cache, value_cache, &scores, query],
-            &words,
-            rows,
+        // Causal attention never reads segments; pass `query` as a valid dummy binding.
+        self.attention(
+            output,
+            query,
+            key_cache,
+            value_cache,
+            query,
+            tokens,
+            total,
+            *cache_len,
+            spec,
+            false,
         )?;
         *cache_len = total;
         Ok(())

@@ -511,6 +511,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "minifield-backend-cuda"
+version = "0.1.0"
+dependencies = [
+ "minifield-backend-cpu",
+ "minifield-engine-api",
+]
+
+[[package]]
 name = "minifield-backend-metal"
 version = "0.1.0"
 dependencies = [
@@ -554,6 +562,7 @@ name = "minifield-evaluation"
 version = "0.1.0"
 dependencies = [
  "minifield-backend-cpu",
+ "minifield-backend-cuda",
  "minifield-backend-metal",
  "minifield-backend-wgpu",
  "minifield-engine-api",

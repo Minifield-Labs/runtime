@@ -3,9 +3,9 @@
 use std::rc::Rc;
 
 use crate::{
-    AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, ExecutorError,
-    FenceRetirement, GatedShortConvSpec, GqaSpec, InferenceCompletion, PackedHeadSpec, RectCopy2d,
-    ResourceReport, Result, RotarySpec, Shape, TokenId,
+    AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, Conv2dStride2Spec,
+    ExecutorError, FenceRetirement, GatedShortConvSpec, GqaSpec, InferenceCompletion,
+    PackedHeadSpec, RectCopy2d, ResourceReport, Result, RotarySpec, Shape, TokenId,
 };
 
 /// Row selector source for gather operations.
@@ -422,4 +422,95 @@ pub trait InferenceOps {
         gate: &Self::Buffer,
         up: &Self::Buffer,
     ) -> Result<()>;
+
+    /// Sandwich post-norm plus residual add: `output = residual + rms_norm(input, weight, epsilon)`.
+    /// `output`, `residual`, and `input` have shape `[T, C]`; `weight` has shape `[C]`.
+    fn rms_norm_add(
+        &self,
+        output: &mut Self::Buffer,
+        residual: &Self::Buffer,
+        input: &Self::Buffer,
+        weight: &Self::Buffer,
+        epsilon: f32,
+    ) -> Result<()> {
+        let _ = (output, residual, input, weight, epsilon);
+        Err(ExecutorError::Unsupported(
+            "rms_norm_add is unsupported by backend",
+        ))
+    }
+
+    /// Per-head sigmoid output gate: `output[t, h * d + c] = input[t, h * d + c] * sigmoid(gate[t, h])`.
+    /// `input` and `output` have packed shape `[T, H * D]`; `gate` has shape `[T, H]`.
+    fn sigmoid_gate_heads(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        gate: &Self::Buffer,
+        heads: PackedHeadSpec,
+    ) -> Result<()> {
+        let _ = (output, input, gate, heads);
+        Err(ExecutorError::Unsupported(
+            "sigmoid_gate_heads is unsupported by backend",
+        ))
+    }
+
+    /// Row-wise `LayerNorm` over `[T, C]` with `[C]` weight and `[C]` bias:
+    /// `output[t, c] = (input[t, c] - mean) * rsqrt(var + epsilon) * weight[c] + bias[c]`.
+    fn layer_norm(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        weight: &Self::Buffer,
+        bias: &Self::Buffer,
+        epsilon: f32,
+    ) -> Result<()> {
+        let _ = (output, input, weight, bias, epsilon);
+        Err(ExecutorError::Unsupported(
+            "layer_norm is unsupported by backend",
+        ))
+    }
+
+    /// Broadcast `[N]` bias onto `[T, N]` input: `output[t, c] = input[t, c] + bias[c]`.
+    fn add_bias(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        bias: &Self::Buffer,
+    ) -> Result<()> {
+        let _ = (output, input, bias);
+        Err(ExecutorError::Unsupported(
+            "add_bias is unsupported by backend",
+        ))
+    }
+
+    /// Exact-erf GELU elementwise over equal contiguous layouts:
+    /// `0.5 * x * (1.0 + erf(x / sqrt(2)))`.
+    fn gelu(&self, output: &mut Self::Buffer, input: &Self::Buffer) -> Result<()> {
+        let _ = (output, input);
+        Err(ExecutorError::Unsupported("gelu is unsupported by backend"))
+    }
+
+    /// Elementwise `SiLU` over equal contiguous layouts: `x / (1.0 + exp(-x))`.
+    fn silu(&self, output: &mut Self::Buffer, input: &Self::Buffer) -> Result<()> {
+        let _ = (output, input);
+        Err(ExecutorError::Unsupported("silu is unsupported by backend"))
+    }
+
+    /// 3x3 stride-2 padding-1 2D convolution in NCHW layout:
+    /// `[C_in, H, W]` to `[C_out, (H + 1) / 2, (W + 1) / 2]`, supporting standard
+    /// (`groups = 1`, weight `[C_out, C_in, 3, 3]`) or depthwise (`groups = C_in`,
+    /// weight `[C_out, 1, 3, 3]`), plus `[C_out]` bias and optional `SiLU`.
+    fn conv2d_3x3_stride2(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        weight: &Self::Buffer,
+        bias: &Self::Buffer,
+        spec: Conv2dStride2Spec,
+    ) -> Result<()> {
+        let _ = (output, input, weight, bias, spec);
+        Err(ExecutorError::Unsupported(
+            "conv2d_3x3_stride2 is unsupported by backend",
+        ))
+    }
 }

@@ -2,7 +2,7 @@
 
 use super::{CpuBackend, CpuBuffer};
 use minifield_engine_api::{
-    ExecutorError, GatedShortConvSpec, GqaSpec, OperationKind, Result, Shape,
+    Conv2dStride2Spec, ExecutorError, GatedShortConvSpec, GqaSpec, OperationKind, Result, Shape,
 };
 
 impl CpuBackend {
@@ -94,6 +94,13 @@ impl CpuBackend {
                 .ok_or(ExecutorError::Overflow(
                     "GQA visible length overflows usize",
                 ))?;
+            let start = match spec.window_size() {
+                Some(window) => visible
+                    .saturating_sub(usize::try_from(window).map_err(|_| {
+                        ExecutorError::Overflow("GQA sliding window exceeds usize")
+                    })?),
+                None => 0,
+            };
             for query_head in 0..query_heads {
                 let kv_head = query_head / group_size;
                 let query_start = token
@@ -101,7 +108,7 @@ impl CpuBackend {
                     .and_then(|offset| offset.checked_add(query_head.checked_mul(head_dim)?))
                     .ok_or(ExecutorError::Overflow("GQA query offset overflows usize"))?;
                 let mut maximum = f32::NEG_INFINITY;
-                for key_index in 0..visible {
+                for key_index in start..visible {
                     maximum = maximum.max(Self::gqa_score(
                         query,
                         key,
@@ -116,7 +123,7 @@ impl CpuBackend {
                     )?);
                 }
                 let mut denominator = 0.0_f32;
-                for key_index in 0..visible {
+                for key_index in start..visible {
                     let score = Self::gqa_score(
                         query,
                         key,
@@ -138,7 +145,7 @@ impl CpuBackend {
                 }
                 for dimension in 0..head_dim {
                     let mut weighted = 0.0_f32;
-                    for key_index in 0..visible {
+                    for key_index in start..visible {
                         let score = Self::gqa_score(
                             query,
                             key,
@@ -336,6 +343,119 @@ impl CpuBackend {
             }
         }
         output.values.copy_from_slice(produced);
+        Ok(())
+    }
+
+    /// 3x3 stride-2 padding-1 2D convolution in NCHW layout with bias and optional `SiLU`.
+    #[allow(clippy::too_many_lines)]
+    pub fn conv2d_3x3_stride2(
+        &self,
+        output: &mut CpuBuffer,
+        input: &CpuBuffer,
+        weight: &CpuBuffer,
+        bias: &CpuBuffer,
+        spec: Conv2dStride2Spec,
+    ) -> Result<()> {
+        self.check_operation(OperationKind::Conv2dStride2)?;
+        self.check_f32_buffer(input)?;
+        self.check_f32_buffer(weight)?;
+        self.check_f32_buffer(bias)?;
+        if input.descriptor.layout.shape() != spec.input_shape()? {
+            return Err(ExecutorError::InvalidShape(
+                "Conv2d input shape differs from descriptor",
+            ));
+        }
+        if weight.descriptor.layout.shape() != spec.weight_shape()? {
+            return Err(ExecutorError::InvalidShape(
+                "Conv2d weight shape differs from descriptor",
+            ));
+        }
+        if bias.descriptor.layout.shape() != Shape::new(&[u64::from(spec.out_channels())])? {
+            return Err(ExecutorError::InvalidShape(
+                "Conv2d bias shape differs from out_channels",
+            ));
+        }
+        self.check_output_shape(output, spec.output_shape()?)?;
+        let in_channels = usize::try_from(spec.in_channels())
+            .map_err(|_| ExecutorError::Overflow("Conv2d in_channels exceeds usize"))?;
+        let out_channels = usize::try_from(spec.out_channels())
+            .map_err(|_| ExecutorError::Overflow("Conv2d out_channels exceeds usize"))?;
+        let height = usize::try_from(spec.height())
+            .map_err(|_| ExecutorError::Overflow("Conv2d height exceeds usize"))?;
+        let width = usize::try_from(spec.width())
+            .map_err(|_| ExecutorError::Overflow("Conv2d width exceeds usize"))?;
+        let out_height = usize::try_from(spec.out_height())
+            .map_err(|_| ExecutorError::Overflow("Conv2d out_height exceeds usize"))?;
+        let out_width = usize::try_from(spec.out_width())
+            .map_err(|_| ExecutorError::Overflow("Conv2d out_width exceeds usize"))?;
+        let height_i64 = i64::from(spec.height());
+        let width_i64 = i64::from(spec.width());
+        for oc in 0..out_channels {
+            for oh in 0..out_height {
+                let out_row = i64::try_from(oh)
+                    .map_err(|_| ExecutorError::Overflow("Conv2d oh exceeds i64"))?;
+                for ow in 0..out_width {
+                    let out_col = i64::try_from(ow)
+                        .map_err(|_| ExecutorError::Overflow("Conv2d ow exceeds i64"))?;
+                    let mut acc = bias.values[oc];
+                    if spec.depthwise() {
+                        let ic = oc;
+                        for kh in 0_usize..3 {
+                            let ih = out_row * 2 + i64::try_from(kh).unwrap_or(0) - 1;
+                            if ih < 0 || ih >= height_i64 {
+                                continue;
+                            }
+                            let in_row = usize::try_from(ih)
+                                .map_err(|_| ExecutorError::Overflow("Conv2d ih exceeds usize"))?;
+                            for kw in 0_usize..3 {
+                                let iw = out_col * 2 + i64::try_from(kw).unwrap_or(0) - 1;
+                                if iw < 0 || iw >= width_i64 {
+                                    continue;
+                                }
+                                let in_col = usize::try_from(iw).map_err(|_| {
+                                    ExecutorError::Overflow("Conv2d iw exceeds usize")
+                                })?;
+                                acc += input.values[(ic * height + in_row) * width + in_col]
+                                    * weight.values[oc * 9 + kh * 3 + kw];
+                            }
+                        }
+                    } else {
+                        for ic in 0..in_channels {
+                            for kh in 0_usize..3 {
+                                let ih = out_row * 2 + i64::try_from(kh).unwrap_or(0) - 1;
+                                if ih < 0 || ih >= height_i64 {
+                                    continue;
+                                }
+                                let in_row = usize::try_from(ih).map_err(|_| {
+                                    ExecutorError::Overflow("Conv2d ih exceeds usize")
+                                })?;
+                                for kw in 0_usize..3 {
+                                    let iw = out_col * 2 + i64::try_from(kw).unwrap_or(0) - 1;
+                                    if iw < 0 || iw >= width_i64 {
+                                        continue;
+                                    }
+                                    let in_col = usize::try_from(iw).map_err(|_| {
+                                        ExecutorError::Overflow("Conv2d iw exceeds usize")
+                                    })?;
+                                    acc += input.values[(ic * height + in_row) * width + in_col]
+                                        * weight.values
+                                            [((oc * in_channels + ic) * 3 + kh) * 3 + kw];
+                                }
+                            }
+                        }
+                    }
+                    if spec.silu() {
+                        acc /= 1.0_f32 + (-acc).exp();
+                    }
+                    if !acc.is_finite() {
+                        return Err(ExecutorError::BackendFailure(
+                            "Conv2d produced a non-finite value",
+                        ));
+                    }
+                    output.values[(oc * out_height + oh) * out_width + ow] = acc;
+                }
+            }
+        }
         Ok(())
     }
 }

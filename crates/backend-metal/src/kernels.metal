@@ -253,9 +253,10 @@ kernel void rotary(device float *out [[buffer(0)]], device const float *in [[buf
     out[row * dimension + column + half_dimension] = second * cosine + first * sine;
 }
 
-// Params: [query_tokens,query_heads,head_dimension,kv_heads,key_tokens,cache_offset,bidirectional].
+// Params: [query_tokens,query_heads,head_dimension,kv_heads,key_tokens,cache_offset,bidirectional,window_size].
 // One thread owns one query/head score row and output row. Scores are disjoint.
-// Causal rows see only their populated prefix; encoder rows see their active segment.
+// Causal rows see only their populated prefix (clamped to window_size when nonzero);
+// encoder rows see their active segment.
 kernel void attention(device float *out [[buffer(0)]], device const float *query [[buffer(1)]],
                       device const float *key [[buffer(2)]], device const float *value [[buffer(3)]],
                       device float *scores [[buffer(4)]], device const uint *segments [[buffer(5)]],
@@ -265,12 +266,14 @@ kernel void attention(device float *out [[buffer(0)]], device const float *query
     uint token = row / heads, head = row % heads, kv_head = head / (heads / kv_heads);
     bool bidirectional = p.v[6] != 0;
     uint visible_tokens = bidirectional ? key_tokens : p.v[5] + token + 1;
+    uint window = p.v[7];
+    uint start = (!bidirectional && window > 0 && visible_tokens > window) ? (visible_tokens - window) : 0;
     if (bidirectional && segments[token] == 0) {
         for (uint column = 0; column < dimension; column++) out[row * dimension + column] = 0;
         return;
     }
     float maximum = -INFINITY;
-    for (uint source = 0; source < visible_tokens; source++) {
+    for (uint source = start; source < visible_tokens; source++) {
         float score = -INFINITY;
         if (!bidirectional || segments[source] == segments[token]) {
             score = 0;
@@ -281,14 +284,14 @@ kernel void attention(device float *out [[buffer(0)]], device const float *query
         maximum = max(maximum, score);
     }
     float denominator = 0;
-    for (uint source = 0; source < visible_tokens; source++) {
+    for (uint source = start; source < visible_tokens; source++) {
         float probability = exp(scores[row * key_tokens + source] - maximum);
         scores[row * key_tokens + source] = probability;
         denominator += probability;
     }
     for (uint column = 0; column < dimension; column++) {
         float sum = 0;
-        for (uint source = 0; source < visible_tokens; source++) {
+        for (uint source = start; source < visible_tokens; source++) {
             // Skip the value read too. Multiplying a masked infinity by zero
             // would otherwise contaminate a valid query row with NaN.
             if (bidirectional && segments[source] != segments[token]) continue;

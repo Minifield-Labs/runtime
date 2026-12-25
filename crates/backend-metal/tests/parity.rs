@@ -1461,3 +1461,163 @@ fn dense_linear_mma_matches_cpu() {
         0
     );
 }
+
+#[test]
+#[ignore = "requires real native Metal"]
+#[allow(clippy::similar_names, clippy::too_many_lines)]
+fn partial_rope_and_sliding_window_gqa_match_cpu() {
+    let mut cpu = CpuBackend::new(1, limits());
+    let mut gpu = metal();
+
+    // Partial RoPE across SIMD fast path (head_dim=64, 128) and fallback (head_dim=96).
+    for (q_heads, kv_heads, head_dim, rotary_dim) in [
+        (4_u32, 2_u32, 64_u32, 32_u32),
+        (8, 4, 96, 48),
+        (16, 4, 128, 64),
+    ] {
+        let q_spec = PackedHeadSpec::new(q_heads, head_dim).expect("q_spec");
+        let kv_spec = PackedHeadSpec::new(kv_heads, head_dim).expect("kv_spec");
+        let rope = RotarySpec::new_partial(q_spec, 1_000_000.0, rotary_dim).expect("rope");
+        let tokens = 4_usize;
+        let q_vals = flash_synth(tokens * (q_heads * head_dim) as usize, 41);
+        let k_vals = flash_synth(tokens * (kv_heads * head_dim) as usize, 43);
+        let qw_vals = flash_synth(head_dim as usize, 47);
+        let kw_vals = flash_synth(head_dim as usize, 53);
+        let positions = [0_u64, 5, 19, 102];
+
+        let q_shape = Shape::new(&[tokens as u64, u64::from(q_heads * head_dim)]).expect("q");
+        let k_shape = Shape::new(&[tokens as u64, u64::from(kv_heads * head_dim)]).expect("k");
+        let w_shape = Shape::new(&[u64::from(head_dim)]).expect("w");
+
+        let c_q = cpu.upload_f32(q_shape, &q_vals).expect("c_q");
+        let c_k = cpu.upload_f32(k_shape, &k_vals).expect("c_k");
+        let c_qw = cpu.upload_f32(w_shape, &qw_vals).expect("c_qw");
+        let c_kw = cpu.upload_f32(w_shape, &kw_vals).expect("c_kw");
+        let mut c_rot = cpu.allocate_f32(q_shape).expect("c_rot");
+        cpu.split_half_rotary(&mut c_rot, &c_q, &positions, rope)
+            .expect("cpu rope");
+        let mut c_qo = cpu.allocate_f32(q_shape).expect("c_qo");
+        let mut c_ko = cpu.allocate_f32(k_shape).expect("c_ko");
+        cpu.qk_norm_rope(
+            &mut c_qo, &mut c_ko, &c_q, &c_k, &c_qw, &c_kw, &positions, rope, kv_spec, 1e-5,
+        )
+        .expect("cpu qk");
+
+        let g_q = gpu.upload_f32(q_shape, &q_vals).expect("g_q");
+        let g_k = gpu.upload_f32(k_shape, &k_vals).expect("g_k");
+        let g_qw = gpu.upload_f32(w_shape, &qw_vals).expect("g_qw");
+        let g_kw = gpu.upload_f32(w_shape, &kw_vals).expect("g_kw");
+        let mut g_rot = gpu.allocate_f32(q_shape).expect("g_rot");
+        gpu.split_half_rotary(&mut g_rot, &g_q, &positions, rope)
+            .expect("gpu rope");
+        let mut g_qo = gpu.allocate_f32(q_shape).expect("g_qo");
+        let mut g_ko = gpu.allocate_f32(k_shape).expect("g_ko");
+        gpu.qk_norm_rope(
+            &mut g_qo, &mut g_ko, &g_q, &g_k, &g_qw, &g_kw, &positions, rope, kv_spec, 1e-5,
+        )
+        .expect("gpu qk");
+
+        close(&read(&cpu, &c_rot), &read(&gpu, &g_rot));
+        close(&read(&cpu, &c_qo), &read(&gpu, &g_qo));
+        close(&read(&cpu, &c_ko), &read(&gpu, &g_ko));
+    }
+
+    // Sliding-window causal GQA across flash (head_dim=64, 128) and scalar fallback (head_dim=96).
+    for (q_heads, kv_heads, head_dim, window) in [
+        (4_u32, 2_u32, 64_u32, 3_u32),
+        (8, 4, 96, 3),
+        (16, 4, 128, 4),
+    ] {
+        let spec = GqaSpec::new(q_heads, kv_heads, head_dim)
+            .expect("spec")
+            .with_window(window)
+            .expect("window");
+        let prefill = 7_usize;
+        let q_w = (q_heads * head_dim) as usize;
+        let kv_w = (kv_heads * head_dim) as usize;
+        let q_pre = flash_synth(prefill * q_w, 59);
+        let k_pre = flash_synth(prefill * kv_w, 61);
+        let v_pre = flash_synth(prefill * kv_w, 67);
+        let q_dec = flash_synth(q_w, 71);
+        let k_dec = flash_synth(kv_w, 73);
+        let v_dec = flash_synth(kv_w, 79);
+
+        let q_pre_s = Shape::new(&[prefill as u64, q_w as u64]).expect("qp");
+        let kv_pre_s = Shape::new(&[prefill as u64, kv_w as u64]).expect("kvp");
+        let q_dec_s = Shape::new(&[1, q_w as u64]).expect("qd");
+        let kv_dec_s = Shape::new(&[1, kv_w as u64]).expect("kvd");
+        let cache_s = Shape::new(&[12, kv_w as u64]).expect("cache");
+
+        let mut c_kc = cpu.allocate_f32(cache_s).expect("c_kc");
+        let mut c_vc = cpu.allocate_f32(cache_s).expect("c_vc");
+        let mut c_len = 0_u64;
+        let mut c_out_p = cpu.allocate_f32(q_pre_s).expect("c_out_p");
+        let cq = cpu.upload_f32(q_pre_s, &q_pre).expect("cq");
+        let ck = cpu.upload_f32(kv_pre_s, &k_pre).expect("ck");
+        let cv = cpu.upload_f32(kv_pre_s, &v_pre).expect("cv");
+        cpu.causal_gqa(
+            &mut c_out_p,
+            &cq,
+            &ck,
+            &cv,
+            &mut c_kc,
+            &mut c_vc,
+            &mut c_len,
+            spec,
+        )
+        .expect("cpu prefill");
+        let mut c_out_d = cpu.allocate_f32(q_dec_s).expect("c_out_d");
+        let cqd = cpu.upload_f32(q_dec_s, &q_dec).expect("cqd");
+        let ckd = cpu.upload_f32(kv_dec_s, &k_dec).expect("ckd");
+        let cvd = cpu.upload_f32(kv_dec_s, &v_dec).expect("cvd");
+        cpu.causal_gqa(
+            &mut c_out_d,
+            &cqd,
+            &ckd,
+            &cvd,
+            &mut c_kc,
+            &mut c_vc,
+            &mut c_len,
+            spec,
+        )
+        .expect("cpu decode");
+
+        let mut g_kc = gpu.allocate_f32(cache_s).expect("g_kc");
+        let mut g_vc = gpu.allocate_f32(cache_s).expect("g_vc");
+        let mut g_len = 0_u64;
+        let mut g_out_p = gpu.allocate_f32(q_pre_s).expect("g_out_p");
+        let gq = gpu.upload_f32(q_pre_s, &q_pre).expect("gq");
+        let gk = gpu.upload_f32(kv_pre_s, &k_pre).expect("gk");
+        let gv = gpu.upload_f32(kv_pre_s, &v_pre).expect("gv");
+        gpu.causal_gqa(
+            &mut g_out_p,
+            &gq,
+            &gk,
+            &gv,
+            &mut g_kc,
+            &mut g_vc,
+            &mut g_len,
+            spec,
+        )
+        .expect("gpu prefill");
+        let mut g_out_d = gpu.allocate_f32(q_dec_s).expect("g_out_d");
+        let gqd = gpu.upload_f32(q_dec_s, &q_dec).expect("gqd");
+        let gkd = gpu.upload_f32(kv_dec_s, &k_dec).expect("gkd");
+        let gvd = gpu.upload_f32(kv_dec_s, &v_dec).expect("gvd");
+        gpu.causal_gqa(
+            &mut g_out_d,
+            &gqd,
+            &gkd,
+            &gvd,
+            &mut g_kc,
+            &mut g_vc,
+            &mut g_len,
+            spec,
+        )
+        .expect("gpu decode");
+
+        assert_eq!(c_len, g_len);
+        close(&read(&cpu, &c_out_p), &read(&gpu, &g_out_p));
+        close(&read(&cpu, &c_out_d), &read(&gpu, &g_out_d));
+    }
+}

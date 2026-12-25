@@ -8,6 +8,7 @@
 #![allow(clippy::missing_errors_doc)]
 
 pub mod lfm2;
+pub mod lfm3;
 pub mod loader;
 pub use lfm2::{
     AppendChoiceTask, CachedClassifyTask, ChoiceLogitsTask, ClassifierCacheStats, EncoderConfig,

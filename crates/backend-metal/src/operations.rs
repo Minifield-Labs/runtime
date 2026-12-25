@@ -235,6 +235,11 @@ impl MetalBackend {
             p(key_tokens)?,
             p(offset)?,
             u32::from(bidirectional),
+            if bidirectional {
+                0
+            } else {
+                spec.window_size().unwrap_or(0)
+            },
         ];
         if let Some(geometry) = self.attention_flash_geometry(tokens, key_tokens, spec)? {
             return self.device.encode(
@@ -696,7 +701,8 @@ impl InferenceOps for MetalBackend {
         key_heads: PackedHeadSpec,
         epsilon: f32,
     ) -> Result<()> {
-        let key_rope = validate_qk_rotary(rope.heads(), key_heads, rope.theta())?;
+        let _ = validate_qk_rotary(rope.heads(), key_heads, rope.theta())?;
+        let key_rope = RotarySpec::new_partial(key_heads, rope.theta(), rope.rotary_dim())?;
         let tokens = rope.heads().validate_packed(Self::shape(query))?;
         if key_heads.validate_packed(Self::shape(key))? != tokens
             || positions.len()
@@ -989,6 +995,7 @@ impl InferenceOps for MetalBackend {
             p(total)?,
             p(*cache_len)?,
             0,
+            spec.window_size().unwrap_or(0),
         ];
         // Causal attention never reads segments; pass `query` as a valid dummy binding.
         if let Some(geometry) = flash {
@@ -1103,25 +1110,31 @@ impl MetalBackend {
         table.resize(size, 0.0_f32);
         // The portable contract rounds frequency and trig at explicit F64-to-F32
         // boundaries. This is parameter preparation; rotation runs on Metal.
+        let rotary_half = spec.rotary_dim() / 2;
+        let half_usize = usize::try_from(half)
+            .map_err(|_| ExecutorError::ResourceLimit("Metal rotary half exceeds address space"))?;
         for (token, &position) in positions.iter().enumerate() {
             #[allow(clippy::cast_precision_loss)]
             let position_f32 = position as f32;
             for column in 0..spec.heads().head_dim() / 2 {
-                let exponent = -2.0_f64 * f64::from(column) / f64::from(spec.heads().head_dim());
-                #[allow(clippy::cast_possible_truncation)]
-                let frequency = f64::from(spec.theta()).powf(exponent) as f32;
-                let angle = position_f32 * frequency;
-                let index = token
-                    * usize::try_from(half).map_err(|_| {
-                        ExecutorError::ResourceLimit("Metal rotary half exceeds address space")
-                    })?
+                let index = token * half_usize
                     + usize::try_from(column).map_err(|_| {
                         ExecutorError::ResourceLimit("Metal rotary column exceeds address space")
                     })?;
-                #[allow(clippy::cast_possible_truncation)]
-                {
-                    table[index] = f64::from(angle).cos() as f32;
-                    table[table_len + index] = f64::from(angle).sin() as f32;
+                if column < rotary_half {
+                    let exponent =
+                        -2.0_f64 * f64::from(column) / f64::from(spec.heads().head_dim());
+                    #[allow(clippy::cast_possible_truncation)]
+                    let frequency = f64::from(spec.theta()).powf(exponent) as f32;
+                    let angle = position_f32 * frequency;
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        table[index] = f64::from(angle).cos() as f32;
+                        table[table_len + index] = f64::from(angle).sin() as f32;
+                    }
+                } else {
+                    table[index] = 1.0_f32;
+                    table[table_len + index] = 0.0_f32;
                 }
             }
         }

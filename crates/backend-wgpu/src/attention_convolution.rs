@@ -98,6 +98,7 @@ impl WgpuBackend {
         let kc = key_cache.wgpu_buffer()?.clone();
         let vc = value_cache.wgpu_buffer()?.clone();
         let destination = output.wgpu_buffer()?.clone();
+        let window = spec.window_size().unwrap_or(0);
         if tokens == 1 {
             // Score scratch: one row per query head, wide enough for the
             // visible length this token sees.
@@ -119,6 +120,7 @@ impl WgpuBackend {
                     param32(0)?,
                     param32(new_cache_len)?,
                     scale.to_bits(),
+                    window,
                 ]),
                 (
                     u32::try_from(query_heads).map_err(|_| {
@@ -161,7 +163,7 @@ impl WgpuBackend {
                         param32(query_heads)?,
                         param32(block_tokens)?,
                         param32(base)?,
-                        0,
+                        window,
                     ]),
                     flat_grid(
                         block_tokens

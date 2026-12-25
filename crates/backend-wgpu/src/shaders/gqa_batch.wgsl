@@ -28,16 +28,18 @@ fn main(
     let scale = bitcast<f32>(pc.p1.w);
     let query_heads = pc.p2.x;
     let block_tokens = pc.p2.y;
+    let window = pc.p2.w;
     if flat >= block_tokens * query_heads { return; }
     let token = pc.p2.z + flat / query_heads;
     let qh = flat - (flat / query_heads) * query_heads;
     let kvh = qh / group_size;
     let visible = init + token + 1u;
+    let start = select(0u, visible - window, window > 0u && visible > window);
     let srow = flat * score_stride;
     let qbase = token * q_width + qh * head_dim;
 
     // Scaled dot scores for every visible key.
-    for (var ki = tid; ki < visible; ki = ki + 256u) {
+    for (var ki = start + tid; ki < visible; ki = ki + 256u) {
         var dot = 0.0;
         for (var d = 0u; d < head_dim; d = d + 1u) {
             var kv: f32;
@@ -54,7 +56,7 @@ fn main(
 
     // Row max.
     var partial = -3.402823466e+38;
-    for (var ki = tid; ki < visible; ki = ki + 256u) {
+    for (var ki = start + tid; ki < visible; ki = ki + 256u) {
         partial = max(partial, scores[srow + ki]);
     }
     sh[tid] = partial;
@@ -68,7 +70,7 @@ fn main(
 
     // exp(score - max) in place, plus its denominator.
     var denom_part = 0.0;
-    for (var ki = tid; ki < visible; ki = ki + 256u) {
+    for (var ki = start + tid; ki < visible; ki = ki + 256u) {
         let e = exp(scores[srow + ki] - maximum);
         scores[srow + ki] = e;
         denom_part = denom_part + e;
@@ -86,7 +88,7 @@ fn main(
     // Weighted value sum per dimension.
     for (var d = tid; d < head_dim; d = d + 256u) {
         var acc = 0.0;
-        for (var ki = 0u; ki < visible; ki = ki + 1u) {
+        for (var ki = start; ki < visible; ki = ki + 1u) {
             var vv: f32;
             if ki < init {
                 vv = vcache[ki * kv_width + kvh * head_dim + d];

@@ -43,6 +43,18 @@ impl HostBackend for minifield_backend_metal::MetalBackend {
     }
 }
 
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+impl HostBackend for minifield_backend_cuda::CudaBackend {
+    fn backend_evidence(&self) -> Value {
+        let info = self.device_info();
+        json!({"implementation":"native_cuda","api":info.api,"device":info.name,
+            "driver":format!("cuda-driver={};sm={}{};ordinal={}", info.driver_version, info.compute_major, info.compute_minor, info.ordinal)})
+    }
+    fn dispatch_counts(&self) -> Value {
+        json!(self.dispatch_counts())
+    }
+}
+
 fn limits() -> ResourceLimits {
     ResourceLimits {
         max_allocation_bytes: 1 << 30,
@@ -78,6 +90,16 @@ pub(crate) fn evaluate(request: &Request, started: Instant) -> HostResult<Value>
         #[cfg(not(all(feature = "metal", target_os = "macos")))]
         "native_metal" => {
             Err("dedicated native Metal backend wasn't compiled for this platform".into())
+        }
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        "native_cuda" => run::evaluate(
+            minifield_backend_cuda::CudaBackend::new(91, limits())?,
+            request,
+            started,
+        ),
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        "native_cuda" => {
+            Err("dedicated native CUDA backend wasn't compiled for this platform".into())
         }
         _ => Err("requested backend wasn't compiled into this executable".into()),
     }

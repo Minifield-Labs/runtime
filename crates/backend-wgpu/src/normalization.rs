@@ -124,7 +124,12 @@ impl WgpuBackend {
         if query_tokens == 0 {
             return Ok(());
         }
-        let table = self.upload_rope_table(positions, rope.heads().head_dim(), rope.theta())?;
+        let table = self.upload_rope_table(
+            positions,
+            rope.heads().head_dim(),
+            rope.rotary_dim(),
+            rope.theta(),
+        )?;
         let q_heads = u64::from(rope.heads().heads());
         let kv_heads = u64::from(key_value_heads.heads());
         let heads_total = q_heads
@@ -169,6 +174,7 @@ impl WgpuBackend {
         &self,
         positions: &[u64],
         head_dim: u32,
+        rotary_dim: u32,
         theta: f32,
     ) -> Result<PooledBuf> {
         let tokens = u64::try_from(positions.len())
@@ -176,6 +182,8 @@ impl WgpuBackend {
         let half = u64::from(head_dim) / 2;
         let half_usize = usize::try_from(half)
             .map_err(|_| ExecutorError::Overflow("RoPE half width exceeds usize"))?;
+        let rotary_half = usize::try_from(rotary_dim / 2)
+            .map_err(|_| ExecutorError::Overflow("RoPE rotary width exceeds usize"))?;
         let table_len = usize::try_from(
             tokens
                 .checked_mul(half)
@@ -192,25 +200,32 @@ impl WgpuBackend {
             .map_err(|_| ExecutorError::ResourceLimit("RoPE table allocation failed"))?;
         table.resize(table_len * 2, 0.0_f32);
         for column in 0..half_usize {
-            #[allow(clippy::cast_precision_loss)]
-            let exponent = -2.0_f64 * (column as f64) / f64::from(head_dim);
-            #[allow(clippy::cast_possible_truncation)]
-            let frequency = (f64::from(theta).powf(exponent)) as f32;
-            for (token, position) in positions.iter().copied().enumerate() {
+            if column < rotary_half {
                 #[allow(clippy::cast_precision_loss)]
-                let position_f32 = position as f32;
-                if !position_f32.is_finite() {
-                    return Err(ExecutorError::InvalidArgument(
-                        "RoPE position is not representable as finite f32",
-                    ));
+                let exponent = -2.0_f64 * (column as f64) / f64::from(head_dim);
+                #[allow(clippy::cast_possible_truncation)]
+                let frequency = (f64::from(theta).powf(exponent)) as f32;
+                for (token, position) in positions.iter().copied().enumerate() {
+                    #[allow(clippy::cast_precision_loss)]
+                    let position_f32 = position as f32;
+                    if !position_f32.is_finite() {
+                        return Err(ExecutorError::InvalidArgument(
+                            "RoPE position is not representable as finite f32",
+                        ));
+                    }
+                    let angle = position_f32 * frequency;
+                    #[allow(clippy::cast_possible_truncation)]
+                    let cos = f64::from(angle).cos() as f32;
+                    #[allow(clippy::cast_possible_truncation)]
+                    let sin = f64::from(angle).sin() as f32;
+                    table[token * half_usize + column] = cos;
+                    table[table_len + token * half_usize + column] = sin;
                 }
-                let angle = position_f32 * frequency;
-                #[allow(clippy::cast_possible_truncation)]
-                let cos = f64::from(angle).cos() as f32;
-                #[allow(clippy::cast_possible_truncation)]
-                let sin = f64::from(angle).sin() as f32;
-                table[token * half_usize + column] = cos;
-                table[table_len + token * half_usize + column] = sin;
+            } else {
+                for token in 0..positions.len() {
+                    table[token * half_usize + column] = 1.0_f32;
+                    table[table_len + token * half_usize + column] = 0.0_f32;
+                }
             }
         }
         let scratch = self.device.alloc_storage(
@@ -350,7 +365,8 @@ impl WgpuBackend {
         if tokens == 0 || half == 0 {
             return Ok(());
         }
-        let scratch = self.upload_rope_table(positions, head_dim, spec.theta())?;
+        let scratch =
+            self.upload_rope_table(positions, head_dim, spec.rotary_dim(), spec.theta())?;
         let groups = element_groups(
             tokens
                 .checked_mul(u64::from(heads))

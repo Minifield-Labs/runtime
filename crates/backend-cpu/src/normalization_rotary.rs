@@ -178,6 +178,8 @@ impl CpuBackend {
         let head_dim = usize::try_from(spec.heads().head_dim())
             .map_err(|_| ExecutorError::Overflow("RoPE head dimension exceeds usize"))?;
         let half = head_dim / 2;
+        let rotary_half = usize::try_from(spec.rotary_dim() / 2)
+            .map_err(|_| ExecutorError::Overflow("RoPE rotary dimension exceeds usize"))?;
         let packed_width = usize::try_from(spec.heads().packed_width()?)
             .map_err(|_| ExecutorError::Overflow("RoPE packed width exceeds usize"))?;
         for (token, position) in positions.iter().copied().enumerate() {
@@ -194,17 +196,23 @@ impl CpuBackend {
                     .and_then(|value| value.checked_add(head.checked_mul(head_dim)?))
                     .ok_or(ExecutorError::Overflow("RoPE offset overflows usize"))?;
                 for column in 0..half {
-                    let exponent = -2.0_f64 * (column as f64) / (head_dim as f64);
-                    let frequency = (f64::from(spec.theta()).powf(exponent)) as f32;
-                    let angle = position_f32 * frequency;
-                    let sine = f64::from(angle).sin() as f32;
-                    let cosine = f64::from(angle).cos() as f32;
                     let first = input.values[head_start + column];
                     let second = input.values[head_start + half + column];
-                    // Frequency and trig use the explicitly documented f64-to-f32 boundaries;
-                    // vector products and combinations are sequential f32 model arithmetic.
-                    let rotated_first = first * cosine - second * sine;
-                    let rotated_second = second * cosine + first * sine;
+                    let (rotated_first, rotated_second) = if column < rotary_half {
+                        let exponent = -2.0_f64 * (column as f64) / (head_dim as f64);
+                        let frequency = (f64::from(spec.theta()).powf(exponent)) as f32;
+                        let angle = position_f32 * frequency;
+                        let sine = f64::from(angle).sin() as f32;
+                        let cosine = f64::from(angle).cos() as f32;
+                        // Frequency and trig use the explicitly documented f64-to-f32 boundaries;
+                        // vector products and combinations are sequential f32 model arithmetic.
+                        (
+                            first * cosine - second * sine,
+                            second * cosine + first * sine,
+                        )
+                    } else {
+                        (first, second)
+                    };
                     if !rotated_first.is_finite() || !rotated_second.is_finite() {
                         return Err(ExecutorError::BackendFailure(
                             "RoPE produced a non-finite value",
@@ -292,6 +300,8 @@ impl CpuBackend {
         let head_dim = usize::try_from(rope.heads().head_dim())
             .map_err(|_| ExecutorError::Overflow("RoPE head dimension exceeds usize"))?;
         let half = head_dim / 2;
+        let rotary_half = usize::try_from(rope.rotary_dim() / 2)
+            .map_err(|_| ExecutorError::Overflow("RoPE rotary dimension exceeds usize"))?;
         let weight_width = u64::from(rope.heads().head_dim());
         for (label, weight) in [("query", query_weight), ("key", key_weight)] {
             if weight.descriptor.layout.shape() != Shape::new(&[weight_width])? {
@@ -343,15 +353,21 @@ impl CpuBackend {
                         *cell = input.values[start + index] * reciprocal * weight.values[index];
                     }
                     for column in 0..half {
-                        let exponent = -2.0_f64 * (column as f64) / (head_dim as f64);
-                        let frequency = (f64::from(rope.theta()).powf(exponent)) as f32;
-                        let angle = position_f32 * frequency;
-                        let sine = f64::from(angle).sin() as f32;
-                        let cosine = f64::from(angle).cos() as f32;
                         let first = normed[column];
                         let second = normed[half + column];
-                        let rotated_first = first * cosine - second * sine;
-                        let rotated_second = second * cosine + first * sine;
+                        let (rotated_first, rotated_second) = if column < rotary_half {
+                            let exponent = -2.0_f64 * (column as f64) / (head_dim as f64);
+                            let frequency = (f64::from(rope.theta()).powf(exponent)) as f32;
+                            let angle = position_f32 * frequency;
+                            let sine = f64::from(angle).sin() as f32;
+                            let cosine = f64::from(angle).cos() as f32;
+                            (
+                                first * cosine - second * sine,
+                                second * cosine + first * sine,
+                            )
+                        } else {
+                            (first, second)
+                        };
                         if !rotated_first.is_finite() || !rotated_second.is_finite() {
                             return Err(ExecutorError::BackendFailure(
                                 "RoPE produced a non-finite value",
@@ -366,5 +382,170 @@ impl CpuBackend {
         };
         apply(query, query_out, query_weight, rope.heads())?;
         apply(key, key_out, key_weight, key_value_heads)
+    }
+
+    /// Sandwich post-norm plus residual add: `output = residual + rms_norm(input, weight, epsilon)`.
+    pub fn rms_norm_add(
+        &self,
+        output: &mut CpuBuffer,
+        residual: &CpuBuffer,
+        input: &CpuBuffer,
+        weight: &CpuBuffer,
+        epsilon: f32,
+    ) -> Result<()> {
+        self.check_operation(OperationKind::RmsNormAdd)?;
+        if !epsilon.is_finite() || epsilon <= 0.0 {
+            return Err(ExecutorError::InvalidArgument(
+                "RMS epsilon must be finite and positive",
+            ));
+        }
+        self.check_f32_buffer(residual)?;
+        self.check_f32_buffer(input)?;
+        self.check_f32_buffer(weight)?;
+        let input_shape = input.descriptor.layout.shape();
+        let weight_shape = weight.descriptor.layout.shape();
+        if input_shape.rank() != 2 || weight_shape.rank() != 1 {
+            return Err(ExecutorError::InvalidShape(
+                "RMS norm add input must be rank two and weight rank one",
+            ));
+        }
+        if residual.descriptor.layout.shape() != input_shape {
+            return Err(ExecutorError::InvalidShape(
+                "RMS norm add residual and input shapes differ",
+            ));
+        }
+        let rows = usize::try_from(input_shape.dim(0)?)
+            .map_err(|_| ExecutorError::Overflow("RMS row count exceeds usize"))?;
+        let width = usize::try_from(input_shape.dim(1)?)
+            .map_err(|_| ExecutorError::Overflow("RMS width exceeds usize"))?;
+        let weight_width = usize::try_from(weight_shape.dim(0)?)
+            .map_err(|_| ExecutorError::Overflow("RMS weight width exceeds usize"))?;
+        if width != weight_width {
+            return Err(ExecutorError::InvalidShape(
+                "RMS input width differs from weight width",
+            ));
+        }
+        self.check_output_shape(output, input_shape)?;
+        if width == 0 {
+            return Ok(());
+        }
+        if width > (1_usize << 24) {
+            return Err(ExecutorError::Unsupported(
+                "RMS width exceeds exact f32 divisor range",
+            ));
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let width_as_f32 = width as f32;
+        for row in 0..rows {
+            let start = row
+                .checked_mul(width)
+                .ok_or(ExecutorError::Overflow("RMS row offset overflows usize"))?;
+            let mut squared_sum = 0.0_f32;
+            for value in &input.values[start..start + width] {
+                squared_sum += value * value;
+            }
+            let reciprocal = (squared_sum / width_as_f32 + epsilon).sqrt().recip();
+            if !reciprocal.is_finite() {
+                return Err(ExecutorError::BackendFailure(
+                    "RMS normalization reciprocal is non-finite",
+                ));
+            }
+            for column in 0..width {
+                let normalized = input.values[start + column] * reciprocal * weight.values[column];
+                let value = residual.values[start + column] + normalized;
+                if !value.is_finite() {
+                    return Err(ExecutorError::BackendFailure(
+                        "RMS norm add produced a non-finite value",
+                    ));
+                }
+                output.values[start + column] = value;
+            }
+        }
+        Ok(())
+    }
+
+    /// Row-wise `LayerNorm` over `[rows, width]` with `[width]` weight and `[width]` bias.
+    pub fn layer_norm(
+        &self,
+        output: &mut CpuBuffer,
+        input: &CpuBuffer,
+        weight: &CpuBuffer,
+        bias: &CpuBuffer,
+        epsilon: f32,
+    ) -> Result<()> {
+        self.check_operation(OperationKind::LayerNorm)?;
+        if !epsilon.is_finite() || epsilon <= 0.0 {
+            return Err(ExecutorError::InvalidArgument(
+                "LayerNorm epsilon must be finite and positive",
+            ));
+        }
+        self.check_f32_buffer(input)?;
+        self.check_f32_buffer(weight)?;
+        self.check_f32_buffer(bias)?;
+        let input_shape = input.descriptor.layout.shape();
+        let weight_shape = weight.descriptor.layout.shape();
+        let bias_shape = bias.descriptor.layout.shape();
+        if input_shape.rank() != 2 || weight_shape.rank() != 1 || bias_shape.rank() != 1 {
+            return Err(ExecutorError::InvalidShape(
+                "LayerNorm input must be rank two and weight/bias rank one",
+            ));
+        }
+        let rows = usize::try_from(input_shape.dim(0)?)
+            .map_err(|_| ExecutorError::Overflow("LayerNorm row count exceeds usize"))?;
+        let width = usize::try_from(input_shape.dim(1)?)
+            .map_err(|_| ExecutorError::Overflow("LayerNorm width exceeds usize"))?;
+        let weight_width = usize::try_from(weight_shape.dim(0)?)
+            .map_err(|_| ExecutorError::Overflow("LayerNorm weight width exceeds usize"))?;
+        let bias_width = usize::try_from(bias_shape.dim(0)?)
+            .map_err(|_| ExecutorError::Overflow("LayerNorm bias width exceeds usize"))?;
+        if width != weight_width || width != bias_width {
+            return Err(ExecutorError::InvalidShape(
+                "LayerNorm input width differs from weight or bias width",
+            ));
+        }
+        self.check_output_shape(output, input_shape)?;
+        if width == 0 {
+            return Ok(());
+        }
+        if width > (1_usize << 24) {
+            return Err(ExecutorError::Unsupported(
+                "LayerNorm width exceeds exact f32 divisor range",
+            ));
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let width_as_f32 = width as f32;
+        for row in 0..rows {
+            let start = row.checked_mul(width).ok_or(ExecutorError::Overflow(
+                "LayerNorm row offset overflows usize",
+            ))?;
+            let slice = &input.values[start..start + width];
+            let mut sum = 0.0_f32;
+            for &value in slice {
+                sum += value;
+            }
+            let mean = sum / width_as_f32;
+            let mut var_sum = 0.0_f32;
+            for &value in slice {
+                let diff = value - mean;
+                var_sum += diff * diff;
+            }
+            let reciprocal = (var_sum / width_as_f32 + epsilon).sqrt().recip();
+            if !reciprocal.is_finite() {
+                return Err(ExecutorError::BackendFailure(
+                    "LayerNorm reciprocal is non-finite",
+                ));
+            }
+            for (column, &item) in slice.iter().enumerate() {
+                let value =
+                    (item - mean) * reciprocal * weight.values[column] + bias.values[column];
+                if !value.is_finite() {
+                    return Err(ExecutorError::BackendFailure(
+                        "LayerNorm produced a non-finite value",
+                    ));
+                }
+                output.values[start + column] = value;
+            }
+        }
+        Ok(())
     }
 }

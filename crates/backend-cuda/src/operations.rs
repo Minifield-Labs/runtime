@@ -179,12 +179,29 @@ impl CudaBackend {
         if rows == 0 || width == 0 {
             return Ok(());
         }
-        self.device.dispatch(
-            Kernel::RmsNorm,
-            &[output, input, weight],
-            &[p(rows)?, p(width)?, epsilon.to_bits()],
-            rows,
-        )
+        let words = [p(rows)?, p(width)?, epsilon.to_bits()];
+        if width >= 256 {
+            return self.device.launch(
+                Kernel::RmsNormWarp,
+                &[output, input, weight],
+                &words,
+                [p(rows)?, 1, 1],
+                [256, 1, 1],
+                0,
+            );
+        }
+        if (32..=255).contains(&width) && width % 32 == 0 {
+            return self.device.launch(
+                Kernel::RmsNormWarp32,
+                &[output, input, weight],
+                &words,
+                [p(rows)?, 1, 1],
+                [32, 1, 1],
+                0,
+            );
+        }
+        self.device
+            .dispatch(Kernel::RmsNorm, &[output, input, weight], &words, rows)
     }
 
     fn new_scratch(&self, shape: Shape) -> Result<CudaBuffer> {
@@ -881,10 +898,21 @@ impl InferenceOps for CudaBackend {
         if rows == 0 || width == 0 {
             return Ok(());
         }
+        let words = [p(rows)?, p(width)?, epsilon.to_bits()];
+        if width >= 256 {
+            return self.device.launch(
+                Kernel::AddRmsNormWarp,
+                &[sum, normed, left, right, weight],
+                &words,
+                [p(rows)?, 1, 1],
+                [256, 1, 1],
+                0,
+            );
+        }
         self.device.dispatch(
             Kernel::AddRmsNorm,
             &[sum, normed, left, right, weight],
-            &[p(rows)?, p(width)?, epsilon.to_bits()],
+            &words,
             rows,
         )
     }
@@ -940,6 +968,32 @@ impl InferenceOps for CudaBackend {
         }
         let staged = self.stage_rotary_table(tokens, positions, rope)?;
         let total_heads = u64::from(rope.heads().heads()) + u64::from(key_heads.heads());
+        let head_dim = rope.heads().head_dim();
+        let words = [
+            p(tokens)?,
+            rope.heads().heads(),
+            key_heads.heads(),
+            head_dim,
+            epsilon.to_bits(),
+        ];
+        if matches!(head_dim, 32 | 64 | 96 | 128) {
+            return self.device.launch(
+                Kernel::QkNormRopeWarp,
+                &[
+                    query_out,
+                    key_out,
+                    query,
+                    key,
+                    query_weight,
+                    key_weight,
+                    &staged,
+                ],
+                &words,
+                [p(total_heads)?, p(tokens)?, 1],
+                [32, 1, 1],
+                0,
+            );
+        }
         self.device.dispatch(
             Kernel::QkNormRope,
             &[
@@ -951,13 +1005,7 @@ impl InferenceOps for CudaBackend {
                 key_weight,
                 &staged,
             ],
-            &[
-                p(tokens)?,
-                rope.heads().heads(),
-                key_heads.heads(),
-                rope.heads().head_dim(),
-                epsilon.to_bits(),
-            ],
+            &words,
             product(tokens, total_heads)?,
         )
     }
@@ -1188,6 +1236,14 @@ impl InferenceOps for CudaBackend {
         if tokens == 0 {
             return Ok(());
         }
+        if tokens == 1 {
+            return self.device.dispatch(
+                Kernel::CausalConvFused,
+                &[output, history, projection, kernel],
+                &[spec.hidden(), spec.width()],
+                hidden,
+            );
+        }
         let next_history = self.new_scratch(Self::shape(history))?;
         self.device.dispatch(
             Kernel::CausalConv,
@@ -1202,11 +1258,7 @@ impl InferenceOps for CudaBackend {
                 &[p(tokens)?, spec.hidden(), spec.width() - 1],
                 product(width - 1, hidden)?,
             )?;
-            self.copy_rect_2d(
-                history,
-                &next_history,
-                RectCopy2d::new(0, 0, 0, 0, width - 1, hidden),
-            )?;
+            self.copy(history, &next_history)?;
         }
         Ok(())
     }
@@ -1246,10 +1298,21 @@ impl InferenceOps for CudaBackend {
         if rows == 0 || width == 0 {
             return Ok(());
         }
+        let words = [p(rows)?, p(width)?, epsilon.to_bits()];
+        if width >= 256 {
+            return self.device.launch(
+                Kernel::RmsNormAddWarp,
+                &[output, residual, input, weight],
+                &words,
+                [p(rows)?, 1, 1],
+                [256, 1, 1],
+                0,
+            );
+        }
         self.device.dispatch(
             Kernel::RmsNormAdd,
             &[output, residual, input, weight],
-            &[p(rows)?, p(width)?, epsilon.to_bits()],
+            &words,
             rows,
         )
     }
@@ -1275,6 +1338,15 @@ impl InferenceOps for CudaBackend {
         let total = shape.element_count()?;
         if total == 0 {
             return Ok(());
+        }
+        if heads.head_dim() % 4 == 0 {
+            let head_dim4 = heads.head_dim() / 4;
+            return self.device.dispatch(
+                Kernel::SigmoidGateHeadsVec4,
+                &[output, input, gate],
+                &[p(tokens)?, heads.heads(), head_dim4],
+                total / 4,
+            );
         }
         self.device.dispatch(
             Kernel::SigmoidGateHeads,
@@ -1318,10 +1390,21 @@ impl InferenceOps for CudaBackend {
         if rows == 0 || width == 0 {
             return Ok(());
         }
+        let words = [p(rows)?, p(width)?, epsilon.to_bits()];
+        if width >= 256 {
+            return self.device.launch(
+                Kernel::LayerNormWarp,
+                &[output, input, weight, bias],
+                &words,
+                [p(rows)?, 1, 1],
+                [256, 1, 1],
+                0,
+            );
+        }
         self.device.dispatch(
             Kernel::LayerNorm,
             &[output, input, weight, bias],
-            &[p(rows)?, p(width)?, epsilon.to_bits()],
+            &words,
             rows,
         )
     }
@@ -1353,6 +1436,15 @@ impl InferenceOps for CudaBackend {
         if total == 0 {
             return Ok(());
         }
+        if width % 4 == 0 {
+            let width4 = width / 4;
+            return self.device.dispatch(
+                Kernel::AddBiasVec4,
+                &[output, input, bias],
+                &[p(rows)?, p(width4)?],
+                product(rows, width4)?,
+            );
+        }
         self.device.dispatch(
             Kernel::AddBias,
             &[output, input, bias],
@@ -1367,6 +1459,12 @@ impl InferenceOps for CudaBackend {
         self.output(output, shape)?;
         Self::distinct(output, &[input])?;
         let n = shape.element_count()?;
+        if n > 0 && n % 4 == 0 {
+            let n4 = n / 4;
+            return self
+                .device
+                .dispatch(Kernel::GeluVec4, &[output, input], &[p(n4)?], n4);
+        }
         self.device
             .dispatch(Kernel::Gelu, &[output, input], &[p(n)?], n)
     }
@@ -1377,6 +1475,12 @@ impl InferenceOps for CudaBackend {
         self.output(output, shape)?;
         Self::distinct(output, &[input])?;
         let n = shape.element_count()?;
+        if n > 0 && n % 4 == 0 {
+            let n4 = n / 4;
+            return self
+                .device
+                .dispatch(Kernel::SiluVec4, &[output, input], &[p(n4)?], n4);
+        }
         self.device
             .dispatch(Kernel::Silu, &[output, input], &[p(n)?], n)
     }
@@ -1403,21 +1507,27 @@ impl InferenceOps for CudaBackend {
         let out_shape = spec.output_shape()?;
         self.output(output, out_shape)?;
         Self::distinct(output, &[input, weight, bias])?;
-        let total = out_shape.element_count()?;
-        self.device.dispatch(
-            Kernel::Conv2dStride2,
+        let words = [
+            spec.in_channels(),
+            spec.out_channels(),
+            spec.height(),
+            spec.width(),
+            spec.out_height(),
+            spec.out_width(),
+            u32::from(spec.depthwise()),
+            u32::from(spec.silu()),
+        ];
+        self.device.launch(
+            Kernel::Conv2dStride2Tiled,
             &[output, input, weight, bias],
-            &[
-                spec.in_channels(),
+            &words,
+            [
+                spec.out_width().div_ceil(8),
+                spec.out_height().div_ceil(8),
                 spec.out_channels(),
-                spec.height(),
-                spec.width(),
-                spec.out_height(),
-                spec.out_width(),
-                u32::from(spec.depthwise()),
-                u32::from(spec.silu()),
             ],
-            total,
+            [8, 8, 1],
+            0,
         )
     }
 }

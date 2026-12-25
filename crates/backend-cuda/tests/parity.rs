@@ -888,3 +888,168 @@ fn splitk_flash_decoding_and_large_vocab_argmax_match_cpu() {
         assert!(empty.iter().all(|v| v.is_nan()));
     }
 }
+
+#[test]
+#[ignore = "requires real native CUDA device"]
+fn fused_norms_vec4_ops_short_conv_and_tiled_conv2d_match_cpu() {
+    let mut cpu = CpuBackend::new(7, limits());
+    let mut gpu = cuda();
+
+    // Test warp-fused norms & vec4 ops across widths 768, 1024, 2048, and 2560 (>2048 fallback loop).
+    for width in [768_u64, 1024, 2048, 2560] {
+        let rows = 3_u64;
+        let shape = Shape::new(&[rows, width]).expect("s");
+        let w_s = Shape::new(&[width]).expect("ws");
+        let n = (rows * width) as usize;
+        let a_v = synth(n, 191 + width);
+        let b_v = synth(n, 193 + width);
+        let w_v = synth(width as usize, 197 + width);
+        let bias_v = synth(width as usize, 199 + width);
+
+        let ca = cpu.upload_f32(shape, &a_v).expect("ca");
+        let cb = cpu.upload_f32(shape, &b_v).expect("cb");
+        let cw = cpu.upload_f32(w_s, &w_v).expect("cw");
+        let cbias = cpu.upload_f32(w_s, &bias_v).expect("cbias");
+        let mut c_rms = cpu.allocate_f32(shape).expect("c_rms");
+        let mut c_sum = cpu.allocate_f32(shape).expect("c_sum");
+        let mut c_add_rms = cpu.allocate_f32(shape).expect("c_add_rms");
+        let mut c_rms_add = cpu.allocate_f32(shape).expect("c_rms_add");
+        let mut c_ln = cpu.allocate_f32(shape).expect("c_ln");
+        let mut c_bias = cpu.allocate_f32(shape).expect("c_bias");
+        let mut c_gelu = cpu.allocate_f32(shape).expect("c_gelu");
+        let mut c_silu = cpu.allocate_f32(shape).expect("c_silu");
+
+        cpu.row_rms_norm(&mut c_rms, &ca, &cw, 1e-5).expect("c_rms");
+        cpu.add_row_rms_norm(&mut c_sum, &mut c_add_rms, &ca, &cb, &cw, 1e-5)
+            .expect("c_add_rms");
+        cpu.rms_norm_add(&mut c_rms_add, &ca, &cb, &cw, 1e-5)
+            .expect("c_rms_add");
+        cpu.layer_norm(&mut c_ln, &ca, &cw, &cbias, 1e-5)
+            .expect("c_ln");
+        cpu.add_bias(&mut c_bias, &ca, &cbias).expect("c_bias");
+        cpu.gelu(&mut c_gelu, &ca).expect("c_gelu");
+        cpu.silu(&mut c_silu, &ca).expect("c_silu");
+
+        gpu.reset_dispatch_counts();
+        let ga = gpu.upload_f32(shape, &a_v).expect("ga");
+        let gb = gpu.upload_f32(shape, &b_v).expect("gb");
+        let gw = gpu.upload_f32(w_s, &w_v).expect("gw");
+        let gbias = gpu.upload_f32(w_s, &bias_v).expect("gbias");
+        let mut g_rms = gpu.allocate_f32(shape).expect("g_rms");
+        let mut g_sum = gpu.allocate_f32(shape).expect("g_sum");
+        let mut g_add_rms = gpu.allocate_f32(shape).expect("g_add_rms");
+        let mut g_rms_add = gpu.allocate_f32(shape).expect("g_rms_add");
+        let mut g_ln = gpu.allocate_f32(shape).expect("g_ln");
+        let mut g_bias = gpu.allocate_f32(shape).expect("g_bias");
+        let mut g_gelu = gpu.allocate_f32(shape).expect("g_gelu");
+        let mut g_silu = gpu.allocate_f32(shape).expect("g_silu");
+
+        gpu.row_rms_norm(&mut g_rms, &ga, &gw, 1e-5).expect("g_rms");
+        gpu.add_row_rms_norm(&mut g_sum, &mut g_add_rms, &ga, &gb, &gw, 1e-5)
+            .expect("g_add_rms");
+        gpu.rms_norm_add(&mut g_rms_add, &ga, &gb, &gw, 1e-5)
+            .expect("g_rms_add");
+        gpu.layer_norm(&mut g_ln, &ga, &gw, &gbias, 1e-5)
+            .expect("g_ln");
+        gpu.add_bias(&mut g_bias, &ga, &gbias).expect("g_bias");
+        gpu.gelu(&mut g_gelu, &ga).expect("g_gelu");
+        gpu.silu(&mut g_silu, &ga).expect("g_silu");
+
+        let counts = gpu.dispatch_counts();
+        assert_eq!(counts.get("rms_norm_warp"), Some(&1));
+        assert_eq!(counts.get("add_rms_norm_warp"), Some(&1));
+        assert_eq!(counts.get("rms_norm_add_warp"), Some(&1));
+        assert_eq!(counts.get("layer_norm_warp"), Some(&1));
+        assert_eq!(counts.get("add_bias_vec4"), Some(&1));
+        assert_eq!(counts.get("gelu_vec4"), Some(&1));
+        assert_eq!(counts.get("silu_vec4"), Some(&1));
+
+        close(&read(&cpu, &c_rms), &read(&gpu, &g_rms));
+        close(&read(&cpu, &c_sum), &read(&gpu, &g_sum));
+        close(&read(&cpu, &c_add_rms), &read(&gpu, &g_add_rms));
+        close(&read(&cpu, &c_rms_add), &read(&gpu, &g_rms_add));
+        close(&read(&cpu, &c_ln), &read(&gpu, &g_ln));
+        close(&read(&cpu, &c_bias), &read(&gpu, &g_bias));
+        close(&read(&cpu, &c_gelu), &read(&gpu, &g_gelu));
+        close(&read(&cpu, &c_silu), &read(&gpu, &g_silu));
+    }
+
+    // Verify fused T=1 in-place causal_conv_fused across 4 consecutive steps for width=3 and width=7.
+    for width in [3_u32, 7_u32] {
+        let hidden = 256_u32;
+        let spec = GatedShortConvSpec::new(hidden, width).expect("spec");
+        let ker_v = synth((hidden * width) as usize, 211 + u64::from(width));
+        let ker_s = Shape::new(&[u64::from(hidden), u64::from(width)]).expect("ks");
+        let hist_s = Shape::new(&[u64::from(width - 1), u64::from(hidden)]).expect("hs");
+        let dec_s = Shape::new(&[1, u64::from(hidden) * 3]).expect("ds");
+        let out_s = Shape::new(&[1, u64::from(hidden)]).expect("os");
+
+        let ck = cpu.upload_f32(ker_s, &ker_v).expect("ck");
+        let mut ch = cpu.allocate_f32(hist_s).expect("ch");
+        let gk = gpu.upload_f32(ker_s, &ker_v).expect("gk");
+        let mut gh = gpu.allocate_f32(hist_s).expect("gh");
+        gpu.reset_dispatch_counts();
+
+        for step in 0..4_u64 {
+            let pv = synth(hidden as usize * 3, 223 + step);
+            let cp = cpu.upload_f32(dec_s, &pv).expect("cp");
+            let gp = gpu.upload_f32(dec_s, &pv).expect("gp");
+            let mut co = cpu.allocate_f32(out_s).expect("co");
+            let mut go = gpu.allocate_f32(out_s).expect("go");
+            cpu.gated_short_convolution(&mut co, &cp, &ck, &mut ch, spec)
+                .expect("cpu conv");
+            gpu.gated_short_convolution(&mut go, &gp, &gk, &mut gh, spec)
+                .expect("gpu conv");
+            close(&read(&cpu, &co), &read(&gpu, &go));
+        }
+        assert_eq!(gpu.dispatch_counts().get("causal_conv_fused"), Some(&4));
+        close(&read(&cpu, &ch), &read(&gpu, &gh));
+    }
+
+    // Verify tiled Conv2d 3x3 stride-2 on multi-tile spatial dimensions (standard + depthwise).
+    for spec in [
+        Conv2dStride2Spec::new(1, 16, 32, 32, false, true).expect("std32"),
+        Conv2dStride2Spec::new(16, 16, 17, 25, true, false).expect("dw17x25"),
+    ] {
+        let in_n = usize::try_from(spec.input_shape().expect("s").element_count().expect("n"))
+            .expect("usize");
+        let w_n = usize::try_from(spec.weight_shape().expect("s").element_count().expect("n"))
+            .expect("usize");
+        let in_v = synth(in_n, 227);
+        let w_v = synth(w_n, 229);
+        let b_v = synth(spec.out_channels() as usize, 233);
+        let b_s = Shape::new(&[u64::from(spec.out_channels())]).expect("bs");
+
+        let ci = cpu
+            .upload_f32(spec.input_shape().expect("s"), &in_v)
+            .expect("ci");
+        let cw = cpu
+            .upload_f32(spec.weight_shape().expect("s"), &w_v)
+            .expect("cw");
+        let cb = cpu.upload_f32(b_s, &b_v).expect("cb");
+        let mut co = cpu
+            .allocate_f32(spec.output_shape().expect("s"))
+            .expect("co");
+        cpu.conv2d_3x3_stride2(&mut co, &ci, &cw, &cb, spec)
+            .expect("cpu conv2d");
+
+        gpu.reset_dispatch_counts();
+        let gi = gpu
+            .upload_f32(spec.input_shape().expect("s"), &in_v)
+            .expect("gi");
+        let gw = gpu
+            .upload_f32(spec.weight_shape().expect("s"), &w_v)
+            .expect("gw");
+        let gb = gpu.upload_f32(b_s, &b_v).expect("gb");
+        let mut go = gpu
+            .allocate_f32(spec.output_shape().expect("s"))
+            .expect("go");
+        gpu.conv2d_3x3_stride2(&mut go, &gi, &gw, &gb, spec)
+            .expect("gpu conv2d");
+        assert_eq!(
+            gpu.dispatch_counts().get("conv2d_3x3_stride2_tiled"),
+            Some(&1)
+        );
+        close(&read(&cpu, &co), &read(&gpu, &go));
+    }
+}

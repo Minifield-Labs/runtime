@@ -26,6 +26,7 @@ pub(crate) enum Kernel {
     AddBias = 20,
     Gelu = 21,
     Silu = 22,
+    #[allow(dead_code)]
     Conv2dStride2 = 23,
     AttentionFlashWarp = 24,
     AttentionFlashSplitk = 25,
@@ -33,11 +34,23 @@ pub(crate) enum Kernel {
     ArgmaxRowsWarp = 27,
     ArgmaxBlocksWarp = 28,
     ArgmaxFinalWarp = 29,
+    RmsNormWarp = 30,
+    RmsNormWarp32 = 31,
+    AddRmsNormWarp = 32,
+    RmsNormAddWarp = 33,
+    QkNormRopeWarp = 34,
+    CausalConvFused = 35,
+    LayerNormWarp = 36,
+    SigmoidGateHeadsVec4 = 37,
+    AddBiasVec4 = 38,
+    GeluVec4 = 39,
+    SiluVec4 = 40,
+    Conv2dStride2Tiled = 41,
 }
 
 impl Kernel {
     #[cfg(any(target_os = "linux", test))]
-    pub(crate) const ALL: [Self; 30] = [
+    pub(crate) const ALL: [Self; 42] = [
         Self::Elementwise,
         Self::RectCopy,
         Self::Gather,
@@ -68,6 +81,18 @@ impl Kernel {
         Self::ArgmaxRowsWarp,
         Self::ArgmaxBlocksWarp,
         Self::ArgmaxFinalWarp,
+        Self::RmsNormWarp,
+        Self::RmsNormWarp32,
+        Self::AddRmsNormWarp,
+        Self::RmsNormAddWarp,
+        Self::QkNormRopeWarp,
+        Self::CausalConvFused,
+        Self::LayerNormWarp,
+        Self::SigmoidGateHeadsVec4,
+        Self::AddBiasVec4,
+        Self::GeluVec4,
+        Self::SiluVec4,
+        Self::Conv2dStride2Tiled,
     ];
 
     pub(crate) const fn name(self) -> &'static str {
@@ -102,6 +127,18 @@ impl Kernel {
             Self::ArgmaxRowsWarp => "argmax_rows_warp",
             Self::ArgmaxBlocksWarp => "argmax_blocks_warp",
             Self::ArgmaxFinalWarp => "argmax_final_warp",
+            Self::RmsNormWarp => "rms_norm_warp",
+            Self::RmsNormWarp32 => "rms_norm_warp32",
+            Self::AddRmsNormWarp => "add_rms_norm_warp",
+            Self::RmsNormAddWarp => "rms_norm_add_warp",
+            Self::QkNormRopeWarp => "qk_norm_rope_warp",
+            Self::CausalConvFused => "causal_conv_fused",
+            Self::LayerNormWarp => "layer_norm_warp",
+            Self::SigmoidGateHeadsVec4 => "sigmoid_gate_heads_vec4",
+            Self::AddBiasVec4 => "add_bias_vec4",
+            Self::GeluVec4 => "gelu_vec4",
+            Self::SiluVec4 => "silu_vec4",
+            Self::Conv2dStride2Tiled => "conv2d_3x3_stride2_tiled",
         }
     }
 }
@@ -111,12 +148,16 @@ pub(crate) fn library_source() -> String {
     let baseline = include_str!("kernels.cu");
     let flash = include_str!("shaders/attention_flash.cu");
     let argmax = include_str!("shaders/argmax_warp.cu");
-    let mut source = String::with_capacity(baseline.len() + flash.len() + argmax.len() + 2);
+    let fused = include_str!("shaders/fused_ops.cu");
+    let mut source =
+        String::with_capacity(baseline.len() + flash.len() + argmax.len() + fused.len() + 3);
     source.push_str(baseline);
     source.push('\n');
     source.push_str(flash);
     source.push('\n');
     source.push_str(argmax);
+    source.push('\n');
+    source.push_str(fused);
     source
 }
 

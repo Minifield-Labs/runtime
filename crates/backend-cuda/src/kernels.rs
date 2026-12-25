@@ -46,11 +46,16 @@ pub(crate) enum Kernel {
     GeluVec4 = 39,
     SiluVec4 = 40,
     Conv2dStride2Tiled = 41,
+    PackedLinearGemv = 42,
+    PackedPairGemv = 43,
+    PackedLinearGemvK4 = 44,
+    PackedPairGemvK4 = 45,
+    DenseLinearGemv = 46,
 }
 
 impl Kernel {
     #[cfg(any(target_os = "linux", test))]
-    pub(crate) const ALL: [Self; 42] = [
+    pub(crate) const ALL: [Self; 47] = [
         Self::Elementwise,
         Self::RectCopy,
         Self::Gather,
@@ -93,6 +98,11 @@ impl Kernel {
         Self::GeluVec4,
         Self::SiluVec4,
         Self::Conv2dStride2Tiled,
+        Self::PackedLinearGemv,
+        Self::PackedPairGemv,
+        Self::PackedLinearGemvK4,
+        Self::PackedPairGemvK4,
+        Self::DenseLinearGemv,
     ];
 
     pub(crate) const fn name(self) -> &'static str {
@@ -139,6 +149,11 @@ impl Kernel {
             Self::GeluVec4 => "gelu_vec4",
             Self::SiluVec4 => "silu_vec4",
             Self::Conv2dStride2Tiled => "conv2d_3x3_stride2_tiled",
+            Self::PackedLinearGemv => "packed_linear_gemv",
+            Self::PackedPairGemv => "packed_pair_gemv",
+            Self::PackedLinearGemvK4 => "packed_linear_gemv_k4",
+            Self::PackedPairGemvK4 => "packed_pair_gemv_k4",
+            Self::DenseLinearGemv => "dense_linear_gemv",
         }
     }
 }
@@ -149,8 +164,10 @@ pub(crate) fn library_source() -> String {
     let flash = include_str!("shaders/attention_flash.cu");
     let argmax = include_str!("shaders/argmax_warp.cu");
     let fused = include_str!("shaders/fused_ops.cu");
-    let mut source =
-        String::with_capacity(baseline.len() + flash.len() + argmax.len() + fused.len() + 3);
+    let gemv = include_str!("shaders/packed_gemv.cu");
+    let mut source = String::with_capacity(
+        baseline.len() + flash.len() + argmax.len() + fused.len() + gemv.len() + 4,
+    );
     source.push_str(baseline);
     source.push('\n');
     source.push_str(flash);
@@ -158,6 +175,8 @@ pub(crate) fn library_source() -> String {
     source.push_str(argmax);
     source.push('\n');
     source.push_str(fused);
+    source.push('\n');
+    source.push_str(gemv);
     source
 }
 

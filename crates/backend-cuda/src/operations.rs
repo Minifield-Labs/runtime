@@ -204,6 +204,76 @@ impl CudaBackend {
             .dispatch(Kernel::RmsNorm, &[output, input, weight], &words, rows)
     }
 
+    fn dispatch_packed_single(
+        &self,
+        tokens: u64,
+        rows: u64,
+        width: u64,
+        buffers: &[&CudaBuffer],
+        words: &[u32],
+    ) -> Result<()> {
+        if tokens == 0 || rows == 0 {
+            return Ok(());
+        }
+        if (1..=4).contains(&tokens) && rows <= 2048 && width >= 1024 && width % 128 == 0 {
+            return self.device.launch(
+                Kernel::PackedLinearGemvK4,
+                buffers,
+                words,
+                [p(rows)?, p(tokens)?, 1],
+                [128, 1, 1],
+                0,
+            );
+        }
+        if (1..=7).contains(&tokens) && width % 128 == 0 {
+            return self.device.launch(
+                Kernel::PackedLinearGemv,
+                buffers,
+                words,
+                [p(rows.div_ceil(16))?, p(tokens)?, 1],
+                [128, 1, 1],
+                0,
+            );
+        }
+        self.device
+            .dispatch(Kernel::PackedLinear, buffers, words, product(tokens, rows)?)
+    }
+
+    fn dispatch_packed_pair(
+        &self,
+        tokens: u64,
+        rows: u64,
+        width: u64,
+        buffers: &[&CudaBuffer],
+        words: &[u32],
+    ) -> Result<()> {
+        if tokens == 0 || rows == 0 {
+            return Ok(());
+        }
+        if (1..=4).contains(&tokens) && rows <= 2048 && width >= 1024 && width % 128 == 0 {
+            return self.device.launch(
+                Kernel::PackedPairGemvK4,
+                buffers,
+                words,
+                [p(rows)?, p(tokens)?, 1],
+                [128, 1, 1],
+                0,
+            );
+        }
+        if (1..=7).contains(&tokens) && width % 128 == 0 {
+            return self.device.launch(
+                Kernel::PackedPairGemv,
+                buffers,
+                words,
+                [p(rows.div_ceil(16))?, p(tokens)?, 1],
+                [128, 1, 1],
+                0,
+            );
+        }
+        self.device
+            .dispatch(Kernel::PackedPair, buffers, words, product(tokens, rows)?)
+    }
+
     fn new_scratch(&self, shape: Shape) -> Result<CudaBuffer> {
         self.allocate_uninit(shape, DType::F32, AllocationClass::Scratch)
     }
@@ -773,11 +843,12 @@ impl InferenceOps for CudaBackend {
         scales: &CudaBuffer,
     ) -> Result<()> {
         let (tokens, rows, width, format) = self.packed_input(output, input, codes, scales)?;
-        self.device.dispatch(
-            Kernel::PackedLinear,
+        self.dispatch_packed_single(
+            tokens,
+            rows,
+            width,
             &[output, input, codes, scales, input],
             &[p(tokens)?, p(rows)?, p(width)?, format.id(), 0],
-            product(tokens, rows)?,
         )
     }
 
@@ -800,8 +871,10 @@ impl InferenceOps for CudaBackend {
         }
         Self::distinct(out_a, &[out_b, cb, sb])?;
         Self::distinct(out_b, &[ca, sa])?;
-        self.device.dispatch(
-            Kernel::PackedPair,
+        self.dispatch_packed_pair(
+            tokens,
+            rows,
+            width,
             &[out_a, out_b, input, ca, sa, cb, sb],
             &[
                 p(tokens)?,
@@ -811,7 +884,6 @@ impl InferenceOps for CudaBackend {
                 other.3.id(),
                 0,
             ],
-            product(tokens, rows)?,
         )
     }
 
@@ -829,11 +901,12 @@ impl InferenceOps for CudaBackend {
             return Err(ExecutorError::InvalidShape("CUDA SwiGLU inputs differ"));
         }
         Self::distinct(output, &[up])?;
-        self.device.dispatch(
-            Kernel::PackedLinear,
+        self.dispatch_packed_single(
+            tokens,
+            rows,
+            width,
             &[output, gate, codes, scales, up],
             &[p(tokens)?, p(rows)?, p(width)?, format.id(), 1],
-            product(tokens, rows)?,
         )
     }
 
@@ -854,8 +927,10 @@ impl InferenceOps for CudaBackend {
             ));
         }
         Self::distinct(output, &[cb, sb])?;
-        self.device.dispatch(
-            Kernel::PackedPair,
+        self.dispatch_packed_pair(
+            tokens,
+            rows,
+            width,
             &[output, output, input, ca, sa, cb, sb],
             &[
                 p(tokens)?,
@@ -865,7 +940,6 @@ impl InferenceOps for CudaBackend {
                 format_b.id(),
                 1,
             ],
-            product(tokens, rows)?,
         )
     }
 
@@ -1047,10 +1121,24 @@ impl InferenceOps for CudaBackend {
         let width = i.dim(1)?;
         self.output(output, Shape::new(&[tokens, rows])?)?;
         Self::distinct(output, &[input, weight])?;
+        if tokens == 0 || rows == 0 {
+            return Ok(());
+        }
+        let words = [p(tokens)?, p(rows)?, p(width)?];
+        if (1..=7).contains(&tokens) && width >= 64 && width % 4 == 0 {
+            return self.device.launch(
+                Kernel::DenseLinearGemv,
+                &[output, input, weight],
+                &words,
+                [p(rows.div_ceil(16))?, p(tokens)?, 1],
+                [128, 1, 1],
+                0,
+            );
+        }
         self.device.dispatch(
             Kernel::DenseLinear,
             &[output, input, weight],
-            &[p(tokens)?, p(rows)?, p(width)?],
+            &words,
             product(tokens, rows)?,
         )
     }

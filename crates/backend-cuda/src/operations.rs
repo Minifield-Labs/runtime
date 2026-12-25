@@ -215,6 +215,16 @@ impl CudaBackend {
         if tokens == 0 || rows == 0 {
             return Ok(());
         }
+        if tokens >= 8 && width % 128 == 0 {
+            return self.device.launch(
+                Kernel::PackedLinearMma,
+                buffers,
+                words,
+                [p(rows.div_ceil(64))?, p(tokens.div_ceil(32))?, 1],
+                [128, 1, 1],
+                0,
+            );
+        }
         if (1..=4).contains(&tokens) && rows <= 2048 && width >= 1024 && width % 128 == 0 {
             return self.device.launch(
                 Kernel::PackedLinearGemvK4,
@@ -249,6 +259,16 @@ impl CudaBackend {
     ) -> Result<()> {
         if tokens == 0 || rows == 0 {
             return Ok(());
+        }
+        if tokens >= 8 && width % 128 == 0 {
+            return self.device.launch(
+                Kernel::PackedPairMma,
+                buffers,
+                words,
+                [p(rows.div_ceil(64))?, p(tokens.div_ceil(32))?, 1],
+                [128, 1, 1],
+                0,
+            );
         }
         if (1..=4).contains(&tokens) && rows <= 2048 && width >= 1024 && width % 128 == 0 {
             return self.device.launch(
@@ -1125,6 +1145,22 @@ impl InferenceOps for CudaBackend {
             return Ok(());
         }
         let words = [p(tokens)?, p(rows)?, p(width)?];
+        if tokens >= 8 {
+            if self
+                .device
+                .cublas_sgemm(output, input, weight, words[0], words[1], words[2])?
+            {
+                return Ok(());
+            }
+            return self.device.launch(
+                Kernel::DenseLinearGemm,
+                &[output, input, weight],
+                &words,
+                [p(rows.div_ceil(32))?, p(tokens.div_ceil(32))?, 1],
+                [16, 16, 1],
+                0,
+            );
+        }
         if (1..=7).contains(&tokens) && width >= 64 && width % 4 == 0 {
             return self.device.launch(
                 Kernel::DenseLinearGemv,

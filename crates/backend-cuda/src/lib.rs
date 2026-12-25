@@ -384,6 +384,36 @@ impl Device {
         *counts.entry(kernel.name()).or_insert(0) += 1;
         Ok(())
     }
+
+    fn cublas_sgemm(
+        &self,
+        out: &CudaBuffer,
+        input: &CudaBuffer,
+        weight: &CudaBuffer,
+        tokens: u32,
+        rows: u32,
+        width: u32,
+    ) -> Result<bool> {
+        self.reap();
+        let ran = self.raw.cublas_sgemm(
+            out.allocation.raw()?,
+            input.allocation.raw()?,
+            weight.allocation.raw()?,
+            tokens,
+            rows,
+            width,
+        )?;
+        if ran {
+            self.retain(&[
+                Rc::clone(&out.allocation),
+                Rc::clone(&input.allocation),
+                Rc::clone(&weight.allocation),
+            ]);
+            let mut counts = self.counts.borrow_mut();
+            *counts.entry("cublas_sgemm").or_insert(0) += 1;
+        }
+        Ok(ran)
+    }
 }
 
 /// Owned native CUDA buffer bound to one backend instance and generation.

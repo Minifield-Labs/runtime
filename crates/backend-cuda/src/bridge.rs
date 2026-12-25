@@ -21,6 +21,9 @@ mod native {
     const CU_MEMHOSTALLOC_PORTABLE: u32 = 1;
     const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
     const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
+    const CUBLAS_STATUS_SUCCESS: c_int = 0;
+    const CUBLAS_OP_N: c_int = 0;
+    const CUBLAS_OP_T: c_int = 1;
 
     type CuDevice = c_int;
     type CuContext = *mut c_void;
@@ -30,6 +33,7 @@ mod native {
     type CuEvent = *mut c_void;
     type CuDevicePtr = u64;
     type NvrtcProgram = *mut c_void;
+    type CublasHandle = *mut c_void;
 
     unsafe extern "C" {
         fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
@@ -202,12 +206,49 @@ mod native {
         }
     }
 
+    struct CublasFns {
+        create: unsafe extern "C" fn(*mut CublasHandle) -> c_int,
+        destroy: unsafe extern "C" fn(CublasHandle) -> c_int,
+        set_stream: unsafe extern "C" fn(CublasHandle, CuStream) -> c_int,
+        sgemm: unsafe extern "C" fn(
+            CublasHandle,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            *const f32,
+            *const c_void,
+            c_int,
+            *const c_void,
+            c_int,
+            *const f32,
+            *mut c_void,
+            c_int,
+        ) -> c_int,
+    }
+
+    impl CublasFns {
+        fn load(lib: &DynLib) -> Option<Self> {
+            // SAFETY: symbol names match the cuBLAS C API signatures.
+            unsafe {
+                Some(Self {
+                    create: lib.sym(c"cublasCreate_v2").ok()?,
+                    destroy: lib.sym(c"cublasDestroy_v2").ok()?,
+                    set_stream: lib.sym(c"cublasSetStream_v2").ok()?,
+                    sgemm: lib.sym(c"cublasSgemm_v2").ok()?,
+                })
+            }
+        }
+    }
+
     /// Shared CUDA context ownership so buffers/events/staging dropped after
     /// `CudaBackend` still free cleanly before `cuCtxDestroy_v2`.
     struct ContextHandle {
         _cuda_lib: DynLib,
         _nvrtc_lib: DynLib,
         _cublas_lib: Option<DynLib>,
+        cublas: Option<(CublasFns, CublasHandle)>,
         fns: DriverFns,
         ctx: CuContext,
         stream: CuStream,
@@ -233,6 +274,11 @@ mod native {
             // so all child allocations are already freed before this runs.
             unsafe {
                 let _ = (self.fns.cu_ctx_set_current)(self.ctx);
+                if let Some((cublas, handle)) = &self.cublas
+                    && !handle.is_null()
+                {
+                    let _ = (cublas.destroy)(*handle);
+                }
                 if !self.module.is_null() {
                     let _ = (self.fns.cu_module_unload)(self.module);
                 }
@@ -594,10 +640,27 @@ mod native {
                 functions.push(func);
             }
 
+            let cublas = cublas_lib.as_ref().and_then(|lib| {
+                let cfns = CublasFns::load(lib)?;
+                let mut h: CublasHandle = ptr::null_mut();
+                // SAFETY: current context is active; creating cuBLAS handle bound to `stream`.
+                if unsafe { (cfns.create)(&raw mut h) } != CUBLAS_STATUS_SUCCESS || h.is_null() {
+                    return None;
+                }
+                if unsafe { (cfns.set_stream)(h, stream) } != CUBLAS_STATUS_SUCCESS {
+                    unsafe {
+                        let _ = (cfns.destroy)(h);
+                    }
+                    return None;
+                }
+                Some((cfns, h))
+            });
+
             let handle = Rc::new(ContextHandle {
                 _cuda_lib: cuda_lib,
                 _nvrtc_lib: nvrtc_lib,
                 _cublas_lib: cublas_lib,
+                cublas,
                 fns,
                 ctx,
                 stream,
@@ -820,6 +883,55 @@ mod native {
             }
             Ok(())
         }
+
+        pub(crate) fn cublas_sgemm(
+            &self,
+            out: &Buffer,
+            input: &Buffer,
+            weight: &Buffer,
+            tokens: u32,
+            rows: u32,
+            width: u32,
+        ) -> Result<bool> {
+            let Some((cfns, handle)) = &self.ctx.cublas else {
+                return Ok(false);
+            };
+            let (Ok(m), Ok(n), Ok(k)) = (
+                c_int::try_from(rows),
+                c_int::try_from(tokens),
+                c_int::try_from(width),
+            ) else {
+                return Ok(false);
+            };
+            self.ctx.make_current()?;
+            let alpha = 1.0_f32;
+            let beta = 0.0_f32;
+            // Row-major Out[T, R] = In[T, K] * W[R, K]^T maps to col-major
+            // Out^T[R, T] = W^T[K, R]^T * In^T[K, T].
+            // SAFETY: valid device pointers and leading dimensions checked by caller.
+            let rc = unsafe {
+                (cfns.sgemm)(
+                    *handle,
+                    CUBLAS_OP_T,
+                    CUBLAS_OP_N,
+                    m,
+                    n,
+                    k,
+                    &raw const alpha,
+                    weight.device_ptr() as *const c_void,
+                    k,
+                    input.device_ptr() as *const c_void,
+                    k,
+                    &raw const beta,
+                    out.device_ptr() as *mut c_void,
+                    m,
+                )
+            };
+            if rc != CUBLAS_STATUS_SUCCESS {
+                return Err(ExecutorError::BackendFailure("cuBLAS SGEMM failed"));
+            }
+            Ok(true)
+        }
     }
 }
 
@@ -916,6 +1028,18 @@ mod unsupported {
             _block: [u32; 3],
             _shared_mem: u32,
         ) -> Result<()> {
+            Err(ExecutorError::Unsupported("native CUDA requires Linux"))
+        }
+
+        pub(crate) fn cublas_sgemm(
+            &self,
+            _out: &Buffer,
+            _input: &Buffer,
+            _weight: &Buffer,
+            _tokens: u32,
+            _rows: u32,
+            _width: u32,
+        ) -> Result<bool> {
             Err(ExecutorError::Unsupported("native CUDA requires Linux"))
         }
     }

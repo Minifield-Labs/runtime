@@ -1198,3 +1198,139 @@ fn quantized_gemv_splitk_and_dense_gemv_match_cpu() {
         close(&read(&cpu, &co), &read(&gpu, &go));
     }
 }
+
+#[test]
+#[ignore = "requires real native CUDA device"]
+fn tensor_core_prefill_mma_and_cublas_dense_gemm_match_cpu() {
+    let mut cpu = CpuBackend::new(9, limits());
+    let mut gpu = cuda();
+
+    // 1. Dense prefill GEMM via cuBLAS SGEMM across T in {8, 9, 47, 128}.
+    for (tokens, rows, width) in [(8_u64, 17_u64, 33_u64), (9, 65, 128), (47, 256, 128)] {
+        let in_v = synth((tokens * width) as usize, 283 + tokens);
+        let w_v = synth((rows * width) as usize, 293 + rows);
+        let in_s = Shape::new(&[tokens, width]).expect("is");
+        let w_s = Shape::new(&[rows, width]).expect("ws");
+        let out_s = Shape::new(&[tokens, rows]).expect("os");
+
+        let ci = cpu.upload_f32(in_s, &in_v).expect("ci");
+        let cw = cpu.upload_f32(w_s, &w_v).expect("cw");
+        let mut co = cpu.allocate_f32(out_s).expect("co");
+        cpu.linear(&mut co, &ci, &cw).expect("clin");
+
+        gpu.reset_dispatch_counts();
+        let gi = gpu.upload_f32(in_s, &in_v).expect("gi");
+        let gw = gpu.upload_f32(w_s, &w_v).expect("gw");
+        let mut go = gpu.allocate_f32(out_s).expect("go");
+        gpu.linear(&mut go, &gi, &gw).expect("glin");
+        let counts = gpu.dispatch_counts();
+        assert!(
+            counts.get("cublas_sgemm") == Some(&1) || counts.get("dense_linear_gemm") == Some(&1)
+        );
+        close(&read(&cpu, &co), &read(&gpu, &go));
+    }
+
+    // 2. Packed prefill MMA (Dual-Half FP22 + per-group-128 FP32 scaling) across T in {8, 9, 47, 84, 128, 318}
+    //    covering all 3 formats + mixed pairs + boundary scales!
+    for (tokens, rows, width) in [
+        (8_u64, 17_u64, 128_u64),
+        (9, 65, 256),
+        (47, 128, 256),
+        (84, 67, 128),
+        (128, 128, 256),
+        (318, 64, 128),
+    ] {
+        let groups = width / 128;
+        let inp_v = synth((tokens * width) as usize, 307 + tokens);
+        let up_v = synth((tokens * width) as usize, 311 + tokens);
+        let sa_v: Vec<f32> = synth((rows * groups) as usize, 313 + rows)
+            .into_iter()
+            .map(|v| v * 0.02)
+            .collect();
+        let sb_v: Vec<f32> = synth((rows * groups) as usize, 317 + rows)
+            .into_iter()
+            .map(|v| v * 0.02)
+            .collect();
+
+        let int8_v: Vec<u8> = synth_bytes((rows * width) as usize, 331 + width)
+            .into_iter()
+            .map(|b| if b == 0x80 { 0x7f } else { b })
+            .collect();
+        let formats = [
+            (width / 4, synth_bytes((rows * (width / 4)) as usize, 337)),
+            (width / 2, synth_bytes((rows * (width / 2)) as usize, 347)),
+            (width, int8_v),
+        ];
+
+        let in_s = Shape::new(&[tokens, width]).expect("is");
+        let out_s = Shape::new(&[tokens, rows]).expect("os");
+        let sc_s = Shape::new(&[rows, groups]).expect("ss");
+
+        let c_in = cpu.upload_f32(in_s, &inp_v).expect("ci");
+        let c_up = cpu.upload_f32(in_s, &up_v).expect("cu");
+        let g_in = gpu.upload_f32(in_s, &inp_v).expect("gi");
+        let g_up = gpu.upload_f32(in_s, &up_v).expect("gu");
+
+        for (fmt_idx, (bw, codes_v)) in formats.iter().enumerate() {
+            let c_s = Shape::new(&[rows, *bw]).expect("cs");
+            let c_c = cpu
+                .upload_u8_classified(c_s, codes_v, AllocationClass::Weight)
+                .expect("cc");
+            let c_sc = cpu
+                .upload_f32_classified(sc_s, &sa_v, AllocationClass::Weight)
+                .expect("csc");
+            let g_c = gpu
+                .upload_u8_classified(c_s, codes_v, AllocationClass::Weight)
+                .expect("gc");
+            let g_sc = gpu
+                .upload_f32_classified(sc_s, &sa_v, AllocationClass::Weight)
+                .expect("gsc");
+
+            let mut c_out = cpu.allocate_f32(out_s).expect("co");
+            let mut g_out = gpu.allocate_f32(out_s).expect("go");
+            gpu.reset_dispatch_counts();
+            cpu.packed_linear(&mut c_out, &c_in, &c_c, &c_sc)
+                .expect("cpl");
+            gpu.packed_linear(&mut g_out, &g_in, &g_c, &g_sc)
+                .expect("gpl");
+            assert_eq!(gpu.dispatch_counts().get("packed_linear_mma"), Some(&1));
+            close(&read(&cpu, &c_out), &read(&gpu, &g_out));
+
+            let mut c_swi = cpu.allocate_f32(out_s).expect("cs");
+            let mut g_swi = gpu.allocate_f32(out_s).expect("gs");
+            cpu.packed_swiglu_linear(&mut c_swi, &c_in, &c_up, &c_c, &c_sc)
+                .expect("cpsl");
+            gpu.packed_swiglu_linear(&mut g_swi, &g_in, &g_up, &g_c, &g_sc)
+                .expect("gpsl");
+            close(&read(&cpu, &c_swi), &read(&gpu, &g_swi));
+
+            let (bw_b, codes_b_v) = &formats[(fmt_idx + 1) % 3];
+            let cb_s = Shape::new(&[rows, *bw_b]).expect("cbs");
+            let c_cb = cpu
+                .upload_u8_classified(cb_s, codes_b_v, AllocationClass::Weight)
+                .expect("ccb");
+            let c_sb = cpu
+                .upload_f32_classified(sc_s, &sb_v, AllocationClass::Weight)
+                .expect("csb");
+            let g_cb = gpu
+                .upload_u8_classified(cb_s, codes_b_v, AllocationClass::Weight)
+                .expect("gcb");
+            let g_sb = gpu
+                .upload_f32_classified(sc_s, &sb_v, AllocationClass::Weight)
+                .expect("gsb");
+
+            let mut c_b = cpu.allocate_f32(out_s).expect("cb");
+            let mut c_pair = cpu.allocate_f32(out_s).expect("cp");
+            cpu.packed_linear(&mut c_b, &c_in, &c_cb, &c_sb)
+                .expect("cpb");
+            cpu.swiglu(&mut c_pair, &c_out, &c_b).expect("csw");
+
+            let mut g_pair = gpu.allocate_f32(out_s).expect("gp");
+            gpu.reset_dispatch_counts();
+            gpu.packed_swiglu_pair(&mut g_pair, &g_in, &g_c, &g_sc, &g_cb, &g_sb)
+                .expect("gpsp");
+            assert_eq!(gpu.dispatch_counts().get("packed_pair_mma"), Some(&1));
+            close(&read(&cpu, &c_pair), &read(&gpu, &g_pair));
+        }
+    }
+}

@@ -62,7 +62,7 @@ A browser-specific failure blocks browser support. Native Metal parity doesn't c
 
 ## Publication checklist
 
-The [runtime build workflow](../.github/workflows/build.yml) publishes the 7 target packages from `main` on pushes, manual runs, and a nightly schedule at 03:17 America/Toronto. Nightly runs use the same dated versioning and Cloudflare R2 release path as push builds.
+The [runtime build workflow](../.github/workflows/build.yml) builds and publishes 9 target packages (6 native CLI packages, 2 Linux CUDA packages containing `minifield-eval` and `minifield-voice-bench`, and 1 browser WASM package) from `main` on pushes, manual runs, and a nightly schedule at 03:17 America/Toronto. Pushes to `main` and manual runs publish both a Cloudflare R2 release and a dated GitHub Release (`vYYYY.MM.DD.<run_number>`) with all tarballs and `SHA256SUMS`; nightly runs continue publishing to Cloudflare R2 without creating empty daily GitHub Releases.
 
 - A fresh clone runs portable checks without sibling repositories, private models, or global Python packages.
 - README commands, supported-format claims, active links, and crate paths match the tree.

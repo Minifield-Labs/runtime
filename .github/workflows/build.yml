@@ -87,6 +87,54 @@ jobs:
           retention-days: 7
           compression-level: 0
 
+  cuda:
+    name: CUDA (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.89.0
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build CUDA runtime binaries
+        env:
+          BUILD_TARGET: ${{ matrix.target }}
+        run: >-
+          cargo build --locked --release --target "$BUILD_TARGET"
+          -p minifield-evaluation --features cuda --bins
+      - name: Package CUDA runtime binaries
+        env:
+          BUILD_TARGET: ${{ matrix.target }}
+        run: |
+          package="minifield-cuda-$BUILD_TARGET"
+          mkdir -p "dist/$package"
+          cp "target/$BUILD_TARGET/release/minifield-eval" "dist/$package/"
+          cp "target/$BUILD_TARGET/release/minifield-voice-bench" "dist/$package/"
+          cp LICENSE THIRD_PARTY.md "dist/$package/"
+          printf '%s\n' "$GITHUB_SHA" > "dist/$package/REVISION"
+          tar -czf "dist/$package.tar.gz" -C dist "$package"
+      - name: Upload CUDA runtime binaries
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: minifield-cuda-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
   wasm:
     name: Browser (wasm32-unknown-unknown)
     runs-on: ubuntu-24.04
@@ -145,7 +193,7 @@ jobs:
 
   cloudflare:
     name: Publish runtime to Cloudflare R2
-    needs: [native, wasm]
+    needs: [native, cuda, wasm]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -222,3 +270,48 @@ jobs:
             printf '\nRuntime JS: %s/minifield_web_demo.js\n\nRuntime WASM: %s/minifield_web_demo_bg.wasm\n\nPackages and checksums: %s/downloads/\n' \
               "$public_url" "$public_url" "$public_url" >> "$GITHUB_STEP_SUMMARY"
           fi
+
+  github-release:
+    name: Publish GitHub Release
+    needs: [native, cuda, wasm]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'schedule'
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Choose release version
+        id: release
+        run: |
+          version="$(TZ=America/Toronto date +%Y.%m.%d).$GITHUB_RUN_NUMBER"
+          if [ "$GITHUB_RUN_ATTEMPT" -gt 1 ]; then
+            version="$version-r$GITHUB_RUN_ATTEMPT"
+          fi
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - name: Download this build's runtime packages
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: minifield-*
+          path: artifacts
+          merge-multiple: true
+      - name: Generate package checksums
+        run: |
+          count=$(find artifacts -maxdepth 1 -name '*.tar.gz' | wc -l)
+          test "$count" -eq 9
+          (cd artifacts && sha256sum ./*.tar.gz > SHA256SUMS)
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          tag="v$RELEASE_VERSION"
+          url=$(gh release create "$tag" \
+            artifacts/*.tar.gz artifacts/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Runtime $tag" \
+            --generate-notes)
+          printf 'GitHub Release: %s\n' "$url" >> "$GITHUB_STEP_SUMMARY"

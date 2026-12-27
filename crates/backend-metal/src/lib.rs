@@ -9,8 +9,6 @@
 
 #[allow(unsafe_code)]
 mod bridge;
-#[cfg(test)]
-mod cache_tests;
 mod completion;
 mod encoder;
 mod kernels;
@@ -26,43 +24,12 @@ use minifield_engine_api::{
     BufferDescriptor, DType, DTypeSet, ExecutorError, OperationKind, OperationSet, PrecisionPolicy,
     ResourceLimits, ResourceReport, Result, Shape, TensorLayout,
 };
-use minifield_kernel_cache::{KernelCacheConfig, KernelCacheReport};
 use packed::Geometry;
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
     rc::Rc,
 };
-
-#[cfg(any(target_os = "macos", test))]
-fn archive_key(
-    architecture: &str,
-    os: &str,
-    source: &str,
-    ir: Option<&[u8]>,
-    fast_math: bool,
-) -> minifield_kernel_cache::Key {
-    use minifield_kernel_cache::{Key, Kind, digest_hex};
-    let mode = ir.map_or("source", |_| "metallib");
-    let digest = ir.map(digest_hex);
-    let math = if fast_math {
-        "-ffast-math"
-    } else {
-        library_source::MATH
-    };
-    Key::new(
-        Kind::Metal,
-        architecture,
-        os,
-        source.as_bytes(),
-        &[
-            mode,
-            digest.as_deref().unwrap_or_default(),
-            library_source::LANGUAGE,
-            math,
-        ],
-    )
-}
 
 /// Actual native device identity, with no WebGPU adapter involved.
 #[derive(Clone, Debug)]
@@ -341,28 +308,7 @@ pub struct MetalBackend {
 }
 impl MetalBackend {
     pub fn new(owner: u64, limits: ResourceLimits) -> Result<Self> {
-        Self::new_with_kernel_cache(owner, limits, &KernelCacheConfig::default())
-    }
-
-    /// Observed native compilation and binary-archive use during construction.
-    #[must_use]
-    pub fn kernel_cache_report(&self) -> &KernelCacheReport {
-        &self.device.raw.report
-    }
-
-    /// Construct a native device, optionally persisting its compute pipelines.
-    ///
-    /// # Errors
-    /// Returns an error for invalid settings or a failed native construction.
-    /// Storage and archive failures fall back to ordinary pipeline creation.
-    pub fn new_with_kernel_cache(
-        owner: u64,
-        limits: ResourceLimits,
-        cache: &KernelCacheConfig,
-    ) -> Result<Self> {
-        minifield_kernel_cache::validate(cache)
-            .map_err(|_| ExecutorError::InvalidArgument("invalid kernel cache settings"))?;
-        let raw = bridge::Device::new_with_kernel_cache(cache)?;
+        let raw = bridge::Device::new()?;
         let (name, registry_id, device_max) = raw.info();
         let identity = BackendIdentity {
             kind: BackendKind::Metal,

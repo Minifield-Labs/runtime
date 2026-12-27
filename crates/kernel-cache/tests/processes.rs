@@ -1,7 +1,7 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 #![allow(clippy::expect_used)]
 
-use minifield_kernel_cache::{CacheRoute, KernelCacheConfig, Key, Kind, clear, ptx};
+use minifield_kernel_cache::{CacheRoute, KernelCacheConfig, Key, clear, ptx};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::os::unix::fs::DirBuilderExt;
@@ -11,7 +11,7 @@ use std::sync::{Arc, Barrier, mpsc};
 use std::time::{Duration, Instant};
 
 fn key(i: u8) -> Key {
-    Key::new(Kind::Ptx, "test", "1", &[i], &[])
+    Key::new("test", "1", &[i], &[])
 }
 fn config(path: &Path) -> KernelCacheConfig {
     KernelCacheConfig {

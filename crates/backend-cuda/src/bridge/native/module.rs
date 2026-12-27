@@ -10,7 +10,7 @@ use crate::{
     kernels::{self, Kernel},
 };
 use minifield_engine_api::{ExecutorError, Result};
-use minifield_kernel_cache::{KernelCacheConfig, KernelCacheReport, Key, Kind};
+use minifield_kernel_cache::{KernelCacheConfig, KernelCacheReport, Key};
 use std::{cell::Cell, ffi::CString, ptr};
 
 pub(super) fn initialize(
@@ -26,7 +26,7 @@ pub(super) fn initialize(
     let source = kernels::library_source();
     let mut report = KernelCacheReport {
         architecture: format!("sm_{major}{minor}"),
-        driver_or_os: info.driver_version.to_string(),
+        driver: info.driver_version.to_string(),
         registered_kernels: Kernel::ALL.len(),
         ..KernelCacheReport::default()
     };
@@ -36,9 +36,8 @@ pub(super) fn initialize(
         || {
             (info.driver_version != 0).then(|| {
                 Key::new(
-                    Kind::Ptx,
                     &report.architecture,
-                    &report.driver_or_os,
+                    &report.driver,
                     source.as_bytes(),
                     &flags,
                 )

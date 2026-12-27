@@ -1,4 +1,4 @@
-//! One native constructor per process. Matched runs compare fresh child processes.
+//! One CUDA constructor per process. Matched runs compare fresh child processes.
 
 #[path = "../src/cache_args.rs"]
 mod cache_args;
@@ -13,27 +13,20 @@ fn main() -> Result<()> {
     let (args, config) = cache_args::parse(std::env::args_os().skip(1))?;
     let [flag, device, mode, value] = args.as_slice() else {
         return Err(
-            "use --backend metal|cuda:0 and --expect disabled|populated|hit or --rounds N".into(),
+            "use --backend cuda:0 and --expect disabled|populated|hit or --rounds N".into(),
         );
     };
-    let device = device.to_str().ok_or("invalid backend")?;
     let value = value.to_str().ok_or("invalid mode value")?;
-    if flag != "--backend" || !matches!(device, "metal" | "cuda:0") {
-        return Err("expected --backend metal or --backend cuda:0".into());
-    }
-    if !matches!(
-        (std::env::consts::OS, device),
-        ("macos", "metal") | ("linux", "cuda:0")
-    ) {
-        return Err("requested native backend isn't available on this platform".into());
+    if flag != "--backend" || device != "cuda:0" {
+        return Err("expected --backend cuda:0".into());
     }
     let result = match mode.to_str() {
-        Some("--rounds") if config.enabled => matched(device, &config, value.parse()?)?,
+        Some("--rounds") if config.enabled => matched(&config, value.parse()?)?,
         Some("--expect") if matches!(value, "hit" | "populated" | "disabled") => {
             if config.enabled == (value == "disabled") {
                 return Err("cache options must agree with the requested route".into());
             }
-            probe(device, &config, value)?
+            probe(&config, value)?
         }
         _ => return Err("invalid expectation or missing --kernel-cache for --rounds".into()),
     };
@@ -42,14 +35,14 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn matched(device: &str, config: &KernelCacheConfig, rounds: usize) -> Result<Value> {
+fn matched(config: &KernelCacheConfig, rounds: usize) -> Result<Value> {
     if rounds < 6 {
         return Err("at least six matched rounds required".into());
     }
     let executable = std::env::current_exe()?;
     let sample = |expected: &str| -> Result<Value> {
         let mut command = Command::new(&executable);
-        command.args(["--backend", device, "--expect", expected]);
+        command.args(["--backend", "cuda:0", "--expect", expected]);
         if expected != "disabled" {
             command
                 .arg("--kernel-cache")
@@ -99,12 +92,9 @@ fn matched(device: &str, config: &KernelCacheConfig, rounds: usize) -> Result<Va
     Ok(result)
 }
 
-#[cfg(not(any(
-    all(target_os = "macos", feature = "metal"),
-    all(target_os = "linux", feature = "cuda")
-)))]
-fn probe(_: &str, _: &KernelCacheConfig, _: &str) -> Result<Value> {
-    Err("build with --features metal on macOS or --features cuda on Linux".into())
+#[cfg(not(all(target_os = "linux", feature = "cuda")))]
+fn probe(_: &KernelCacheConfig, _: &str) -> Result<Value> {
+    Err("build with --features cuda on Linux".into())
 }
 
 mod evidence {
@@ -117,18 +107,10 @@ mod evidence {
         Ok(())
     }
 
-    #[cfg(any(
-        test,
-        all(target_os = "macos", feature = "metal"),
-        all(target_os = "linux", feature = "cuda")
-    ))]
+    #[cfg(any(test, all(target_os = "linux", feature = "cuda")))]
     pub(super) use validation::{N, argmax, dispatch, validate};
 
-    #[cfg(any(
-        test,
-        all(target_os = "macos", feature = "metal"),
-        all(target_os = "linux", feature = "cuda")
-    ))]
+    #[cfg(any(test, all(target_os = "linux", feature = "cuda")))]
     mod validation {
         use super::Result;
         use minifield_kernel_cache::{CacheRoute, KernelCacheReport};
@@ -138,9 +120,8 @@ mod evidence {
         type Counts = BTreeMap<&'static str, u64>;
 
         pub(crate) fn validate(
-            device: &str,
             api: &str,
-            ordinal: Option<u32>,
+            ordinal: u32,
             expected: &str,
             report: &KernelCacheReport,
         ) -> Result<&'static str> {
@@ -152,30 +133,21 @@ mod evidence {
             };
             let hit = report.route == CacheRoute::Hit;
             let count = report.registered_kernels;
-            let complete = match (device, api, ordinal) {
-                ("cuda:0", "cuda", Some(0)) => {
-                    report.source_compiles == usize::from(!hit)
-                        && report.nvrtc_opens == usize::from(!hit)
-                        && report.module_loads == 1
-                        && report.cached_modules == usize::from(hit)
-                        && report.resolved_functions == count
-                }
-                ("metal", "metal", None) => {
-                    report.source_compiles == usize::from(report.route == CacheRoute::Disabled)
-                        && report.archive_pipelines == if hit { count } else { 0 }
-                }
-                _ => false,
-            };
             if route != expected
-                || !complete
+                || api != "cuda"
+                || ordinal != 0
+                || report.source_compiles != usize::from(!hit)
+                || report.nvrtc_opens != usize::from(!hit)
+                || report.module_loads != 1
+                || report.cached_modules != usize::from(hit)
+                || report.resolved_functions != count
                 || count == 0
                 || report.architecture.is_empty()
-                || report.driver_or_os.is_empty()
+                || report.driver.is_empty()
             {
-                return Err(format!(
-                    "expected {device} {expected}, got {api} {ordinal:?} {report:?}"
-                )
-                .into());
+                return Err(
+                    format!("expected cuda:0 {expected}, got {api}:{ordinal} {report:?}").into(),
+                );
             }
             Ok(route)
         }
@@ -215,60 +187,43 @@ mod evidence {
     }
 }
 
-#[cfg(any(
-    all(target_os = "macos", feature = "metal"),
-    all(target_os = "linux", feature = "cuda")
-))]
+#[cfg(all(target_os = "linux", feature = "cuda"))]
 use native::probe;
 
-#[cfg(any(
-    all(target_os = "macos", feature = "metal"),
-    all(target_os = "linux", feature = "cuda")
-))]
+#[cfg(all(target_os = "linux", feature = "cuda"))]
 mod native {
     use super::{
         KernelCacheConfig, Result, Value,
         evidence::{N, argmax, dispatch, validate},
         json,
     };
-    #[cfg(target_os = "linux")]
     use minifield_backend_cuda::CudaBackend as Backend;
-    #[cfg(target_os = "macos")]
-    use minifield_backend_metal::MetalBackend as Backend;
     use minifield_engine_api::{
         AllocationClass, CompletionPoll, InferenceCompletion, InferenceOps, ResourceLimits, Shape,
     };
     use std::time::{Duration, Instant};
 
-    pub(super) fn probe(device: &str, config: &KernelCacheConfig, expected: &str) -> Result<Value> {
+    pub(super) fn probe(config: &KernelCacheConfig, expected: &str) -> Result<Value> {
         let limits = ResourceLimits {
             max_allocation_bytes: 64 << 20,
             max_total_bytes: 256 << 20,
             max_pending_operations: 64,
         };
         let started = Instant::now();
-        #[cfg(target_os = "linux")]
         let mut backend = Backend::new_on_device_with_kernel_cache(91, 0, limits, config)?;
-        #[cfg(target_os = "macos")]
-        let mut backend = Backend::new_with_kernel_cache(91, limits, config)?;
         let construction_seconds = started.elapsed().as_secs_f64();
         let report = backend.kernel_cache_report();
         let info = backend.device_info();
-        #[cfg(target_os = "linux")]
-        let (implementation, ordinal, registry_id) =
-            ("native_cuda", Some(info.ordinal), None::<u64>);
-        #[cfg(target_os = "macos")]
-        let (implementation, ordinal, registry_id) = ("native_metal", None, Some(info.registry_id));
-        let route = validate(device, info.api, ordinal, expected, report)?;
+        let route = validate(info.api, info.ordinal, expected, report)?;
         let mut record = json!({
             "construction_seconds":construction_seconds, "route":route,
             "source_compiles":report.source_compiles,"nvrtc_opens":report.nvrtc_opens,
             "cached_modules":report.cached_modules,"module_loads":report.module_loads,
-            "resolved_functions":report.resolved_functions,"archive_pipelines":report.archive_pipelines,
+            "resolved_functions":report.resolved_functions,
             "evidence":{
-                "implementation":implementation,"api":info.api,"device":info.name,
-                "ordinal":ordinal,"registry_id":registry_id,"architecture":report.architecture,
-                "driver_or_os":report.driver_or_os,"registered_kernels":report.registered_kernels,
+                "implementation":"native_cuda","api":info.api,"device":info.name,
+                "ordinal":info.ordinal,"architecture":report.architecture,
+                "driver":report.driver,"registered_kernels":report.registered_kernels,
             }
         });
         let mut workloads = Vec::new();
@@ -393,30 +348,24 @@ mod tests {
             resolved_functions: 3,
             registered_kernels: 3,
             architecture: "sm_86".into(),
-            driver_or_os: "12000".into(),
+            driver: "12000".into(),
             ..KernelCacheReport::default()
         };
-        let cuda = |r: &KernelCacheReport| validate("cuda:0", "cuda", Some(0), "hit", r);
+        let cuda = |r: &KernelCacheReport| validate("cuda", 0, "hit", r);
         assert!(cuda(&report).is_ok());
-        assert!(validate("cuda:0", "cuda", Some(1), "hit", &report).is_err());
-        assert!(validate("cuda:0", "wgpu", Some(0), "hit", &report).is_err());
+        assert!(validate("cuda", 1, "hit", &report).is_err());
+        assert!(validate("wgpu", 0, "hit", &report).is_err());
         report.nvrtc_opens = 1;
         assert!(cuda(&report).is_err());
         report.nvrtc_opens = 0;
         report.resolved_functions = 2;
         assert!(cuda(&report).is_err());
-        report.resolved_functions = 0;
-        report.cached_modules = 0;
-        report.module_loads = 0;
-        report.archive_pipelines = 2;
-        let metal = |r: &KernelCacheReport| validate("metal", "metal", None, "hit", r);
-        assert!(metal(&report).is_err());
-        report.archive_pipelines = 3;
-        assert!(metal(&report).is_ok());
+        report.resolved_functions = 3;
         report.source_compiles = 1;
-        assert!(metal(&report).is_err());
+        assert!(cuda(&report).is_err());
+        report.source_compiles = 0;
         report.route = CacheRoute::Populated;
-        assert!(metal(&report).is_err());
+        assert!(cuda(&report).is_err());
     }
 
     #[test]

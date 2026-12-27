@@ -31,16 +31,19 @@ Set `backend` in the request to `cpu_reference` for the Rust CPU implementation,
 
 ## Native kernel disk cache
 
-Add `--kernel-cache DIR` to `--request PATH` for native CUDA or Metal. This process option isn't a JSON field or a tokenization option. It defaults off and does nothing on CPU or WGPU. Use a physical local path without symlinks to a trusted private directory owned by you (mode `0700`). The compiled code isn't authenticated. Incompatible entries and entries unused for over seven days are purged. Cache failures fall back to live compilation.
+Add `--kernel-cache DIR` to `--request PATH` to reuse compiled PTX on native CUDA. This process option isn't a JSON field or a tokenization option. Caching defaults off. CPU, WGPU and native Metal accept valid cache flags but don't read or write the cache directory. Native Metal uses the embedded `metallib` when available, with runtime MSL compilation as the fallback.
+
+For CUDA, use a physical local path without symlinks to a trusted private directory owned by you (mode `0700`). The compiled code isn't authenticated. Incompatible entries and entries unused for over seven days are purged. Cache failures fall back to live compilation.
 
 With a directory, `--kernel-cache-max-mb N` overrides the 64 MiB cap in positive whole MiB. Entries can exceed half the cap; eviction targets half only under pressure. Writes that can't fit are skipped. Run `minifield-eval --clear-kernel-cache DIR` alone for [scoped cleanup](../../README.md#native-kernel-disk-cache). Neither the request nor the result schema changes. Backend construction still counts toward initialization time.
 
-### Qualify cross-process reuse
+### Qualify CUDA cross-process reuse
 
-Use a fresh physical scratch directory `Q` outside Git. Set `FEATURE=metal DEVICE=metal` on macOS with the Metal compiler available or `FEATURE=cuda DEVICE=cuda:0` on Linux. Build once and run each route in a fresh process:
+On Linux with CUDA and NVRTC, use a fresh physical scratch directory `Q` outside Git. Build once and run each route in a fresh process:
 
 ```sh
-cargo +1.89.0 build --locked --release -p minifield-evaluation --features "$FEATURE" --bin minifield-eval --example kernel_cache
+DEVICE=cuda:0
+cargo +1.89.0 build --locked --release -p minifield-evaluation --features cuda --bin minifield-eval --example kernel_cache
 EVAL="${CARGO_TARGET_DIR:-target}/release/minifield-eval"
 PROBE="${CARGO_TARGET_DIR:-target}/release/examples/kernel_cache"
 "$PROBE" --backend "$DEVICE" --expect disabled > "$Q/disabled.json"
@@ -51,9 +54,9 @@ PROBE="${CARGO_TARGET_DIR:-target}/release/examples/kernel_cache"
 "$EVAL" --clear-kernel-cache "$Q/matched"
 ```
 
-Require identical device identity, output bits and nonzero dispatch counts across routes. A hit must load the complete CUDA module without NVRTC or all Metal pipelines from the archive without recompiling source. A file alone isn't proof. Compare paired constructor samples separately from first population and full evaluation.
+Require identical device identity, output bits and nonzero dispatch counts across routes. A hit must load the complete CUDA module and resolve every registered function without opening NVRTC or compiling source. A file alone isn't proof. Compare paired constructor samples separately from first population and full evaluation.
 
-For a full-host comparison use identical native requests, first in correctness phase, then in measure phase with two warmups and six cycles. Keep the [frozen baseline](../../docs/procedure.md#four-measurements) at `BASE`. Prime the cache with correctness and verify it with the probe:
+For a full-host comparison use identical `native_cuda` requests, first in correctness phase, then in measure phase with two warmups and six cycles. Keep the [frozen baseline](../../docs/procedure.md#four-measurements) at `BASE`. Prime the cache with correctness and verify it with the probe:
 
 ```sh
 "$BASE" --request "$Q/correct.json" > "$Q/base-correct.json"

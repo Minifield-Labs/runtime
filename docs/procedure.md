@@ -65,11 +65,14 @@ Run each applicable server gate on real hardware, alongside `scripts/check.sh gp
 MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-serve --features wgpu --test devices -- --ignored --test-threads=1
 # macOS with native Metal
 MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-serve --features metal --test devices -- --ignored --test-threads=1
+MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-evaluation --features metal --bin minifield-eval -- --ignored --exact tests::kernel_cache_metal_request_ignores_directory_and_limit
 # Linux with CUDA
 MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-serve --features cuda --test devices -- --ignored --test-threads=1
 ```
 
 Record the OS, adapter, CUDA ordinal where applicable, actual device assignment, comparison with CPU, and nonzero test count for each gate. Require simultaneous CPU and selected-device execution without substitution. Report unavailable devices separately; compiling a feature on another OS doesn't qualify it.
+
+On Metal, require both evaluation and serving to leave the supplied kernel cache path untouched. For CUDA cache changes, also [qualify cross-process PTX reuse](../crates/evaluation-host/README.md#qualify-cuda-cross-process-reuse).
 
 ## Native CUDA gate
 

@@ -12,11 +12,11 @@ Kernel algorithms in `crates/backend-metal` and `crates/backend-wgpu` adapt tech
 
 Model weights, tokenizers, datasets, and external oracle assets aren't included under this repository's license. Synthetic fixtures created by this repository are identified as such. A converter records source identity and hashes; that record doesn't grant rights to redistribute a source model.
 
-## Native compilation cache
+## CUDA compilation cache
 
-The opt-in persistent compilation cache and aggressive clearing technique are
-adapted from [Strata](https://github.com/Niko1221/Strata) in a clean-room Rust
-and native API implementation. [MIT license](https://github.com/Niko1221/Strata/blob/main/LICENSE)
+The opt-in CUDA PTX cache and aggressive clearing technique are adapted from
+[Strata](https://github.com/Niko1221/Strata) in a clean-room Rust implementation.
+[MIT license](https://github.com/Niko1221/Strata/blob/main/LICENSE)
 (blob `6687a423dde6b7aff1b748c07f5ee93ff788089c`):
 
 ```text

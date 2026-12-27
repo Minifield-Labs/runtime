@@ -106,10 +106,7 @@ impl Drop for Worker {
 
 impl Worker {
     fn run(&self, owner: u64, bytes: u64, kernel_cache: &KernelCacheConfig) {
-        #[cfg(not(any(
-            all(feature = "cuda", target_os = "linux"),
-            all(feature = "metal", target_os = "macos")
-        )))]
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
         let _ = kernel_cache;
         let limits = ResourceLimits {
             max_total_bytes: bytes,
@@ -134,11 +131,7 @@ impl Worker {
         #[cfg(all(feature = "metal", target_os = "macos"))]
         if self.device == Device::Metal {
             return self.serve(|| {
-                let backend = minifield_backend_metal::MetalBackend::new_with_kernel_cache(
-                    owner,
-                    limits,
-                    kernel_cache,
-                )?;
+                let backend = minifield_backend_metal::MetalBackend::new(owner, limits)?;
                 Ok(Lane::new(backend, bytes, None))
             });
         }

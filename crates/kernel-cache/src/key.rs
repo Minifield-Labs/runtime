@@ -3,26 +3,9 @@ use sha2::{Digest, Sha256};
 // Bump the domain on incompatible kernel ABI or key schema changes.
 const ABI: &str = "minifield-kernel/1";
 
-/// Native payload format.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Kind {
-    Ptx,
-    Metal,
-}
-
-impl Kind {
-    fn extension(self) -> &'static str {
-        match self {
-            Self::Ptx => "ptx",
-            Self::Metal => "metallib",
-        }
-    }
-}
-
 /// Compatible build and target shared by independently compiled kernels.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Build {
-    pub(crate) kind: Kind,
     digest: [u8; 32],
     compatibility: String,
 }
@@ -35,33 +18,29 @@ fn framed(hash: &mut Sha256, data: &[u8]) {
 impl Build {
     /// Bind the caller ABI in addition to the runtime's own package and kernel ABI.
     #[must_use]
-    pub fn new(kind: Kind, runtime_abi: &str, architecture: &str, driver_or_os: &str) -> Self {
-        Self::finish(
-            kind,
-            Self::prefix(kind, runtime_abi, architecture, driver_or_os),
-        )
+    pub fn new(runtime_abi: &str, architecture: &str, driver: &str) -> Self {
+        Self::finish(Self::prefix(runtime_abi, architecture, driver))
     }
 
-    fn prefix(kind: Kind, runtime_abi: &str, architecture: &str, driver_or_os: &str) -> Sha256 {
+    fn prefix(runtime_abi: &str, architecture: &str, driver: &str) -> Sha256 {
         let mut hash = Sha256::new();
         for field in [
             "compatibility",
             ABI,
             env!("CARGO_PKG_VERSION"),
             runtime_abi,
-            kind.extension(),
+            "ptx",
             architecture,
-            driver_or_os,
+            driver,
         ] {
             framed(&mut hash, field.as_bytes());
         }
         hash
     }
 
-    fn finish(kind: Kind, hash: Sha256) -> Self {
+    fn finish(hash: Sha256) -> Self {
         let digest = hash.finalize();
         Self {
-            kind,
             compatibility: format!("{digest:x}"),
             digest: digest.into(),
         }
@@ -102,7 +81,7 @@ pub struct Key {
 
 /// Lowercase SHA-256 for binary compiler inputs.
 #[must_use]
-pub fn digest_hex(data: &[u8]) -> String {
+pub(crate) fn digest_hex(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
 }
 
@@ -110,17 +89,11 @@ impl Key {
     /// Identify a monolithic native library. Unlike [`Build::key`], the source
     /// and ordered compiler options also define the build compatibility prefix.
     #[must_use]
-    pub fn new(
-        kind: Kind,
-        architecture: &str,
-        driver_or_os: &str,
-        source: &[u8],
-        flags: &[&str],
-    ) -> Self {
+    pub fn new(architecture: &str, driver: &str, source: &[u8], flags: &[&str]) -> Self {
         let source_digest = Sha256::digest(source);
-        let mut build = Build::prefix(kind, "1", architecture, driver_or_os);
+        let mut build = Build::prefix("1", architecture, driver);
         kernel_inputs(&mut build, &source_digest, flags);
-        Build::finish(kind, build).into_key(&source_digest, flags)
+        Build::finish(build).into_key(&source_digest, flags)
     }
 
     /// Canonical native filename, with no sidecar or payload wrapper.
@@ -131,10 +104,8 @@ impl Key {
 
     pub(crate) fn named(&self, digest: &str) -> String {
         format!(
-            "minifield-v1-{}-{}-{digest}.{}",
-            self.build.compatibility,
-            self.identity,
-            self.build.kind.extension()
+            "minifield-v1-{}-{}-{digest}.ptx",
+            self.build.compatibility, self.identity
         )
     }
 }
@@ -145,7 +116,6 @@ pub(crate) struct Name<'a> {
     version: &'a str,
     compatibility: &'a str,
     identity: &'a str,
-    kind: Kind,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -156,12 +126,7 @@ impl<'a> Name<'a> {
     }
 
     pub fn parse(raw: &'a str) -> Option<Self> {
-        let (stem, ext) = raw.rsplit_once('.')?;
-        let kind = match ext {
-            "ptx" => Kind::Ptx,
-            "metallib" => Kind::Metal,
-            _ => return None,
-        };
+        let stem = raw.strip_suffix(".ptx")?;
         let mut parts = stem.strip_prefix("minifield-v")?.split('-');
         let version = parts.next()?;
         let compatibility = parts.next()?;
@@ -180,12 +145,11 @@ impl<'a> Name<'a> {
             version,
             compatibility,
             identity,
-            kind,
         })
     }
 
     pub fn compatible(&self, build: &Build) -> bool {
-        self.version == "1" && self.kind == build.kind && self.compatibility == build.compatibility
+        self.version == "1" && self.compatibility == build.compatibility
     }
 
     pub fn matches(&self, build: &Build, identity: &str) -> bool {
@@ -212,11 +176,11 @@ mod tests {
     #[test]
     fn kernel_cache_stable_framed_identity() {
         let make = |arch: &str, driver: &str, src: &str, flags: &[&str]| {
-            Key::new(Kind::Ptx, arch, driver, src.as_bytes(), flags)
+            Key::new(arch, driver, src.as_bytes(), flags)
         };
         let flags = &["-a", "-b"];
         let key = make("sm_86", "12000", "aβ", flags);
-        let build = Build::new(Kind::Ptx, "1", "sm_86", "12000");
+        let build = Build::new("1", "sm_86", "12000");
         assert_eq!(
             build.key("aβ".as_bytes(), flags).filename(b"abc"),
             concat!(
@@ -229,7 +193,6 @@ mod tests {
             make("sm_87", "12000", "aβ", flags),
             make("sm_86", "12001", "aβ", flags),
             make("sm_861", "2000", "aβ", flags),
-            Key::new(Kind::Metal, "sm_86", "12000", "aβ".as_bytes(), flags),
             make("sm_86", "12000", "βa", flags),
             make("sm_86", "12000", "aγ", flags),
             make("sm_86", "12000", "aβ", &["-b", "-a"]),
@@ -238,7 +201,7 @@ mod tests {
             assert_ne!(key.build, other.build);
             assert_ne!(key.identity, other.identity);
         }
-        let old = Build::new(Kind::Ptx, "old", "sm_86", "12000");
+        let old = Build::new("old", "sm_86", "12000");
         assert_ne!(build, old);
         assert_ne!(
             build.key(b"src", flags).identity,

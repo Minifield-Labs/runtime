@@ -64,7 +64,7 @@ impl Drop for Fixture {
     }
 }
 fn key(i: u8) -> Key {
-    Build::new(Kind::Ptx, "1", "device", "driver").key(&[i], &[])
+    Build::new("1", "device", "driver").key(&[i], &[])
 }
 fn load(config: &KernelCacheConfig, i: u8, n: usize) -> CacheRoute {
     let bytes = vec![i; n];
@@ -81,31 +81,29 @@ fn load(config: &KernelCacheConfig, i: u8, n: usize) -> CacheRoute {
 
 #[test]
 fn kernel_cache_monolithic_rebuilds_purge_only_when_requested() {
-    for kind in [Kind::Ptx, Kind::Metal] {
-        let original = Key::new(kind, "gpu", "driver", b"source", &["a", "b"]);
-        for next in [
-            Key::new(kind, "gpu", "driver", b"changed", &["a", "b"]),
-            Key::new(kind, "gpu", "driver", b"source", &["b", "a"]),
-        ] {
-            let fixture = Fixture::new();
-            let mut config = fixture.config();
-            let stale = fixture.seed(&original.filename(b"old"), b"old", SystemTime::now());
-            let result = ptx(
-                &config,
-                || Some(next.clone()),
-                |_| panic!("stale artifact consumed"),
-                || Ok::<_, ()>(((), b"new".to_vec())),
-            );
-            assert_eq!(result, Ok(((), CacheRoute::Populated)));
-            assert!(stale.exists());
-            config.purge_mismatched_on_open = true;
-            next.build.open(&config).expect("maintenance");
-            assert!(!stale.exists());
-            assert_eq!(
-                fs::read(fixture.0.join(next.filename(b"new"))).expect("current"),
-                b"new"
-            );
-        }
+    let original = Key::new("gpu", "driver", b"source", &["a", "b"]);
+    for next in [
+        Key::new("gpu", "driver", b"changed", &["a", "b"]),
+        Key::new("gpu", "driver", b"source", &["b", "a"]),
+    ] {
+        let fixture = Fixture::new();
+        let mut config = fixture.config();
+        let stale = fixture.seed(&original.filename(b"old"), b"old", SystemTime::now());
+        let result = ptx(
+            &config,
+            || Some(next.clone()),
+            |_| panic!("stale artifact consumed"),
+            || Ok::<_, ()>(((), b"new".to_vec())),
+        );
+        assert_eq!(result, Ok(((), CacheRoute::Populated)));
+        assert!(stale.exists());
+        config.purge_mismatched_on_open = true;
+        next.build.open(&config).expect("maintenance");
+        assert!(!stale.exists());
+        assert_eq!(
+            fs::read(fixture.0.join(next.filename(b"new"))).expect("current"),
+            b"new"
+        );
     }
 }
 
@@ -280,7 +278,7 @@ fn kernel_cache_age_and_intervening_changes() {
     c.purge_mismatched_on_open = true;
     key(9).build.open(&c).expect("compatible open");
     assert!(future.exists());
-    Build::new(Kind::Ptx, "older", "device", "driver")
+    Build::new("older", "device", "driver")
         .open(&c)
         .expect("different ABI");
     assert!(!future.exists());
@@ -402,7 +400,7 @@ fn kernel_cache_staged_size_and_failed_publication() {
     let c = d.config();
     d.seed("foreign", &[1; 49], SystemTime::now());
     let tx = Transaction::open(&c, || Some(key(1))).expect("open");
-    let digest = digest_hex(&[1; 51]);
+    let digest = crate::key::digest_hex(&[1; 51]);
     assert!(tx.publish(&[1; 4][..], 51, &digest).is_err());
     assert_eq!(d.total(), 49);
     let final_name = d.0.join(key(1).filename(&[1; 51]));
@@ -445,6 +443,7 @@ fn kernel_cache_scoped_clear_and_unsafe_paths() {
         format!("0{identity}.tmp.42"),
         format!("{identity}.tmp.4294967296"),
         near.to_uppercase(),
+        near.replace(".ptx", ".bin"),
         format!("{near}.bak"),
     ] {
         d.seed(&name, &[8], now);

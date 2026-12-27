@@ -19,7 +19,7 @@ mod native {
     };
     use std::{cell::RefCell, collections::BTreeMap, ptr::NonNull};
 
-    mod archive;
+    mod library;
 
     // MTLCreateSystemDefaultDevice requires CoreGraphics to be loaded.
     #[link(name = "CoreGraphics", kind = "framework")]
@@ -41,7 +41,6 @@ mod native {
         gpu: Retained<ProtocolObject<dyn MTLDevice>>,
         queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
         pipelines: BTreeMap<Kernel, Pipeline>,
-        pub(crate) report: minifield_kernel_cache::KernelCacheReport,
     }
     struct Pipeline {
         raw: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -54,13 +53,7 @@ mod native {
     }
 
     impl Device {
-        #[cfg(test)]
         pub fn new() -> Result<Self> {
-            Self::new_with_kernel_cache(&minifield_kernel_cache::KernelCacheConfig::default())
-        }
-        pub fn new_with_kernel_cache(
-            cache: &minifield_kernel_cache::KernelCacheConfig,
-        ) -> Result<Self> {
             let device = MTLCreateSystemDefaultDevice().ok_or(ExecutorError::Unsupported(
                 "native Metal device unavailable",
             ))?;
@@ -69,12 +62,11 @@ mod native {
                 .ok_or(ExecutorError::BackendFailure(
                     "Metal command queue creation failed",
                 ))?;
-            let (pipelines, report) = archive::load(&device, cache)?;
+            let pipelines = library::load(&device)?;
             Ok(Self {
                 gpu: device,
                 queue,
                 pipelines,
-                report,
             })
         }
         pub fn info(&self) -> (String, u64, u64) {
@@ -320,18 +312,14 @@ pub use native::*;
 #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
 mod unsupported {
     use super::{ExecutorError, Geometry, Kernel, PipelineCaps, Result};
-    pub struct Device {
-        pub(crate) report: minifield_kernel_cache::KernelCacheReport,
-    }
+    pub struct Device;
     pub struct Buffer;
     pub struct Command;
     fn unavailable<T>() -> Result<T> {
         Err(ExecutorError::Unsupported("native Metal requires macOS"))
     }
     impl Device {
-        pub fn new_with_kernel_cache(
-            _: &minifield_kernel_cache::KernelCacheConfig,
-        ) -> Result<Self> {
+        pub fn new() -> Result<Self> {
             unavailable()
         }
         pub fn info(&self) -> (String, u64, u64) {

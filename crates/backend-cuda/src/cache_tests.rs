@@ -23,7 +23,7 @@ mod linux {
         AllocationClass, CompletionPoll, InferenceCompletion, InferenceOps, KernelCacheConfig,
         ResourceLimits, Shape,
     };
-    use minifield_kernel_cache::{CacheRoute, Key, Kind};
+    use minifield_kernel_cache::{CacheRoute, Key};
     use std::{collections::BTreeMap, fs, os::unix::fs::DirBuilderExt};
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -53,14 +53,13 @@ mod linux {
         let source = kernels::library_source();
         let key = |driver: &str| {
             Key::new(
-                Kind::Ptx,
                 &report.architecture,
                 driver,
                 source.as_bytes(),
                 &[&arch, "--fmad=false", "--std=c++17"],
             )
         };
-        let keys = (key(&report.driver_or_os), key("stale"));
+        let keys = (key(&report.driver), key("stale"));
         let shape = Shape::new(&[4])?;
         let input = backend.upload_f32_classified(
             shape,

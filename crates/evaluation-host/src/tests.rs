@@ -584,6 +584,27 @@ fn kernel_cache_cpu_request_does_not_touch_storage_or_accept_policy_in_json() {
     assert!(serde_json::from_value::<Request>(request).is_err());
 }
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+#[ignore = "requires a native Metal device"]
+fn kernel_cache_metal_request_ignores_directory_and_limit() -> HostResult<()> {
+    let mut fixture = Fixture::classifier();
+    fixture.request.backend = "native_metal".into();
+    let directory = fixture.directory.canonicalize()?.join("cache");
+    let (_, cache) = crate::cache_args::parse([
+        "--kernel-cache".into(),
+        directory.into_os_string(),
+        "--kernel-cache-max-mb".into(),
+        "1".into(),
+    ])?;
+    let output = backend::evaluate(&fixture.request, Instant::now(), &cache)?;
+    assert_eq!(output["backend"]["implementation"], "native_metal");
+    let dispatches = output["dispatch_counts"]["gpu_dispatches"].as_u64();
+    assert!(dispatches.is_some_and(|count| count > 0));
+    assert!(!cache.directory.try_exists()?);
+    Ok(())
+}
+
 #[test]
 fn unsupported_backend_selection_never_falls_back_to_cpu() {
     let mut request = request();

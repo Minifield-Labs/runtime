@@ -1,6 +1,6 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use minifield_kernel_cache::{Key, Kind};
+use minifield_kernel_cache::Key;
 use std::{
     ffi::OsString,
     fs,
@@ -52,7 +52,7 @@ fn kernel_cache_standalone_clear_is_exclusive_and_scoped() -> io::Result<()> {
     assert!(missing.status.success() && missing.stdout.is_empty() && missing.stderr.is_empty());
     assert!(!directory.exists());
     fs::DirBuilder::new().mode(0o700).create(&directory)?;
-    let name = Key::new(Kind::Ptx, "arch", "driver", b"src", &[]).filename(b"ptx");
+    let name = Key::new("arch", "driver", b"src", &[]).filename(b"ptx");
     let entry = directory.join(name);
     let temp = directory.join(format!("{}.tmp.123", "a".repeat(64)));
     for path in [&entry, &temp] {

@@ -9,13 +9,12 @@ description = "Independent native Metal inference operations and completion owne
 
 [dependencies]
 minifield-engine-api = { path = "../engine-api" }
-minifield-kernel-cache = { path = "../kernel-cache" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 dispatch2 = { version = "=0.3.1", default-features = false, features = ["std", "block2"] }
 objc2 = "=0.6.4"
-objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSString", "NSError", "NSArray", "NSURL", "NSProcessInfo"] }
-objc2-metal = { version = "=0.3.2", default-features = false, features = ["std", "MTLAllocation", "MTLBuffer", "MTLResource", "MTLDevice", "MTLCommandQueue", "MTLCommandBuffer", "MTLCommandEncoder", "MTLComputeCommandEncoder", "MTLBlitCommandEncoder", "MTLComputePipeline", "MTLLibrary", "MTLTypes", "MTLBinaryArchive", "dispatch2"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSString", "NSError"] }
+objc2-metal = { version = "=0.3.2", default-features = false, features = ["std", "MTLAllocation", "MTLBuffer", "MTLResource", "MTLDevice", "MTLCommandQueue", "MTLCommandBuffer", "MTLCommandEncoder", "MTLComputeCommandEncoder", "MTLBlitCommandEncoder", "MTLComputePipeline", "MTLLibrary", "MTLTypes", "dispatch2"] }
 
 [dev-dependencies]
 minifield-backend-cpu = { path = "../backend-cpu" }

@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-/// Native kernel storage policy. Inert unless explicitly enabled by the host.
+/// CUDA PTX disk cache policy. Disabled by default and ignored by other backends.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct KernelCacheConfig {
     pub enabled: bool,

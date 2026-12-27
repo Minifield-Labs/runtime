@@ -7,8 +7,8 @@ use rustix::fs::{self, RenameFlags, Stat};
 use sha2::{Digest, Sha256};
 
 use crate::directory::{Directory, owned, unsafe_entry};
-use crate::key::Name;
-use crate::{Build, CacheRoute, KernelCacheConfig, Key, digest_hex, validate};
+use crate::key::{Name, digest_hex};
+use crate::{Build, CacheRoute, KernelCacheConfig, Key, validate};
 
 struct Entry {
     name: String,
@@ -132,20 +132,11 @@ pub(crate) fn sweep(
 ///
 /// # Errors
 /// Reports unsafe roots, failed locking, enumeration, verification or removal.
-/// A Metal scratch recovery error is reported after attempting the local clear.
 pub fn clear(path: &Path) -> io::Result<()> {
     let dir = match Directory::open(path, false) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         other => other?,
     };
-    #[cfg(target_os = "macos")]
-    let recovery = crate::metal_scratch::recover(&dir, true);
-    #[cfg(not(target_os = "macos"))]
-    let recovery = Ok(());
-    clear_locked(&dir, recovery)
-}
-
-pub(crate) fn clear_locked(dir: &Directory, recovery: io::Result<()>) -> io::Result<()> {
     let mut names = Vec::new();
     dir.scan(|leaf, stat| {
         if let Some(name) = leaf
@@ -159,7 +150,7 @@ pub(crate) fn clear_locked(dir: &Directory, recovery: io::Result<()>) -> io::Res
     for (name, stat) in names {
         dir.remove(&name, &stat)?;
     }
-    recovery
+    Ok(())
 }
 
 struct Pending<'a> {
@@ -177,8 +168,8 @@ impl Drop for Pending<'_> {
 }
 
 pub(crate) struct Transaction<'a> {
-    pub dir: Directory,
-    pub config: &'a KernelCacheConfig,
+    dir: Directory,
+    config: &'a KernelCacheConfig,
     key: Key,
     candidate: Option<Entry>,
 }
@@ -204,10 +195,6 @@ impl Build {
         identity: Option<&str>,
     ) -> io::Result<(Directory, Sweep)> {
         let dir = Directory::open(&config.directory, true)?;
-        #[cfg(target_os = "macos")]
-        if self.kind == crate::Kind::Metal {
-            crate::metal_scratch::recover(&dir, false)?;
-        }
         let state = sweep(&dir, config, self, identity, SystemTime::now(), 0)?;
         Ok((dir, state))
     }
@@ -305,43 +292,27 @@ impl<'a> Transaction<'a> {
     }
 }
 
-pub(crate) enum TransferError {
-    Input(io::Error),
-    Output(io::Error),
-}
-
-impl From<TransferError> for io::Error {
-    fn from(error: TransferError) -> Self {
-        match error {
-            TransferError::Input(error) | TransferError::Output(error) => error,
-        }
-    }
-}
-
-pub(crate) fn transfer(
+fn transfer(
     input: &mut impl Read,
     output: &mut impl Write,
     mut remaining: u64,
-) -> Result<String, TransferError> {
+) -> io::Result<String> {
     let mut buf = [0; 16 * 1024];
     let mut hash = Sha256::new();
     while remaining != 0 {
-        let n = usize::try_from(remaining.min(buf.len() as u64))
-            .map_err(|_| TransferError::Input(unsafe_entry()))?;
-        input
-            .read_exact(&mut buf[..n])
-            .map_err(TransferError::Input)?;
+        let n = usize::try_from(remaining.min(buf.len() as u64)).map_err(|_| unsafe_entry())?;
+        input.read_exact(&mut buf[..n])?;
         hash.update(&buf[..n]);
-        output.write_all(&buf[..n]).map_err(TransferError::Output)?;
+        output.write_all(&buf[..n])?;
         remaining -= n as u64;
     }
-    if input.read(&mut buf[..1]).map_err(TransferError::Input)? != 0 {
-        return Err(TransferError::Input(unsafe_entry()));
+    if input.read(&mut buf[..1])? != 0 {
+        return Err(unsafe_entry());
     }
     Ok(format!("{:x}", hash.finalize()))
 }
 
-pub(crate) fn miss(config: &KernelCacheConfig, stored: bool) -> CacheRoute {
+fn miss(config: &KernelCacheConfig, stored: bool) -> CacheRoute {
     if !config.enabled {
         CacheRoute::Disabled
     } else if stored {

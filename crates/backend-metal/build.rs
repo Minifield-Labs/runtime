@@ -4,6 +4,8 @@ mod library_source;
 
 use std::{env, fs, io, path::PathBuf, process::Command};
 
+const LANGUAGE: &str = "-std=metal3.0";
+
 fn metal() -> Command {
     let mut command = Command::new("xcrun");
     command.args(["-sdk", "macosx", "metal"]);
@@ -28,13 +30,7 @@ fn main() -> io::Result<()> {
     fs::write(dir.join("probe.metal"), "")?;
     if !metal()
         .current_dir(&dir)
-        .args([
-            library_source::LANGUAGE,
-            "-c",
-            "probe.metal",
-            "-o",
-            "probe.air",
-        ])
+        .args([LANGUAGE, "-c", "probe.metal", "-o", "probe.air"])
         .output()
         .is_ok_and(|output| output.status.success())
     {
@@ -48,8 +44,8 @@ fn main() -> io::Result<()> {
     if !metal()
         .current_dir(&dir)
         .args([
-            library_source::LANGUAGE,
-            library_source::MATH,
+            LANGUAGE,
+            "-fno-fast-math",
             "-c",
             "assembled.metal",
             "-o",

@@ -13,23 +13,56 @@ mod support;
 use serde_json::json;
 use support::{Bundle, CREDIT, Result, Server, device, model, number};
 
-#[cfg(any(
-    all(feature = "cuda", target_os = "linux"),
-    all(feature = "metal", target_os = "macos")
-))]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 #[test]
-#[ignore = "requires a native GPU and its compiler"]
+#[ignore = "requires a native Metal device"]
+fn kernel_cache_metal_load_leaves_storage_untouched() -> Result {
+    use std::{
+        fs,
+        io::Write as _,
+        os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    };
+
+    let dir = support::Directory::new()?;
+    let cache = dir.0.canonicalize()?.join("cache");
+    let bundle = dir.0.join("bundle");
+    Bundle::new(true, true).save(&bundle)?;
+    let run = || -> Result {
+        let server = Server::start_with_cache(&[("metal", 512 << 20)], 2, 2, Some(&cache))?;
+        let mut client = server.connect()?;
+        client.load("native", &bundle, "metal")?;
+        assert_eq!(model(&client.inspect()?, "native")?["device"], "metal");
+        server.terminate()
+    };
+    run()?;
+    assert!(!cache.try_exists()?);
+
+    // A cache open would purge this incompatible PTX entry.
+    fs::DirBuilder::new().mode(0o700).create(&cache)?;
+    let key = minifield_kernel_cache::Key::new("arch", "driver", b"source", &[]);
+    let entry = cache.join(key.filename(b"ptx"));
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&entry)?
+        .write_all(b"ptx")?;
+    run()?;
+    assert_eq!(fs::read(entry)?, b"ptx");
+    assert_eq!(fs::read_dir(cache)?.count(), 1);
+    Ok(())
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[test]
+#[ignore = "requires Linux with CUDA and NVRTC"]
 fn kernel_cache_lazy_load_reuses_artifact_across_processes() -> Result {
     use std::{
         fs,
         os::unix::fs::MetadataExt,
         time::{Duration, SystemTime},
     };
-    let accelerator = if cfg!(target_os = "linux") {
-        "cuda:0"
-    } else {
-        "metal"
-    };
+    let accelerator = "cuda:0";
     let dir = support::Directory::new()?;
     let cache = dir.0.canonicalize()?.join("cache");
     let bundle = dir.0.join("bundle");

@@ -67,11 +67,13 @@ To stop, press Ctrl-C (`SIGINT`) or send `SIGTERM` and wait for exit. The server
 
 ## Native kernel disk cache
 
-Caching compiled GPU code is off by default. Add `--kernel-cache DIR` to a CUDA prediction or to a native Metal or CUDA evaluation or server command. The server opens the cache only when a native device worker starts. Clients can't choose the directory. CPU and WGPU don't use it. This is separate from session state, cached prefixes and device memory budgets.
+Caching compiled CUDA PTX is off by default. Add `--kernel-cache DIR` to a CUDA prediction, evaluation or server command. The server opens the cache only when a CUDA worker starts. Clients can't choose the directory. This is separate from session state, cached prefixes and device memory budgets.
+
+Metal, CPU and WGPU accept valid cache options but never access the cache directory. Native Metal loads an embedded `metallib` when available and falls back to compiling MSL, independently of these flags.
 
 Use a dedicated local directory you trust: compiled code isn't authenticated. Use a physical path without symlinks or `..` (on macOS, `/private/tmp` rather than `/tmp`). A new directory is private; an existing one must belong to the current user with mode `0700`. Use separate directories for different devices or builds: opening a cache purges incompatible entries. Entries unused for more than seven days expire. Cache errors or rejected entries fall back to live compilation on the requested device.
 
-The default cap is 64 MiB. With `--kernel-cache DIR`, add `--kernel-cache-max-mb N` for a positive whole number of MiB. A file can use the full cap. Only under pressure does eviction remove least recently used entries toward half the cap. A write that can't fit is skipped. Metal serialization can also use temporary compiler storage outside this cap.
+The default cap is 64 MiB. With `--kernel-cache DIR`, add `--kernel-cache-max-mb N` for a positive whole number of MiB. A file can use the full cap. Only under pressure does eviction remove least recently used entries toward half the cap. A write that can't fit is skipped.
 
 The cache reserves `<key>.tmp.<pid>` for pending writes, where `key` is a 64-character lowercase hexadecimal SHA-256 digest and `pid` is a positive decimal process ID without leading zeros. Maintenance removes pending files older than 60 seconds. Explicit clear removes them regardless of age.
 
@@ -113,7 +115,7 @@ Releases include six native CPU CLI archives, two Linux CUDA archives with `mini
 | `crates/backend-wgpu` | WebGPU storage, WGSL dispatch, completion and diagnostics |
 | `crates/backend-metal` | Independent native Metal storage, MSL dispatch and completion |
 | `crates/backend-cuda` | Native CUDA storage, NVRTC, cuBLAS/MMA dispatch and completion |
-| `crates/kernel-cache` | Opt-in storage, eviction and clearing of native compilation artifacts |
+| `crates/kernel-cache` | Opt-in storage, eviction and clearing of CUDA PTX |
 | `crates/executor-core` | Checked loaders, sequence execution, media components, resident models, sessions and snapshots |
 | `crates/text-tokenizer`, `crates/text-generation` | Bounded BPE, incremental decoding, generation and choice scoring |
 | `crates/json-grammar`, `crates/decoding-protocol` | Token constraints, schema validation, framing and teacher traces |

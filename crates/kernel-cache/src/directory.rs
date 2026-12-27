@@ -45,10 +45,6 @@ impl Directory {
         for component in path.components() {
             match component {
                 Component::Normal(name) => {
-                    #[cfg(target_os = "macos")]
-                    if crate::metal_scratch::reserved(name) {
-                        return Err(unsafe_entry());
-                    }
                     if name.as_bytes().contains(&0) {
                         return Err(unsafe_entry());
                     }
@@ -152,38 +148,6 @@ impl Directory {
         }
         self.check(name, &file)?;
         Ok(file)
-    }
-
-    // Metal, not the runtime, chooses the output creation mode. Only inside
-    // the locked, marked private slot may a native output be owner-writable 0644.
-    #[cfg(target_os = "macos")]
-    pub fn native_output(&self, name: &str, original: &Stat) -> io::Result<File> {
-        if !user_file(original) || !matches!(original.st_mode & 0o7777, 0o600 | 0o644) {
-            return Err(unsafe_entry());
-        }
-        let file = File::from(fs::openat(
-            &self.0,
-            name,
-            LEAF | OFlags::RDONLY,
-            Mode::empty(),
-        )?);
-        let current = fs::fstat(&file)?;
-        if !same(original, &current)
-            || !user_file(&current)
-            || current.st_mode != original.st_mode
-            || current.st_size != original.st_size
-            || !same(&self.stat(name)?, &current)
-        {
-            return Err(unsafe_entry());
-        }
-        Ok(file)
-    }
-
-    #[cfg(target_os = "macos")]
-    pub fn remove_native(&self, name: &str, original: &Stat) -> io::Result<()> {
-        let _file = self.native_output(name, original)?;
-        fs::unlinkat(&self.0, name, AtFlags::empty())?;
-        Ok(())
     }
 
     pub fn create(&self, name: &str) -> io::Result<File> {

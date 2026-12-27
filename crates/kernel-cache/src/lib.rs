@@ -1,4 +1,4 @@
-//! Opt-in storage and per-construction evidence for native kernels.
+//! Opt-in PTX storage and per-construction evidence for CUDA kernels.
 
 use std::io;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -7,15 +7,11 @@ use std::path::Path;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod directory;
 mod key;
-#[cfg(target_os = "macos")]
-mod metal_scratch;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod store;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests;
 
-#[cfg(target_os = "macos")]
-pub use metal_scratch::archive;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use store::{clear, ptx};
 
@@ -41,7 +37,7 @@ impl Build {
     }
 }
 
-pub use key::{Build, Key, Kind, digest_hex};
+pub use key::{Build, Key};
 pub use minifield_engine_api::KernelCacheConfig;
 
 /// How the completed native construction obtained its kernels.
@@ -63,10 +59,9 @@ pub struct KernelCacheReport {
     pub module_loads: usize,
     pub cached_modules: usize,
     pub resolved_functions: usize,
-    pub archive_pipelines: usize,
     pub registered_kernels: usize,
     pub architecture: String,
-    pub driver_or_os: String,
+    pub driver: String,
 }
 
 /// Validate a policy without accessing the filesystem.

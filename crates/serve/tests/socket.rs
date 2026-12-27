@@ -63,14 +63,14 @@ fn kernel_cache_cpu_does_not_create_storage_or_accept_client_policy() -> Result 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn kernel_cache_clear_is_exclusive_and_scoped_before_startup() -> Result {
-    use minifield_kernel_cache::{Key, Kind};
+    use minifield_kernel_cache::Key;
     use std::{os::unix::fs::OpenOptionsExt, process::Command};
 
     let dir = Directory::new()?;
     let root = dir.0.canonicalize()?;
     let socket = root.join("s");
     let payload = b"test PTX\0";
-    let name = Key::new(Kind::Ptx, "arch", "driver", b"source", &[]).filename(payload);
+    let name = Key::new("arch", "driver", b"source", &[]).filename(payload);
     let entry = root.join(name);
     let temp = root.join(format!("{}.tmp.123", "a".repeat(64)));
     let foreign = root.join("other.tmp.123");

@@ -68,10 +68,7 @@ pub(crate) fn evaluate(
     started: Instant,
     cache: &KernelCacheConfig,
 ) -> HostResult<Value> {
-    #[cfg(not(any(
-        all(feature = "cuda", target_os = "linux"),
-        all(feature = "metal", target_os = "macos")
-    )))]
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
     let _ = cache;
     match request.backend.as_str() {
         "cpu_reference" => run::evaluate(CpuBackend::new(91, limits()), request, started),
@@ -92,7 +89,7 @@ pub(crate) fn evaluate(
         }
         #[cfg(all(feature = "metal", target_os = "macos"))]
         "native_metal" => run::evaluate(
-            minifield_backend_metal::MetalBackend::new_with_kernel_cache(91, limits(), cache)?,
+            minifield_backend_metal::MetalBackend::new(91, limits())?,
             request,
             started,
         ),

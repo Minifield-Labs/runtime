@@ -783,6 +783,25 @@ impl Bundle {
         bundle
     }
 
+    pub fn wide_attention() -> Self {
+        let mut bundle = Self::with_ffn(false, true, 128);
+        bundle.config["head_dim"] = json!(64);
+        bundle.config["max_position_embeddings"] = json!(256);
+        for (role, shape) in [
+            ("q_proj", &[64, WIDTH][..]),
+            ("k_proj", &[64, WIDTH]),
+            ("v_proj", &[64, WIDTH]),
+            ("out_proj", &[WIDTH, 64]),
+            ("q_layernorm", &[64]),
+            ("k_layernorm", &[64]),
+        ] {
+            let name = format!("model.layers.0.self_attn.{role}.weight");
+            bundle.tensors.remove(&name);
+            bundle.tensor(&name, shape);
+        }
+        bundle
+    }
+
     pub fn tensor(&mut self, name: &str, shape: &[usize]) {
         // Different, reproducible dense coefficients for every role and row. Norms stay near one.
         let mut state = name

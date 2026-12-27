@@ -558,6 +558,10 @@ impl InferenceOps for CudaBackend {
     type Readback = CudaReadback;
     type FenceRetirement = CudaFenceRetirement;
 
+    fn kv_ops(&self) -> Option<&dyn minifield_engine_api::KvOps<CudaBuffer>> {
+        Some(self)
+    }
+
     fn identity(&self) -> BackendIdentity {
         self.device.identity.get()
     }

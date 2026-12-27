@@ -20,6 +20,19 @@ use minifield_engine_api::{
 };
 use std::time::{Duration, Instant};
 
+#[path = "parity/kv.rs"]
+mod kv;
+
+const KV_BACKING: minifield_engine_api::KvBacking = minifield_engine_api::KvBacking::CudaVmm;
+
+fn reserve_for_test(
+    gpu: &CudaBackend,
+    layout: minifield_engine_api::KvLayout,
+    options: minifield_engine_api::KvOptions,
+) -> minifield_engine_api::Result<minifield_engine_api::KvSlot> {
+    gpu.kv_ops().expect("packed CUDA").reserve(layout, options)
+}
+
 fn limits() -> ResourceLimits {
     ResourceLimits {
         max_allocation_bytes: 64 << 20,

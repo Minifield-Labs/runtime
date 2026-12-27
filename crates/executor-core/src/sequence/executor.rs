@@ -98,6 +98,9 @@ impl<B: InferenceOps> std::ops::Deref for ModelContext<B> {
 }
 
 struct SharedModel<B: InferenceOps> {
+    kv: crate::KvOptions,
+    retired_kv: RefCell<Vec<Rc<kv::Pin<B>>>>,
+    trims: kv::Trims<B>,
     work: Cell<super::InferenceWork>,
     backend: Rc<RefCell<B>>,
     retirement: Rc<B::FenceRetirement>,
@@ -221,10 +224,16 @@ impl<B: InferenceOps> ModelContext<B> {
 
     fn poll_retired(&self) -> Result<()> {
         self.borrow_backend()?.poll_retired_fences()?;
-        if !self.retirement.has_unresolved() {
+        self.release_retired()
+    }
+
+    fn release_retired(&self) -> Result<()> {
+        if !self.retirement.has_unresolved() && !self.quarantined.get() {
             self.abandoned_prefixes.borrow_mut().clear();
             self.abandoned_shared.borrow_mut().clear();
+            self.retired_kv.borrow_mut().clear();
         }
+        kv::flush(self)?;
         Ok(())
     }
 }
@@ -237,6 +246,7 @@ struct Tensor<B: InferenceOps> {
 enum LayerCache<B: InferenceOps> {
     Conv { history: Rc<Tensor<B>> },
     Attention { pages: pages::Pages<B>, length: u64 },
+    Packed(kv::Layer<B>),
 }
 
 struct PrefixStorage<B: InferenceOps> {
@@ -253,12 +263,17 @@ struct PrefixStorage<B: InferenceOps> {
 }
 
 impl<B: InferenceOps> PrefixStorage<B> {
-    fn into_buffers(self, shared: &mut pages::Retained<B>) -> Vec<B::Buffer> {
+    fn into_buffers(
+        self,
+        context: &ModelContext<B>,
+        shared: &mut pages::Retained<B>,
+    ) -> Vec<B::Buffer> {
         let mut values = Vec::new();
         for layer in self.layers {
             match layer {
                 LayerCache::Conv { history } => shared.retire_tensor(history, &mut values),
                 LayerCache::Attention { pages, .. } => pages.retire(shared, &mut values),
+                LayerCache::Packed(layer) => layer.retain(context),
             }
         }
         if let Some(logits) = self.next_logits {
@@ -318,11 +333,9 @@ mod construction;
 mod dispatch;
 pub(super) mod execution;
 mod forward;
+mod kv;
 mod paged_attention;
 mod pages;
-
-#[cfg(test)]
-pub(crate) use pages::counts as page_counts;
 mod prefix_task;
 mod readback;
 mod scoring;
@@ -333,6 +346,8 @@ pub use classifier_cache::{CachedClassifyTask, ClassifierCacheStats};
 pub use construction::SequenceClassifier;
 pub(super) use construction::validate_backbone;
 pub use forward::{ForwardOutput, ForwardTask, SequenceOutput};
+#[cfg(test)]
+pub(crate) use pages::counts as page_counts;
 pub use prefix_task::PrefixTask;
 pub use readback::{AppendChoiceTask, ChoiceLogitsTask, LogitsTask, PrefillChoiceTask};
 pub use scoring::ScoreTask;

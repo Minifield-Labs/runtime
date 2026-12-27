@@ -12,6 +12,7 @@ mod bridge;
 mod completion;
 mod encoder;
 mod kernels;
+mod kv;
 mod operations;
 mod packed;
 
@@ -246,7 +247,12 @@ impl Device {
         words: &[u32],
         geometry: Geometry,
     ) -> Result<()> {
-        if words.len() > 16 || buffers.len() > 8 {
+        let indirect = kernel == Kernel::KvAppendInt8Indirect;
+        if (indirect
+            && (words.len() != kv::TABLE_WORDS
+                || !(3..=kv::MAX_WRITES + 2).contains(&buffers.len())))
+            || (!indirect && (words.len() > 16 || buffers.len() > 8))
+        {
             return Err(ExecutorError::InvalidArgument(
                 "Metal binding limit exceeded",
             ));
@@ -273,11 +279,16 @@ impl Device {
             .checked_add(1)
             .ok_or(ExecutorError::Overflow("Metal dispatch count overflows"))?;
         let mut params = [0_u32; 16];
-        params[..words.len()].copy_from_slice(words);
+        let params = if indirect {
+            words
+        } else {
+            params[..words.len()].copy_from_slice(words);
+            &params[..]
+        };
         let retained: Vec<_> = buffers.iter().map(|b| Rc::clone(&b.allocation)).collect();
         let raw: Vec<_> = retained.iter().map(|a| &a.raw).collect();
         self.record(
-            |command| self.raw.dispatch(command, kernel, &raw, &params, geometry),
+            |command| self.raw.dispatch(command, kernel, &raw, params, geometry),
             &retained,
         )?;
         self.counts.borrow_mut().insert(name, next_count);

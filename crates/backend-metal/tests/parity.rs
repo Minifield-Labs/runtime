@@ -9,6 +9,8 @@ use minifield_engine_api::{
     PackedHeadSpec, RectCopy2d, ResourceLimits, RotarySpec, Shape, TokenIds,
 };
 use std::time::{Duration, Instant};
+#[path = "parity/kv.rs"]
+mod kv;
 fn limits() -> ResourceLimits {
     ResourceLimits {
         max_allocation_bytes: 64 << 20,

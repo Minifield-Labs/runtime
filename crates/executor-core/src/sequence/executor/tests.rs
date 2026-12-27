@@ -2,9 +2,9 @@
 
 use super::scoring::{candidate_score_transport, token_log_probability};
 use super::{
-    CompletionPoll, ForwardOutput, InferenceCompletion, LayerCache, Rc, RefCell,
-    SequenceExecutionLimits, SequenceExecutionOptions, SequenceExecutor, SequenceOutput,
-    SequencePrefix, TokenChunk, TokenExecutor, WeightFormat,
+    CompletionPoll, ForwardOutput, InferenceCompletion, LayerCache, Rc, SequenceExecutionLimits,
+    SequenceExecutionOptions, SequenceExecutor, SequenceOutput, SequencePrefix, TokenChunk,
+    TokenExecutor, WeightFormat,
 };
 use crate::{
     LoaderLimits, LoaderPoll, ModelLoadRequest, ModelWeightLoadTask, ModelWeightPlan,
@@ -73,19 +73,14 @@ fn configured(
     conv_width: u32,
     heads: u32,
 ) -> SequenceExecutor<CpuBackend> {
-    configured_with_limits(
-        window,
-        repeats,
-        capacity,
-        conv_width,
-        heads,
-        ResourceLimits {
-            max_allocation_bytes: 16 << 20,
-            max_total_bytes: 64 << 20,
-            max_pending_operations: 16,
-        },
-    )
+    configured_with_limits(window, repeats, capacity, conv_width, heads, RESOURCES)
 }
+
+const RESOURCES: ResourceLimits = ResourceLimits {
+    max_allocation_bytes: 16 << 20,
+    max_total_bytes: 64 << 20,
+    max_pending_operations: 16,
+};
 
 fn configured_with_limits(
     window: u32,
@@ -95,15 +90,43 @@ fn configured_with_limits(
     heads: u32,
     resources: ResourceLimits,
 ) -> SequenceExecutor<CpuBackend> {
+    build_stack(
+        window,
+        3 * repeats,
+        capacity,
+        (conv_width, heads, 4),
+        resources,
+        crate::KvOptions::default(),
+    )
+}
+
+fn stack(
+    window: u32,
+    repeats: usize,
+    dim: u32,
+    capacity: u64,
+    kv: crate::KvOptions,
+) -> SequenceExecutor<CpuBackend> {
+    build_stack(window, 3 * repeats, capacity, (3, 4, dim), RESOURCES, kv)
+}
+
+fn build_stack(
+    window: u32,
+    layers: usize,
+    capacity: u64,
+    (conv_width, heads, dim): (u32, u32, u32),
+    resources: ResourceLimits,
+    kv: crate::KvOptions,
+) -> SequenceExecutor<CpuBackend> {
     let kinds: Vec<_> = ["short_conv", "full_attention", "sliding_attention"]
         .into_iter()
         .cycle()
-        .take(3 * repeats)
+        .take(layers)
         .collect();
     let config = serde_json::to_vec(&serde_json::json!({
         "hidden_size":16, "intermediate_size":32, "block_auto_adjust_ff_dim":false,
         "vocab_size":64, "tie_word_embeddings":true, "num_attention_heads":heads,
-        "num_key_value_heads":2, "head_dim":4, "conv_width":conv_width,
+        "num_key_value_heads":2, "head_dim":dim, "conv_width":conv_width,
         "sliding_window":window, "rope_theta":1_000_000.0, "rope_dim":2,
         "sliding_rope_theta":10000.0, "sliding_rope_dim":4, "norm_eps":0.00001,
         "norm_style":"sandwich_norm", "attention_gate":true, "qk_norm":true,
@@ -143,18 +166,93 @@ fn configured_with_limits(
     let mut backend = CpuBackend::new(1, resources);
     for _ in 0..1000 {
         if let LoaderPoll::Ready(result) = loader.poll_step(&mut source, &mut backend) {
-            return SequenceExecutor::new_shared(
-                Rc::new(RefCell::new(backend)),
+            return SequenceExecutor::new_with_kv_options(
+                backend,
                 result.expect("loaded"),
                 SequenceExecutionLimits {
                     max_logical_tokens: capacity,
                 },
                 SequenceExecutionOptions::default(),
+                kv,
             )
             .expect("executor");
         }
     }
     panic!("loader did not complete")
+}
+
+#[test]
+fn kv_unit_window_keeps_the_current_row_through_wrap_and_restore() {
+    let options = crate::KvOptions {
+        precision: crate::KvPrecision::Int8G64,
+        ..crate::KvOptions::default()
+    };
+    let exec = stack(1, 1, 64, 144, options);
+    let ids: Vec<_> = (0..130).map(|i| i % 17).collect();
+    let first = run(&exec, None, &ids[..64]).prefix.expect("checkpoint");
+    let other = stack(1, 1, 64, 144, options);
+    assert!(other.restore_state(&first).is_err());
+    let tail = run(&exec, Some(&first), &ids[64..]);
+    close(&tail.hidden, &run(&exec, None, &ids).hidden[64 * 16..]);
+    let restored = exec.restore_state(&first).expect("restore at wrap");
+    let divergent = run(&exec, Some(&restored), &[9]);
+    let mut alternate = ids[..64].to_vec();
+    alternate.push(9);
+    close(
+        &divergent.hidden,
+        &run(&exec, None, &alternate).hidden[64 * 16..],
+    );
+}
+
+#[test]
+fn kv_hybrid_wrap_fork_and_masked_decode_are_independent() {
+    use crate::{KvOptions, KvPrecision};
+    let mut exec = stack(
+        5,
+        2,
+        64,
+        192,
+        KvOptions {
+            precision: KvPrecision::Int8G64,
+            ..KvOptions::default()
+        },
+    );
+    let ids: Vec<_> = (0..143).map(|i| i % 61).collect();
+    let base = ready(exec.prefill(TokenChunk::all(&ids[..63])).expect("base"));
+    let shared = exec.resource_report().expect("base memory").cache_bytes;
+    let fork = ready(exec.fork(&base).expect("fork"));
+    let before = exec.resource_report().expect("fork memory").cache_bytes;
+    assert_eq!(before, shared);
+    let first = ready(
+        exec.append_known_masked(&base, TokenChunk::all(&[3]), Rc::from([1 << 5]))
+            .expect("append"),
+    );
+    assert_eq!(exec.sampled_token(&first).expect("sample"), Some(5));
+    assert!(exec.resource_report().expect("memory").cache_bytes < before + 8192);
+    let next = ready(exec.append_argmax(first).expect("greedy"));
+    assert_eq!(&next.token_history()[63..], &[3, 5]);
+    let branched = run(&exec, Some(&base), &ids[63..]);
+    let fresh = run(&exec, None, &ids);
+    close(&fresh.hidden[63 * 16..], &branched.hidden);
+    let independent = run(&exec, Some(&fork), &ids[63..]);
+    close(&branched.hidden, &independent.hidden);
+    for polls in [1, 2] {
+        let mut task = exec
+            .append_known(&base, TokenChunk::all(&[7]))
+            .expect("pending");
+        for _ in 0..polls {
+            assert!(matches!(task.poll_step(), CompletionPoll::Pending));
+        }
+        task.cancel().expect("cancel");
+        exec.poll_retired().expect("retire");
+        let restored = exec.restore_state(&base).expect("restore");
+        close(
+            &run(&exec, Some(&restored), &[3]).hidden,
+            &run(&exec, Some(&fork), &[3]).hidden,
+        );
+    }
+    exec.advance_backend_generation().expect("reload");
+    assert!(exec.restore_state(&base).is_err());
 }
 
 fn dense_asset(plan: &ModelWeightPlan) -> Vec<u8> {

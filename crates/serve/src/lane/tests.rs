@@ -50,6 +50,8 @@ fn source(path: PathBuf) -> wire::LoadSource {
         companion: None,
         companion_config: None,
         repack_int8: None,
+        kv_precision: None,
+        free_vram_reserve_bytes: None,
     }
 }
 

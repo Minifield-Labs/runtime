@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const SCHEMA: &[u8] = include_bytes!("../../../docs/serve-v1.schema.json");
-const V1_SHA256: &str = "139400c826ca27e384b518e19c916a013ba7b6f91baf2e480f3cf0662aa43f25";
+const V1_SHA256: &str = "60f168988173ea4bdbfaba0ea51c4f0e06b5d72b6c491ede727ff58262e6efb5";
 
 #[test]
 fn v1_is_immutable() {

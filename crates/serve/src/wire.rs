@@ -5,7 +5,7 @@ mod payload;
 mod tests;
 
 use minifield_executor_core::{
-    SequenceModelConfig,
+    KvPrecision, SequenceModelConfig,
     session::{GenerateParams, InputChunk, OutputChunk, OutputKind},
 };
 use serde::{Serialize, Serializer};
@@ -95,6 +95,8 @@ pub struct LoadSource {
     pub companion_config: Option<PathBuf>,
     // Only the asset reader knows whether even an explicit false is allowed.
     pub repack_int8: Option<bool>,
+    pub kv_precision: Option<KvPrecision>,
+    pub free_vram_reserve_bytes: Option<u64>,
 }
 
 #[derive(Debug)]

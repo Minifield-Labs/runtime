@@ -359,6 +359,9 @@ impl InferenceOps for MetalBackend {
     type Fence = MetalFence;
     type Readback = MetalReadback;
     type FenceRetirement = MetalFenceRetirement;
+    fn kv_ops(&self) -> Option<&dyn minifield_engine_api::KvOps<MetalBuffer>> {
+        Some(self)
+    }
     fn identity(&self) -> BackendIdentity {
         self.device.identity.get()
     }

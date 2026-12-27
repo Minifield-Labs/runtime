@@ -60,6 +60,32 @@ The bundle contains a sequence `config.json` and `model.safetensors`. The config
 
 For `task: classifier`, `classes` must match the rows of the dense `classification_head.weight` tensor `[classes, hidden_size]` and `num_labels` if present in the config. Mode is `full` or `cached`. Cached mode finds the longest shared token prefix while leaving at least `1` tail token per case. It prepares this base once outside measured work; every cycle completes a fresh tail prediction from that immutable base.
 
+Classifier requests may set `kv_precision` to `f32` (the default) or `int8_g64`. The latter quantizes causal keys and values in groups of 64 on CPU, native Metal or native CUDA. It requires a head width divisible by 64. This lossy option is independent of the weight representation and doesn't change the response schema. Omit the field for pointer requests. Null and unknown values aren't accepted.
+
+### Matched paged KV measurements
+
+Before editing, freeze a release `minifield-eval` on each host. Set `BASE` to its absolute path and `Q` to a fresh absolute scratch directory outside Git. Keep device, driver, power and thermal conditions fixed. Run on macOS with `f=metal` and separately on Linux with `f=cuda`:
+
+```sh
+cargo build --locked --release -p minifield-evaluation --features "$f" --bin minifield-eval
+cargo build --locked --release -p minifield-executor-core --example paged_kv
+MINIFIELD_REQUIRE_GPU=1 cargo test --locked -p minifield-executor-core --example paged_kv kv_ -- --ignored --test-threads=1
+R="${CARGO_TARGET_DIR:-target}/release"
+"$R/examples/paged_kv" --backend "$f" --prepare "$Q"
+"$R/examples/paged_kv" --backend "$f" --bench > "$Q/dispatch.json"
+for mode in full cached; do
+  for i in 1 2 3 4 5; do
+    "$BASE" --request "$Q/$mode.json" > "$Q/base-$mode-$i.out"
+    "$R/minifield-eval" --request "$Q/$mode.json" > "$Q/dense-$mode-$i.out"
+    "$R/minifield-eval" --request "$Q/$mode-int8.json" > "$Q/packed-$mode-$i.out"
+  done
+done
+```
+
+The fixture uses a 4096-token context, a 345-token shared prefix and two divergent tails. Compare artifact hashes, first-maximum decisions, finite logit differences, measured dispatches and peaks. The separate `--bench` run reads no fixtures. It alternates direct and indirect completed batches for one and eight slots after two warmups. Positive paired differences favor indirect. Judge each size and backend independently by median and paired wins or lower measured allocation, not by classifier timings. Slot byte counts separate live codes and scales from page and backing overhead. The append peak increment is the largest increase in that arm's accounting high-water mark during an append, not a driver allocation measurement.
+
+### Pointer requests
+
 For `task: pointer`, use `mode: full` and omit `classes`. The bidirectional encoder requires these fields in `config.json` (example projection width `4`):
 
 ```json

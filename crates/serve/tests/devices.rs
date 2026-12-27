@@ -124,6 +124,96 @@ fn parity(accelerator: &str) -> Result {
     support::shared_socket(accelerator)
 }
 
+fn packed_kv(accelerator: &str) -> Result {
+    use support::{LOAD, PREFILL};
+    let server = Server::start(&[("cpu", 64 << 20), (accelerator, 512 << 20)], 5, 2)?;
+    let path = server.path("wide");
+    Bundle::wide_attention().save(&path)?;
+    let mut client = server.connect()?;
+    let load = |name, device| json!({"model_id":name,"path":path,"device":device,"kv_precision":"int8_g64"});
+    if accelerator == "wgpu" {
+        client.reject(LOAD, 0, &load("unsupported", accelerator), "unsupported")?;
+        assert_eq!(client.inspect()?["models"], json!([]));
+        return server.terminate();
+    }
+    for name in ["cpu", accelerator] {
+        client.ack(LOAD, 0, &load(name, name))?;
+    }
+    let report = client.inspect()?;
+    assert_eq!(model(&report, accelerator)?["device"], accelerator);
+    let resident =
+        |report: &serde_json::Value| number(&device(report, accelerator)?["resident_bytes"]);
+    let idle = resident(&report)?;
+    let mut streams = Vec::new();
+    let mut sessions = Vec::new();
+    for (token, len) in [(1, 63), (7, 129)] {
+        let input = json!({"tokens":vec![token; len]});
+        for name in ["cpu", accelerator] {
+            let id = client.open(name)?;
+            client.prefill(id, &input)?;
+            sessions.push(id);
+            streams.push(client.park(id, 3, "Live")?);
+        }
+    }
+    let report = client.inspect()?;
+    assert_eq!(model(&report, accelerator)?["active_sessions"], 2);
+    let active = resident(&report)?;
+    assert!(active > idle);
+    if accelerator.starts_with("cuda:") {
+        let mut blocked = load("blocked", accelerator);
+        blocked["free_vram_reserve_bytes"] = json!(u64::MAX);
+        client.ack(LOAD, 0, &blocked)?;
+        let id = client.open("blocked")?;
+        client.reject(PREFILL, id, &json!({"tokens":[3]}), "resource_limit")?;
+        client.close(id)?;
+        client.unload("blocked")?;
+    }
+    let chunks = client.release(&streams)?;
+    let rows = |id| {
+        chunks
+            .iter()
+            .filter_map(move |(key, row)| (*key == id).then_some(row))
+    };
+    for pair in streams.chunks_exact(2) {
+        for (expected, actual) in rows(pair[0].id).zip(rows(pair[1].id)) {
+            assert_eq!(argmax(expected), argmax(actual));
+            for (&a, &b) in expected.iter().zip(actual) {
+                assert!(
+                    (a - b).abs() <= 0.01 + 0.005 * a.abs(),
+                    "{accelerator}: {b} vs {a}"
+                );
+            }
+        }
+    }
+    let before_close = resident(&client.inspect()?)?;
+    for id in sessions {
+        client.close(id)?;
+    }
+    assert!(resident(&client.inspect()?)? < before_close);
+    server.terminate()
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[test]
+#[ignore = "requires Linux with CUDA and NVRTC"]
+fn cuda_packed_kv() -> Result {
+    packed_kv("cuda:0")
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+#[ignore = "requires a native Metal device"]
+fn metal_packed_kv() -> Result {
+    packed_kv("metal")
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "requires a real WebGPU adapter"]
+fn wgpu_rejects_packed_kv() -> Result {
+    packed_kv("wgpu")
+}
+
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 #[test]
 #[ignore = "requires Linux with CUDA and NVRTC"]

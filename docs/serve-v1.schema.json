@@ -127,9 +127,20 @@
         "device": { "$ref": "#/$defs/device" },
         "companion": { "$ref": "#/$defs/sourcePath" },
         "companion_config": { "$ref": "#/$defs/sourcePath" },
-        "repack_int8": { "type": "boolean", "default": false }
+        "repack_int8": { "type": "boolean", "default": false },
+        "kv_precision": { "enum": ["f32", "int8_g64"], "default": "f32" },
+        "free_vram_reserve_bytes": { "$ref": "#/$defs/u64", "default": 402653184 }
       },
-      "dependentRequired": { "companion_config": ["companion"] }
+      "dependentRequired": { "companion_config": ["companion"] },
+      "dependentSchemas": {
+        "free_vram_reserve_bytes": {
+          "required": ["kv_precision"],
+          "properties": {
+            "device": { "pattern": "^cuda:" },
+            "kv_precision": { "const": "int8_g64" }
+          }
+        }
+      }
     },
     "unload": {
       "type": "object", "additionalProperties": false, "required": ["model_id"],

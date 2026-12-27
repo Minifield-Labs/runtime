@@ -1,7 +1,7 @@
 use crate::wire::{Fault, LoadSource, MAX_TOKENS};
 use minifield_engine_api::MAX_TENSOR_REQUIREMENTS;
 use minifield_executor_core::{
-    LoaderLimits, SequenceExecutionOptions,
+    KvOptions, LoaderLimits, SequenceExecutionOptions,
     session::{BundleOptions, BundleSource},
 };
 use std::{
@@ -40,7 +40,10 @@ pub(super) fn options(bytes: u64, gguf: bool) -> Result<BundleOptions, Fault> {
     })
 }
 
-pub(super) fn read(input: &LoadSource, bytes: u64) -> Result<(BundleSource, BundleOptions), Fault> {
+pub(super) fn read(
+    input: &LoadSource,
+    bytes: u64,
+) -> Result<(BundleSource, BundleOptions, KvOptions), Fault> {
     // Known children require search permission, not permission to list the directory.
     let directory = fs::metadata(&input.path)
         .map_err(|error| file_fault(error.kind()))?
@@ -61,7 +64,14 @@ pub(super) fn read(input: &LoadSource, bytes: u64) -> Result<(BundleSource, Bund
     } else {
         gguf(input, limit)?
     };
-    Ok((source, options))
+    let defaults = KvOptions::default();
+    let kv = KvOptions {
+        precision: input.kv_precision.unwrap_or(defaults.precision),
+        free_vram_reserve_bytes: input
+            .free_vram_reserve_bytes
+            .unwrap_or(defaults.free_vram_reserve_bytes),
+    };
+    Ok((source, options, kv))
 }
 
 pub(super) fn gguf(input: &LoadSource, limit: u64) -> Result<BundleSource, Fault> {

@@ -219,7 +219,7 @@ impl<B: InferenceOps> PrefillChoiceTask<B> {
             .scratch
             .reserve_output(&mut *task.context.borrow_backend()?, extent)?;
         let recorded = (|| -> Result<B::Readback> {
-            task.prepare(CopyState::Cache)?;
+            task.prepare(CopyState::Cache, tokens.len() as u64)?;
             task.recording();
             let mut backend = task.context.borrow_backend()?;
             let state = task

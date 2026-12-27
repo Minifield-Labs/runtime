@@ -13,6 +13,7 @@ mod completion;
 mod dense;
 mod dispatch;
 mod encoder;
+mod kv;
 mod normalization_rotary;
 mod packed;
 mod storage;

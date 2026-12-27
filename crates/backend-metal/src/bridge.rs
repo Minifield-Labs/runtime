@@ -203,7 +203,7 @@ mod native {
             command: &Command,
             kernel: Kernel,
             buffers: &[&Buffer],
-            params: &[u32; 16],
+            params: &[u32],
             geometry: Geometry,
         ) -> Result<()> {
             let pipeline = self
@@ -221,14 +221,31 @@ mod native {
             ))?;
             encoder.setComputePipelineState(&pipeline.raw);
             // SAFETY: the finite operation's checked geometry establishes every
-            // shader access bound; bindings are <=7, params occupy slot8, and all
-            // resources are retained by the batch plus Metal's retained-reference
-            // command buffer. setBytes copies the 64-byte parameter slice.
+            // shader access bound. Direct setBuffer bindings declare each resource
+            // to Metal, including all eight indirect destinations. The batch and
+            // retained-reference command buffer keep them alive. setBytes copies
+            // the immutable parameter or descriptor array before returning.
+            let param_index = if kernel == Kernel::KvAppendInt8Indirect {
+                10
+            } else {
+                8
+            };
             unsafe {
                 for (index, buffer) in buffers.iter().enumerate() {
                     encoder.setBuffer_offset_atIndex(Some(&buffer.0), 0, index);
                 }
-                encoder.setBytes_length_atIndex(NonNull::from(params).cast(), 64, 8);
+                // All declared slots must be bound, even those the descriptor
+                // table never selects. Only retain each real destination once.
+                if kernel == Kernel::KvAppendInt8Indirect {
+                    for index in buffers.len()..param_index {
+                        encoder.setBuffer_offset_atIndex(Some(&buffers[2].0), 0, index);
+                    }
+                }
+                encoder.setBytes_length_atIndex(
+                    NonNull::from(params).cast(),
+                    std::mem::size_of_val(params),
+                    param_index,
+                );
                 match geometry {
                     Geometry::Linear(threads) => {
                         encoder.dispatchThreads_threadsPerThreadgroup(
@@ -377,7 +394,7 @@ mod unsupported {
             _: &Command,
             _: Kernel,
             _: &[&Buffer],
-            _: &[u32; 16],
+            _: &[u32],
             _: Geometry,
         ) -> Result<()> {
             unavailable()

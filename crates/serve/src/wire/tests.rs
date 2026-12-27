@@ -278,6 +278,64 @@ fn load_preserves_explicit_gguf_options_and_omissions() {
 }
 
 #[test]
+fn kv_options_preserve_omissions_and_exact_unsigned_values() {
+    use minifield_executor_core::KvPrecision::{F32, Int8G64};
+    for (fields, precision, reserve) in [
+        ("", None, None),
+        (r#","kv_precision":"f32""#, Some(F32), None),
+        (r#","kv_precision":"int8_g64""#, Some(Int8G64), None),
+        (
+            r#","kv_precision":"int8_g64","free_vram_reserve_bytes":0"#,
+            Some(Int8G64),
+            Some(0),
+        ),
+        (
+            r#","kv_precision":"int8_g64","free_vram_reserve_bytes":18446744073709551615"#,
+            Some(Int8G64),
+            Some(u64::MAX),
+        ),
+    ] {
+        let body = format!(r#"{{"model_id":"m","path":"base","device":"cuda:1"{fields}}}"#);
+        let Ok(Op::Load { source, .. }) = decode(1, body.as_bytes()) else {
+            panic!("rejected {body}")
+        };
+        assert_eq!(source.kv_precision, precision);
+        assert_eq!(source.free_vram_reserve_bytes, reserve);
+    }
+}
+
+#[test]
+fn invalid_kv_policy_is_rejected_before_dispatch() {
+    for fields in [
+        r#""kv_precision":null"#,
+        r#""kv_precision":"int8""#,
+        r#""kv_precision":{"f32":null}"#,
+        r#""kv_precision":"f32","kv_precision":"int8_g64""#,
+        r#""kv_precision":"int8_g64","free_vram_reserve_bytes":null"#,
+        r#""kv_precision":"int8_g64","free_vram_reserve_bytes":-1"#,
+        r#""kv_precision":"int8_g64","free_vram_reserve_bytes":1.5"#,
+        r#""kv_precision":"int8_g64","free_vram_reserve_bytes":18446744073709551616"#,
+        r#""kv_precision":"int8_g64","free_vram_reserve_bytes":0,"free_vram_reserve_bytes":1"#,
+        r#""free_vram_reserve_bytes":1"#,
+        r#""kv_precision":"f32","free_vram_reserve_bytes":1"#,
+    ] {
+        let body = format!(r#"{{"model_id":"m","path":"base","device":"cuda:0",{fields}}}"#);
+        assert!(
+            matches!(decode(1, body.as_bytes()), Err(Fault::InvalidRequest)),
+            "{body}"
+        );
+    }
+    for device in ["cpu", "metal", "wgpu"] {
+        let body = json!({"model_id":"m","path":"base","device":device,
+            "kv_precision":"int8_g64","free_vram_reserve_bytes":0});
+        assert!(matches!(
+            decode(1, body.to_string().as_bytes()),
+            Err(Fault::InvalidRequest)
+        ));
+    }
+}
+
+#[test]
 fn malformed_load_options_are_recoverable() {
     for fields in [
         r#""companion_config":"extra.json""#,

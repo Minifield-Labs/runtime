@@ -269,7 +269,7 @@ impl<B: InferenceOps> TokenChoiceExecutor for SequenceExecutor<B> {
                 ));
             }
         }
-        self.context.validate_backend()?;
+
         self.context
             .validate_rows(tokens.len() as u64, Some(prefix.logical_length()), false)?;
         PrefillChoiceTask::record(

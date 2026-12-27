@@ -356,6 +356,97 @@ fn resident_directory_and_gguf_execute_without_sources_and_unload_independently(
 }
 
 #[test]
+fn packed_kv_sessions_restore_cancel_and_release_independently() -> Result {
+    let (server, mut client) = cpu()?;
+    let path = server.path("wide");
+    Bundle::wide_attention().save(&path)?;
+    let request = json!({"model_id":"packed","device":"cpu","path":path,"kv_precision":"int8_g64"});
+    let narrow = server.path("narrow");
+    Bundle::new(false, true).save(&narrow)?;
+    let mut invalid = request.clone();
+    invalid["path"] = json!(narrow);
+    client.reject(LOAD, 0, &invalid, "unsupported")?;
+    client.ack(LOAD, 0, &request)?;
+    let idle = weights(&client.inspect()?)?;
+    let live = client.open_with("packed", &json!({"max_tokens":68}))?;
+    let mut other = server.connect()?;
+    let peer = other.start("packed")?;
+    let first = weights(&client.inspect()?)?;
+    assert!(first > idle);
+    let tokens: Vec<_> = PROMPT.into_iter().cycle().take(63).collect();
+    client.prefill(live, &json!({"tokens":tokens}))?;
+    let both = weights(&client.inspect()?)?;
+    assert!(both > first);
+    let snapshot = client.snapshot(live)?;
+    let expected = client.scores(live, 4)?;
+    assert!(weights(&client.inspect()?)? > both);
+    client.restore(live, snapshot)?;
+    let stream = client.park(live, 4, "Live")?;
+    same_bits(&client.one_credit(stream)?, &expected[0]);
+    client.cancel(stream)?;
+    client.reject(PREFILL, live, &json!({"tokens":PROMPT}), "resource_limit")?;
+    same_rows(&client.scores(live, 3)?, &expected[1..]);
+    let independent = other.scores(peer, 2)?;
+    assert_ne!(independent[0], expected[0]);
+    drop(other);
+    client.wait_active("packed", 1)?;
+    client.close(live)?;
+    assert_eq!(weights(&client.inspect()?)?, idle);
+    let reopened = client.start("packed")?;
+    same_rows(&client.scores(reopened, 2)?, &independent);
+    client.close(reopened)?;
+    client.unload("packed")
+}
+
+#[test]
+fn packed_kv_and_weight_repacking_are_independent_for_single_and_split_gguf() -> Result {
+    use minifield_executor_core::{KvOptions, KvPrecision};
+    let (server, mut client) = cpu()?;
+    let root = server.path("wide.gguf");
+    let media = server.path("media.gguf");
+    assets::kv_gguf(&root)?;
+    companion(&media, true)?;
+    for pair in [false, true] {
+        for repack_int8 in [false, true] {
+            let mut request = json!({"model_id":"kv","path":root,"device":"cpu",
+                "kv_precision":"int8_g64","repack_int8":repack_int8});
+            let bytes = fs::read(&root)?;
+            let source = if pair {
+                request["companion"] = json!(media);
+                BundleSource::GgufPair {
+                    bytes,
+                    companion: fs::read(&media)?,
+                    config: None,
+                    repack_int8,
+                }
+            } else {
+                BundleSource::Gguf { bytes, repack_int8 }
+            };
+            let reference = Cpu::with_kv(
+                source,
+                KvOptions {
+                    precision: KvPrecision::Int8G64,
+                    ..KvOptions::default()
+                },
+            )?;
+            client.ack(LOAD, 0, &request)?;
+            let session = client.start("kv")?;
+            same_rows(
+                &client.scores(session, 2)?,
+                &reference.scores(InputChunk::Tokens(PROMPT.to_vec()), 2)?,
+            );
+            assert_eq!(
+                number(&model(&client.inspect()?, "kv")?["resident_bytes"])?,
+                reference.bytes()
+            );
+            client.close(session)?;
+            client.unload("kv")?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn explicit_repacking_reduces_single_and_paired_residency_and_runs_both_assets() -> Result {
     let (server, mut client) = cpu()?;
     let root = server.path("root.gguf");

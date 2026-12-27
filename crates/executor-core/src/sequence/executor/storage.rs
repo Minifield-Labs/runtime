@@ -56,6 +56,10 @@ pub(super) fn validate_storage<B: InferenceOps>(
     let width = u64::from(config.key_value_heads) * u64::from(config.head_dim);
     for (layer, kind) in state.layers.iter().zip(&config.layers) {
         let valid = match (layer, kind) {
+            (LayerCache::Packed(layer), LayerKind::FullAttention | LayerKind::SlidingAttention) => {
+                context.kv.precision == crate::KvPrecision::Int8G64
+                    && layer.valid(*kind, state.length)
+            }
             (LayerCache::Conv { history }, LayerKind::ShortConv) => {
                 history.shape
                     == shape(
@@ -75,7 +79,9 @@ pub(super) fn validate_storage<B: InferenceOps>(
                 } else {
                     state.length
                 };
-                *length == active && pages.valid(cap, width, state.length, active)
+                context.kv.precision == crate::KvPrecision::F32
+                    && *length == active
+                    && pages.valid(cap, width, state.length, active)
             }
             _ => false,
         };
@@ -110,6 +116,11 @@ pub(super) fn publish<B: InferenceOps>(
         }
     }
     validate_storage(context, &storage)?;
+    for layer in &storage.layers {
+        if let LayerCache::Packed(layer) = layer {
+            layer.publish();
+        }
+    }
     Ok(SequencePrefix {
         owner: Rc::clone(&context.owner),
         lease: context.lease.clone(),
@@ -123,6 +134,7 @@ pub(super) fn publish<B: InferenceOps>(
 pub(super) fn allocate_empty<B: InferenceOps>(
     context: &ModelContext<B>,
     backend: &mut B,
+    rows: u64,
 ) -> Result<PrefixStorage<B>> {
     let config = context.config();
     let mut layers = Vec::new();
@@ -130,6 +142,7 @@ pub(super) fn allocate_empty<B: InferenceOps>(
         .try_reserve_exact(config.layers.len())
         .map_err(|_| ExecutorError::ResourceLimit("prefix layer-state allocation failed"))?;
     let kv_width = u64::from(config.key_value_heads) * u64::from(config.head_dim);
+    let mut groups = super::kv::Groups::new();
     for &kind in &config.layers {
         match kind {
             LayerKind::ShortConv => {
@@ -143,6 +156,11 @@ pub(super) fn allocate_empty<B: InferenceOps>(
                         AllocationClass::Cache,
                     )?),
                 });
+            }
+            _ if context.kv.precision == crate::KvPrecision::Int8G64 => {
+                layers.push(LayerCache::Packed(
+                    groups.stage(context, backend, kind, None, rows)?,
+                ));
             }
             LayerKind::FullAttention | LayerKind::SlidingAttention => {
                 layers.push(LayerCache::Attention {
@@ -163,19 +181,25 @@ pub(super) fn allocate_empty<B: InferenceOps>(
     })
 }
 
-/// Stage only mutable convolution state. A resample reads the original logits
-/// without touching any layer or detaching token history.
+/// Stage private convolution history and reserve packed writes. F32 page
+/// tables detach on demand; resampling keeps logits and token history shared.
 pub(super) fn allocate_branch_storage<B: InferenceOps>(
+    context: &ModelContext<B>,
     backend: &mut B,
     source: &PrefixStorage<B>,
+    rows: u64,
     resample: bool,
 ) -> Result<PrefixStorage<B>> {
     let mut layers = Vec::new();
     layers
         .try_reserve_exact(source.layers.len())
         .map_err(|_| ExecutorError::ResourceLimit("branch layer-state allocation failed"))?;
-    for layer in &source.layers {
+    let mut groups = super::kv::Groups::new();
+    for (layer, &kind) in source.layers.iter().zip(&context.config().layers) {
         layers.push(match layer {
+            LayerCache::Packed(prior) => {
+                LayerCache::Packed(groups.stage(context, backend, kind, Some(prior), rows)?)
+            }
             LayerCache::Conv { history } => LayerCache::Conv {
                 history: if resample {
                     Rc::clone(history)
@@ -210,7 +234,10 @@ pub(super) fn copy_convolution<B: InferenceOps>(
     destination: &mut PrefixStorage<B>,
 ) -> Result<()> {
     for (layer, target) in source.layers.iter().zip(&mut destination.layers) {
-        if let (LayerCache::Conv { history }, LayerCache::Conv { history: dest }) = (layer, target)
+        if let (LayerCache::Packed(old), LayerCache::Packed(new)) = (layer, &*target) {
+            new.copy_from(backend, old)?;
+        } else if let (LayerCache::Conv { history }, LayerCache::Conv { history: dest }) =
+            (layer, target)
             && history.shape.dim(0)? != 0
         {
             let dest = Rc::get_mut(dest).ok_or(ExecutorError::BackendFailure(

@@ -14,6 +14,10 @@ impl InferenceOps for CpuBackend {
     type Readback = CpuCompletion<Vec<f32>>;
     type FenceRetirement = CpuFenceRetirement;
 
+    fn kv_ops(&self) -> Option<&dyn minifield_engine_api::KvOps<Self::Buffer>> {
+        Some(self)
+    }
+
     fn identity(&self) -> BackendIdentity {
         CpuBackend::identity(self)
     }

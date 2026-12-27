@@ -4,6 +4,12 @@
 //! loaded `libcuda.so.1` and `libnvrtc.so.12` with zero external crate
 //! dependencies. Fence and readback calls record CUDA events, and polling
 //! observes completion via `cuEventQuery` without blocking.
+//!
+//! [`CudaOptions::int8_decode`] opts into lossy group-128 activation staging for signed
+//! packed projections (including fused projections) on `sm_86` or newer with one to four
+//! rows. Both weights in a pair must qualify. Other formats, sizes and devices retain
+//! the ordinary kernels. KV precision is independent. Final accumulation stays F32;
+//! integer group dots are rescaled separately. Near ties can change greedy decisions.
 #![deny(unsafe_code)]
 #![allow(clippy::missing_errors_doc)]
 
@@ -28,6 +34,13 @@ use std::{
     collections::BTreeMap,
     rc::Rc,
 };
+
+/// Immutable kernel selection. Existing constructors leave every optimization off.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CudaOptions {
+    /// Quantize eligible F32 inputs and evaluate signed INT8 group dots using DP4A.
+    pub int8_decode: bool,
+}
 
 /// Actual native CUDA device identity.
 #[derive(Clone, Debug)]
@@ -240,6 +253,8 @@ struct Device {
     serial: Cell<u64>,
     batch_retained: RefCell<Vec<Rc<Allocation>>>,
     batch_kv: RefCell<Vec<vmm::Pin>>,
+    // Only the current stream batch may reuse private quantizer workspace.
+    int8_scratch: RefCell<Option<(CudaBuffer, CudaBuffer)>>,
     pending: RefCell<Vec<Submission>>,
     counts: RefCell<BTreeMap<&'static str, u64>>,
 }
@@ -386,6 +401,7 @@ impl Device {
     fn submit(&self, mut submission: Submission) -> Result<SubmissionResult> {
         submission.retained = std::mem::take(&mut *self.batch_retained.borrow_mut());
         submission.kv_pins = std::mem::take(&mut *self.batch_kv.borrow_mut());
+        self.int8_scratch.take();
         self.serial.set(submission.serial);
         if let Err(err) = submission.event.record() {
             let _ = submission.result.set(Err(err.clone()));
@@ -492,6 +508,7 @@ impl CudaBuffer {
 
 /// Independent native CUDA backend.
 pub struct CudaBackend {
+    options: CudaOptions,
     device: Rc<Device>,
     retirement: Rc<CudaFenceRetirement>,
     capabilities: BackendCapabilities,
@@ -500,11 +517,30 @@ pub struct CudaBackend {
 impl CudaBackend {
     /// Open native CUDA device 0 with the requested resource limits.
     pub fn new(owner: u64, limits: ResourceLimits) -> Result<Self> {
-        Self::new_on_device(owner, 0, limits)
+        Self::new_with_options(owner, limits, CudaOptions::default())
+    }
+
+    /// Open CUDA device zero with explicit kernel selection.
+    pub fn new_with_options(
+        owner: u64,
+        limits: ResourceLimits,
+        options: CudaOptions,
+    ) -> Result<Self> {
+        Self::new_on_device_with_options(owner, 0, limits, options)
     }
 
     /// Open a specific native CUDA device ordinal with the requested resource limits.
     pub fn new_on_device(owner: u64, ordinal: u32, limits: ResourceLimits) -> Result<Self> {
+        Self::new_on_device_with_options(owner, ordinal, limits, CudaOptions::default())
+    }
+
+    /// Open exactly the requested device with explicit kernel selection.
+    pub fn new_on_device_with_options(
+        owner: u64,
+        ordinal: u32,
+        limits: ResourceLimits,
+        options: CudaOptions,
+    ) -> Result<Self> {
         let (raw, info) = bridge::Device::new(ordinal)?;
         let identity = BackendIdentity {
             kind: BackendKind::Cuda,
@@ -525,6 +561,7 @@ impl CudaBackend {
             serial: Cell::new(0),
             batch_retained: RefCell::new(Vec::new()),
             batch_kv: RefCell::new(Vec::new()),
+            int8_scratch: RefCell::new(None),
             pending: RefCell::new(Vec::new()),
             counts: RefCell::new(BTreeMap::new()),
         });
@@ -572,6 +609,7 @@ impl CudaBackend {
         };
         let retirement = Rc::new(CudaFenceRetirement::new(Rc::clone(&device)));
         Ok(Self {
+            options,
             device,
             retirement,
             capabilities,

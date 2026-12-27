@@ -12,12 +12,13 @@ Kernel algorithms in `crates/backend-metal` and `crates/backend-wgpu` adapt tech
 
 Model weights, tokenizers, datasets, and external oracle assets aren't included under this repository's license. Synthetic fixtures created by this repository are identified as such. A converter records source identity and hashes; that record doesn't grant rights to redistribute a source model.
 
-## Shared checkpoints and paged KV
+## Shared checkpoints, paged KV and CUDA projections
 
 The runtime independently implements techniques described by [Strata](https://github.com/Niko1221/Strata) ([MIT license](https://github.com/Niko1221/Strata/blob/main/LICENSE), blob `6687a423dde6b7aff1b748c07f5ee93ff788089c`):
 
 - Immutable snapshot payloads, shared KV pages and tail copy-on-write.
 - Group-64 paged KV, indirect append and fused attention.
+- Group-128 activation quantization and signed DP4A projection kernels.
 
 CUDA virtual memory chunk arithmetic alone also draws on [perence](https://github.com/PcificLtd/perence/blob/main/LICENSE). The following MIT license applies to each project:
 

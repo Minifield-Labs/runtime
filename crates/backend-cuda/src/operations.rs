@@ -1,5 +1,7 @@
 //! Checked finite CUDA operations.
 
+mod int8;
+
 use crate::{
     Bucket, CudaBackend, CudaBuffer, CudaFence, CudaFenceRetirement, CudaReadback, ReadbackStaging,
     encode_words, kernels::Kernel, p, product,
@@ -209,12 +211,44 @@ impl CudaBackend {
         tokens: u64,
         rows: u64,
         width: u64,
-        buffers: &[&CudaBuffer],
-        words: &[u32],
+        buffers: [&CudaBuffer; 5],
+        format: Format,
+        fused: bool,
     ) -> Result<()> {
         if tokens == 0 || rows == 0 {
             return Ok(());
         }
+        let info = self.device_info();
+        let words = &[
+            p(tokens)?,
+            p(rows)?,
+            p(width)?,
+            format.id(),
+            u32::from(fused),
+        ];
+        if int8::admit(
+            self.options,
+            (info.compute_major, info.compute_minor),
+            tokens,
+            width,
+            format,
+            format,
+        ) {
+            let grid = int8::grid(rows, tokens)?;
+            let [output, input, codes, scales, up] = buffers;
+            let (bytes, xs) = self.quantize_int8(tokens, width, input, up, fused)?;
+            self.device.launch(
+                Kernel::Int8LinearDp4a,
+                &[output, &bytes, &xs, codes, scales],
+                words,
+                grid,
+                [128, 1, 1],
+                0,
+            )?;
+            self.device.int8_scratch.replace(Some((bytes, xs)));
+            return Ok(());
+        }
+        let buffers = &buffers;
         if tokens >= 8 && width % 128 == 0 {
             return self.device.launch(
                 Kernel::PackedLinearMma,
@@ -254,12 +288,45 @@ impl CudaBackend {
         tokens: u64,
         rows: u64,
         width: u64,
-        buffers: &[&CudaBuffer],
-        words: &[u32],
+        buffers: [&CudaBuffer; 7],
+        formats: [Format; 2],
+        fused: bool,
     ) -> Result<()> {
         if tokens == 0 || rows == 0 {
             return Ok(());
         }
+        let info = self.device_info();
+        let words = &[
+            p(tokens)?,
+            p(rows)?,
+            p(width)?,
+            formats[0].id(),
+            formats[1].id(),
+            u32::from(fused),
+        ];
+        if int8::admit(
+            self.options,
+            (info.compute_major, info.compute_minor),
+            tokens,
+            width,
+            formats[0],
+            formats[1],
+        ) {
+            let grid = int8::grid(rows, tokens)?;
+            let [output, other, input, ca, sa, cb, sb] = buffers;
+            let (bytes, xs) = self.quantize_int8(tokens, width, input, input, false)?;
+            self.device.launch(
+                Kernel::Int8PairDp4a,
+                &[output, other, &bytes, &xs, ca, sa, cb, sb],
+                words,
+                grid,
+                [128, 1, 1],
+                0,
+            )?;
+            self.device.int8_scratch.replace(Some((bytes, xs)));
+            return Ok(());
+        }
+        let buffers = &buffers;
         if tokens >= 8 && width % 128 == 0 {
             return self.device.launch(
                 Kernel::PackedPairMma,
@@ -602,6 +669,7 @@ impl InferenceOps for CudaBackend {
             .generation
             .checked_add(1)
             .ok_or(ExecutorError::Overflow("CUDA generation exhausted"))?;
+        self.device.int8_scratch.take();
         self.device.identity.set(identity);
         Ok(())
     }
@@ -853,8 +921,9 @@ impl InferenceOps for CudaBackend {
             tokens,
             rows,
             width,
-            &[output, input, codes, scales, input],
-            &[p(tokens)?, p(rows)?, p(width)?, format.id(), 0],
+            [output, input, codes, scales, input],
+            format,
+            false,
         )
     }
 
@@ -881,15 +950,9 @@ impl InferenceOps for CudaBackend {
             tokens,
             rows,
             width,
-            &[out_a, out_b, input, ca, sa, cb, sb],
-            &[
-                p(tokens)?,
-                p(rows)?,
-                p(width)?,
-                format_a.id(),
-                other.3.id(),
-                0,
-            ],
+            [out_a, out_b, input, ca, sa, cb, sb],
+            [format_a, other.3],
+            false,
         )
     }
 
@@ -911,8 +974,9 @@ impl InferenceOps for CudaBackend {
             tokens,
             rows,
             width,
-            &[output, gate, codes, scales, up],
-            &[p(tokens)?, p(rows)?, p(width)?, format.id(), 1],
+            [output, gate, codes, scales, up],
+            format,
+            true,
         )
     }
 
@@ -937,15 +1001,9 @@ impl InferenceOps for CudaBackend {
             tokens,
             rows,
             width,
-            &[output, output, input, ca, sa, cb, sb],
-            &[
-                p(tokens)?,
-                p(rows)?,
-                p(width)?,
-                format_a.id(),
-                format_b.id(),
-                1,
-            ],
+            [output, output, input, ca, sa, cb, sb],
+            [format_a, format_b],
+            true,
         )
     }
 

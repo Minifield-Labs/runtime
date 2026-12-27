@@ -57,11 +57,14 @@ pub(crate) enum Kernel {
     KvAppendInt8 = 50,
     KvAppendInt8Indirect = 51,
     AttentionFlashInt8 = 52,
+    Int8Quantize = 53,
+    Int8LinearDp4a = 54,
+    Int8PairDp4a = 55,
 }
 
 impl Kernel {
     #[cfg(any(target_os = "linux", test))]
-    pub(crate) const ALL: [Self; 53] = [
+    pub(crate) const ALL: [Self; 56] = [
         Self::Elementwise,
         Self::RectCopy,
         Self::Gather,
@@ -115,6 +118,9 @@ impl Kernel {
         Self::KvAppendInt8,
         Self::KvAppendInt8Indirect,
         Self::AttentionFlashInt8,
+        Self::Int8Quantize,
+        Self::Int8LinearDp4a,
+        Self::Int8PairDp4a,
     ];
 
     pub(crate) const fn name(self) -> &'static str {
@@ -172,6 +178,9 @@ impl Kernel {
             Self::KvAppendInt8 => "kv_append_int8",
             Self::KvAppendInt8Indirect => "kv_append_int8_indirect",
             Self::AttentionFlashInt8 => "attention_flash_int8",
+            Self::Int8Quantize => "int8_quantize",
+            Self::Int8LinearDp4a => "int8_linear_dp4a",
+            Self::Int8PairDp4a => "int8_pair_dp4a",
         }
     }
 }
@@ -185,30 +194,8 @@ pub(crate) fn library_source() -> String {
     let gemv = include_str!("shaders/packed_gemv.cu");
     let mma = include_str!("shaders/mma_gemm.cu");
     let kv = include_str!("shaders/kv.cu");
-    let mut source = String::with_capacity(
-        baseline.len()
-            + flash.len()
-            + argmax.len()
-            + fused.len()
-            + gemv.len()
-            + mma.len()
-            + kv.len()
-            + 6,
-    );
-    source.push_str(baseline);
-    source.push('\n');
-    source.push_str(flash);
-    source.push('\n');
-    source.push_str(argmax);
-    source.push('\n');
-    source.push_str(fused);
-    source.push('\n');
-    source.push_str(gemv);
-    source.push('\n');
-    source.push_str(mma);
-    source.push('\n');
-    source.push_str(kv);
-    source
+    let int8 = include_str!("shaders/int8_gemv.cu");
+    [baseline, flash, argmax, fused, gemv, mma, int8, kv].join("\n")
 }
 
 #[cfg(test)]

@@ -1,8 +1,9 @@
-//! Voice benchmark and Detector E native INT8 parity runner.
+//! Voice benchmark, Detector E native INT8 parity runner, and LFM3-Audio-2B TTS runner.
 //!
 //! ```text
 //! minifield-voice-bench --mode towers [--warmups 2] [--cycles 5]
 //! minifield-voice-bench --mode detector --detector-dir <DIR> [--input-json <JSON>] [--seq-lens 84,150,240,318] [--warmups 2] [--cycles 5]
+//! minifield-voice-bench --mode lfm3-tts --model-gguf <GGUF> --mmproj-gguf <GGUF> --prompt-tokens <CSV> [--precision int8|f32] [--max-frames 1] [--out-wav <WAV>]
 //! ```
 
 #![allow(
@@ -13,13 +14,16 @@
 
 use minifield_backend_cpu::CpuBackend;
 use minifield_engine_api::{
-    AllocationClass, CompletionPoll, InferenceCompletion, InferenceOps, ResourceLimits, Shape,
+    AllocationClass, CompletionPoll, EncoderOps, InferenceCompletion, InferenceOps, ResourceLimits,
+    Shape,
 };
 use minifield_executor_core::lfm3::{
-    AudioEncoderConfig, AudioProjectorConfig, Lfm3AttnWeights, Lfm3BackboneConfig,
-    Lfm3BackboneExecutor, Lfm3BackboneWeights, Lfm3ConvWeights, Lfm3FfnWeights, Lfm3LayerKind,
-    Lfm3LayerOpWeights, Lfm3LayerWeights, LinearWeight, TurnDetectorExecutor,
-    load_turn_detector_weights,
+    AudioEncoderConfig, AudioProjectorConfig, CODEC_SAMPLE_RATE, DepthformerExecutor,
+    GgufQuantMode, Lfm3AttnWeights, Lfm3AudioTtsExecutor, Lfm3BackboneConfig, Lfm3BackboneExecutor,
+    Lfm3BackboneWeights, Lfm3ConvWeights, Lfm3FfnWeights, Lfm3LayerKind, Lfm3LayerOpWeights,
+    Lfm3LayerWeights, LinearWeight, LiquidCodecExecutor, MaskGitConfig, N_CODEBOOKS,
+    TurnDetectorExecutor, load_depthformer_gguf, load_lfm3_backbone_gguf, load_liquid_codec_gguf,
+    load_turn_detector_weights, write_wav_i16,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -39,6 +43,19 @@ struct CliArgs {
     seq_lens: Vec<usize>,
     warmups: usize,
     cycles: usize,
+    model_gguf: Option<PathBuf>,
+    mmproj_gguf: Option<PathBuf>,
+    prompt_tokens: Vec<u32>,
+    precision: String,
+    max_frames: usize,
+    temp: f32,
+    top_k: usize,
+    rep_penalty: f32,
+    seed: u64,
+    fixed_order: bool,
+    fixed_codes: Option<Vec<i32>>,
+    out_wav: Option<PathBuf>,
+    dump_json: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -65,6 +82,19 @@ fn parse_args() -> BenchResult<CliArgs> {
     let mut seq_lens = vec![84_usize, 150, 240, 318];
     let mut warmups = 2_usize;
     let mut cycles = 5_usize;
+    let mut model_gguf = None;
+    let mut mmproj_gguf = None;
+    let mut prompt_tokens = Vec::new();
+    let mut precision = "int8".to_owned();
+    let mut max_frames = 1_usize;
+    let mut temp = 0.0_f32;
+    let mut top_k = 128_usize;
+    let mut rep_penalty = 1.1_f32;
+    let mut seed = 42_u64;
+    let mut fixed_order = false;
+    let mut fixed_codes = None;
+    let mut out_wav = None;
+    let mut dump_json = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -93,6 +123,60 @@ fn parse_args() -> BenchResult<CliArgs> {
             "--cycles" => {
                 cycles = args.next().ok_or("--cycles requires a number")?.parse()?;
             }
+            "--model-gguf" => {
+                model_gguf = Some(PathBuf::from(
+                    args.next().ok_or("--model-gguf requires a path")?,
+                ));
+            }
+            "--mmproj-gguf" => {
+                mmproj_gguf = Some(PathBuf::from(
+                    args.next().ok_or("--mmproj-gguf requires a path")?,
+                ));
+            }
+            "--prompt-tokens" => {
+                let raw = args.next().ok_or("--prompt-tokens requires a CSV list")?;
+                prompt_tokens = raw
+                    .split(',')
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.trim().parse::<u32>())
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+            }
+            "--precision" => precision = args.next().ok_or("--precision requires f32|int8")?,
+            "--max-frames" => {
+                max_frames = args
+                    .next()
+                    .ok_or("--max-frames requires a number")?
+                    .parse()?;
+            }
+            "--temp" => temp = args.next().ok_or("--temp requires a float")?.parse()?,
+            "--top-k" => top_k = args.next().ok_or("--top-k requires a number")?.parse()?,
+            "--rep-penalty" => {
+                rep_penalty = args
+                    .next()
+                    .ok_or("--rep-penalty requires a float")?
+                    .parse()?;
+            }
+            "--seed" => seed = args.next().ok_or("--seed requires a u64")?.parse()?,
+            "--fixed-order" => fixed_order = true,
+            "--fixed-codes" => {
+                let raw = args.next().ok_or("--fixed-codes requires a CSV list")?;
+                let parsed = raw
+                    .split(',')
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.trim().parse::<i32>())
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                fixed_codes = Some(parsed);
+            }
+            "--out-wav" => {
+                out_wav = Some(PathBuf::from(
+                    args.next().ok_or("--out-wav requires a path")?,
+                ));
+            }
+            "--dump-json" => {
+                dump_json = Some(PathBuf::from(
+                    args.next().ok_or("--dump-json requires a path")?,
+                ));
+            }
             other => return Err(format!("unknown argument: {other}").into()),
         }
     }
@@ -104,6 +188,19 @@ fn parse_args() -> BenchResult<CliArgs> {
         seq_lens,
         warmups,
         cycles,
+        model_gguf,
+        mmproj_gguf,
+        prompt_tokens,
+        precision,
+        max_frames,
+        temp,
+        top_k,
+        rep_penalty,
+        seed,
+        fixed_order,
+        fixed_codes,
+        out_wav,
+        dump_json,
     })
 }
 
@@ -520,11 +617,198 @@ fn run_detector<B: InferenceOps>(mut backend: B, cli: &CliArgs) -> BenchResult<(
     Ok(())
 }
 
+fn run_lfm3_tts<B: EncoderOps>(mut backend: B, cli: &CliArgs) -> BenchResult<()> {
+    let quant_mode = match cli.precision.as_str() {
+        "f32" => GgufQuantMode::DenseF32,
+        "int8" => GgufQuantMode::RepackInt8,
+        other => {
+            return Err(format!("unsupported --precision: {other} (expected f32|int8)").into());
+        }
+    };
+    let mmproj_path = cli
+        .mmproj_gguf
+        .as_deref()
+        .ok_or("--mode lfm3-tts requires --mmproj-gguf")?;
+    let load_t0 = Instant::now();
+    let mmproj_bytes = fs::read(mmproj_path)?;
+
+    if let Some(flat_codes) = &cli.fixed_codes {
+        if flat_codes.is_empty() || flat_codes.len() % N_CODEBOOKS != 0 {
+            return Err("--fixed-codes length must be a nonzero multiple of 12".into());
+        }
+        let codec_cfg = Lfm3BackboneConfig::liquid_codec_8l();
+        let codec_w = load_liquid_codec_gguf(&mut backend, &mmproj_bytes, &codec_cfg, quant_mode)?;
+        let mut codec = LiquidCodecExecutor::new(&mut backend, codec_cfg, codec_w)?;
+        sync_backend(&backend)?;
+        let load_ms = load_t0.elapsed().as_secs_f64() * 1e3;
+
+        let frames: Vec<[i32; N_CODEBOOKS]> = flat_codes
+            .chunks_exact(N_CODEBOOKS)
+            .map(|c| {
+                let mut arr = [0_i32; N_CODEBOOKS];
+                arr.copy_from_slice(c);
+                arr
+            })
+            .collect();
+        let (mut pcm, polar, codec_ms, istft_ms) = codec.decode_frames(&mut backend, &frames)?;
+        let tail = codec.flush(&mut backend)?;
+        pcm.extend_from_slice(&tail);
+
+        if let Some(wav_path) = &cli.out_wav {
+            fs::write(wav_path, write_wav_i16(&pcm, CODEC_SAMPLE_RATE))?;
+        }
+        let rms = if pcm.is_empty() {
+            0.0_f64
+        } else {
+            (pcm.iter()
+                .map(|&x| f64::from(x) * f64::from(x))
+                .sum::<f64>()
+                / pcm.len() as f64)
+                .sqrt()
+        };
+        println!(
+            "{}",
+            json!({
+                "mode": "lfm3_tts_fixed_codes",
+                "precision": cli.precision,
+                "load_ms": (load_ms * 10.0).round() / 10.0,
+                "frames": frames.len(),
+                "codec_ms": (codec_ms * 1000.0).round() / 1000.0,
+                "istft_ms": (istft_ms * 1000.0).round() / 1000.0,
+                "pcm_samples": pcm.len(),
+                "pcm_rms": (rms * 1e6).round() / 1e6,
+                "polar_len": polar.len(),
+            })
+        );
+        return Ok(());
+    }
+
+    let model_path = cli
+        .model_gguf
+        .as_deref()
+        .ok_or("--mode lfm3-tts requires --model-gguf (unless --fixed-codes is set)")?;
+    if cli.prompt_tokens.is_empty() {
+        return Err("--mode lfm3-tts requires --prompt-tokens".into());
+    }
+    let model_bytes = fs::read(model_path)?;
+
+    let lm_cfg = Lfm3BackboneConfig::lfm3_24l();
+    let df_cfg = Lfm3BackboneConfig::depthformer_3l();
+    let codec_cfg = Lfm3BackboneConfig::liquid_codec_8l();
+
+    let lm_w = load_lfm3_backbone_gguf(&mut backend, &model_bytes, &lm_cfg, quant_mode)?;
+    let df_w = load_depthformer_gguf(
+        &mut backend,
+        &mmproj_bytes,
+        &df_cfg,
+        lm_cfg.hidden_size,
+        quant_mode,
+    )?;
+    let codec_w = load_liquid_codec_gguf(&mut backend, &mmproj_bytes, &codec_cfg, quant_mode)?;
+
+    let lm = Lfm3BackboneExecutor::new(&mut backend, lm_cfg.clone(), lm_w, 4096)?;
+    let depthformer = DepthformerExecutor::new(&mut backend, df_cfg, df_w, lm_cfg.hidden_size)?;
+    let codec = LiquidCodecExecutor::new(&mut backend, codec_cfg, codec_w)?;
+    sync_backend(&backend)?;
+    let load_ms = load_t0.elapsed().as_secs_f64() * 1e3;
+    let weight_mib = backend.resource_report().resident_weight_bytes as f64 / (1024.0 * 1024.0);
+
+    let mut tts = Lfm3AudioTtsExecutor::new(lm, depthformer, codec);
+    let maskgit_cfg = MaskGitConfig {
+        temp: cli.temp,
+        top_k: cli.top_k,
+        rep_penalty: cli.rep_penalty,
+        rep_window: if cli.rep_penalty > 1.0 { 4096 } else { 0 },
+        fixed_order: if cli.fixed_order {
+            Some([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+        } else {
+            None
+        },
+    };
+
+    let result = tts.generate_tts(
+        &mut backend,
+        &cli.prompt_tokens,
+        cli.max_frames,
+        &maskgit_cfg,
+        cli.seed,
+    )?;
+
+    if let Some(wav_path) = &cli.out_wav {
+        fs::write(
+            wav_path,
+            write_wav_i16(&result.pcm_24khz, CODEC_SAMPLE_RATE),
+        )?;
+    }
+
+    let rms = if result.pcm_24khz.is_empty() {
+        0.0_f64
+    } else {
+        (result
+            .pcm_24khz
+            .iter()
+            .map(|&x| f64::from(x) * f64::from(x))
+            .sum::<f64>()
+            / result.pcm_24khz.len() as f64)
+            .sqrt()
+    };
+    let peak_mib = backend.peak_accounted_bytes().unwrap_or(0) as f64 / (1024.0 * 1024.0);
+    let frame_summaries: Vec<_> = result
+        .frames
+        .iter()
+        .map(|f| {
+            json!({
+                "codes": f.codes,
+                "is_eos": f.is_eos,
+                "pcm_samples": f.pcm_samples,
+                "depthformer_ms": (f.timings.depthformer_ms * 1000.0).round() / 1000.0,
+                "codec_ms": (f.timings.codec_ms * 1000.0).round() / 1000.0,
+                "istft_ms": (f.timings.istft_ms * 1000.0).round() / 1000.0,
+                "backbone_ms": (f.timings.backbone_ms * 1000.0).round() / 1000.0,
+                "total_ms": (f.timings.total_ms * 1000.0).round() / 1000.0,
+            })
+        })
+        .collect();
+
+    if let Some(dump_path) = &cli.dump_json {
+        let dump = json!({
+            "precision": cli.precision,
+            "prompt_tokens": cli.prompt_tokens,
+            "first_h_state": result.first_h_state,
+            "first_polar_stft": result.first_polar_stft,
+            "frames": frame_summaries,
+            "pcm_24khz": result.pcm_24khz,
+            "stopped_by_eos": result.stopped_by_eos,
+        });
+        fs::write(dump_path, serde_json::to_string(&dump)?)?;
+    }
+
+    println!(
+        "{}",
+        json!({
+            "mode": "lfm3_tts",
+            "precision": cli.precision,
+            "load_ms": (load_ms * 10.0).round() / 10.0,
+            "weight_vram_mib": (weight_mib * 10.0).round() / 10.0,
+            "peak_vram_mib": (peak_mib * 10.0).round() / 10.0,
+            "prefill_ms": (result.prefill_ms * 1000.0).round() / 1000.0,
+            "frames_generated": result.frames.len(),
+            "stopped_by_eos": result.stopped_by_eos,
+            "pcm_samples": result.pcm_24khz.len(),
+            "duration_ms": (result.pcm_24khz.len() as f64 * 1000.0 / f64::from(CODEC_SAMPLE_RATE)).round() / 1.0,
+            "pcm_rms": (rms * 1e6).round() / 1e6,
+            "frames": frame_summaries,
+        })
+    );
+    Ok(())
+}
+
 fn main() -> BenchResult<()> {
     let cli = parse_args()?;
     match (cli.backend.as_str(), cli.mode.as_str()) {
         ("cpu", "towers") => run_towers(CpuBackend::new(92, limits()), cli.warmups, cli.cycles),
         ("cpu", "detector") => run_detector(CpuBackend::new(92, limits()), &cli),
+        ("cpu", "lfm3-tts") => run_lfm3_tts(CpuBackend::new(92, limits()), &cli),
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         ("cuda", "towers") => run_towers(
             minifield_backend_cuda::CudaBackend::new(92, limits())?,
@@ -533,6 +817,11 @@ fn main() -> BenchResult<()> {
         ),
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         ("cuda", "detector") => run_detector(
+            minifield_backend_cuda::CudaBackend::new(92, limits())?,
+            &cli,
+        ),
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        ("cuda", "lfm3-tts") => run_lfm3_tts(
             minifield_backend_cuda::CudaBackend::new(92, limits())?,
             &cli,
         ),

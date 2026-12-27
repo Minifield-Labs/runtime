@@ -183,7 +183,7 @@ __device__ __forceinline__ void attn_flash_run(
 
 // Params: [query_tokens,query_heads,head_dimension,kv_heads,key_tokens,cache_offset,bidirectional,window_size].
 // Grid: (kv_heads, query_tokens, 1), Block: (group_size * 32, 1, 1).
-extern "C" __global__ void attention_flash_warp(
+__device__ __forceinline__ void attention_flash_warp_impl(
     float* out,
     const float* query,
     const float* key,
@@ -219,6 +219,17 @@ extern "C" __global__ void attention_flash_warp(
     } else {
         attn_flash_run<4>(out_row, q_ptr, key, value, segments, token, kv_head, kv_heads, bounds.start, bounds.end, bidirectional, lane);
     }
+}
+
+extern "C" __global__ void attention_flash_warp(
+    float* out,
+    const float* query,
+    const float* key,
+    const float* value,
+    const unsigned int* segments,
+    Params p
+) {
+    attention_flash_warp_impl(out, query, key, value, segments, p);
 }
 
 template <int K>
@@ -286,7 +297,7 @@ __device__ __forceinline__ void attn_splitk_run(
 
 // Params: [query_heads,head_dimension,kv_heads,start,visible_tokens,splits].
 // Grid: (kv_heads, splits, 1), Block: (group_size * 32, 1, 1).
-extern "C" __global__ void attention_flash_splitk(
+__device__ __forceinline__ void attention_flash_splitk_impl(
     float* partials,
     const float* query,
     const float* key,
@@ -327,6 +338,16 @@ extern "C" __global__ void attention_flash_splitk(
     } else {
         attn_splitk_run<4>(partial_slot, q_ptr, key, value, kv_head, kv_heads, s_start, s_end, lane);
     }
+}
+
+extern "C" __global__ void attention_flash_splitk(
+    float* partials,
+    const float* query,
+    const float* key,
+    const float* value,
+    Params p
+) {
+    attention_flash_splitk_impl(partials, query, key, value, p);
 }
 
 template <int K>

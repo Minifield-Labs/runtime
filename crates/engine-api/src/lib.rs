@@ -13,6 +13,7 @@ mod assets;
 mod backend;
 mod encoder;
 mod error;
+mod greedy;
 mod inference;
 mod resources;
 mod tensor;
@@ -30,6 +31,7 @@ pub use backend::{
 };
 pub use encoder::{EncoderOps, EncoderSegments};
 pub use error::{ExecutorError, Result};
+pub use greedy::{GreedyDecision, GreedyStep};
 pub use inference::{InferenceOps, TokenIds};
 pub use resources::{
     AllocationClass, CompletionPoll, FenceRetirement, InferenceCompletion, ReadyCompletion,

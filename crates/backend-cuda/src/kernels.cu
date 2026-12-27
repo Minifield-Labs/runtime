@@ -75,7 +75,7 @@ extern "C" __global__ void rect_copy(
 }
 
 // Params: [selected_rows,width,table_rows].
-extern "C" __global__ void gather(
+__device__ __forceinline__ void gather_impl(
     float* out,
     const float* in,
     const float* ids,
@@ -93,6 +93,15 @@ extern "C" __global__ void gather(
     out[index] = (raw != static_cast<float>(row) || row >= p.v[2])
         ? cuda_nan()
         : in[row * width + index % width];
+}
+
+extern "C" __global__ void gather(
+    float* out,
+    const float* in,
+    const float* ids,
+    Params p
+) {
+    gather_impl(out, in, ids, p);
 }
 
 // Params: [rows,selected_columns,input_width].
@@ -162,7 +171,7 @@ extern "C" __global__ void dense_linear(
 }
 
 // Params: [selected_rows,width,table_rows,format]. One thread decodes one packed byte.
-extern "C" __global__ void packed_gather(
+__device__ __forceinline__ void packed_gather_impl(
     float* out,
     const unsigned char* codes,
     const float* scales,
@@ -203,6 +212,16 @@ extern "C" __global__ void packed_gather(
     } else {
         dst[0] = static_cast<float>(packed < 128u ? static_cast<int>(packed) : static_cast<int>(packed) - 256) * scale;
     }
+}
+
+extern "C" __global__ void packed_gather(
+    float* out,
+    const unsigned char* codes,
+    const float* scales,
+    const float* ids,
+    Params p
+) {
+    packed_gather_impl(out, codes, scales, ids, p);
 }
 
 // Params: [tokens,output_rows,input_width,format,fused_activation].
@@ -345,10 +364,11 @@ extern "C" __global__ void rms_norm_add(
 }
 
 // Params: [tokens,heads,head_dimension]. Host stages portable F64-to-F32 cos/sin table.
-extern "C" __global__ void rotary(
+__device__ __forceinline__ void rotary_impl(
     float* out,
     const float* in,
     const float* table,
+    unsigned int table_rows,
     Params p
 ) {
     unsigned int index = blockIdx.x * blockDim.x + threadIdx.x;
@@ -360,15 +380,24 @@ extern "C" __global__ void rotary(
     unsigned int token = row / p.v[1];
     unsigned int table_index = token * half_dimension + column;
     float cosine = table[table_index];
-    float sine = table[p.v[0] * half_dimension + table_index];
+    float sine = table[table_rows * half_dimension + table_index];
     float first = in[row * dimension + column];
     float second = in[row * dimension + column + half_dimension];
     out[row * dimension + column] = first * cosine - second * sine;
     out[row * dimension + column + half_dimension] = second * cosine + first * sine;
 }
 
+extern "C" __global__ void rotary(
+    float* out,
+    const float* in,
+    const float* table,
+    Params p
+) {
+    rotary_impl(out, in, table, p.v[0], p);
+}
+
 // Params: [tokens,q_heads,kv_heads,head_dim,epsilon_bits].
-extern "C" __global__ void qk_norm_rope(
+__device__ __forceinline__ void qk_norm_rope_impl(
     float* query_out,
     float* key_out,
     const float* query,
@@ -376,6 +405,7 @@ extern "C" __global__ void qk_norm_rope(
     const float* q_weight,
     const float* k_weight,
     const float* table,
+    unsigned int table_rows,
     Params p
 ) {
     unsigned int tokens = p.v[0];
@@ -403,7 +433,7 @@ extern "C" __global__ void qk_norm_rope(
     float inv_rms = rsqrtf(sq / static_cast<float>(head_dim) + eps);
     unsigned int half_dim = head_dim / 2u;
     unsigned int table_base = token * half_dim;
-    unsigned int sin_offset = tokens * half_dim;
+    unsigned int sin_offset = table_rows * half_dim;
     for (unsigned int col = 0u; col < half_dim; col++) {
         float n0 = row_in[col] * inv_rms * w[col];
         float n1 = row_in[col + half_dim] * inv_rms * w[col + half_dim];
@@ -412,6 +442,19 @@ extern "C" __global__ void qk_norm_rope(
         row_out[col] = n0 * c - n1 * s;
         row_out[col + half_dim] = n1 * c + n0 * s;
     }
+}
+
+extern "C" __global__ void qk_norm_rope(
+    float* query_out,
+    float* key_out,
+    const float* query,
+    const float* key,
+    const float* q_weight,
+    const float* k_weight,
+    const float* table,
+    Params p
+) {
+    qk_norm_rope_impl(query_out, key_out, query, key, q_weight, k_weight, table, p.v[0], p);
 }
 
 // Params: [query_tokens,query_heads,head_dimension,kv_heads,key_tokens,cache_offset,bidirectional,window_size].
@@ -434,7 +477,7 @@ __device__ __forceinline__ AttentionBounds attention_bounds(unsigned int token, 
     return {start, end};
 }
 
-extern "C" __global__ void attention(
+__device__ __forceinline__ void attention_impl(
     float* out,
     const float* query,
     const float* key,
@@ -491,6 +534,18 @@ extern "C" __global__ void attention(
         }
         out[row * dimension + column] = sum / denominator;
     }
+}
+
+extern "C" __global__ void attention(
+    float* out,
+    const float* query,
+    const float* key,
+    const float* value,
+    float* scores,
+    const unsigned int* segments,
+    Params p
+) {
+    attention_impl(out, query, key, value, scores, segments, p);
 }
 
 // Params: [tokens,hidden,width].

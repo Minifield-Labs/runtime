@@ -11,32 +11,15 @@ use minifield_engine_api::{
     AllocationClass, CompletionPoll, EncoderOps, InferenceCompletion, InferenceOps, Shape,
     TokenChunk, TokenExecutor,
 };
-use minifield_executor_core::{
-    LoaderLimits, ModelWeightPlan, SequenceExecutionOptions, StorageDType, WeightFormat,
-    parse_sequence_config,
-    session::{BundleLoadTask, BundleOptions, BundleSource, ResidentModel, SessionLimits},
-};
-use serde_json::json;
+use minifield_executor_core::session::{ResidentModel, SessionLimits};
 use std::{
-    cell::RefCell,
     collections::BTreeMap,
-    rc::Rc,
     time::{Duration, Instant},
 };
 
-pub fn finish<C: InferenceCompletion>(mut task: C) -> C::Output {
-    let start = Instant::now();
-    loop {
-        assert!(
-            start.elapsed() < Duration::from_secs(120),
-            "completion timeout"
-        );
-        if let CompletionPoll::Ready(result) = task.poll_step() {
-            return result.expect("completion failed");
-        }
-        std::thread::yield_now();
-    }
-}
+#[path = "assets.rs"]
+mod assets;
+pub use assets::{Assets, finish};
 
 pub fn first(row: &[f32]) -> usize {
     assert!(!row.is_empty() && row.iter().all(|x| x.is_finite()));
@@ -252,122 +235,13 @@ impl Projection {
     }
 }
 
-pub struct Assets {
-    config: Vec<u8>,
-    weights: Vec<u8>,
-}
-impl Assets {
-    #[allow(clippy::too_many_lines)]
-    pub fn new(h: usize, ff: usize) -> Self {
-        let config=json!({"hidden_size":h,"intermediate_size":ff,"num_attention_heads":h/64,"num_key_value_heads":h/128,"conv_L_cache":3,"vocab_size":128,"num_hidden_layers":2,"layer_types":["conv","full_attention"],"rope_theta":10000.,"norm_eps":1e-5,"block_norm_eps":1e-5,"dtype":"float32","tie_word_embeddings":false,"max_position_embeddings":4096}).to_string().into_bytes();
-        let plan = ModelWeightPlan::from_config_with_format(
-            parse_sequence_config(&config).expect("config"),
-            WeightFormat::Int8V1,
-        )
-        .expect("matrix plan");
-        let mut header = json!({"__metadata__":{"format":"minifield.int8.v1","group_size":"128","code_order":"little-endian-byte-sequential"}});
-        let mut bytes = vec![];
-        for (salt, req) in plan.generic_plan().requirements.iter().enumerate() {
-            if req.tied_to_role.is_some() {
-                continue;
-            }
-            let shape: Vec<_> = (0..req.source_shape.rank())
-                .map(|i| req.source_shape.dim(usize::from(i)).expect("dimension") as usize)
-                .collect();
-            let count = shape.iter().product::<usize>();
-            let start = bytes.len();
-            let embedding = req.role.starts_with("token_embedding");
-            let head = req.role.starts_with("untied_lm_head");
-            let dtype = match req.storage_dtype {
-                StorageDType::U8 => {
-                    for i in 0..count {
-                        // A shifted orthogonal sign table gives greedy transitions a wide margin.
-                        let v = if embedding || head {
-                            let row = (i / h + 128 - usize::from(head)) % 128;
-                            if (row & (i % h)).count_ones() % 2 == 0 {
-                                31_i8
-                            } else {
-                                -31
-                            }
-                        } else {
-                            let mut z =
-                                (i as u32).wrapping_add((salt as u32).wrapping_mul(0x9e37_79b9));
-                            z = (z ^ (z >> 16)).wrapping_mul(0x7feb_352d);
-                            z = (z ^ (z >> 15)).wrapping_mul(0x846c_a68b);
-                            ((z ^ (z >> 16)) % 31) as i8 - 15
-                        };
-                        bytes.push(v.to_ne_bytes()[0]);
-                    }
-                    "U8"
-                }
-                StorageDType::F16 => {
-                    for i in 0..count {
-                        let base = if embedding {
-                            0x2400_u16
-                        } else if head {
-                            0x0400
-                        } else {
-                            0x0c00
-                        };
-                        bytes.extend((base + ((i + salt) % 4) as u16 * 64).to_le_bytes());
-                    }
-                    "F16"
-                }
-                StorageDType::F32 => {
-                    for i in 0..count {
-                        let v = if req.tensor_name.contains("norm") {
-                            1. + (i % 7) as f32 / 128.
-                        } else {
-                            ((i % 11) as f32 - 5.) / 32.
-                        };
-                        bytes.extend(v.to_le_bytes());
-                    }
-                    "F32"
-                }
-                StorageDType::BF16 => panic!("unexpected fixture storage"),
-            };
-            header[&req.tensor_name] =
-                json!({"dtype":dtype,"shape":shape,"data_offsets":[start,bytes.len()]});
-        }
-        let header = header.to_string();
-        let mut weights = (header.len() as u64).to_le_bytes().to_vec();
-        weights.extend(header.as_bytes());
-        weights.extend(bytes);
-        Self { config, weights }
-    }
-    pub fn load<B: EncoderOps + 'static>(
-        &self,
-        backend: Rc<RefCell<B>>,
-        capacity: u64,
-    ) -> ResidentModel<B> {
-        let options = BundleOptions {
-            loader: LoaderLimits {
-                max_asset_bytes: 256 << 20,
-                max_header_bytes: 1 << 20,
-                max_source_tensor_bytes: 64 << 20,
-                max_retained_host_bytes: 512 << 20,
-                max_tensor_name_bytes: 256,
-                max_tensors: 4096,
-                max_rank: 4,
-            },
-            max_tokens: capacity,
-            tokenizer_hash: [0; 32],
-            execution: SequenceExecutionOptions::default(),
-        };
-        let source = BundleSource::Safetensors {
-            config: self.config.clone(),
-            weights: self.weights.clone(),
-        };
-        finish(BundleLoadTask::new(backend, source, options).expect("bundle"))
-    }
-}
-
 pub struct Run {
     pub logits: Vec<Vec<f32>>,
     pub history: Vec<u32>,
     pub prompt: Duration,
     pub decode: Duration,
     pub enqueue: Vec<Duration>,
+    pub completed: Vec<Duration>,
 }
 pub fn play<B: EncoderOps + 'static>(
     model: &ResidentModel<B>,
@@ -384,6 +258,7 @@ pub fn play<B: EncoderOps + 'static>(
     let exec = session.executor_mut().expect("sequence");
     let mut logits = Vec::new();
     let mut enqueue = Vec::with_capacity(steps);
+    let mut completed = Vec::with_capacity(steps);
     let start = Instant::now();
     let mut prefix = finish(exec.prefill(TokenChunk::all(ids)).expect("prefill"));
     let prompt = start.elapsed();
@@ -394,6 +269,7 @@ pub fn play<B: EncoderOps + 'static>(
         if inspect {
             logits.push(finish(exec.next_logits(&prefix).expect("scores")));
         }
+        let step = Instant::now();
         let mut task = exec.append_argmax(prefix).expect("append");
         assert!(matches!(task.poll_step(), CompletionPoll::Pending));
         // The first poll stages ownership. Only the second records and submits work.
@@ -402,6 +278,7 @@ pub fn play<B: EncoderOps + 'static>(
         enqueue.push(begin.elapsed());
         assert!(matches!(recorded, CompletionPoll::Pending));
         prefix = finish(task);
+        completed.push(step.elapsed());
         assert_eq!(prefix.token_history().len(), ids.len() + i + 1);
         if inspect {
             assert_eq!(
@@ -426,5 +303,6 @@ pub fn play<B: EncoderOps + 'static>(
         prompt,
         decode,
         enqueue,
+        completed,
     }
 }

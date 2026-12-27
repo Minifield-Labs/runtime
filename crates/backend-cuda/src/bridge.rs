@@ -2,9 +2,43 @@
 //!
 //! All `unsafe` FFI calls are isolated here; other modules remain safe Rust.
 
+// A successfully begun capture must be ended on the same thread even if
+// recording returns early or unwinds. The returned source is itself an owner.
+#[cfg(any(target_os = "linux", test))]
+struct CaptureScope<F: FnOnce() -> T, T>(Option<F>, std::marker::PhantomData<fn() -> T>);
+
+#[cfg(any(target_os = "linux", test))]
+impl<F: FnOnce() -> T, T> Drop for CaptureScope<F, T> {
+    fn drop(&mut self) {
+        if let Some(end) = self.0.take() {
+            drop(end());
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn capture_scope<T>(
+    begin: impl FnOnce() -> minifield_engine_api::Result<()>,
+    record: impl FnOnce() -> minifield_engine_api::Result<()>,
+    end: impl FnOnce() -> minifield_engine_api::Result<T>,
+) -> minifield_engine_api::Result<T> {
+    begin()?;
+    let mut scope = CaptureScope(Some(end), std::marker::PhantomData);
+    record()?;
+    let finish = scope
+        .0
+        .take()
+        .ok_or(minifield_engine_api::ExecutorError::BackendFailure(
+            "CUDA capture already ended",
+        ))?;
+    finish()
+}
+
 #[cfg(target_os = "linux")]
 mod native {
+    mod graph;
     use crate::{CudaDeviceInfo, kernels};
+    pub(crate) use graph::GraphExec;
     use minifield_engine_api::{ExecutorError, Result};
     use std::{
         cell::Cell,
@@ -91,6 +125,7 @@ mod native {
 
     #[allow(clippy::struct_field_names)]
     struct DriverFns {
+        graphs: Option<graph::Functions>,
         cu_init: unsafe extern "C" fn(u32) -> c_int,
         cu_driver_get_version: unsafe extern "C" fn(*mut c_int) -> c_int,
         cu_device_get_count: unsafe extern "C" fn(*mut c_int) -> c_int,
@@ -142,6 +177,7 @@ mod native {
             // SAFETY: symbol names match the CUDA Driver API C signatures.
             unsafe {
                 Ok(Self {
+                    graphs: graph::Functions::load(lib),
                     cu_init: lib.sym(c"cuInit")?,
                     cu_driver_get_version: lib.sym(c"cuDriverGetVersion")?,
                     cu_device_get_count: lib.sym(c"cuDeviceGetCount")?,
@@ -1000,9 +1036,38 @@ mod unsupported {
         }
     }
 
+    pub(crate) struct GraphExec;
+
+    impl GraphExec {
+        pub(crate) fn launch(&self) -> Result<()> {
+            Err(ExecutorError::Unsupported("native CUDA requires Linux"))
+        }
+
+        pub(crate) fn destroy(&mut self) -> bool {
+            false
+        }
+    }
+
     pub(crate) struct Device;
 
     impl Device {
+        pub(crate) fn require_graphs(&self) -> Result<()> {
+            Err(ExecutorError::Unsupported("native CUDA requires Linux"))
+        }
+
+        pub(crate) fn capture(&self, _record: impl FnOnce() -> Result<()>) -> Result<GraphExec> {
+            Err(ExecutorError::Unsupported("native CUDA requires Linux"))
+        }
+
+        pub(crate) fn upload_control(
+            &self,
+            _dst: &Buffer,
+            _pin: &mut PinnedHost,
+            _bytes: &[u8],
+        ) -> Result<()> {
+            Err(ExecutorError::Unsupported("native CUDA requires Linux"))
+        }
+
         pub(crate) fn new(_ordinal: u32) -> Result<(Self, CudaDeviceInfo)> {
             Err(ExecutorError::Unsupported("native CUDA requires Linux"))
         }
@@ -1072,6 +1137,6 @@ mod unsupported {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use native::{Buffer, Device, Event, Params, PinnedHost};
+pub(crate) use native::{Buffer, Device, Event, GraphExec, Params, PinnedHost};
 #[cfg(not(target_os = "linux"))]
-pub(crate) use unsupported::{Buffer, Device, Event, Params, PinnedHost};
+pub(crate) use unsupported::{Buffer, Device, Event, GraphExec, Params, PinnedHost};

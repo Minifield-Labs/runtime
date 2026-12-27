@@ -59,11 +59,20 @@ pub(crate) enum Kernel {
     Int8PairDp4a = 52,
     Int8LinearMma = 53,
     Int8PairMma = 54,
+    GreedyGather = 55,
+    GreedyPackedGather = 56,
+    GreedyRotary = 57,
+    GreedyQkNormRope = 58,
+    GreedyQkNormRopeWarp = 59,
+    KvAppend = 60,
+    GreedyAttention = 61,
+    GreedyAttentionFlashWarp = 62,
+    GreedyAttentionFlashSplitk = 63,
 }
 
 impl Kernel {
     #[cfg(any(target_os = "linux", test))]
-    pub(crate) const ALL: [Self; 55] = [
+    pub(crate) const ALL: [Self; 64] = [
         Self::Elementwise,
         Self::RectCopy,
         Self::Gather,
@@ -119,6 +128,15 @@ impl Kernel {
         Self::Int8PairDp4a,
         Self::Int8LinearMma,
         Self::Int8PairMma,
+        Self::GreedyGather,
+        Self::GreedyPackedGather,
+        Self::GreedyRotary,
+        Self::GreedyQkNormRope,
+        Self::GreedyQkNormRopeWarp,
+        Self::KvAppend,
+        Self::GreedyAttention,
+        Self::GreedyAttentionFlashWarp,
+        Self::GreedyAttentionFlashSplitk,
     ];
 
     pub(crate) const fn name(self) -> &'static str {
@@ -178,6 +196,15 @@ impl Kernel {
             Self::Int8PairDp4a => "int8_pair_dp4a",
             Self::Int8LinearMma => "int8_linear_mma",
             Self::Int8PairMma => "int8_pair_mma",
+            Self::GreedyGather => "greedy_gather",
+            Self::GreedyPackedGather => "greedy_packed_gather",
+            Self::GreedyRotary => "greedy_rotary",
+            Self::GreedyQkNormRope => "greedy_qk_norm_rope",
+            Self::GreedyQkNormRopeWarp => "greedy_qk_norm_rope_warp",
+            Self::KvAppend => "kv_append",
+            Self::GreedyAttention => "greedy_attention",
+            Self::GreedyAttentionFlashWarp => "greedy_attention_flash_warp",
+            Self::GreedyAttentionFlashSplitk => "greedy_attention_flash_splitk",
         }
     }
 }
@@ -192,7 +219,11 @@ pub(crate) fn library_source() -> String {
     let mma = include_str!("shaders/mma_gemm.cu");
     let int8 = include_str!("shaders/int8_gemv.cu");
     let int8_mma = include_str!("shaders/int8_mma.cu");
-    [baseline, flash, argmax, fused, gemv, mma, int8, int8_mma].join("\n")
+    let greedy = include_str!("shaders/greedy.cu");
+    [
+        baseline, flash, argmax, fused, gemv, mma, int8, int8_mma, greedy,
+    ]
+    .join("\n")
 }
 
 #[cfg(test)]

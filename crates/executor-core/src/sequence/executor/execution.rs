@@ -795,6 +795,19 @@ pub(super) fn append_tokens<B: InferenceOps>(
         score(context, backend, state, scratch, normalized, 1)?;
     }
     scratch.release(normalized)?;
+    finish_append(context, state, tokens, length, produce_logits);
+    Ok(())
+}
+
+pub(super) fn finish_append<B: InferenceOps>(
+    context: &ModelContext<B>,
+    state: &mut PrefixStorage<B>,
+    tokens: &[TokenId],
+    length: u64,
+    produce_logits: bool,
+) {
+    let base = state.length;
+    let rows = tokens.len() as u64;
     state.history.extend_from_slice(tokens);
     state.length = length;
     let mut work = context.work.get();
@@ -808,7 +821,6 @@ pub(super) fn append_tokens<B: InferenceOps>(
         },
     );
     context.work.set(work);
-    Ok(())
 }
 
 /// The single sampled f32 is both the finiteness check and a device gather ID.

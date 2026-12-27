@@ -12,9 +12,9 @@ Kernel algorithms in `crates/backend-metal` and `crates/backend-wgpu` adapt tech
 
 Model weights, tokenizers, datasets, and external oracle assets aren't included under this repository's license. Synthetic fixtures created by this repository are identified as such. A converter records source identity and hashes; that record doesn't grant rights to redistribute a source model.
 
-## Native CUDA projections
+## Native CUDA projections and decode replay
 
-The group-128 activation quantizer, signed DP4A projection kernels and signed `m16n8k32` Tensor Core prefill kernels were independently implemented from techniques described by [Strata](https://github.com/Niko1221/Strata) ([MIT license](https://github.com/Niko1221/Strata/blob/main/LICENSE), blob `6687a423dde6b7aff1b748c07f5ee93ff788089c`).
+The group-128 activation quantizer, signed DP4A projection kernels, signed `m16n8k32` Tensor Core prefill kernels and device-indirect CUDA graph capture and replay for greedy decode were independently implemented from techniques described by [Strata](https://github.com/Niko1221/Strata) ([MIT license](https://github.com/Niko1221/Strata/blob/main/LICENSE), blob `6687a423dde6b7aff1b748c07f5ee93ff788089c`).
 
 Copyright (c) 2026 Niko1221 and the Strata contributors
 

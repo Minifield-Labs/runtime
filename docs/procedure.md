@@ -35,6 +35,8 @@ Repository tests use compact deterministic synthetic data, either checked in or 
 
 Hosted CI covers portable checks and WASM compilation. Hardware release evidence comes from a real supported host. Report missing prerequisites as blocked. A skipped GPU test, zero selected cases, native WGPU parity or a WASM build isn't a browser pass.
 
+For signed INT8 vocabulary heads, also run `cargo +1.89.0 test --locked -p minifield-executor-core --test bitplane_head -- --ignored --test-threads=1` on both a supported native Metal device and a Linux CUDA device. Require tied and independent loads, masked selection, exact split scores against serial decoding, partial verified commits and CUDA graph fallback. Use the [head benchmark](architecture.md#opt-in-signed-int8-vocabulary-heads) for matched timings.
+
 ## Unix server gate
 
 Review the [socket protocol](serve-protocol.md) against the [version 1 schema](serve-v1.schema.json), including header offsets, lengths, flags, operation tags and payloads. Independently compare the exact schema bytes' SHA-256 with the reviewed literal in `crates/serve/tests/protocol.rs`; don't refresh the pin to clear a failure. Check that optional GGUF fields leave existing v1 requests valid without changing framing. An incompatible change needs a new version and a separate pin. The server schema is outside `contracts/`; don't change the existing contract lock for it.

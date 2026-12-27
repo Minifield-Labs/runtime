@@ -10,6 +10,7 @@ use super::{
 /// Nonblocking host-visible final logits. The prefix remains retained until readback is terminal.
 pub struct LogitsTask<B: InferenceOps> {
     context: Rc<ModelContext<B>>,
+    projected: Option<Tensor<B>>,
     prefix: Option<SequencePrefix<B>>,
     readback: Option<B::Readback>,
     terminal: bool,
@@ -20,12 +21,14 @@ impl<B: InferenceOps> LogitsTask<B> {
         Self {
             context,
             prefix: Some(prefix),
+            projected: None,
             readback: None,
             terminal: false,
         }
     }
     fn finish(&mut self, result: Result<Vec<f32>>) -> CompletionPoll<Vec<f32>> {
         self.prefix = None;
+        self.projected = None;
         self.readback = None;
         self.terminal = true;
         CompletionPoll::Ready(result)
@@ -45,19 +48,14 @@ impl<B: InferenceOps> InferenceCompletion for LogitsTask<B> {
             if let Err(error) = self.context.validate_prefix(prefix) {
                 return self.finish(Err(error));
             }
-            let Some(logits) = prefix.storage.next_logits.as_ref() else {
-                return self.finish(Err(ExecutorError::InvalidArgument(
-                    "empty prefix has no next-token logits",
-                )));
-            };
-            let readback = match self
-                .context
-                .borrow_backend()
-                .and_then(|backend| backend.read_f32_async(&logits.buffer))
-            {
-                Ok(readback) => readback,
-                Err(error) => return self.finish(Err(error)),
-            };
+            let readback =
+                match self
+                    .context
+                    .read_scores(prefix, None, &mut self.projected, &mut None)
+                {
+                    Ok(readback) => readback,
+                    Err(error) => return self.finish(Err(error)),
+                };
             self.readback = Some(readback);
             return CompletionPoll::Pending;
         }
@@ -94,6 +92,7 @@ impl<B: InferenceOps> InferenceCompletion for LogitsTask<B> {
             readback.cancel()?;
         }
         self.prefix = None;
+        self.projected = None;
         self.readback = None;
         self.terminal = true;
         Ok(())
@@ -105,6 +104,7 @@ impl<B: InferenceOps> InferenceCompletion for LogitsTask<B> {
 /// terminal, so only K f32 values ever cross to the host.
 pub struct ChoiceLogitsTask<B: InferenceOps> {
     context: Rc<ModelContext<B>>,
+    projected: Option<Tensor<B>>,
     prefix: Option<SequencePrefix<B>>,
     gathered: Option<Tensor<B>>,
     readback: Option<B::Readback>,
@@ -116,11 +116,13 @@ impl<B: InferenceOps> ChoiceLogitsTask<B> {
         context: Rc<ModelContext<B>>,
         prefix: SequencePrefix<B>,
         gathered: Tensor<B>,
+        projected: Option<Tensor<B>>,
         readback: B::Readback,
     ) -> Self {
         Self {
             context,
             prefix: Some(prefix),
+            projected,
             gathered: Some(gathered),
             readback: Some(readback),
             terminal: false,
@@ -128,6 +130,7 @@ impl<B: InferenceOps> ChoiceLogitsTask<B> {
     }
     fn finish(&mut self, result: Result<Vec<f32>>) -> CompletionPoll<Vec<f32>> {
         self.prefix = None;
+        self.projected = None;
         drop(self.gathered.take());
         self.readback = None;
         self.terminal = true;
@@ -178,6 +181,7 @@ impl<B: InferenceOps> InferenceCompletion for ChoiceLogitsTask<B> {
             readback.cancel()?;
         }
         self.prefix = None;
+        self.projected = None;
         drop(self.gathered.take());
         self.readback = None;
         self.terminal = true;
@@ -232,7 +236,7 @@ impl<B: InferenceOps> PrefillChoiceTask<B> {
                 state,
                 tokens,
                 TokenIds::Host(tokens),
-                true,
+                super::bitplane::TokenOutput::Scores,
                 &mut task.scratch,
             )?;
             let logits = state

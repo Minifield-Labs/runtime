@@ -71,11 +71,19 @@ pub(crate) enum Kernel {
     KvAppendInt8 = 64,
     KvAppendInt8Indirect = 65,
     AttentionFlashInt8 = 66,
+    BitplanePrep = 67,
+    BitplaneScreen = 68,
+    BitplaneSeed = 69,
+    BitplaneEmit = 70,
+    BitplaneExact = 71,
+    BitplaneFinal = 72,
+    BitplaneLinear = 73,
+    BitplaneGather = 74,
 }
 
 impl Kernel {
     #[cfg(any(target_os = "linux", test))]
-    pub(crate) const ALL: [Self; 67] = [
+    pub(crate) const ALL: [Self; 75] = [
         Self::Elementwise,
         Self::RectCopy,
         Self::Gather,
@@ -143,6 +151,14 @@ impl Kernel {
         Self::KvAppendInt8,
         Self::KvAppendInt8Indirect,
         Self::AttentionFlashInt8,
+        Self::BitplanePrep,
+        Self::BitplaneScreen,
+        Self::BitplaneSeed,
+        Self::BitplaneEmit,
+        Self::BitplaneExact,
+        Self::BitplaneFinal,
+        Self::BitplaneLinear,
+        Self::BitplaneGather,
     ];
 
     pub(crate) const fn name(self) -> &'static str {
@@ -214,6 +230,14 @@ impl Kernel {
             Self::KvAppendInt8 => "kv_append_int8",
             Self::KvAppendInt8Indirect => "kv_append_int8_indirect",
             Self::AttentionFlashInt8 => "attention_flash_int8",
+            Self::BitplanePrep => "bitplane_prep",
+            Self::BitplaneScreen => "bitplane_screen",
+            Self::BitplaneSeed => "bitplane_seed",
+            Self::BitplaneEmit => "bitplane_emit",
+            Self::BitplaneExact => "bitplane_exact",
+            Self::BitplaneFinal => "bitplane_final",
+            Self::BitplaneLinear => "bitplane_linear",
+            Self::BitplaneGather => "bitplane_gather",
         }
     }
 }
@@ -230,8 +254,25 @@ pub(crate) fn library_source() -> String {
     let int8 = include_str!("shaders/int8_gemv.cu");
     let int8_mma = include_str!("shaders/int8_mma.cu");
     let greedy = include_str!("shaders/greedy.cu");
+    let bitplane = include_str!("shaders/bitplane.cu");
+    let diagnostics = if cfg!(test) {
+        "#define BITPLANE_INTERVAL_TEST"
+    } else {
+        ""
+    };
     [
-        baseline, flash, argmax, fused, gemv, mma, int8, int8_mma, greedy, kv,
+        baseline,
+        flash,
+        argmax,
+        fused,
+        gemv,
+        mma,
+        int8,
+        int8_mma,
+        greedy,
+        kv,
+        diagnostics,
+        bitplane,
     ]
     .join("\n")
 }

@@ -10,8 +10,6 @@ use super::{
     prefix_task::{Boundary, CopyState, INVALID_SAMPLE, Submission},
     sample_epilogue,
     scratch::compute,
-    shape,
-    storage::overwrite_cache,
 };
 use crate::sequence::work::Pass;
 use minifield_engine_api::{DType, DecodeBatchOps, OperationKind, VerificationStatus};
@@ -376,12 +374,7 @@ impl<B: InferenceOps> VerifyCommit<B> {
                     .tokens_mut()?
                     .extend_from_slice(&self.branch.ids[..self.keep]);
                 let width = u64::from(task.context.config().vocab_size);
-                let dest = state
-                    .next_logits
-                    .insert(Rc::new(overwrite_cache(&mut *backend, shape(1, width)?)?));
-                let dest = Rc::get_mut(dest).ok_or(ExecutorError::BackendFailure(
-                    "shared verification logits destination",
-                ))?;
+                let dest = state.next_logits.logits_mut(&mut *backend, width)?;
                 let logits = self
                     .branch
                     .logits

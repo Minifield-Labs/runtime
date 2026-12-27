@@ -11,6 +11,7 @@
 
 mod assets;
 mod backend;
+mod bitplane;
 mod encoder;
 mod error;
 mod greedy;
@@ -32,6 +33,7 @@ pub use backend::{
     GatedShortConvSpec, GqaSpec, OperationKind, OperationSet, PackedHeadSpec, PrecisionPolicy,
     RectCopy2d, RotarySpec,
 };
+pub use bitplane::{BitplaneHeadRef, BitplaneLayout, BitplaneScale, BitplaneSpec};
 pub use encoder::{EncoderOps, EncoderSegments};
 pub use error::{ExecutorError, Result};
 pub use greedy::{GreedyDecision, GreedyStep};

@@ -230,6 +230,19 @@ impl<B: InferenceOps> SequenceExecutor<B> {
         Ok(self.context.borrow_backend()?.resource_report())
     }
 
+    /// Borrow the split vocabulary for batched [`InferenceOps::bitplane_argmax`]
+    /// on this model's backend. Canonical and non-LM heads return `None`.
+    pub fn prepared_head(
+        &self,
+    ) -> Result<Option<minifield_engine_api::BitplaneHeadRef<'_, B::Buffer>>> {
+        self.context.validate_backend()?;
+        let weights = &self.context.weights;
+        if !weights.has_prepared_head() {
+            return Ok(None);
+        }
+        weights.prepared_head(&*self.context.borrow_backend()?, weights.output_role())
+    }
+
     /// Inspect the current backend through a checked shared borrow.
     pub fn inspect_backend<T>(&self, inspect: impl FnOnce(&B) -> T) -> Result<T> {
         self.context.validate_backend()?;
@@ -508,7 +521,11 @@ fn validate_kernels<B: InferenceOps>(
     };
     kernels.require(Op::RowRmsNorm)?;
     weights.buffer_for(ModelWeightRole::EmbeddingNorm)?;
-    if config.vocab_size > 0 {
+    if config.vocab_size > 0
+        && weights
+            .prepared_head(backend, ModelWeightRole::TokenEmbedding)?
+            .is_none()
+    {
         kernels.require(match weights.resolve(ModelWeightRole::TokenEmbedding)? {
             ResolvedWeight::Dense(_) => Op::GatherRows,
             ResolvedWeight::Packed { .. } => Op::PackedGatherRows,
@@ -532,7 +549,12 @@ fn validate_kernels<B: InferenceOps>(
             }
             kernels.require(Op::Argmax)?;
         }
-        kernels.project(weights.output_role())?;
+        if weights
+            .prepared_head(backend, weights.output_role())?
+            .is_none()
+        {
+            kernels.project(weights.output_role())?;
+        }
     }
     for (index, &kind) in config.layers.iter().enumerate() {
         kernels.layer(index, kind, causal_capacity)?;

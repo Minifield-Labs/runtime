@@ -288,7 +288,8 @@ mod linux {
     // Conv in/out, FFN pair/down, attention Q/KV/O, final FFN pair/down and LM.
     // Only the final FFN and LM prune the prompt to one row.
     fn require_model(counts: &Counts, t: usize, steps: u64, options: CudaOptions) {
-        let mut expected = Counts::new();
+        // The 128-way vocabulary projection never quantizes its activation.
+        let mut expected = Counts::from([("packed_linear_gemv_k4", steps)]);
         for (rows, n, pair) in [
             (t, 3072, false),
             (t, 1024, false),
@@ -299,7 +300,6 @@ mod linux {
             (t, 1024, false),
             (1, 3072, true),
             (1, 1024, false),
-            (1, 128, false),
         ] {
             let name = if rows >= 16 && options.int8_prefill {
                 *expected.entry("int8_quantize").or_default() += steps;

@@ -19,7 +19,10 @@ pub(super) fn try_step<B: InferenceOps>(
         .layers
         .iter()
         .all(|layer| matches!(layer, LayerCache::Conv { .. }))
-        || state.next_logits.is_none()
+        // Split projections and tied gathers don't support graph recording,
+        // including after a verified commit that materialized full logits.
+        || context.weights.has_prepared_head()
+        || state.next_logits.as_ref().is_none()
     {
         return Ok(GreedyDecision::Declined);
     }
@@ -74,7 +77,7 @@ fn record<B: InferenceOps>(
         state,
         &[token],
         TokenIds::Device(sampled),
-        true,
+        super::bitplane::TokenOutput::Greedy,
         scratch,
     )?;
     let logits = state

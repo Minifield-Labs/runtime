@@ -8,6 +8,7 @@ use minifield_engine_api::{
 
 use crate::WeightFormat;
 
+pub(crate) mod bitplane;
 pub mod gguf;
 mod publication;
 pub mod safetensors;

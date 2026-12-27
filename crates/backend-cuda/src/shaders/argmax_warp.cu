@@ -45,7 +45,7 @@ extern "C" __global__ void argmax_rows_warp(
     unsigned int warp = tid >> 5;
     unsigned int lane = tid & 31u;
 
-    const float* row_in = in + row * width;
+    const float* row_in = in + row_offset(row, width);
     unsigned int best_key = 0u;
     unsigned int best_idx = 0xffffffffu;
 
@@ -75,15 +75,15 @@ extern "C" __global__ void argmax_rows_warp(
 }
 
 // Params: [rows,width,masked,num_blocks].
-// Grid: (num_blocks, rows, 1), Block: (256, 1, 1). Each CTA reduces 1024 elements.
+// Grid: (rows, num_blocks, 1), Block: (256, 1, 1). Each CTA reduces 1024 elements.
 extern "C" __global__ void argmax_blocks_warp(
     unsigned int* partials,
     const float* in,
     const unsigned int* mask,
     Params p
 ) {
-    unsigned int block = blockIdx.x;
-    unsigned int row = blockIdx.y;
+    unsigned int row = blockIdx.x;
+    unsigned int block = blockIdx.y;
     unsigned int width = p.v[1];
     bool masked = p.v[2] != 0u;
     unsigned int num_blocks = p.v[3];
@@ -91,7 +91,7 @@ extern "C" __global__ void argmax_blocks_warp(
     unsigned int warp = tid >> 5;
     unsigned int lane = tid & 31u;
 
-    const float* row_in = in + row * width;
+    const float* row_in = in + row_offset(row, width);
     unsigned int base = block * 1024u;
     unsigned int best_key = 0u;
     unsigned int best_idx = 0xffffffffu;
@@ -121,7 +121,7 @@ extern "C" __global__ void argmax_blocks_warp(
         unsigned int bi = (lane < 8u) ? sh_idx[lane] : 0xffffffffu;
         warp_argmax(bk, bi);
         if (lane == 0u) {
-            unsigned int slot = (row * num_blocks + block) * 2u;
+            unsigned long long slot = (row_offset(row, num_blocks) + block) * 2u;
             partials[slot] = bk;
             partials[slot + 1u] = bi;
         }
@@ -141,7 +141,7 @@ extern "C" __global__ void argmax_final_warp(
     unsigned int warp = tid >> 5;
     unsigned int lane = tid & 31u;
 
-    const unsigned int* row_partials = partials + row * num_blocks * 2u;
+    const unsigned int* row_partials = partials + row_offset(row, num_blocks) * 2u;
     unsigned int best_key = 0u;
     unsigned int best_idx = 0xffffffffu;
 

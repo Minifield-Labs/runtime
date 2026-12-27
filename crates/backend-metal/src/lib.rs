@@ -7,6 +7,7 @@
 #![deny(unsafe_code)]
 #![allow(clippy::missing_errors_doc)]
 
+mod bitplane;
 #[allow(unsafe_code)]
 mod bridge;
 mod completion;

@@ -1,6 +1,7 @@
 //! The shared layer recorder. Only sequence mixing differs between causal and
 //! complete passes. Activations are indices into the current submission's arena.
 
+use super::bitplane::TokenOutput;
 use super::verification::Saved;
 use super::{
     ExecutorError, InferenceOps, LayerCache, LayerKind, LayerWeightRole as Role, ModelContext,
@@ -35,6 +36,7 @@ macro_rules! decode_ops {
 decode_ops! { B;
     linear => verify_linear(&mut B::Buffer, &B::Buffer, &B::Buffer);
     packed_linear => verify_packed_linear(&mut B::Buffer, &B::Buffer, &B::Buffer, &B::Buffer);
+    packed_head_linear => verify_packed_head_linear(&mut B::Buffer, &B::Buffer, &B::Buffer, &B::Buffer);
     packed_linear_pair => verify_packed_linear_pair(&mut B::Buffer, &mut B::Buffer, &B::Buffer, &B::Buffer, &B::Buffer, &B::Buffer, &B::Buffer);
     packed_swiglu_linear => verify_packed_swiglu_linear(&mut B::Buffer, &B::Buffer, &B::Buffer, &B::Buffer, &B::Buffer);
     swiglu => verify_swiglu(&mut B::Buffer, &B::Buffer, &B::Buffer);
@@ -234,11 +236,54 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
         else {
             return Ok(None);
         };
-        let scores = self.project(
-            normalized,
-            shape(self.rows, u64::from(self.weights.output_width()))?,
-            self.weights.output_role(),
-        )?;
+        let role = self.weights.output_role();
+        let width = u64::from(self.weights.output_width());
+        let extent = shape(self.rows, width)?;
+        let scores = if let Some(head) = self.weights.prepared_head(self.backend, role)? {
+            // Wide native projections can switch to MMA. Verification must
+            // follow the same reduction order as a one-token greedy append.
+            let hidden = u64::from(self.weights.config().hidden_size);
+            if self.rows == 1 {
+                compute(self.backend, self.scratch, extent, |b, out, s| {
+                    b.bitplane_linear(out, s.buffer(normalized)?, head)
+                })?
+            } else {
+                let (scores, ()) = self.scratch.record(self.backend, extent, |b, out, s| {
+                    for row in 0..self.rows {
+                        let input = compute(b, s, shape(1, hidden)?, |b, dst, s| {
+                            b.copy_rect_2d(
+                                dst,
+                                s.buffer(normalized)?,
+                                RectCopy2d::new(row, 0, 0, 0, 1, hidden),
+                            )
+                        })?;
+                        let logits = compute(b, s, shape(1, width)?, |b, dst, s| {
+                            b.bitplane_linear(dst, s.buffer(input)?, head)
+                        })?;
+                        b.copy_rect_2d(
+                            out,
+                            s.buffer(logits)?,
+                            RectCopy2d::new(0, 0, row, 0, 1, width),
+                        )?;
+                        s.release(logits)?;
+                        s.release(input)?;
+                    }
+                    Ok(())
+                })?;
+                scores
+            }
+        } else {
+            let weight = self.weights.resolve(role)?;
+            compute(self.backend, self.scratch, extent, |b, out, s| {
+                head_linear(
+                    b,
+                    out,
+                    s.buffer(normalized)?,
+                    &weight,
+                    &mut self.verification,
+                )
+            })?
+        };
         self.scratch.release(normalized)?;
         Ok(Some(scores))
     }
@@ -270,18 +315,19 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
         let residual = match input {
             Input::Embeddings(values) => self.scratch.upload(self.backend, extent, values)?,
             Input::Tokens(ids) => {
-                let table = self.weights.resolve(ModelWeightRole::TokenEmbedding)?;
-                compute(
-                    self.backend,
-                    self.scratch,
-                    extent,
-                    |b, out, _| match table {
+                let weights = self.weights;
+                compute(self.backend, self.scratch, extent, |b, out, _| {
+                    let role = ModelWeightRole::TokenEmbedding;
+                    if let Some(head) = weights.prepared_head(b, role)? {
+                        return b.bitplane_gather_rows(out, head, ids);
+                    }
+                    match weights.resolve(role)? {
                         ResolvedWeight::Dense(table) => b.gather_rows(out, table, ids),
                         ResolvedWeight::Packed { codes, scales } => {
                             b.packed_gather_rows(out, codes, scales, ids)
                         }
-                    },
-                )?
+                    }
+                })?
             }
         };
         let normalized = self.normalize(
@@ -809,6 +855,33 @@ fn linear<B: InferenceOps>(
     }
 }
 
+// Vocabulary storage must not change which activation arithmetic is used.
+// Only internal projections opt into activation quantization.
+fn head_linear<B: InferenceOps>(
+    backend: &B,
+    output: &mut B::Buffer,
+    input: &B::Buffer,
+    weight: &ResolvedWeight<'_, B::Buffer>,
+    verification: &mut Option<DecodeOps<'_, B>>,
+) -> Result<()> {
+    match weight {
+        ResolvedWeight::Dense(weight) => {
+            dispatch!(verification, backend, linear, output, input, weight)
+        }
+        ResolvedWeight::Packed { codes, scales } => {
+            dispatch!(
+                verification,
+                backend,
+                packed_head_linear,
+                output,
+                input,
+                codes,
+                scales
+            )
+        }
+    }
+}
+
 fn last_row<B: InferenceOps>(
     backend: &mut B,
     scratch: &mut Scratch<B::Buffer>,
@@ -848,27 +921,22 @@ pub(super) fn score<B: InferenceOps>(
     } else {
         normalized
     };
-    if state.next_logits.is_none() {
-        state.next_logits = Some(Rc::new(overwrite_cache(
+    let role = context.weights.output_role();
+    let logits = state
+        .next_logits
+        .logits_mut(backend, u64::from(context.weights.output_width()))?;
+    let input = scratch.buffer(last)?;
+    if let Some(head) = context.weights.prepared_head(backend, role)? {
+        backend.bitplane_linear(&mut logits.buffer, input, head)?;
+    } else {
+        head_linear(
             backend,
-            shape(1, u64::from(context.weights.output_width()))?,
-        )?));
+            &mut logits.buffer,
+            input,
+            &context.weights.resolve(role)?,
+            &mut None,
+        )?;
     }
-    let logits =
-        state
-            .next_logits
-            .as_mut()
-            .and_then(Rc::get_mut)
-            .ok_or(ExecutorError::BackendFailure(
-                "missing private score destination",
-            ))?;
-    linear(
-        backend,
-        &mut logits.buffer,
-        scratch.buffer(last)?,
-        &context.weights.resolve(context.weights.output_role())?,
-        &mut None,
-    )?;
     if rows > 1 {
         scratch.release(last)?;
     }
@@ -881,7 +949,7 @@ pub(super) fn append_tokens<B: InferenceOps>(
     state: &mut PrefixStorage<B>,
     tokens: &[TokenId],
     ids: TokenIds<'_, B>,
-    produce_logits: bool,
+    output: TokenOutput,
     scratch: &mut Scratch<B::Buffer>,
 ) -> Result<()> {
     let rows = tokens.len() as u64;
@@ -894,16 +962,29 @@ pub(super) fn append_tokens<B: InferenceOps>(
     let normalized = Recorder::causal(context, backend, scratch, state, &positions, rows)
         .advance(&mut None, Input::Tokens(ids), false, usize::MAX)?
         .ok_or(ExecutorError::BackendFailure("incomplete token pass"))?;
-    if produce_logits {
-        score(context, backend, state, scratch, normalized, 1)?;
-    }
+    let projected = match output {
+        TokenOutput::Cache => false,
+        TokenOutput::Greedy if context.weights.has_prepared_head() => {
+            state.next_logits.defer(
+                backend,
+                scratch.buffer(normalized)?,
+                u64::from(context.config().hidden_size),
+            )?;
+            // Charge the projection when selection actually records it.
+            false
+        }
+        TokenOutput::Greedy | TokenOutput::Scores => {
+            score(context, backend, state, scratch, normalized, 1)?;
+            true
+        }
+    };
     scratch.release(normalized)?;
     finish_append(
         context,
         state,
         tokens,
         length,
-        produce_logits,
+        projected,
         scratch.discard_cache,
     )
 }

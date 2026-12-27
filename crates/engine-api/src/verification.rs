@@ -53,6 +53,18 @@ pub trait DecodePackedOps: InferenceOps {
     ) -> Result<()> {
         self.packed_linear(output, input, codes, scales)
     }
+    /// Score canonical vocabulary rows in one-token reduction order, without
+    /// optional activation quantization. Preserve row-local numerical failures.
+    fn verify_packed_head_linear(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        codes: &Self::Buffer,
+        scales: &Self::Buffer,
+        status: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.verify_packed_linear(output, input, codes, scales, status)
+    }
     fn verify_packed_linear_pair(
         &self,
         out_a: &mut Self::Buffer,

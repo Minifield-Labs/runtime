@@ -8,11 +8,11 @@ use crate::{
     encode_words, kernels::Kernel, p, product,
 };
 use minifield_engine_api::{
-    AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, Conv2dStride2Spec, DType,
-    DecodeAttentionOps, DecodeBatchOps, DecodeConvOps, DecodeDenseOps, DecodePackedOps,
-    ExecutorError, FenceRetirement, GatedShortConvSpec, GqaSpec, GreedyDecision, GreedyStep,
-    InferenceOps, PackedHeadSpec, RectCopy2d, ResourceReport, Result, RotarySpec, Shape, TokenId,
-    TokenIds, VerificationStatus,
+    AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, BitplaneHeadRef,
+    BitplaneLayout, Conv2dStride2Spec, DType, DecodeAttentionOps, DecodeBatchOps, DecodeConvOps,
+    DecodeDenseOps, DecodePackedOps, ExecutorError, FenceRetirement, GatedShortConvSpec, GqaSpec,
+    GreedyDecision, GreedyStep, InferenceOps, PackedHeadSpec, RectCopy2d, ResourceReport, Result,
+    RotarySpec, Shape, TokenId, TokenIds, VerificationStatus,
 };
 use std::rc::Rc;
 
@@ -86,6 +86,21 @@ impl RowPolicy {
         if pair { paired } else { single }
     }
 
+    fn packed_head(self, geometry: (u64, u64, u64, Format)) -> Result<(Kernel, [u32; 5])> {
+        let (tokens, vocab, width, format) = geometry;
+        let kernel = self.packed(tokens, vocab, width, false);
+        let batches = if kernel == Kernel::PackedLinearMma {
+            tokens.div_ceil(32)
+        } else {
+            tokens
+        };
+        if batches > 65_535 {
+            return Err(ExecutorError::ResourceLimit("CUDA packed head grid"));
+        }
+        // Individual dimensions are u32; device row offsets are deliberately wider.
+        Ok((kernel, [p(tokens)?, p(vocab)?, p(width)?, format.id(), 0]))
+    }
+
     fn warp_rows(self, tokens: u64, offset: u64, window: u32) -> u64 {
         if self.selection_rows(tokens) != 1 || (1..256).contains(&window) {
             tokens
@@ -96,13 +111,22 @@ impl RowPolicy {
     }
 }
 
-enum CudaIds<'a> {
+// The exact F32 index limit bounds width to 2^24, hence at most 16,384
+// blocks on the short Y axis. A fallback batch can exceed 65,535 rows.
+fn argmax_blocks_grid(rows: u64, width: u64) -> Result<[u32; 3]> {
+    if rows > 0x7fff_ffff {
+        return Err(ExecutorError::ResourceLimit("CUDA argmax row grid"));
+    }
+    Ok([p(rows)?, p(width.div_ceil(1024))?, 1])
+}
+
+pub(super) enum CudaIds<'a> {
     Staged(CudaBuffer),
     Borrowed(&'a CudaBuffer),
 }
 
 impl CudaIds<'_> {
-    fn buffer(&self) -> &CudaBuffer {
+    pub(super) fn buffer(&self) -> &CudaBuffer {
         match self {
             Self::Staged(b) => b,
             Self::Borrowed(b) => b,
@@ -111,7 +135,7 @@ impl CudaIds<'_> {
 }
 
 impl CudaBackend {
-    fn shape(b: &CudaBuffer) -> Shape {
+    pub(super) fn shape(b: &CudaBuffer) -> Shape {
         b.descriptor.layout.shape()
     }
 
@@ -144,9 +168,8 @@ impl CudaBackend {
         Ok((c.dim(0)?, width, format))
     }
 
-    fn packed_input(
+    fn packed_geometry(
         &self,
-        output: &CudaBuffer,
         input: &CudaBuffer,
         codes: &CudaBuffer,
         scales: &CudaBuffer,
@@ -159,14 +182,29 @@ impl CudaBackend {
                 "CUDA packed input width differs",
             ));
         }
-        let tokens = shape.dim(0)?;
-        self.output(output, Shape::new(&[tokens, rows])?)?;
+        Ok((shape.dim(0)?, rows, width, format))
+    }
+
+    fn packed_input(
+        &self,
+        output: &CudaBuffer,
+        input: &CudaBuffer,
+        codes: &CudaBuffer,
+        scales: &CudaBuffer,
+    ) -> Result<(u64, u64, u64, Format)> {
+        let geometry = self.packed_geometry(input, codes, scales)?;
+        self.output(output, Shape::new(&[geometry.0, geometry.1])?)?;
         Self::distinct(output, &[input, codes, scales])?;
-        Ok((tokens, rows, width, format))
+        Ok(geometry)
     }
 
     #[allow(clippy::float_cmp)]
-    fn ids<'a>(&self, ids: &TokenIds<'a, Self>, count: u64, rows: u64) -> Result<CudaIds<'a>> {
+    pub(super) fn ids<'a>(
+        &self,
+        ids: &TokenIds<'a, Self>,
+        count: u64,
+        rows: u64,
+    ) -> Result<CudaIds<'a>> {
         match ids {
             TokenIds::Host(ids) => {
                 if u64::try_from(ids.len())
@@ -256,6 +294,27 @@ impl CudaBackend {
         }
         self.device
             .dispatch(Kernel::RmsNorm, &[output, input, weight], &words, rows)
+    }
+
+    fn project_packed_head(
+        &self,
+        output: &CudaBuffer,
+        input: &CudaBuffer,
+        codes: &CudaBuffer,
+        scales: &CudaBuffer,
+        (kernel, words): (Kernel, [u32; 5]),
+    ) -> Result<()> {
+        if words[0] == 0 || words[1] == 0 {
+            return Ok(());
+        }
+        // Match split-head arithmetic even when ordinary projections quantize activations.
+        self.dispatch_packed(
+            kernel,
+            u64::from(words[0]),
+            u64::from(words[1]),
+            &[output, input, codes, scales, input],
+            &words,
+        )
     }
 
     fn dispatch_packed_single(
@@ -389,7 +448,7 @@ impl CudaBackend {
             .launch(kernel, buffers, words, grid, [128, 1, 1], 0)
     }
 
-    fn new_scratch(&self, shape: Shape) -> Result<CudaBuffer> {
+    pub(super) fn new_scratch(&self, shape: Shape) -> Result<CudaBuffer> {
         self.allocate_uninit(shape, DType::F32, AllocationClass::Scratch)
     }
 
@@ -536,6 +595,17 @@ impl CudaBackend {
         let width = s.dim(1)?;
         self.output(output, Shape::new(&[rows])?)?;
         Self::distinct(output, &[input])?;
+        self.validate_graph_argmax(output, rows, mask)?;
+        let staged_mask = self.stage_mask(mask, width)?;
+        self.reduce_argmax(output, input, staged_mask.as_ref(), rows, width)
+    }
+
+    fn validate_graph_argmax(
+        &self,
+        output: &CudaBuffer,
+        rows: u64,
+        mask: Option<&[u64]>,
+    ) -> Result<()> {
         if self.graph_control().is_some() {
             if rows != 1 || mask.is_some() {
                 return Err(ExecutorError::InvalidArgument(
@@ -544,7 +614,15 @@ impl CudaBackend {
             }
             self.graph_sample(output)?;
         }
-        let staged_mask = if let Some(mask) = mask {
+        Ok(())
+    }
+
+    pub(super) fn stage_mask(
+        &self,
+        mask: Option<&[u64]>,
+        width: u64,
+    ) -> Result<Option<CudaBuffer>> {
+        if let Some(mask) = mask {
             if u64::try_from(mask.len())
                 .map_err(|_| ExecutorError::Overflow("CUDA mask count overflows"))?
                 != width.div_ceil(64)
@@ -562,17 +640,28 @@ impl CudaBackend {
                     ]
                 })
                 .collect();
-            Some(self.stage_u32(&words)?)
+            self.stage_u32(&words).map(Some)
         } else {
-            None
-        };
+            Ok(None)
+        }
+    }
+
+    pub(super) fn reduce_argmax(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        mask: Option<&CudaBuffer>,
+        rows: u64,
+        width: u64,
+    ) -> Result<()> {
         if rows == 0 {
             return Ok(());
         }
-        let mask_buf = staged_mask.as_ref().unwrap_or(input);
+        let mask_buf = mask.unwrap_or(input);
         let masked_flag = u32::from(mask.is_some());
         if width >= 4096 {
-            let num_blocks = width.div_ceil(1024);
+            let grid = argmax_blocks_grid(rows, width)?;
+            let num_blocks = u64::from(grid[1]);
             let partials = self.allocate_uninit(
                 Shape::new(&[product(product(rows, num_blocks)?, 8)?])?,
                 DType::U8,
@@ -581,15 +670,15 @@ impl CudaBackend {
             self.device.launch(
                 Kernel::ArgmaxBlocksWarp,
                 &[&partials, input, mask_buf],
-                &[p(rows)?, p(width)?, masked_flag, p(num_blocks)?],
-                [p(num_blocks)?, p(rows)?, 1],
+                &[grid[0], p(width)?, masked_flag, grid[1]],
+                grid,
                 [256, 1, 1],
                 0,
             )?;
             return self.device.launch(
                 Kernel::ArgmaxFinalWarp,
                 &[output, &partials],
-                &[p(rows)?, p(width)?, p(num_blocks)?],
+                &[grid[0], p(width)?, grid[1]],
                 [p(rows)?, 1, 1],
                 [256, 1, 1],
                 0,
@@ -948,6 +1037,19 @@ impl DecodePackedOps for CudaBackend {
         _status: &mut VerificationStatus,
     ) -> Result<()> {
         self.packed_linear_with_policy(output, input, codes, scales, RowPolicy::Decode)
+    }
+
+    fn verify_packed_head_linear(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        codes: &CudaBuffer,
+        scales: &CudaBuffer,
+        _status: &mut VerificationStatus,
+    ) -> Result<()> {
+        let geometry = self.packed_input(output, input, codes, scales)?;
+        let launch = RowPolicy::Decode.packed_head(geometry)?;
+        self.project_packed_head(output, input, codes, scales, launch)
     }
 
     fn verify_packed_linear_pair(
@@ -1311,6 +1413,80 @@ impl InferenceOps for CudaBackend {
         )
     }
 
+    fn packed_head_linear(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        codes: &CudaBuffer,
+        scales: &CudaBuffer,
+    ) -> Result<()> {
+        let geometry = self.packed_input(output, input, codes, scales)?;
+        let launch = RowPolicy::Ordinary.packed_head(geometry)?;
+        self.project_packed_head(output, input, codes, scales, launch)
+    }
+
+    fn packed_argmax(
+        &mut self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        codes: &CudaBuffer,
+        scales: &CudaBuffer,
+        logits_shape: [u64; 2],
+        mask: Option<&[u64]>,
+    ) -> Result<()> {
+        let geometry = self.packed_geometry(input, codes, scales)?;
+        let (tokens, vocab, ..) = geometry;
+        if logits_shape != [tokens, vocab] || vocab == 0 || vocab > 1 << 24 {
+            return Err(ExecutorError::InvalidShape("CUDA packed argmax geometry"));
+        }
+        self.output(output, Shape::new(&[tokens])?)?;
+        Self::distinct(output, &[input, codes, scales])?;
+        self.validate_graph_argmax(output, tokens, mask)?;
+        let launch = RowPolicy::Ordinary.packed_head(geometry)?;
+        let shape = Shape::new(&logits_shape)?;
+        let staged = self.stage_mask(mask, vocab)?;
+        if tokens == 0 {
+            return Ok(());
+        }
+        let logits = self.new_scratch(shape)?;
+        self.project_packed_head(&logits, input, codes, scales, launch)?;
+        self.reduce_argmax(output, &logits, staged.as_ref(), tokens, vocab)
+    }
+
+    fn bitplane_head_layout(&self) -> Option<BitplaneLayout> {
+        crate::bitplane::layout(self.device_info().compute_major)
+    }
+
+    fn bitplane_argmax(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        head: BitplaneHeadRef<'_, CudaBuffer>,
+        tokens: u64,
+        mask: Option<&[u64]>,
+        diagnostics: Option<&mut CudaBuffer>,
+    ) -> Result<()> {
+        self.split_argmax(output, input, head, tokens, mask, diagnostics.as_deref())
+    }
+
+    fn bitplane_linear(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        head: BitplaneHeadRef<'_, CudaBuffer>,
+    ) -> Result<()> {
+        self.project_head(output, input, head)
+    }
+
+    fn bitplane_gather_rows(
+        &self,
+        output: &mut CudaBuffer,
+        head: BitplaneHeadRef<'_, CudaBuffer>,
+        ids: TokenIds<'_, Self>,
+    ) -> Result<()> {
+        self.gather_head(output, head, &ids)
+    }
+
     fn packed_gather_rows(
         &self,
         output: &mut CudaBuffer,
@@ -1331,7 +1507,6 @@ impl InferenceOps for CudaBackend {
         Self::distinct(output, &[selectors.buffer()])?;
         if let Some(control) = self.graph_control() {
             self.graph_sample(selectors.buffer())?;
-            p(Self::shape(codes).element_count()?)?;
             return self.device.dispatch(
                 Kernel::GreedyPackedGather,
                 &[output, codes, scales, &control],
@@ -2032,7 +2207,35 @@ impl InferenceOps for CudaBackend {
 
 #[cfg(test)]
 mod verification_tests {
-    use super::{Kernel, RowPolicy};
+    use super::{Format, Kernel, RowPolicy, argmax_blocks_grid};
+
+    #[test]
+    fn canonical_head_preserves_large_code_offsets_and_valid_grids() -> super::Result<()> {
+        let head = |rows| (rows, 1_048_577, 4096, Format::Int8);
+        for rows in [1, 16] {
+            let (kernel, words) = RowPolicy::Decode.packed_head(head(rows))?;
+            assert_eq!(kernel, Kernel::PackedLinearGemv);
+            assert_eq!(u64::from(words[1] - 1) * u64::from(words[2]), 1 << 32);
+        }
+        let (kernel, _) = RowPolicy::Ordinary.packed_head(head(16))?;
+        assert_eq!(kernel, Kernel::PackedLinearMma);
+        assert!(RowPolicy::Ordinary.packed_head(head(65_535 * 32)).is_ok());
+        assert!(
+            RowPolicy::Ordinary
+                .packed_head(head(65_535 * 32 + 1))
+                .is_err()
+        );
+        assert!(RowPolicy::Decode.packed_head(head(65_536)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn argmax_large_batches_fit_the_long_grid_axis() -> super::Result<()> {
+        assert_eq!(argmax_blocks_grid(65_536, 16_384)?, [65_536, 16, 1]);
+        assert_eq!(argmax_blocks_grid(65_535, 1 << 24)?, [65_535, 16_384, 1]);
+        assert!(argmax_blocks_grid(1 << 31, 4096).is_err());
+        Ok(())
+    }
 
     #[test]
     fn verification_dense_preserves_decode_across_gemm_boundary() {

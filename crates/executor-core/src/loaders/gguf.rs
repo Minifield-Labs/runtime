@@ -12,6 +12,7 @@ use minifield_engine_api::{AllocationClass, ExecutorError, InferenceOps, MAX_RAN
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use super::bitplane::{HeadRequest, Pair, Preparation};
 use super::{LoadedTensor, publication::Publication, safetensors::f16_to_f32};
 use crate::{
     LayerKind, LoaderError, LoaderLimits, LoaderPoll, LoaderStage, ModelWeightPlan, NormStyle,
@@ -481,11 +482,19 @@ impl SourceBytes {
     }
 }
 
+enum Head {
+    Requested(HeadRequest),
+    Admitted(Pair),
+    Preparing(Box<Preparation>),
+}
+
 struct Source {
     bytes: SourceBytes,
     uploads: std::vec::IntoIter<Upload>,
     // Split streams are uploaded in separate polls, without decoding the group twice.
     pending_scales: Option<(Destination, Vec<f32>)>,
+    head: Option<Head>,
+    staging_budget: u64,
     digest: Sha256,
     hashed: [usize; 2],
 }
@@ -504,6 +513,25 @@ impl Source {
             stage: LoaderStage::Upload,
             cause,
         };
+        match self.head.take() {
+            Some(Head::Requested(request)) => {
+                self.head = request
+                    .bind(backend, publication)
+                    .map_err(decode_error)?
+                    .map(Head::Admitted);
+            }
+            Some(Head::Preparing(mut preparation)) => {
+                if let Some(next) = preparation
+                    .step(backend, publication)
+                    .map_err(upload_error)?
+                {
+                    *preparation = next;
+                    self.head = Some(Head::Preparing(preparation));
+                }
+                return Ok(false);
+            }
+            other => self.head = other,
+        }
         let (primary, companion) = self.bytes.parts();
         // Cover gaps, metadata tensors and trailing padding in file order,
         // independent of plan order. Frame both files, but not legacy singles.
@@ -538,6 +566,27 @@ impl Source {
             if let Some(scales_target) = scales {
                 let (codes, values) =
                     repack(tensor.bytes(bytes).map_err(decode_error)?).map_err(decode_error)?;
+                if let Some(Head::Admitted(pair)) = &self.head
+                    && pair.codes == target.index
+                {
+                    if pair.scales != scales_target.index {
+                        return Err(decode_error(ExecutorError::InvalidLayout(
+                            "GGUF vocabulary pair mismatch",
+                        )));
+                    }
+                    let encoding =
+                        crate::bitplane::scale_encoding(&values).map_err(decode_error)?;
+                    let preparation = pair
+                        .prepare(
+                            minifield_engine_api::AssetBytes::new(codes),
+                            values,
+                            encoding,
+                            self.staging_budget,
+                        )
+                        .map_err(decode_error)?;
+                    self.head = Some(Head::Preparing(Box::new(preparation)));
+                    return Ok(false);
+                }
                 let buffer = backend
                     .upload_u8_classified(target.operator, &codes, AllocationClass::Weight)
                     .map_err(upload_error)?;
@@ -690,6 +739,7 @@ impl<B: InferenceOps> GgufLoadTask<B> {
             gguf.data_base
         };
         let mut publication = Publication::new();
+        let staging_budget = gguf.limits.max_retained_host_bytes.saturating_sub(retained);
         let uploads = gguf.prepare(plan, options, retained, &mut publication)?;
         Ok(Self {
             publication,
@@ -697,12 +747,23 @@ impl<B: InferenceOps> GgufLoadTask<B> {
                 bytes,
                 uploads: uploads.into_iter(),
                 pending_scales: None,
+                head: None,
+                staging_budget,
                 digest,
                 hashed: [hashed, 0],
             }),
             config_hash,
             asset_hash: [0; 32],
         })
+    }
+
+    pub(crate) fn select_head(&mut self, request: HeadRequest) -> Result<()> {
+        let source = self
+            .source
+            .as_mut()
+            .ok_or(ExecutorError::CompletionConsumed)?;
+        source.head = Some(Head::Requested(request));
+        Ok(())
     }
 
     pub fn cancel(&mut self) -> std::result::Result<(), LoaderError> {

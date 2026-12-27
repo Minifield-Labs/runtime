@@ -30,6 +30,7 @@ pub(super) fn validate_storage<B: InferenceOps>(
     state: &PrefixStorage<B>,
 ) -> Result<()> {
     let config = context.config();
+    state.next_logits.validate(context)?;
     let tokens = u64::try_from(state.history.len())
         .map_err(|_| ExecutorError::Overflow("prefix history exceeds u64"))?;
     if state.length > context.limits.max_logical_tokens
@@ -37,17 +38,13 @@ pub(super) fn validate_storage<B: InferenceOps>(
         || state.continuous != (tokens != state.length)
         || state.layers.len() != config.layers.len()
         || state.sampled.is_some() != state.sampled_id.is_some()
-        || state.next_logits.as_ref().is_some_and(|logits| {
-            logits.shape.dim(0) != Ok(1)
-                || logits.shape.dim(1) != Ok(u64::from(context.weights.output_width()))
-        })
         || state
             .sampled
             .as_ref()
             .is_some_and(|sample| sample.shape.rank() != 1 || sample.shape.dim(0) != Ok(1))
         || state
             .sampled_id
-            .is_some_and(|id| state.next_logits.is_none() || id >= config.vocab_size)
+            .is_some_and(|id| state.next_logits.is_empty() || id >= config.vocab_size)
     {
         return Err(ExecutorError::InvalidArgument(
             "prefix metadata differs from logical history",
@@ -175,7 +172,7 @@ pub(super) fn allocate_empty<B: InferenceOps>(
         history: Rc::default(),
         continuous: false,
         layers,
-        next_logits: None,
+        next_logits: super::bitplane::ScoreBoundary::Empty,
         sampled: None,
         sampled_id: None,
     })
@@ -219,9 +216,9 @@ pub(super) fn allocate_branch_storage<B: InferenceOps>(
         continuous: source.continuous,
         layers,
         next_logits: if resample {
-            source.next_logits.clone()
+            source.next_logits.shared()
         } else {
-            None
+            super::bitplane::ScoreBoundary::Empty
         },
         sampled: None,
         sampled_id: None,

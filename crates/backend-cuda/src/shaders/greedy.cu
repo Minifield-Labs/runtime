@@ -97,6 +97,7 @@ extern "C" __global__ void greedy_attention_flash_splitk(
     unsigned int offset = greedy_offset(step, p.v[7]);
     if (offset >= p.v[4]) return;
     // Compact histories start at zero, including on a saturated window.
-    p.v[4] = offset + 1u;
+    p.v[3] = offset;
+    p.v[4] = 0u;
     attention_flash_splitk_impl(partials, query, key, value, p);
 }

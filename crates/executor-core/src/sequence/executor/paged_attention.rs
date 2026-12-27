@@ -4,9 +4,11 @@
 
 use super::{
     ExecutorError, InferenceOps, LayerCache, RectCopy2d, Result, Shape,
+    execution::{DecodeOps, dispatch},
     pages::{PAGE_ROWS, Page, Pages, SLAB_ROWS},
     scratch::{Scratch, compute, compute_pair},
     shape,
+    verification::Saved,
 };
 use minifield_engine_api::GqaSpec;
 use std::ops::Range;
@@ -96,7 +98,7 @@ fn preserve<B: InferenceOps>(
     Ok(())
 }
 
-fn scatter<B: InferenceOps>(
+pub(super) fn scatter<B: InferenceOps>(
     backend: &mut B,
     pages: &mut Pages<B>,
     working_start: u64,
@@ -139,10 +141,21 @@ fn scatter<B: InferenceOps>(
     Ok(())
 }
 
+fn working_range(previous: u64, active: u64, rows: u64) -> Result<Range<u64>> {
+    let start = previous
+        .checked_sub(active)
+        .ok_or(ExecutorError::InvalidArgument("invalid attention origin"))?;
+    let end = previous.checked_add(rows).ok_or(ExecutorError::Overflow(
+        "attention working extent overflows u64",
+    ))?;
+    Ok(start..end)
+}
+
 pub(super) fn causal_attention<B: InferenceOps>(
     backend: &mut B,
     scratch: &mut Scratch<B::Buffer>,
     layer: &mut LayerCache<B>,
+    (verification, index): (&mut Option<DecodeOps<'_, B>>, usize),
     [query, key, value]: [usize; 3],
     extent: Shape,
     spec: GqaSpec,
@@ -161,20 +174,19 @@ pub(super) fn causal_attention<B: InferenceOps>(
     let LayerCache::Attention { pages, length } = layer else {
         return Err(ExecutorError::InvalidArgument("expected attention cache"));
     };
-    let start = pages
-        .end
-        .checked_sub(*length)
-        .ok_or(ExecutorError::InvalidArgument("invalid attention origin"))?;
-    let end = pages
-        .end
-        .checked_add(extent.dim(0)?)
-        .ok_or(ExecutorError::Overflow(
-            "attention working extent overflows u64",
-        ))?;
+    let rows = extent.dim(0)?;
+    let Range { start, end } = working_range(pages.end, *length, rows)?;
     let total = end - start;
     let retained = spec
         .window_size()
         .map_or(total, |window| total.min(u64::from(window - 1)));
+    if let Some(ops) = verification.as_mut()
+        && rows > 1
+        && retained != 0
+    {
+        // Keep just the projected suffix, not the entire gathered history.
+        ops.saved[index] = Saved::Sliding(key, value);
+    }
     let capacity = pages.capacity;
     if !scratch.discard_cache && start == 0 && retained == total && total <= PAGE_ROWS.min(capacity)
     {
@@ -183,7 +195,10 @@ pub(super) fn causal_attention<B: InferenceOps>(
             preserve(backend, page, source, 0..*length, 0, capacity)?;
         }
         let output = compute(backend, scratch, extent, |b, out, s| {
-            b.causal_gqa(
+            dispatch!(
+                verification,
+                b,
+                causal_gqa,
                 out,
                 s.buffer(query)?,
                 s.buffer(key)?,
@@ -209,7 +224,10 @@ pub(super) fn causal_attention<B: InferenceOps>(
         compute_pair(backend, scratch, [cache_shape; 2], |b, k, v, s| {
             gather(b, pages, start, k, v)?;
             let mut local = *length;
-            b.causal_gqa(
+            dispatch!(
+                verification,
+                b,
+                causal_gqa,
                 out,
                 s.buffer(query)?,
                 s.buffer(key)?,

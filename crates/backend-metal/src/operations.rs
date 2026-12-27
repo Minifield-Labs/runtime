@@ -4,13 +4,14 @@ use crate::{
     encode_words,
     kernels::Kernel,
     p,
-    packed::{Format, Geometry, Mode},
+    packed::{Format, Geometry, Mode, ProjectionOrder},
     product,
 };
 use minifield_engine_api::{
     AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, Conv2dStride2Spec, DType,
+    DecodeAttentionOps, DecodeBatchOps, DecodeConvOps, DecodeDenseOps, DecodePackedOps,
     ExecutorError, FenceRetirement, GatedShortConvSpec, GqaSpec, InferenceOps, PackedHeadSpec,
-    RectCopy2d, ResourceReport, Result, RotarySpec, Shape, TokenId, TokenIds,
+    RectCopy2d, ResourceReport, Result, RotarySpec, Shape, TokenId, TokenIds, VerificationStatus,
 };
 use std::rc::Rc;
 
@@ -631,12 +632,13 @@ impl InferenceOps for MetalBackend {
         codes: &MetalBuffer,
         scales: &MetalBuffer,
     ) -> Result<()> {
-        let (tokens, rows, width, format) = self.packed_input(output, input, codes, scales)?;
-        self.device.dispatch_packed(
-            Mode::Single,
-            [tokens, rows, width],
-            &[output, input, codes, scales, input],
-            &[p(tokens)?, p(rows)?, p(width)?, format.id(), 0],
+        self.project_packed(
+            ProjectionOrder::Ordinary,
+            output,
+            input,
+            None,
+            codes,
+            scales,
         )
     }
     fn packed_linear_pair(
@@ -649,27 +651,13 @@ impl InferenceOps for MetalBackend {
         cb: &MetalBuffer,
         sb: &MetalBuffer,
     ) -> Result<()> {
-        let (tokens, rows, width, format_a) = self.packed_input(out_a, input, ca, sa)?;
-        let other = self.packed_input(out_b, input, cb, sb)?;
-        if (tokens, rows, width) != (other.0, other.1, other.2) {
-            return Err(ExecutorError::InvalidShape(
-                "Metal packed pair geometry differs",
-            ));
-        }
-        Self::distinct(out_a, &[out_b, cb, sb])?;
-        Self::distinct(out_b, &[ca, sa])?;
-        self.device.dispatch_packed(
-            Mode::Pair,
-            [tokens, rows, width],
-            &[out_a, out_b, input, ca, sa, cb, sb],
-            &[
-                p(tokens)?,
-                p(rows)?,
-                p(width)?,
-                format_a.id(),
-                other.3.id(),
-                0,
-            ],
+        self.project_pair(
+            ProjectionOrder::Ordinary,
+            out_a,
+            Some(out_b),
+            input,
+            [ca, sa],
+            [cb, sb],
         )
     }
     fn packed_swiglu_linear(
@@ -680,17 +668,13 @@ impl InferenceOps for MetalBackend {
         codes: &MetalBuffer,
         scales: &MetalBuffer,
     ) -> Result<()> {
-        let (tokens, rows, width, format) = self.packed_input(output, gate, codes, scales)?;
-        self.check(up, DType::F32)?;
-        if Self::shape(gate) != Self::shape(up) {
-            return Err(ExecutorError::InvalidShape("Metal SwiGLU inputs differ"));
-        }
-        Self::distinct(output, &[up])?;
-        self.device.dispatch_packed(
-            Mode::InputSwiGlu,
-            [tokens, rows, width],
-            &[output, gate, codes, scales, up],
-            &[p(tokens)?, p(rows)?, p(width)?, format.id(), 1],
+        self.project_packed(
+            ProjectionOrder::Ordinary,
+            output,
+            gate,
+            Some(up),
+            codes,
+            scales,
         )
     }
     fn packed_swiglu_pair(
@@ -702,26 +686,13 @@ impl InferenceOps for MetalBackend {
         cb: &MetalBuffer,
         sb: &MetalBuffer,
     ) -> Result<()> {
-        let (tokens, rows, width, format_a) = self.packed_input(output, input, ca, sa)?;
-        let (rows_b, width_b, format_b) = self.packed(cb, sb)?;
-        if rows != rows_b || width != width_b {
-            return Err(ExecutorError::InvalidShape(
-                "Metal packed pair geometry differs",
-            ));
-        }
-        Self::distinct(output, &[cb, sb])?;
-        self.device.dispatch_packed(
-            Mode::PairSwiGlu,
-            [tokens, rows, width],
-            &[output, output, input, ca, sa, cb, sb],
-            &[
-                p(tokens)?,
-                p(rows)?,
-                p(width)?,
-                format_a.id(),
-                format_b.id(),
-                1,
-            ],
+        self.project_pair(
+            ProjectionOrder::Ordinary,
+            output,
+            None,
+            input,
+            [ca, sa],
+            [cb, sb],
         )
     }
     fn add_row_rms_norm(
@@ -885,61 +856,7 @@ impl InferenceOps for MetalBackend {
         input: &MetalBuffer,
         weight: &MetalBuffer,
     ) -> Result<()> {
-        self.check(input, DType::F32)?;
-        self.check(weight, DType::F32)?;
-        let i = Self::shape(input);
-        let w = Self::shape(weight);
-        if i.rank() != 2 || w.rank() != 2 || i.dim(1)? != w.dim(1)? {
-            return Err(ExecutorError::InvalidShape(
-                "Metal linear input/weight geometry differs",
-            ));
-        }
-        self.output(output, Shape::new(&[i.dim(0)?, w.dim(0)?])?)?;
-        Self::distinct(output, &[input, weight])?;
-        let tokens = i.dim(0)?;
-        let rows = w.dim(0)?;
-        let width = i.dim(1)?;
-        let words = [p(tokens)?, p(rows)?, p(width)?];
-        if tokens >= 8
-            && rows >= 8
-            && width >= 32
-            && self
-                .device
-                .raw
-                .pipeline_caps(Kernel::DenseLinearMma)?
-                .admits_gemv()
-            && let Some(groups) = crate::packed::mma_groups(tokens, rows, width)
-        {
-            return self.device.encode(
-                Kernel::DenseLinearMma,
-                &[output, input, weight],
-                &words,
-                Geometry::Mma(groups),
-            );
-        }
-        if (1..=7).contains(&tokens)
-            && width >= 64
-            && width % 4 == 0
-            && self
-                .device
-                .raw
-                .pipeline_caps(Kernel::DenseLinearGemv)?
-                .admits_gemv()
-            && let Some(groups) = crate::packed::gemv_groups(tokens, rows, width)
-        {
-            return self.device.encode(
-                Kernel::DenseLinearGemv,
-                &[output, input, weight],
-                &words,
-                Geometry::Gemv(groups),
-            );
-        }
-        self.device.dispatch(
-            Kernel::DenseLinear,
-            &[output, input, weight],
-            &words,
-            product(tokens, rows)?,
-        )
+        self.project_dense(ProjectionOrder::Ordinary, output, input, weight)
     }
     fn row_rms_norm(
         &self,
@@ -1444,6 +1361,249 @@ impl MetalBackend {
     }
 }
 
+impl MetalBackend {
+    fn project_dense(
+        &self,
+        order: ProjectionOrder,
+        output: &mut MetalBuffer,
+        input: &MetalBuffer,
+        weight: &MetalBuffer,
+    ) -> Result<()> {
+        self.check(input, DType::F32)?;
+        self.check(weight, DType::F32)?;
+        let i = Self::shape(input);
+        let w = Self::shape(weight);
+        if i.rank() != 2 || w.rank() != 2 || i.dim(1)? != w.dim(1)? {
+            return Err(ExecutorError::InvalidShape(
+                "Metal linear input/weight geometry differs",
+            ));
+        }
+        self.output(output, Shape::new(&[i.dim(0)?, w.dim(0)?])?)?;
+        Self::distinct(output, &[input, weight])?;
+        let tokens = i.dim(0)?;
+        let rows = w.dim(0)?;
+        let width = i.dim(1)?;
+        let words = [p(tokens)?, p(rows)?, p(width)?];
+        // Only eligibility follows one-token decode. Extents and grid Y retain T.
+        let selection_rows = match order {
+            ProjectionOrder::Ordinary => tokens,
+            ProjectionOrder::Decode => 1,
+        };
+        if selection_rows >= 8
+            && rows >= 8
+            && width >= 32
+            && self
+                .device
+                .raw
+                .pipeline_caps(Kernel::DenseLinearMma)?
+                .admits_gemv()
+            && let Some(groups) = crate::packed::mma_groups(tokens, rows, width)
+        {
+            return self.device.encode(
+                Kernel::DenseLinearMma,
+                &[output, input, weight],
+                &words,
+                Geometry::Mma(groups),
+            );
+        }
+        if (1..=7).contains(&selection_rows)
+            && width >= 64
+            && width % 4 == 0
+            && self
+                .device
+                .raw
+                .pipeline_caps(Kernel::DenseLinearGemv)?
+                .admits_gemv()
+            && let Some(groups) = crate::packed::gemv_groups(tokens, rows, width)
+        {
+            return self.device.encode(
+                Kernel::DenseLinearGemv,
+                &[output, input, weight],
+                &words,
+                Geometry::Gemv(groups),
+            );
+        }
+        self.device.dispatch(
+            Kernel::DenseLinear,
+            &[output, input, weight],
+            &words,
+            product(tokens, rows)?,
+        )
+    }
+
+    fn project_packed(
+        &self,
+        order: ProjectionOrder,
+        output: &MetalBuffer,
+        input: &MetalBuffer,
+        up: Option<&MetalBuffer>,
+        codes: &MetalBuffer,
+        scales: &MetalBuffer,
+    ) -> Result<()> {
+        let (tokens, rows, width, format) = self.packed_input(output, input, codes, scales)?;
+        let mode = if let Some(up) = up {
+            self.check(up, DType::F32)?;
+            if Self::shape(input) != Self::shape(up) {
+                return Err(ExecutorError::InvalidShape("Metal SwiGLU inputs differ"));
+            }
+            Self::distinct(output, &[up])?;
+            Mode::InputSwiGlu
+        } else {
+            Mode::Single
+        };
+        self.device.dispatch_packed(
+            order,
+            mode,
+            [tokens, rows, width],
+            &[output, input, codes, scales, up.unwrap_or(input)],
+            &[
+                p(tokens)?,
+                p(rows)?,
+                p(width)?,
+                format.id(),
+                u32::from(up.is_some()),
+            ],
+        )
+    }
+
+    fn project_pair(
+        &self,
+        order: ProjectionOrder,
+        out_a: &MetalBuffer,
+        out_b: Option<&MetalBuffer>,
+        input: &MetalBuffer,
+        [ca, sa]: [&MetalBuffer; 2],
+        [cb, sb]: [&MetalBuffer; 2],
+    ) -> Result<()> {
+        let (tokens, rows, width, format_a) = self.packed_input(out_a, input, ca, sa)?;
+        let (mode, format_b) = if let Some(out_b) = out_b {
+            let other = self.packed_input(out_b, input, cb, sb)?;
+            if (tokens, rows, width) != (other.0, other.1, other.2) {
+                return Err(ExecutorError::InvalidShape(
+                    "Metal packed pair geometry differs",
+                ));
+            }
+            Self::distinct(out_a, &[out_b, cb, sb])?;
+            Self::distinct(out_b, &[ca, sa])?;
+            (Mode::Pair, other.3)
+        } else {
+            let (rows_b, width_b, format_b) = self.packed(cb, sb)?;
+            if rows != rows_b || width != width_b {
+                return Err(ExecutorError::InvalidShape(
+                    "Metal packed pair geometry differs",
+                ));
+            }
+            Self::distinct(out_a, &[cb, sb])?;
+            (Mode::PairSwiGlu, format_b)
+        };
+        self.device.dispatch_packed(
+            order,
+            mode,
+            [tokens, rows, width],
+            &[out_a, out_b.unwrap_or(out_a), input, ca, sa, cb, sb],
+            &[
+                p(tokens)?,
+                p(rows)?,
+                p(width)?,
+                format_a.id(),
+                format_b.id(),
+                u32::from(out_b.is_none()),
+            ],
+        )
+    }
+}
+
+impl DecodeDenseOps for MetalBackend {
+    fn verify_linear(
+        &self,
+        output: &mut MetalBuffer,
+        input: &MetalBuffer,
+        weight: &MetalBuffer,
+        _: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.project_dense(ProjectionOrder::Decode, output, input, weight)
+    }
+}
+
+impl DecodePackedOps for MetalBackend {
+    fn verify_packed_linear(
+        &self,
+        output: &mut MetalBuffer,
+        input: &MetalBuffer,
+        codes: &MetalBuffer,
+        scales: &MetalBuffer,
+        _: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.project_packed(ProjectionOrder::Decode, output, input, None, codes, scales)
+    }
+
+    fn verify_packed_linear_pair(
+        &self,
+        out_a: &mut MetalBuffer,
+        out_b: &mut MetalBuffer,
+        input: &MetalBuffer,
+        ca: &MetalBuffer,
+        sa: &MetalBuffer,
+        cb: &MetalBuffer,
+        sb: &MetalBuffer,
+        _: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.project_pair(
+            ProjectionOrder::Decode,
+            out_a,
+            Some(out_b),
+            input,
+            [ca, sa],
+            [cb, sb],
+        )
+    }
+
+    fn verify_packed_swiglu_linear(
+        &self,
+        output: &mut MetalBuffer,
+        gate: &MetalBuffer,
+        up: &MetalBuffer,
+        codes: &MetalBuffer,
+        scales: &MetalBuffer,
+        _: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.project_packed(
+            ProjectionOrder::Decode,
+            output,
+            gate,
+            Some(up),
+            codes,
+            scales,
+        )
+    }
+
+    fn verify_packed_swiglu_pair(
+        &self,
+        output: &mut MetalBuffer,
+        input: &MetalBuffer,
+        ca: &MetalBuffer,
+        sa: &MetalBuffer,
+        cb: &MetalBuffer,
+        sb: &MetalBuffer,
+        _: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.project_pair(
+            ProjectionOrder::Decode,
+            output,
+            None,
+            input,
+            [ca, sa],
+            [cb, sb],
+        )
+    }
+}
+
+// Causal attention always reduces the visible prefix in order. Both convolution
+// kernels accumulate ascending taps, including the current tap last.
+impl DecodeAttentionOps for MetalBackend {}
+impl DecodeConvOps for MetalBackend {}
+impl DecodeBatchOps for MetalBackend {}
+
 /// Both operands share rotary dimensions; reject the complete fused operation
 /// before it creates scratch or records any command.
 pub(crate) fn validate_qk_rotary(
@@ -1466,6 +1626,122 @@ fn cooperative_rms_width(width: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
+    mod verification {
+        use super::super::*;
+        use minifield_engine_api::{CompletionPoll, InferenceCompletion, ResourceLimits};
+        use std::time::{Duration, Instant};
+
+        fn device() -> Result<MetalBackend> {
+            MetalBackend::new(
+                1,
+                ResourceLimits {
+                    max_allocation_bytes: 1 << 20,
+                    max_total_bytes: 32 << 20,
+                    max_pending_operations: 64,
+                },
+            )
+        }
+
+        fn bits(b: &MetalBackend, output: &MetalBuffer) -> Result<Vec<u32>> {
+            let mut read = b.read_f32_async(output)?;
+            let start = Instant::now();
+            loop {
+                match read.poll_step() {
+                    CompletionPoll::Ready(result) => {
+                        return Ok(result?.into_iter().map(f32::to_bits).collect());
+                    }
+                    CompletionPoll::Pending => {
+                        assert!(start.elapsed() < Duration::from_secs(20));
+                        std::thread::yield_now();
+                    }
+                }
+            }
+        }
+
+        #[test]
+        #[ignore = "requires native Metal"]
+        fn dense_order_is_scoped_to_verification() -> Result<()> {
+            for (width, expected) in [(64_u16, "dense_linear_gemv"), (65, "dense_linear")] {
+                let mut b = device()?;
+                let data: Vec<_> = (0..9 * width).map(|i| f32::from(i % 17) - 8.25).collect();
+                let shape = Shape::new(&[9, u64::from(width)])?;
+                let x = b.upload_f32(shape, &data)?;
+                let weights = b.upload_f32(shape, &data)?;
+                let mut out = b.allocate_f32(Shape::new(&[9, 9])?)?;
+                b.verify_linear(&mut out, &x, &weights, &mut VerificationStatus::default())?;
+                assert_eq!(b.dispatch_counts(), [(expected, 1)].into());
+                let actual = bits(&b, &out)?;
+                b.linear(&mut out, &x, &weights)?;
+                assert_eq!(b.dispatch_counts()["dense_linear_mma"], 1);
+                let mut row = b.allocate_f32(Shape::new(&[1, 9])?)?;
+                for (input, result) in data
+                    .chunks_exact(usize::from(width))
+                    .zip(actual.chunks_exact(9))
+                {
+                    let one = b.upload_f32(Shape::new(&[1, u64::from(width)])?, input)?;
+                    b.linear(&mut row, &one, &weights)?;
+                    assert_eq!(bits(&b, &row)?, result);
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        #[ignore = "requires native Metal"]
+        fn mixed_pair_uses_one_decode_grid_and_rejects_wrong_rows() -> Result<()> {
+            let mut b = device()?;
+            let data: Vec<_> = (0_u16..8 * 128)
+                .map(|i| f32::from(i % 29) - 15.125)
+                .collect();
+            let x = b.upload_f32(Shape::new(&[8, 128])?, &data)?;
+            let codes = b.upload_u8_classified(
+                Shape::new(&[33, 32])?,
+                &[0x92; 33 * 32],
+                AllocationClass::Weight,
+            )?;
+            let other = b.upload_u8_classified(
+                Shape::new(&[33, 64])?,
+                &[0xa1; 33 * 64],
+                AllocationClass::Weight,
+            )?;
+            let scales = b.upload_f32(Shape::new(&[33, 1])?, &[0.0123; 33])?;
+            let mut out = b.allocate_f32(Shape::new(&[8, 33])?)?;
+            let mut row = b.allocate_f32(Shape::new(&[1, 33])?)?;
+            let mut status = VerificationStatus::default();
+            assert!(
+                b.verify_packed_swiglu_pair(
+                    &mut row,
+                    &x,
+                    &codes,
+                    &scales,
+                    &other,
+                    &scales,
+                    &mut status
+                )
+                .is_err()
+            );
+            b.verify_packed_swiglu_pair(
+                &mut out,
+                &x,
+                &codes,
+                &scales,
+                &other,
+                &scales,
+                &mut status,
+            )?;
+            assert_eq!(b.dispatch_counts(), [("packed_pair_gemv", 1)].into());
+            let actual = bits(&b, &out)?;
+            b.packed_swiglu_pair(&mut out, &x, &codes, &scales, &other, &scales)?;
+            assert_eq!(b.dispatch_counts()["packed_pair_mma"], 1);
+            for (input, result) in data.chunks_exact(128).zip(actual.chunks_exact(33)) {
+                let one = b.upload_f32(Shape::new(&[1, 128])?, input)?;
+                b.packed_swiglu_pair(&mut row, &one, &codes, &scales, &other, &scales)?;
+                assert_eq!(bits(&b, &row)?, result);
+            }
+            Ok(())
+        }
+    }
     #[test]
     fn cooperative_rms_width_leaves_room_for_the_final_stride() {
         for width in [256, 257, 1024, 4_294_967_040] {

@@ -105,7 +105,6 @@ cargo +1.89.0 test --locked -p minifield-backend-cuda --test parity greedy:: -- 
 `CudaOptions::int8_decode` selects DP4A for one to four rows on `sm_86` or newer. `int8_prefill` selects signed MMA for at least 16 rows on `sm_80` or newer. Both quantize activations for eligible group-128 INT8 projections and can change near ties. Inspect actual dispatches, not just the requested mode. These switches and `decode_graph` default off, independently of the server's KV precision.
 
 The example uses paged attention. Its graph modes must run eagerly, with no captures or replays. Use the `greedy::` hardware tests to check actual replay on stable storage, recapture at the split-K boundary and eager fallback across page changes and snapshot restores. Don't report fallback timing as graph throughput.
-
 ## Four measurements
 
 **Encoding conformance:** known bytes, layout order, scale rounding, codebook values, reserved codes, dimensions, malformed headers. Use hand-defined fixtures and independently decoded values.

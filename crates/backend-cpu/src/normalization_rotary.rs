@@ -1,6 +1,6 @@
 // Normalization and rotary position operations.
 
-use super::{CpuBackend, CpuBuffer};
+use super::{CpuBackend, CpuBuffer, dispatch::RowErrors};
 use minifield_engine_api::{
     ExecutorError, OperationKind, PackedHeadSpec, Result, RotarySpec, Shape,
 };
@@ -14,6 +14,17 @@ impl CpuBackend {
         input: &CpuBuffer,
         weight: &CpuBuffer,
         epsilon: f32,
+    ) -> Result<()> {
+        self.row_rms_norm_with_errors(output, input, weight, epsilon, &mut RowErrors::eager())
+    }
+
+    pub(super) fn row_rms_norm_with_errors(
+        &self,
+        output: &mut CpuBuffer,
+        input: &CpuBuffer,
+        weight: &CpuBuffer,
+        epsilon: f32,
+        errors: &mut RowErrors<'_>,
     ) -> Result<()> {
         self.check_operation(OperationKind::RowRmsNorm)?;
         if !epsilon.is_finite() || epsilon <= 0.0 {
@@ -60,19 +71,17 @@ impl CpuBackend {
             for value in &input.values[start..start + width] {
                 squared_sum += value * value;
             }
-            let reciprocal = (squared_sum / width_as_f32 + epsilon).sqrt().recip();
+            let mut reciprocal = (squared_sum / width_as_f32 + epsilon).sqrt().recip();
             if !reciprocal.is_finite() {
-                return Err(ExecutorError::BackendFailure(
-                    "RMS normalization reciprocal is non-finite",
-                ));
+                errors.reject(row, "RMS normalization reciprocal is non-finite")?;
+                reciprocal = 0.;
             }
             for column in 0..width {
                 let normalized = input.values[start + column] * reciprocal;
-                let value = normalized * weight.values[column];
+                let mut value = normalized * weight.values[column];
                 if !value.is_finite() {
-                    return Err(ExecutorError::BackendFailure(
-                        "RMS normalization produced a non-finite value",
-                    ));
+                    errors.reject(row, "RMS normalization produced a non-finite value")?;
+                    value = 0.;
                 }
                 output.values[start + column] = value;
             }
@@ -88,6 +97,25 @@ impl CpuBackend {
         weight: &CpuBuffer,
         heads: PackedHeadSpec,
         epsilon: f32,
+    ) -> Result<()> {
+        self.head_rms_norm_with_errors(
+            output,
+            input,
+            weight,
+            heads,
+            epsilon,
+            &mut RowErrors::eager(),
+        )
+    }
+
+    pub(super) fn head_rms_norm_with_errors(
+        &self,
+        output: &mut CpuBuffer,
+        input: &CpuBuffer,
+        weight: &CpuBuffer,
+        heads: PackedHeadSpec,
+        epsilon: f32,
+        errors: &mut RowErrors<'_>,
     ) -> Result<()> {
         self.check_operation(OperationKind::RowRmsNorm)?;
         if !epsilon.is_finite() || epsilon <= 0.0 {
@@ -131,19 +159,18 @@ impl CpuBackend {
                 for value in &input.values[start..start + head_dim] {
                     squared_sum += value * value;
                 }
-                let reciprocal = (squared_sum / head_dim_f32 + epsilon).sqrt().recip();
+                let mut reciprocal = (squared_sum / head_dim_f32 + epsilon).sqrt().recip();
                 if !reciprocal.is_finite() {
-                    return Err(ExecutorError::BackendFailure(
-                        "head RMS reciprocal is non-finite",
-                    ));
+                    errors.reject(token, "head RMS reciprocal is non-finite")?;
+                    reciprocal = 0.;
                 }
                 for column in 0..head_dim {
                     let normalized = input.values[start + column] * reciprocal;
-                    let value = normalized * weight.values[column];
+                    let mut value = normalized * weight.values[column];
                     if !value.is_finite() {
-                        return Err(ExecutorError::BackendFailure(
-                            "head RMS normalization produced a non-finite value",
-                        ));
+                        errors
+                            .reject(token, "head RMS normalization produced a non-finite value")?;
+                        value = 0.;
                     }
                     output.values[start + column] = value;
                 }
@@ -160,6 +187,18 @@ impl CpuBackend {
         input: &CpuBuffer,
         positions: &[u64],
         spec: RotarySpec,
+    ) -> Result<()> {
+        self.split_half_rotary_with_errors(output, input, positions, spec, &mut RowErrors::eager())
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    pub(super) fn split_half_rotary_with_errors(
+        &self,
+        output: &mut CpuBuffer,
+        input: &CpuBuffer,
+        positions: &[u64],
+        spec: RotarySpec,
+        errors: &mut RowErrors<'_>,
     ) -> Result<()> {
         self.check_operation(OperationKind::Rotary)?;
         self.check_f32_buffer(input)?;
@@ -198,7 +237,7 @@ impl CpuBackend {
                 for column in 0..half {
                     let first = input.values[head_start + column];
                     let second = input.values[head_start + half + column];
-                    let (rotated_first, rotated_second) = if column < rotary_half {
+                    let (mut rotated_first, mut rotated_second) = if column < rotary_half {
                         let exponent = -2.0_f64 * (column as f64) / (head_dim as f64);
                         let frequency = (f64::from(spec.theta()).powf(exponent)) as f32;
                         let angle = position_f32 * frequency;
@@ -214,9 +253,9 @@ impl CpuBackend {
                         (first, second)
                     };
                     if !rotated_first.is_finite() || !rotated_second.is_finite() {
-                        return Err(ExecutorError::BackendFailure(
-                            "RoPE produced a non-finite value",
-                        ));
+                        errors.reject(token, "RoPE produced a non-finite value")?;
+                        rotated_first = 0.;
+                        rotated_second = 0.;
                     }
                     output.values[head_start + column] = rotated_first;
                     output.values[head_start + half + column] = rotated_second;
@@ -237,9 +276,31 @@ impl CpuBackend {
         weight: &CpuBuffer,
         epsilon: f32,
     ) -> Result<()> {
+        self.add_row_rms_norm_with_errors(
+            sum,
+            normed,
+            left,
+            right,
+            weight,
+            epsilon,
+            &mut RowErrors::eager(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn add_row_rms_norm_with_errors(
+        &self,
+        sum: &mut CpuBuffer,
+        normed: &mut CpuBuffer,
+        left: &CpuBuffer,
+        right: &CpuBuffer,
+        weight: &CpuBuffer,
+        epsilon: f32,
+        errors: &mut RowErrors<'_>,
+    ) -> Result<()> {
         self.check_operation(OperationKind::AddRowRmsNorm)?;
-        self.add(sum, left, right)?;
-        self.row_rms_norm(normed, sum, weight, epsilon)
+        self.add_with_errors(sum, left, right, errors)?;
+        self.row_rms_norm_with_errors(normed, sum, weight, epsilon, errors)
     }
 
     /// Per-head RMS norm followed by split-half rotary on the query and key
@@ -263,6 +324,41 @@ impl CpuBackend {
         rope: RotarySpec,
         key_value_heads: PackedHeadSpec,
         epsilon: f32,
+    ) -> Result<()> {
+        self.qk_norm_rope_with_errors(
+            query_out,
+            key_out,
+            query,
+            key,
+            query_weight,
+            key_weight,
+            positions,
+            rope,
+            key_value_heads,
+            epsilon,
+            &mut RowErrors::eager(),
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss
+    )]
+    pub(super) fn qk_norm_rope_with_errors(
+        &self,
+        query_out: &mut CpuBuffer,
+        key_out: &mut CpuBuffer,
+        query: &CpuBuffer,
+        key: &CpuBuffer,
+        query_weight: &CpuBuffer,
+        key_weight: &CpuBuffer,
+        positions: &[u64],
+        rope: RotarySpec,
+        key_value_heads: PackedHeadSpec,
+        epsilon: f32,
+        errors: &mut RowErrors<'_>,
     ) -> Result<()> {
         self.check_operation(OperationKind::QkNormRope)?;
         if !epsilon.is_finite() || epsilon <= 0.0 {
@@ -343,11 +439,10 @@ impl CpuBackend {
                     for value in &input.values[start..start + head_dim] {
                         squared_sum += value * value;
                     }
-                    let reciprocal = (squared_sum / head_dim_f32 + epsilon).sqrt().recip();
+                    let mut reciprocal = (squared_sum / head_dim_f32 + epsilon).sqrt().recip();
                     if !reciprocal.is_finite() {
-                        return Err(ExecutorError::BackendFailure(
-                            "head RMS reciprocal is non-finite",
-                        ));
+                        errors.reject(token, "head RMS reciprocal is non-finite")?;
+                        reciprocal = 0.;
                     }
                     for (index, cell) in normed.iter_mut().enumerate() {
                         *cell = input.values[start + index] * reciprocal * weight.values[index];
@@ -355,7 +450,7 @@ impl CpuBackend {
                     for column in 0..half {
                         let first = normed[column];
                         let second = normed[half + column];
-                        let (rotated_first, rotated_second) = if column < rotary_half {
+                        let (mut rotated_first, mut rotated_second) = if column < rotary_half {
                             let exponent = -2.0_f64 * (column as f64) / (head_dim as f64);
                             let frequency = (f64::from(rope.theta()).powf(exponent)) as f32;
                             let angle = position_f32 * frequency;
@@ -369,9 +464,9 @@ impl CpuBackend {
                             (first, second)
                         };
                         if !rotated_first.is_finite() || !rotated_second.is_finite() {
-                            return Err(ExecutorError::BackendFailure(
-                                "RoPE produced a non-finite value",
-                            ));
+                            errors.reject(token, "RoPE produced a non-finite value")?;
+                            rotated_first = 0.;
+                            rotated_second = 0.;
                         }
                         output.values[start + column] = rotated_first;
                         output.values[start + half + column] = rotated_second;
@@ -392,6 +487,25 @@ impl CpuBackend {
         input: &CpuBuffer,
         weight: &CpuBuffer,
         epsilon: f32,
+    ) -> Result<()> {
+        self.rms_norm_add_with_errors(
+            output,
+            residual,
+            input,
+            weight,
+            epsilon,
+            &mut RowErrors::eager(),
+        )
+    }
+
+    pub(super) fn rms_norm_add_with_errors(
+        &self,
+        output: &mut CpuBuffer,
+        residual: &CpuBuffer,
+        input: &CpuBuffer,
+        weight: &CpuBuffer,
+        epsilon: f32,
+        errors: &mut RowErrors<'_>,
     ) -> Result<()> {
         self.check_operation(OperationKind::RmsNormAdd)?;
         if !epsilon.is_finite() || epsilon <= 0.0 {
@@ -444,19 +558,17 @@ impl CpuBackend {
             for value in &input.values[start..start + width] {
                 squared_sum += value * value;
             }
-            let reciprocal = (squared_sum / width_as_f32 + epsilon).sqrt().recip();
+            let mut reciprocal = (squared_sum / width_as_f32 + epsilon).sqrt().recip();
             if !reciprocal.is_finite() {
-                return Err(ExecutorError::BackendFailure(
-                    "RMS normalization reciprocal is non-finite",
-                ));
+                errors.reject(row, "RMS normalization reciprocal is non-finite")?;
+                reciprocal = 0.;
             }
             for column in 0..width {
                 let normalized = input.values[start + column] * reciprocal * weight.values[column];
-                let value = residual.values[start + column] + normalized;
+                let mut value = residual.values[start + column] + normalized;
                 if !value.is_finite() {
-                    return Err(ExecutorError::BackendFailure(
-                        "RMS norm add produced a non-finite value",
-                    ));
+                    errors.reject(row, "RMS norm add produced a non-finite value")?;
+                    value = 0.;
                 }
                 output.values[start + column] = value;
             }

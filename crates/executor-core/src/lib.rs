@@ -29,6 +29,7 @@ pub use sequence::{
     PrefillChoiceTask, PrefixTask, ResolvedWeight, ScoreTask, SequenceClassifier,
     SequenceExecutionLimits, SequenceExecutionOptions, SequenceExecutor, SequenceLut2Mode,
     SequenceModelConfig, SequenceOutput, SequencePointerEncoder, SequencePrefix,
-    SequenceStorageDType, WeightFormat, decode_pointer, detect_weight_format, parse_encoder_config,
-    parse_sequence_config, parse_tensor_quantization,
+    SequenceStorageDType, VerifiedBatch, VerifyCommit, VerifyReadout, VerifyTask, WeightFormat,
+    decode_pointer, detect_weight_format, parse_encoder_config, parse_sequence_config,
+    parse_tensor_quantization,
 };

@@ -342,6 +342,8 @@ mod readback;
 mod scoring;
 pub(super) mod scratch;
 mod storage;
+mod verification;
+pub use verification::{VerifiedBatch, VerifyCommit, VerifyReadout, VerifyTask};
 
 pub use classifier_cache::{CachedClassifyTask, ClassifierCacheStats};
 pub use construction::SequenceClassifier;

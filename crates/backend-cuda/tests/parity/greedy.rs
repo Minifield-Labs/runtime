@@ -380,8 +380,9 @@ fn stable_attention_graph_replays_across_split_boundary() -> minifield_engine_ap
 
 #[test]
 #[ignore = "requires native CUDA with graph support"]
-fn paged_kv_declines_graph_and_restores_snapshot_branches() -> minifield_engine_api::Result<()> {
+fn paged_kv_declines_graph_and_restores_verified_branches() -> minifield_engine_api::Result<()> {
     use minifield_engine_api::{KvOptions, KvPrecision};
+    use minifield_executor_core::VerifyReadout;
 
     let assets = Assets::geometry(WeightFormat::Int8V1, 64, Some(5), false, None);
     let prompt: Vec<_> = (0..63).map(|i| (i * 17) % 128).collect();
@@ -457,6 +458,57 @@ fn paged_kv_declines_graph_and_restores_snapshot_branches() -> minifield_engine_
                 let input = TokenChunk::all(std::slice::from_ref(token));
                 expected = finish(direct.append_known(&expected, input)?);
             }
+            for _ in 0..3 {
+                assert_eq!(got.token_history(), expected.token_history());
+                assert_eq!(exec.sampled_token(&got)?, direct.sampled_token(&expected)?);
+                close(
+                    &finish(direct.next_logits(&expected)?),
+                    &finish(exec.next_logits(&got)?),
+                );
+                got = finish(exec.append_argmax(got)?);
+                expected = finish(direct.append_argmax(expected)?);
+            }
+            assert_eq!(got.token_history(), expected.token_history());
+            assert_eq!(snapshot.token_history(), base.token_history());
+            assert_eq!(saved, finish(exec.next_logits(&snapshot)?));
+        }
+        for (rows, keep) in [(7, 2), (16, 11), (16, 16)] {
+            let ids: Vec<_> = (0..rows).map(|i| (i * 19 + 7) % 128).collect();
+            let restored = exec.restore_state(&snapshot)?;
+            let mut expected = direct.restore_state(&base)?;
+            gpu.borrow().reset_dispatch_counts();
+            let mut got = if precision == KvPrecision::Int8G64 {
+                // Packed caches cannot report a row-local numerical failure. Refusal
+                // must be side-effect free, with the same eager branch still usable.
+                assert!(matches!(
+                    exec.verify_tokens(&restored, &ids, VerifyReadout::Scores),
+                    Err(ExecutorError::Unsupported(_))
+                ));
+                assert!(gpu.borrow().dispatch_counts().is_empty());
+                assert_eq!(saved, finish(exec.next_logits(&restored)?));
+                let mut branch = restored;
+                for token in &ids[..keep] {
+                    let input = TokenChunk::all(std::slice::from_ref(token));
+                    branch = finish(exec.append_known(&branch, input)?);
+                    expected = finish(direct.append_known(&expected, input)?);
+                }
+                branch
+            } else {
+                let batch = finish(exec.verify_tokens(&restored, &ids, VerifyReadout::Scores)?);
+                let launches = gpu.borrow().dispatch_counts();
+                if sm >= (8, 6) {
+                    assert!(launches.contains_key("int8_pair_dp4a"));
+                    assert!(launches.contains_key("int8_linear_dp4a"));
+                }
+                assert!(!launches.contains_key("int8_pair_mma"));
+                assert!(!launches.contains_key("int8_linear_mma"));
+                for (i, token) in ids[..keep].iter().enumerate() {
+                    expected = finish(direct.append_known(&expected, TokenChunk::all(&[*token]))?);
+                    close(&finish(direct.next_logits(&expected)?), batch.scores(i)?);
+                }
+
+                finish(exec.commit_verified(batch, keep)?)
+            };
             for _ in 0..3 {
                 assert_eq!(got.token_history(), expected.token_history());
                 assert_eq!(exec.sampled_token(&got)?, direct.sampled_token(&expected)?);

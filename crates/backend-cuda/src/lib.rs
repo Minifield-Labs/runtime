@@ -11,7 +11,8 @@
 //! projections at 16 or more rows on `sm_80` or newer. Selection uses the actual
 //! rows of each operation, including one-row outputs within a long prompt.
 //! Both weights in a pair must qualify. Other formats, sizes and devices retain
-//! the ordinary kernels. Cache precision is selected independently;
+//! the ordinary kernels. Verification uses decode arithmetic for every row, even
+//! when it spans multiple four-row tiles. Cache precision is selected independently;
 //! tensor interfaces and final accumulation stay F32;
 //! integer group dots are rescaled separately. Near ties can change greedy decisions.
 //!

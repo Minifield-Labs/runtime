@@ -1,5 +1,5 @@
 
-struct Params { p: vec4<u32> };
+struct Params { p: vec4<u32>, q: vec4<u32> };
 @group(0) @binding(0) var<uniform> pc: Params;
 @group(0) @binding(1) var<storage, read_write> u_ext: array<f32>;
 @group(0) @binding(2) var<storage, read_write> kernel: array<f32>;
@@ -21,7 +21,13 @@ fn main(
     let t = i / hidden;
     let c = i - t * hidden;
     var acc = 0.0;
-    for (var tap = 0u; tap < width; tap = tap + 1u) {
+    var past = width;
+    if pc.q.x != 0u {
+        // conv_step starts with the current U before adding the history.
+        past = width - 1u;
+        acc = kernel[c * width + past] * u_ext[(t + past) * hidden + c];
+    }
+    for (var tap = 0u; tap < past; tap = tap + 1u) {
         acc = acc + kernel[c * width + tap] * u_ext[(t + tap) * hidden + c];
     }
     dst[i] = acc * proj[t * stride + hidden + c];

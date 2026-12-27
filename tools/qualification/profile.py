@@ -2,6 +2,7 @@
 
 import json
 import math
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -128,10 +129,12 @@ def load_profile(path):
         )
     tokenizer = Path(tokenizer_value)
     tokenizer = tokenizer if tokenizer.is_absolute() else bundle / tokenizer
-    command = data.get(
-        "command",
-        [str(Path(__file__).resolve().parents[2] / "target/release/examples/classify")],
-    )
+    if "command" in data:
+        command = data["command"]
+    else:
+        root = Path(__file__).resolve().parents[2]
+        target = (root / (os.environ.get("CARGO_TARGET_DIR") or "target")).resolve()
+        command = [str(target / "release/examples/classify")]
     if (
         not isinstance(command, list)
         or not command

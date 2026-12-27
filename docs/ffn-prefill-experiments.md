@@ -1,17 +1,15 @@
 # FFN optimization experiment log
 
-Subject: `minifield.nf4.v1` polyomino classifier, wgpu native path.
-Prompt shape: 346 tokens, hidden 1024, intermediate 2560, 14 FFNs.
-Machine: development Mac (same adapter across runs; absolute numbers
-comparable within this log).
+Historical `minifield.nf4.v1` and ternary classifier measurements on an
+M1 Max using native WGPU through Metal. These numbers don't measure the
+independent native Metal backend, CUDA or browsers. Prompt shape: 346
+tokens, hidden 1024, intermediate 2560, 14 FFNs. Timings and kernel names
+describe the tested revisions, not a current performance guarantee.
 
-Method per experiment:
-- `cargo test -p minifield-backend-wgpu --test kernel_bench classifier_prefill_components -- --nocapture`
-  isolates GQA, FFN pair, FFN down at m=346.
-- `cargo run --release -p minifield-web-demo --example classify -- bundle prompts.json`
-  gives end-to-end seconds per decision and logits vs the oracle cases.
-- Correctness gate: argmax + logits on the 3 oracle cases must match the
-  baseline (max |d logit| recorded; small fp drift tolerated, argmax may not flip).
+`classifier_prefill_components` isolated GQA, FFN pair and FFN down at
+m=346. End-to-end runs measured seconds per decision, exact argmax and
+maximum logit drift against three reference cases. For new comparisons,
+use [matched bundle qualification](../tools/qualification/README.md).
 
 ## E0 baseline (faedfa8, pre-experiment)
 
@@ -26,11 +24,10 @@ kernel_bench `classifier_prefill_components`, release, 6 reps each:
 FFN per decision = 14 x (4.43 + 3.72) = ~114 ms; attention = 6 x 4.65 =
 ~27.9 ms. Matches the audit's 115/27 ms split.
 
-classify end-to-end (3 oracle cases): 0.320 s, 0.269 s, 0.219 s per
+classify end-to-end (3 reference cases): 0.320 s, 0.269 s, 0.219 s per
 decision (GPU warm-up visible; later cases faster). dispatches=432.
 Live kernels confirmed: `packed_gemm_pair_nf4` x60, `packed_swiglu_gemm_nf4`
-x42, `packed_gemm_nf4` x84. Argmax on all 3 oracle cases matches expected
-(LEFT, LEFT, CW).
+x42, `packed_gemm_nf4` x84. Argmax matched all 3 expected decisions.
 
 ## E1 control: standalone SwiGLU + plain NF4 down
 
@@ -42,13 +39,12 @@ kernel_bench: swiglu+down = 3940.9 us vs swiglu-fused down = 3718.6 us
 (release run; a second measurement gave 3766 vs 3732). Essentially even.
 
 classify end-to-end: 0.339, 0.280, 0.220 s (baseline 0.320/0.269/0.219).
-Logits bitwise identical to baseline on all 3 oracle cases.
+Logits bitwise identical to baseline on all 3 reference cases.
 dispatches=474 (+42, one swiglu per FFN).
 
-Interpretation: materialize-once vs recompute-in-consumer is a wash. The
-32x silu recompute costs almost nothing; the down kernel is bound by
-weight/activation traffic, not the input-side epilogue math. Reproducer
-for "bandwidth-bound, not arithmetic-bound".
+Interpretation: materialize-once vs recompute-in-consumer is a wash.
+The 32x SiLU recomputation didn't dominate this comparison. The timings
+alone don't identify a bandwidth or arithmetic bottleneck.
 
 ## E2 candidate: SwiGLU epilogue in pair kernel + plain NF4 down
 
@@ -78,7 +74,7 @@ pass (all 29 parity tests green).
 classify end-to-end: 0.430, 0.272, 0.227 s (baseline 0.320/0.269/0.219;
 first case carries new-pipeline compile warmup). Steady-state cases 2,3
 within noise. Max |d logit| vs recorded NF4 baseline ~4e-6, argmax
-preserved on all 3 oracle cases.
+preserved on all 3 reference cases.
 
 Verdict: neutral-to-tiny win end-to-end, but structurally better: one
 fewer intermediate buffer, activations evaluated once, and it unblocks
@@ -191,7 +187,7 @@ still needed).
 classify e2e: 0.223, 0.185, 0.171 s. vs E2+64tile (0.258/0.189) and E0
 baseline (0.269/0.219): steady-state ~22% faster than baseline.
 Max |d logit| vs recorded NF4 baseline ~3e-6 (m=1 GEMV reduction-order
-noise). Argmax preserved on all 3 oracle cases.
+noise). Argmax preserved on all 3 reference cases.
 
 executor-core tests: 32 pass, 0 fail (CPU backend covers the sliced
 path through the same executor code).
@@ -279,8 +275,7 @@ Prototype: full 32x64-tile GEMM where each of 8 subgroups owns an
 (`coopLoadT`/`coopMultiplyAdd`/`coopStoreT` against workgroup-staged
 tiles). Same K16 staging loop as the scalar kernel. Partial tiles fall
 back to the scalar 2x4-fragment path because `coopStoreT` cannot clip.
-Reference implementation preserved at
-`docs/experiments/packed_gemm_coop_nf4.wgsl`.
+See the [preserved prototype](experiments/packed_gemm_coop_nf4.wgsl).
 
 Adapter capability (M1 Max, Metal): 8x8x8 with F32->F32, F16->F16,
 F16->F32. Requires `Features::EXPERIMENTAL_COOPERATIVE_MATRIX` plus
@@ -291,7 +286,7 @@ allow site for wgpu's unsafe `ExperimentalFeatures::enabled()` token.
 WGSL/pipeline gotchas hit during bring-up, in case this is revisited:
 - `coopLoad` is column-major, `coopLoadT` row-major; staged tiles are
   row-major so T variants are required. Column-major loads produced
-  wrong numerics that still happened to keep argmax on the 3 oracle
+  wrong numerics that still happened to keep argmax on the 3 reference
   cases; always diff logits, not just argmax.
 - naga's uniform-builtin whitelist is only
   WorkGroupId|WorkGroupSize|NumWorkGroups; `num_subgroups` and helper-
@@ -366,14 +361,12 @@ Reverted.
 
 ## E12 decision-level prefix reuse (executor, not kernel)
 
-`Lfm2Classifier` gained `prefill_base`/`classify_tail` wrapping the
-existing `prefill_choice_base`/`append_choice_logits` executor API
-(commit 98d8498 machinery). Measured via the classify example with
-`CLASSIFY_PREFIX=1` on the 3 oracle prompts:
+`SequenceClassifier::prefill_base` and `classify_tail` use
+`prefill_choice_base` and `append_choice_logits`. The classify example
+compared full and cached prefill on the 3 reference prompts:
 
-- common prefix across decisions: 47 of ~346 tokens (~14%). Board
-  state diverges early in the template, so causal reuse of the rest
-  is impossible without a prompt-template change.
+- common prefix across decisions: 47 of ~346 tokens (~14%). Inputs
+  diverge early, so the remaining rows can't share a causal prefix.
 - per-decision: 0.61-0.68s full prefill -> 0.53-0.56s tail append.
   ~15-18% faster, logits identical (append==direct is asserted
   bit-exact by append_choice_logits_branches_off_a_shared_unscored_base).
@@ -392,14 +385,10 @@ fresh tokens schedule ceil(299/64)=5 row tiles vs ceil(346/64)=6,
 16.7% less row-tile work from 13.6% fewer tokens. Not proof of the
 whole explanation, but consistent with the measured 15-18%.
 
-Worker semantics (agreed production direction): keep the existing
-template, and each decision branches from the SAME cached base,
-no appending successive board states into a growing history. The
-next template revision should add a second cache level: instructions
-cached across the model lifetime, settled board state cached while
-unchanged across a decision group, and only per-decision fields
-fresh. Reordering the prompt is not numerically equivalent, so
-evaluate task quality separately on that revision.
+Each independent decision branches from the same immutable base.
+Appending successive decisions into a growing history would change
+the input. So would reordering the prompt to extend the shared prefix;
+evaluate task quality separately for such a change.
 
 ## E13 FP16 workgroup staging + occupancy analysis
 
@@ -419,18 +408,18 @@ It follows that f16 staging is NOT proven incapable of improving
 occupancy either; the measured effect size is what it is on this
 adapter, regardless of which resource bound it.
 
-Metal System Trace capture (xctrace on kernel_bench,
-/tmp/mst_nf4.trace): command-buffer granularity only, and each bench
+Metal System Trace capture (xctrace on kernel_bench):
+command-buffer granularity only, and each bench
 iteration encodes 30 reps inside one submission, so intra-submission
 dispatch gaps are invisible at that level. Per-dispatch counters
 (ALU/memory/occupancy) need an Xcode GPU frame capture with counter
 sampling, which is GUI-bound; achieved occupancy and the dominant
 limiter remain unmeasured on this adapter.
 
-FP16 staging experiment (MINI_NF4_STAGE_F16=w|x|wx selects weights /
-activations / both; nf4_prefill_f16.wgsl keeps f32 decode, f32
-accumulate, f32 output; SHADER_F16 requested only when the knob is
-set; adapter reports the feature present).
+FP16 staging experiment: `w`, `x` and `wx` denote weights, activations
+and both. Decode, accumulation and output stayed F32. The adapter
+reported `SHADER_F16`; staging precision is a typed `WgpuOptions`
+setting, not a change to the stored format.
 
 Numerics (packed_nf4_ops_match_cpu under wx): full-matrix drift at
 m=346 is max_abs 1.1e-2 on GEMM outputs and 2.7e-1 after the SwiGLU
@@ -491,8 +480,7 @@ changes decode cost.
   wide-tile result was a padding artifact. Dispatch stays two-way.
 - E11: this workgroup-order swap provides no measurable benefit;
   reverted.
-- E12: prefix reuse is real (~15-18% per decision in this harness);
-  strongest immediate next step, wasm/worker wiring agreed.
+- E12: prefix reuse saved ~15-18% per decision in this native harness.
 - E13: f16 staging variants did not earn production complexity
   (~1.5-2% on the plain GEMM, inconsistent fused results, f16
   drift). Dev knob kept, not productionized.
@@ -578,12 +566,10 @@ kernels by design.
 
 Round 4 asks whether the inner loop's per-weight decode + MAC can be
 replaced by table lookups over activation groups. Experiments are
-selected per-dispatch by `WgpuBackend::set_lowbits_experiment` (or the
-`MINI_LOWBITS_EXPERIMENT` env for whole-process runs); each variant is a
-standalone shader, not the shared template, because the lookup
-encodings own their staging differently. All variants carry CPU encoding
-oracles plus GPU-vs-CPU parity at m in {95,96,97,299,320,346}
-(`tests/lowbits.rs`), and correctness was verified before timing.
+gated by `experimental-kernels` and explicit selection. Each variant is
+a standalone shader because the encodings stage data differently. CPU
+encoding references and GPU-vs-CPU parity at m in {95,96,97,299,320,346}
+([low-bit tests](../crates/backend-wgpu/tests/lowbits.rs)) preceded timing.
 Benchmarks: 12 matched blocks of 30 complete dispatches each,
 A-B-B-A ordering, one submission + one fence per block, M1 Max,
 release build. Two independent sessions produced the same ordering and
@@ -618,7 +604,7 @@ hoisting (E16's LUT shares the deferred-scale schedule).
 ### E16 two-weight ternary LUT (5-entry)
 
 Each code byte still covers four ternary weights, but consecutive pairs
-share one nibble: index = 2*c0 + c1 (c in {0,1,2}), sign bit 3. The
+share one remapped nibble (table index in bits 0..2, sign in bit 3). The
 kernel builds a per-K-tile activation table `L = {0, x0, x1, x0+x1,
 x0-x1}` in workgroup memory once per tile, then each output column does
 8 table reads + adds per K16 instead of 16 decode+MACs. Table build
@@ -634,7 +620,7 @@ costs 4 stores per thread-row slice.
 
 The 32x64 orientation (32 rows, 64 columns, one table per K16 slice
 shared by 64 columns) is the largest single-kernel win in this series:
-~30-34% end-to-end on both projections. The 64x32 orientation flips the
+~30-34% per dispatch on both projections. The 64x32 orientation flips the
 table to per-row-slice and loses catastrophically: each of 32 column
 groups pays its own table build while sharing only 32 columns of reuse.
 
@@ -682,11 +668,8 @@ activation-product family is dead on this hardware.
 `ternary_lut2` at BM32xBN64 is the only candidate that clears the gate:
 -29% to -34% at both classifier projections, both prompt lengths, tight
 paired intervals, two sessions, parity clean including the 95/96/97
-dispatch boundary. It is not productionized here: making it the default
-requires emitting the LUT encoding at pack time (or a load-time repack),
-which is a format decision. The dev path stays behind
-`MINI_LOWBITS_EXPERIMENT=ternary_lut2` for follow-up end-to-end
-measurement with repacked classifier weights.
+dispatch boundary. Round 5 tests a load-time repack without changing
+the serialized format.
 
 Absolute reference points (production tile, m=346): up-projection
 ~2560us/dispatch, down-projection ~2740us/dispatch; lut2 brings them to
@@ -709,18 +692,18 @@ two-bit codes (0=-1, 1=0, 2=+1); the nibble is bits 0..2 = index into
 | idx (c0,c1) | nibble | value |
 |---|---|---|
 | 0 (0,0) | 0xB | -(x0+x1) |
-| 1 (0,1) | 0x9 | -x0 |
-| 2 (0,2) | 0xC | x1-x0 |
-| 4 (1,0) | 0xA | -x1 |
+| 1 (1,0) | 0xA | -x1 |
+| 2 (2,0) | 0x4 | x0-x1 |
+| 4 (0,1) | 0x9 | -x0 |
 | 5 (1,1) | 0x0 | 0 |
-| 6 (1,2) | 0x2 | +x1 |
-| 8 (2,0) | 0x4 | x0-x1 |
-| 9 (2,1) | 0x1 | +x0 |
+| 6 (2,1) | 0x1 | +x0 |
+| 8 (0,2) | 0xC | x1-x0 |
+| 9 (1,2) | 0x2 | +x1 |
 | 10 (2,2) | 0x3 | +(x0+x1) |
 
-Indices containing raw code 3 are invalid in a well-formed ternary
-stream; the GPU repack kernel maps them to nibble 0 (zero) rather than
-a sentinel, so malformed input degrades to zeros instead of panicking.
+The loader rejects raw code 3 before repacking. Unused slots in the
+[repack table](../crates/backend-wgpu/src/shaders/repack_lut2.wgsl)
+aren't alternative encodings for malformed streams.
 Raw and repacked buffers have identical byte counts but are NOT
 interchangeable: dispatch selects between `packed_linear` /
 `packed_swiglu_pair` (raw) and `packed_linear_lut2` /
@@ -734,8 +717,9 @@ per K16 tile and consumes it for both the gate (w1) and up (w3) code
 streams, applies each stream's per-128 scales into separate
 accumulators, then writes `silu(gate) * up` directly. The fused
 producer is preserved: no second dispatch, no intermediate gate/up
-buffers. `set_lut2_mode` / `MINI_FFN_LUT2` select {off, down-only,
-auto} so the three integration configs share one binary.
+buffers. `SequenceExecutionOptions` controls admission at construction.
+`set_lut2_mode` can select `Off`, `DownOnly` or `Auto` afterward but
+can't create streams that weren't admitted.
 
 ### Measurements
 
@@ -748,9 +732,8 @@ FFN component level (pair+SwiGLU+down, medians over 12 rotated blocks x
 | raw pair + lut2 down | 5237us (-15.3%) | 4708us (-12.1%) |
 | lut2 pair + lut2 down | 5064us (-18.1%) | 4633us (-13.5%) |
 
-Real classifier (`tmp/polyomino-ternary`, ternary-v1 repack of the
-135k bf16 checkpoint, pruned vocab 8307, 45.6 MB), 12 decisions on the
-oracle prompts, WgpuBackend native:
+Classifier (ternary-v1 conversion from BF16, 8307 input vocabulary
+rows, 45.6 MB), 12 decisions on the reference prompts, WGPU native:
 
 | config | full 346-tok classify (median ms) | 47-tok base + 299-tok tail (median ms) |
 |---|---:|---:|
@@ -767,9 +750,7 @@ codes (below the fused-path cutoff), as does every m<96 consumer.
 Resident cost of dual storage on this model: +27.5 MB for the 42
 repacked FFN streams (embedding/attention/conv codes stay raw-only).
 Paired-LUT2's incremental win over down-only is ~3pp at m=346 and ~1pp
-at m=299 — real but much smaller than the isolated projection delta,
-because the existing fused producer already amortizes the activation
-traffic; keep it, since it also halves pair dispatch stream count.
-Follow-up candidates: the conv/attention packed linears could take the
-same repack (another ~15 MB of duplicated streams for the same ~30%
-on their share of FFN-adjacent work).
+at m=299 for the FFN components. The cached end-to-end medians don't
+show an incremental pair win (141.9 vs 141.4 ms). A similar repack of
+conv/attention projections would add an estimated ~15 MB of duplicated
+streams on this inventory. No speedup was measured for those roles.

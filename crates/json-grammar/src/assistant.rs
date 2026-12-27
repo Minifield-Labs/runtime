@@ -6,8 +6,7 @@ use crate::enforcer::{Enforcer, Machine};
 use crate::parser::{Frame, feed_on, frames_key};
 use crate::tool::validate_tool_names;
 
-/// Fixed literals of the serialized assistant body, matching the
-/// lfm2-chatml-tool-json training serializer's compact canonical form.
+/// Fixed literals of the compact serialized assistant body.
 const ASSIST_CONTENT_KEY: &[u8] = b"{\"content\":";
 const ASSIST_CALLS_KEY: &[u8] = b",\"tool_calls\":[";
 const ASSIST_ARGS_KEY: &[u8] = b"{\"arguments\":";
@@ -329,8 +328,8 @@ impl Machine for AssistantCallMachine {
     }
 }
 
-/// Assistant-body grammar enforcer: the lfm2-chatml-tool-json serialized
-/// shape `{"content":<value>,"tool_calls":[{"arguments":<object>,"id":"<string>","name":"<name>"}]}`
+/// Assistant-body grammar enforcer for the compact serialized shape
+/// `{"content":<value>,"tool_calls":[{"arguments":<object>,"id":"<string>","name":"<name>"}]}`
 /// where `<name>` is one of the registered tool names.
 pub type AssistantCallEnforcer = Enforcer<AssistantCallMachine>;
 

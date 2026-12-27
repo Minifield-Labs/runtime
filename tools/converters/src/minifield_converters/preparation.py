@@ -13,8 +13,13 @@ from typing import Any, Literal
 import numpy as np
 
 from . import __version__
-from .checkpoint import CheckpointParameters, ModelMode, read_checkpoint_manifest
-from .config import Lfm2Config, validate_config
+from .checkpoint import (
+    POINTER_NAMES,
+    CheckpointParameters,
+    ModelMode,
+    read_checkpoint_manifest,
+)
+from .config import SequenceModelConfig, validate_config
 from .container import (
     Tensor,
     TensorFile,
@@ -37,11 +42,6 @@ POLICY = "minifield/protected-embedding-and-output-heads/1"
 Precision = Literal["fp16", "int8", "nf4", "ternary"]
 PACKED = {"ternary-v1": "ternary", "nf4-v1": "nf4", "int8-v1": "int8"}
 DENSE = {"f16": "F16", "bf16": "BF16", "f32": "F32"}
-POINTER_NAMES = tuple(
-    f"pointer.{end}_{role}.weight"
-    for end in ("start", "end")
-    for role in ("query", "key")
-)
 
 
 def protected_role(name: str, shape: tuple[int, ...]) -> bool:
@@ -56,7 +56,7 @@ def protected_role(name: str, shape: tuple[int, ...]) -> bool:
 
 
 def evaluation_inventory(
-    config: Lfm2Config,
+    config: SequenceModelConfig,
     mode: ModelMode,
     *,
     classes: int | None,
@@ -68,33 +68,41 @@ def evaluation_inventory(
         return config.inventory(classes)
     if mode != "pointer-encoder" or classes is not None:
         raise ConversionError("expected classifier or pointer-encoder mode")
-    if type(pointer_width) is not int or not 0 < pointer_width <= 65536:
-        raise ConversionError("pointer_width must be a positive integer <= 65536")
-    return {
-        **config.inventory(),
-        **{name: (pointer_width, config.hidden) for name in POINTER_NAMES},
-    }
+    if type(pointer_width) is not int or not 0 < pointer_width <= 4096:
+        raise ConversionError("pointer_width must be a positive integer <= 4096")
+    inventory = config.inventory()
+    for name in POINTER_NAMES:
+        inventory[name] = (pointer_width, config.hidden)
+    return inventory
 
 
-def _model_config(
-    raw: Any, mode: ModelMode, pointer_width: int | None
-) -> tuple[dict[str, Any], Lfm2Config]:
-    config = validate_config(raw)
-    output = dict(raw)
+def _model_inventory(
+    raw: Any,
+    mode: ModelMode,
+    *,
+    classes: int | None,
+    pointer_width: int | None,
+    preparing: bool,
+) -> tuple[SequenceModelConfig, dict[str, tuple[int, ...]]]:
+    config = validate_config(
+        raw, allow_f16=not preparing, allow_pointer=mode == "pointer-encoder"
+    )
+    inventory = evaluation_inventory(
+        config, mode, classes=classes, pointer_width=pointer_width
+    )
     if mode == "pointer-encoder":
-        if raw.get("architectures") != ["Lfm2BidirectionalForMaskedLM"]:
-            raise ConversionError(
-                "pointer encoder requires the bidirectional architecture"
-            )
         if raw.get("use_cache") is not False:
-            raise ConversionError("bidirectional encoder must declare use_cache=false")
-        output["minifield_runtime_model"] = "lfm2-pointer-encoder/1"
-        output["minifield_pointer"] = {
-            "format": "minifield.magicbox-joint-pointer/1",
+            raise ConversionError("pointer encoder must declare use_cache=false")
+        expected = {
+            "format": "minifield.joint-pointer/1",
             "projection_dim": pointer_width,
         }
-    output["dtype"] = "float16"
-    return output, config
+        if preparing:
+            raw.setdefault("pointer_head", expected)
+        head = raw.get("pointer_head")
+        if head != expected or type(head["projection_dim"]) is not int:
+            raise ConversionError("pointer_head does not match declared pointer_width")
+    return config, inventory
 
 
 def _physical_inventory(
@@ -105,6 +113,8 @@ def _physical_inventory(
         representation = formats[name]
         if type(representation) is not str:
             raise ConversionError("role representations must be strings")
+        if name in POINTER_NAMES and representation != "f16":
+            raise ConversionError(f"pointer projection requires F16: {name}")
         if representation in DENSE:
             output[name] = (DENSE[representation], shape)
         elif representation in PACKED:
@@ -207,12 +217,16 @@ def prepare_checkpoint(
         and source_files[3]["sha256"] != expected_tokenizer_sha256
     ):
         raise ConversionError("tokenizer SHA-256 differs from pinned source")
-    raw_config = read_json(config_path, 1 << 20)
-    output_config, config = _model_config(raw_config, mode, pointer_width)
-    validate_tokenizer(read_json(tokenizer_path), config.vocab)
-    inventory = evaluation_inventory(
-        config, mode, classes=classes, pointer_width=pointer_width
+    output_config = read_json(config_path, 1 << 20)
+    config, inventory = _model_inventory(
+        output_config,
+        mode,
+        classes=classes,
+        pointer_width=pointer_width,
+        preparing=True,
     )
+    output_config["dtype"] = "float16"
+    validate_tokenizer(read_json(tokenizer_path), config.vocab)
     parameters = CheckpointParameters(checkpoint, mode)
     if set(parameters.entries) != set(inventory):
         missing = sorted(set(inventory) - set(parameters.entries))
@@ -333,9 +347,6 @@ def validate_prepared_bundle(directory: Path) -> dict[str, Any]:
         file_record(_asset(directory / relative), relative) for relative in ASSETS
     ]:
         raise ConversionError("prepared asset hashes/lengths differ from manifest")
-    raw = read_json(directory / "config.json", 1 << 20)
-    config = validate_config(raw, allow_f16=True)
-    validate_tokenizer(read_json(directory / "tokenizer/tokenizer.json"), config.vocab)
     model = manifest.get("model")
     if not isinstance(model, dict) or set(model) != {
         "mode",
@@ -345,25 +356,14 @@ def validate_prepared_bundle(directory: Path) -> dict[str, Any]:
         raise ConversionError(
             "prepared manifest must declare model mode and head dimensions"
         )
-    if model["mode"] == "pointer-encoder":
-        expected = {
-            "format": "minifield.magicbox-joint-pointer/1",
-            "projection_dim": model["pointer_width"],
-        }
-        if (
-            raw.get("minifield_pointer") != expected
-            or raw.get("architectures") != ["Lfm2BidirectionalForMaskedLM"]
-            or raw.get("use_cache") is not False
-        ):
-            raise ConversionError(
-                "pointer encoder config does not match prepared head contract"
-            )
-    inventory = evaluation_inventory(
-        config,
+    config, inventory = _model_inventory(
+        read_json(directory / "config.json", 1 << 20),
         model["mode"],
         classes=model["classes"],
         pointer_width=model["pointer_width"],
+        preparing=False,
     )
+    validate_tokenizer(read_json(directory / "tokenizer/tokenizer.json"), config.vocab)
     artifact = TensorFile(directory / "model.safetensors")
     formats = manifest.get("role_precision")
     if not isinstance(formats, dict):

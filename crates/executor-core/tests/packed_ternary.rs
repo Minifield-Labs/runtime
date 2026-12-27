@@ -1,6 +1,6 @@
 //! T4 packed ternary path: `packed_linear`/`packed_gather_rows` must equal the
 //! dequantized `minifield.ternary.v1` weights through the dense f32 ops, and a
-//! fully packed LFM2 model must produce matching logits to the same
+//! fully packed model must produce matching logits to the same
 //! dequantized weights through the dense executor.
 //!
 //! The kernel vectors come from the committed `ternary-v1-001` fixture. The
@@ -19,16 +19,14 @@
     clippy::too_many_lines
 )]
 
-use std::{fs, path::PathBuf};
-
 use minifield_backend_cpu::CpuBackend;
 use minifield_engine_api::{
     CompletionPoll, ExecutorError, InferenceCompletion, MemoryAssetProvider, ResourceLimits, Shape,
     TokenChoiceExecutor, TokenChunk, TokenExecutor, TokenIds,
 };
 use minifield_executor_core::{
-    Lfm2ExecutionLimits, Lfm2Executor, Lfm2LayerWeightRole, Lfm2LoadRequest, Lfm2WeightFormat,
-    Lfm2WeightLoadTask, Lfm2WeightRole, LoaderLimits, LoaderPoll,
+    LayerWeightRole, LoaderLimits, LoaderPoll, ModelLoadRequest, ModelWeightLoadTask,
+    ModelWeightRole, SequenceExecutionLimits, SequenceExecutor, SequenceOutput, WeightFormat,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -41,6 +39,10 @@ const REORDER_TOLERANCE: f32 = 1e-4;
 
 fn assert_within_reorder(actual: &[f32], expected: &[f32], context: &str) {
     assert_eq!(actual.len(), expected.len(), "{context}: length");
+    assert!(
+        actual.iter().chain(expected).all(|value| value.is_finite()),
+        "{context}: non-finite result"
+    );
     let max_delta = actual
         .iter()
         .zip(expected)
@@ -129,9 +131,10 @@ fn pack_group(row: &[f32]) -> ([u8; 32], f32, Vec<f32>) {
         codes[j / 4] |= q << (2 * (j % 4));
     }
     let decoded = f16_to_f32(f32_to_f16(scale));
-    let dequantized = quantized
+    // Decode the serialized lanes independently, not the quantizer's input or indices.
+    let dequantized = codes
         .iter()
-        .map(|q| (f32::from(*q) - 1.0) * decoded)
+        .flat_map(|&byte| (0..4).map(move |i| (f32::from((byte >> (2 * i)) & 3) - 1.0) * decoded))
         .collect();
     (codes, decoded, dequantized)
 }
@@ -213,9 +216,7 @@ fn packed_linear_and_gather_match_dequantized_reference() {
     }
 }
 
-/// Multi-group coverage: the real model has 8-24 groups per row, the fixture
-/// and tiny model only 1. Two groups with different scales, checked against
-/// the dequantized dense matvec.
+/// Two groups per row with different scales, checked against the dequantized dense matvec.
 #[test]
 fn packed_linear_multiple_groups_per_row() {
     let mut cpu = backend(1 << 20);
@@ -388,20 +389,20 @@ fn weight_at(index: usize) -> f32 {
 fn load_executor(
     config: &[u8],
     weights: &[u8],
-    format: Lfm2WeightFormat,
+    format: WeightFormat,
     total_bytes: u64,
-) -> Lfm2Executor<CpuBackend> {
+) -> SequenceExecutor<CpuBackend> {
     load_executor_with_capacity(config, weights, format, total_bytes, 64)
 }
 
 fn load_executor_with_capacity(
     config: &[u8],
     weights: &[u8],
-    format: Lfm2WeightFormat,
+    format: WeightFormat,
     total_bytes: u64,
     capacity: u64,
-) -> Lfm2Executor<CpuBackend> {
-    let request = Lfm2LoadRequest::discover(
+) -> SequenceExecutor<CpuBackend> {
+    let request = ModelLoadRequest::discover(
         config.to_vec(),
         digest(config),
         weights,
@@ -423,22 +424,22 @@ fn load_executor_with_capacity(
 }
 
 fn finish_load(
-    request: Lfm2LoadRequest,
+    request: ModelLoadRequest,
     weights: &[u8],
     total_bytes: u64,
-) -> Lfm2Executor<CpuBackend> {
+) -> SequenceExecutor<CpuBackend> {
     finish_load_with_capacity(request, weights, total_bytes, 64)
 }
 
 fn finish_load_with_capacity(
-    request: Lfm2LoadRequest,
+    request: ModelLoadRequest,
     weights: &[u8],
     total_bytes: u64,
     capacity: u64,
-) -> Lfm2Executor<CpuBackend> {
+) -> SequenceExecutor<CpuBackend> {
     let mut cpu = backend(total_bytes);
     let mut provider = MemoryAssetProvider::new(weights.to_vec(), weights.len() as u64);
-    let mut task = Lfm2WeightLoadTask::begin(request).expect("load task");
+    let mut task = ModelWeightLoadTask::begin(request).expect("load task");
     let weights = loop {
         match task.poll_step(&mut provider, &mut cpu) {
             LoaderPoll::Pending => {}
@@ -446,20 +447,17 @@ fn finish_load_with_capacity(
             LoaderPoll::Ready(Err(error)) => panic!("loader error: {error:?}"),
         }
     };
-    Lfm2Executor::new(
+    SequenceExecutor::new(
         cpu,
         weights,
-        Lfm2ExecutionLimits {
+        SequenceExecutionLimits {
             max_logical_tokens: capacity,
         },
     )
     .expect("executor")
 }
 
-/// Deterministic tiny LFM2 fixture: (config, packed safetensors, dequantized
-/// safetensors). hidden=intermediate=vocab=128 keeps every matmul input width
-/// a multiple of 128 so all roles pack. One conv + one attention layer.
-#[allow(clippy::too_many_lines)]
+/// One convolution and one attention layer with group-aligned matmul widths.
 type DenseTensors = Vec<(String, Vec<u64>, Vec<f32>)>;
 
 fn tiny_packed_fixture() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
@@ -467,10 +465,21 @@ fn tiny_packed_fixture() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     tiny_packed_fixture_from(&config, &dense)
 }
 
-/// The deterministic dense tensor list shared by every fixture flavour.
-#[allow(clippy::too_many_lines)]
 fn tiny_dense_base() -> (Vec<u8>, DenseTensors) {
-    let config = serde_json::to_vec(&json!({
+    tiny_dense_fixture(false)
+}
+
+/// The sliding variant has a gated 256-wide query projection over 128-wide
+/// hidden states, so the output projection spans two independent scale groups.
+fn tiny_dense_fixture(sliding: bool) -> (Vec<u8>, DenseTensors) {
+    let attention = if sliding {
+        "sliding_attention"
+    } else {
+        "full_attention"
+    };
+    let heads = if sliding { 4 } else { 2 };
+    let query_width = heads * 64;
+    let mut config = json!({
         "block_auto_adjust_ff_dim": false,
         "bos_token_id": 1,
         "conv_L_cache": 3,
@@ -478,18 +487,25 @@ fn tiny_dense_base() -> (Vec<u8>, DenseTensors) {
         "eos_token_id": 7,
         "hidden_size": 128,
         "intermediate_size": 128,
-        "layer_types": ["conv", "full_attention"],
-        "model_type": "lfm2",
+        "layer_types": ["conv", attention],
+        "model_type": "synthetic-hybrid",
         "norm_eps": 1e-05,
-        "num_attention_heads": 2,
+        "num_attention_heads": heads,
+        "head_dim": 64,
         "num_hidden_layers": 2,
         "num_key_value_heads": 1,
         "pad_token_id": 0,
         "rope_theta": 1_000_000.0,
         "tie_word_embeddings": true,
         "vocab_size": 128
-    }))
-    .expect("config");
+    });
+    if sliding {
+        config["attention_gate"] = json!(true);
+        config["sliding_window"] = json!(3);
+        config["sliding_rope_dim"] = json!(32);
+        config["sliding_rope_theta"] = json!(128.0);
+    }
+    let config = serde_json::to_vec(&config).expect("config");
 
     // Dense source tensors [name -> (shape, values)], all matmul roles present.
     let mut dense: DenseTensors = Vec::new();
@@ -498,10 +514,9 @@ fn tiny_dense_base() -> (Vec<u8>, DenseTensors) {
         let count = (rows * columns) as usize;
         let values: Vec<f32> = (0..count)
             .map(|i| {
-                weight_at({
-                    cursor += 1;
-                    cursor + i
-                })
+                cursor += 1;
+                let weight = weight_at(cursor + i);
+                if sliding { weight * 0.05 } else { weight }
             })
             .collect();
         dense.push((name.to_owned(), vec![rows, columns], values));
@@ -515,10 +530,10 @@ fn tiny_dense_base() -> (Vec<u8>, DenseTensors) {
     let layer_matrices: [(&str, u64, u64); 6] = [
         ("conv.in_proj.weight", 384, 128),
         ("conv.out_proj.weight", 128, 128),
-        ("self_attn.q_proj.weight", 128, 128),
+        ("self_attn.q_proj.weight", query_width, 128),
         ("self_attn.k_proj.weight", 64, 128),
         ("self_attn.v_proj.weight", 64, 128),
-        ("self_attn.out_proj.weight", 128, 128),
+        ("self_attn.out_proj.weight", 128, query_width),
     ];
     let mut layer_dense: [DenseTensors; 2] = [Vec::new(), Vec::new()];
     for (index, tensors) in layer_dense.iter_mut().enumerate() {
@@ -531,6 +546,14 @@ fn tiny_dense_base() -> (Vec<u8>, DenseTensors) {
         } else {
             for (suffix, rows, columns) in &layer_matrices[2..] {
                 matrix(&format!("{prefix}.{suffix}"), *rows, *columns, tensors);
+            }
+            if sliding {
+                matrix(
+                    &format!("{prefix}.self_attn.gate_proj.weight"),
+                    heads,
+                    128,
+                    tensors,
+                );
             }
             tensors.push((
                 format!("{prefix}.self_attn.q_layernorm.weight"),
@@ -642,9 +665,8 @@ fn tiny_packed_fixture_from(config: &[u8], dense: &DenseTensors) -> (Vec<u8>, Ve
 #[test]
 fn packed_executor_matches_dequantized_dense_executor() {
     let (config, packed_bytes, dequant_bytes) = tiny_packed_fixture();
-    let mut packed_exec =
-        load_executor(&config, &packed_bytes, Lfm2WeightFormat::TernaryV1, 1 << 24);
-    let mut dense_exec = load_executor(&config, &dequant_bytes, Lfm2WeightFormat::Dense, 1 << 24);
+    let mut packed_exec = load_executor(&config, &packed_bytes, WeightFormat::TernaryV1, 1 << 24);
+    let mut dense_exec = load_executor(&config, &dequant_bytes, WeightFormat::Dense, 1 << 24);
 
     let tokens: Vec<u32> = vec![1, 5, 9, 42, 7, 100];
     let mut packed_task = packed_exec
@@ -692,7 +714,7 @@ fn first_argmax(logits: &[f32]) -> u32 {
 #[test]
 fn append_argmax_extends_prefix_with_resolved_greedy_token() {
     let (config, packed_bytes, _) = tiny_packed_fixture();
-    let mut executor = load_executor(&config, &packed_bytes, Lfm2WeightFormat::TernaryV1, 1 << 24);
+    let mut executor = load_executor(&config, &packed_bytes, WeightFormat::TernaryV1, 1 << 24);
     let mut task = executor
         .prefill(TokenChunk::all(&[3, 5, 9]))
         .expect("prefill");
@@ -736,8 +758,8 @@ fn bulk_prefill_matches_serial_token_appends() {
     let (config, packed_bytes, dequant_bytes) = tiny_packed_fixture();
     let tokens: Vec<u32> = vec![3, 5, 9, 42, 7];
     for (weights, format, label) in [
-        (&dequant_bytes, Lfm2WeightFormat::Dense, "dense"),
-        (&packed_bytes, Lfm2WeightFormat::TernaryV1, "packed"),
+        (&dequant_bytes, WeightFormat::Dense, "dense"),
+        (&packed_bytes, WeightFormat::TernaryV1, "packed"),
     ] {
         let mut bulk = load_executor(&config, weights, format, 1 << 24);
         let mut serial = load_executor(&config, weights, format, 1 << 24);
@@ -813,8 +835,8 @@ fn prefill_choice_logits_reads_selected_columns_directly() {
     let prompt = [3_u32, 5, 9, 42];
     let selectors = [41_u32, 7, 100, 7];
     for (weights, format, label) in [
-        (&dequant_bytes, Lfm2WeightFormat::Dense, "dense"),
-        (&packed_bytes, Lfm2WeightFormat::TernaryV1, "packed"),
+        (&dequant_bytes, WeightFormat::Dense, "dense"),
+        (&packed_bytes, WeightFormat::TernaryV1, "packed"),
     ] {
         let mut executor = load_executor(&config, weights, format, 1 << 24);
 
@@ -879,8 +901,8 @@ fn append_choice_logits_branches_off_a_shared_unscored_base() {
     let tails: [&[u32]; 2] = [&[42, 7], &[11]];
     let selectors = [41_u32, 7, 100];
     for (weights, format, label) in [
-        (&dequant_bytes, Lfm2WeightFormat::Dense, "dense"),
-        (&packed_bytes, Lfm2WeightFormat::TernaryV1, "packed"),
+        (&dequant_bytes, WeightFormat::Dense, "dense"),
+        (&packed_bytes, WeightFormat::TernaryV1, "packed"),
     ] {
         let mut executor = load_executor(&config, weights, format, 1 << 24);
 
@@ -1003,7 +1025,7 @@ fn append_choice_logits_branches_off_a_shared_unscored_base() {
 #[test]
 fn choice_logits_reads_back_only_selected_columns_in_caller_order() {
     let (config, packed_bytes, _) = tiny_packed_fixture();
-    let mut executor = load_executor(&config, &packed_bytes, Lfm2WeightFormat::TernaryV1, 1 << 24);
+    let mut executor = load_executor(&config, &packed_bytes, WeightFormat::TernaryV1, 1 << 24);
     let mut task = executor
         .prefill(TokenChunk::all(&[3, 5, 9]))
         .expect("prefill");
@@ -1031,98 +1053,62 @@ fn choice_logits_reads_back_only_selected_columns_in_caller_order() {
     assert!(executor.choice_logits(&empty_prefix, &[1]).is_err());
 }
 
-/// Teacher-forces `tokens` through the executor and returns the final
-/// position's logits plus the top-1 token at each position.
-fn teacher_forced_logits(
-    executor: &mut Lfm2Executor<CpuBackend>,
-    tokens: &[u32],
-) -> (Vec<f32>, Vec<u32>) {
-    let mut task = executor
-        .prefill(TokenChunk::all(&tokens[..1]))
-        .expect("prefill");
-    let mut prefix = ready(&mut task);
-    let mut top_ids = Vec::new();
-    for token in tokens.iter().skip(1) {
-        let mut logits_task = executor.next_logits(&prefix).expect("logits");
-        top_ids.push(argmax(&ready(&mut logits_task)));
-        let mut append = executor
-            .append_known(&prefix, TokenChunk::all(&[*token]))
-            .expect("append");
-        prefix = ready(&mut append);
-    }
-    let mut logits_task = executor.next_logits(&prefix).expect("logits");
-    let logits = ready(&mut logits_task);
-    top_ids.push(argmax(&logits));
-    (logits, top_ids)
-}
-
-fn argmax(logits: &[f32]) -> u32 {
-    logits
-        .iter()
-        .enumerate()
-        .max_by(|(_, a), (_, b)| a.total_cmp(b))
-        .map(|(i, _)| i as u32)
-        .expect("argmax")
-}
-
 #[test]
-#[ignore = "requires MINIFIELD_LFM25_BUNDLE_DIR and MINIFIELD_LFM25_PACKED"]
-fn real_packed_model_loads_and_runs() {
-    let bundle = PathBuf::from(
-        std::env::var_os("MINIFIELD_LFM25_BUNDLE_DIR").expect("MINIFIELD_LFM25_BUNDLE_DIR"),
+fn packed_gated_sliding_attention_matches_dense_and_serial_across_window_wraps() {
+    let (config, dense) = tiny_dense_fixture(true);
+    let (config, packed, reference) = tiny_packed_fixture_from(&config, &dense);
+    let mut executor = load_executor(&config, &packed, WeightFormat::TernaryV1, 1 << 24);
+    let reference = load_executor(&config, &reference, WeightFormat::Dense, 1 << 24);
+    let ids = [3, 5, 9, 42, 7, 100, 17, 0, 127, 32];
+    let bulk = ready(
+        &mut executor
+            .forward_tokens(None, ids.to_vec(), SequenceOutput::ScoresAndHidden)
+            .expect("bulk"),
     );
-    let packed_path =
-        PathBuf::from(std::env::var_os("MINIFIELD_LFM25_PACKED").expect("MINIFIELD_LFM25_PACKED"));
-    let config = fs::read(bundle.join("config.json")).expect("config.json");
-    let packed_bytes = fs::read(&packed_path).expect("packed safetensors");
-    let dense_bytes = fs::read(bundle.join("model.safetensors")).expect("dense safetensors");
-
-    // Oracle prompt p01, tokenized by llama.cpp (BOS included).
-    let tokens: Vec<u32> = vec![
-        1, 1098, 4605, 10800, 36387, 56586, 1391, 779, 46199, 4949, 3627, 779, 8008, 18703, 963,
-        28707, 521, 2158, 7766, 27870, 12098, 988, 779, 6707, 1883, 523,
-    ];
-
-    let packed_start = std::time::Instant::now();
-    let mut packed_exec =
-        load_executor(&config, &packed_bytes, Lfm2WeightFormat::TernaryV1, 1 << 30);
-    let packed_load = packed_start.elapsed();
-    let packed_run = std::time::Instant::now();
-    let (packed_logits, packed_top) = teacher_forced_logits(&mut packed_exec, &tokens);
-    let packed_run = packed_run.elapsed();
-    assert_eq!(packed_logits.len(), 65536, "logit width");
-    assert!(packed_logits.iter().all(|v| v.is_finite()), "finite logits");
-
-    // Informational quality signal: naive absmax-RTN ternary vs the dense BF16
-    // model on identical token histories. No assertion; the number belongs in
-    // the task report.
-    let dense_start = std::time::Instant::now();
-    let mut dense_exec = load_executor(&config, &dense_bytes, Lfm2WeightFormat::Dense, 1 << 30);
-    let dense_load = dense_start.elapsed();
-    let dense_run = std::time::Instant::now();
-    let (dense_logits, dense_top) = teacher_forced_logits(&mut dense_exec, &tokens);
-    let dense_run = dense_run.elapsed();
-    let agreements = packed_top
-        .iter()
-        .zip(dense_top.iter())
-        .filter(|(a, b)| a == b)
-        .count();
-    let max_delta = packed_logits
-        .iter()
-        .zip(dense_logits.iter())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f32, f32::max);
-    println!(
-        "packed vs dense: {}/{} top-1 positions agree, final-position max|delta|={max_delta:.3}",
-        agreements,
-        packed_top.len()
+    assert_eq!(bulk.hidden.len(), ids.len() * 128);
+    let mut serial = None;
+    let mut dense_serial = None;
+    for (index, (&id, bulk_row)) in ids.iter().zip(bulk.hidden.chunks_exact(128)).enumerate() {
+        let step = ready(
+            &mut executor
+                .forward_tokens(serial.as_ref(), vec![id], SequenceOutput::ScoresAndHidden)
+                .expect("packed step"),
+        );
+        let expected = ready(
+            &mut reference
+                .forward_tokens(
+                    dense_serial.as_ref(),
+                    vec![id],
+                    SequenceOutput::ScoresAndHidden,
+                )
+                .expect("dense step"),
+        );
+        if index + 1 == ids.len() {
+            assert_eq!(step.scores, bulk.scores);
+        }
+        assert_eq!(step.hidden, bulk_row);
+        assert_within_reorder(&step.hidden, &expected.hidden, "gated sliding hidden");
+        assert_within_reorder(&step.scores, &expected.scores, "gated sliding logits");
+        assert_eq!(first_argmax(&step.scores), first_argmax(&expected.scores));
+        serial = Some(step.prefix.expect("packed prefix"));
+        dense_serial = Some(expected.prefix.expect("dense prefix"));
+    }
+    let serial = serial.expect("serial result");
+    assert_eq!(serial.token_history(), ids);
+    let prefix = bulk.prefix.expect("bulk prefix");
+    assert_eq!(prefix.token_history(), ids);
+    let mut appended = executor
+        .append_known(&prefix, TokenChunk::all(&[11]))
+        .expect("cached append");
+    let next = ready(&mut appended);
+    let logits = ready(&mut executor.next_logits(&next).expect("cached logits"));
+    let full_ids: Vec<_> = ids.into_iter().chain([11]).collect();
+    let full = ready(
+        &mut executor
+            .forward_tokens(None, full_ids, SequenceOutput::Scores)
+            .expect("full"),
     );
-    println!("packed top-1 sequence: {packed_top:?}");
-    println!("dense  top-1 sequence: {dense_top:?}");
-    println!(
-        "packed: load {packed_load:?}, 26-token teacher-forced run {packed_run:?}; \
-         dense: load {dense_load:?}, run {dense_run:?}"
-    );
+    assert_eq!(logits, full.scores);
 }
 
 /// Mixed bundle: every rank-two matmul packs ternary except the token
@@ -1198,7 +1184,7 @@ fn tiny_mixed_fixture() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
 fn mixed_bundle_loads_dense_embedding_and_packed_matmuls() {
     let (config, mixed_bytes, expected_bytes) = tiny_mixed_fixture();
 
-    let request = Lfm2LoadRequest::discover(
+    let request = ModelLoadRequest::discover(
         config.clone(),
         digest(&config),
         &mixed_bytes,
@@ -1217,20 +1203,20 @@ fn mixed_bundle_loads_dense_embedding_and_packed_matmuls() {
     .expect("load request");
     let plan = request.plan();
     assert_eq!(
-        plan.role_quant(Lfm2WeightRole::TokenEmbedding),
-        Lfm2WeightFormat::Dense
+        plan.role_quant(ModelWeightRole::TokenEmbedding),
+        WeightFormat::Dense
     );
     assert_eq!(
-        plan.role_quant(Lfm2WeightRole::Layer {
+        plan.role_quant(ModelWeightRole::Layer {
             index: 0,
-            role: Lfm2LayerWeightRole::FfnW1
+            role: LayerWeightRole::FfnW1
         }),
-        Lfm2WeightFormat::TernaryV1
+        WeightFormat::TernaryV1
     );
     assert!(plan.has_packed());
 
     let mut mixed_exec = finish_load(request, &mixed_bytes, 1 << 24);
-    let mut dense_exec = load_executor(&config, &expected_bytes, Lfm2WeightFormat::Dense, 1 << 24);
+    let mut dense_exec = load_executor(&config, &expected_bytes, WeightFormat::Dense, 1 << 24);
 
     let tokens: Vec<u32> = vec![1, 5, 9, 42, 7, 100];
     let mut mixed_task = mixed_exec
@@ -1298,13 +1284,14 @@ fn pack_nf4_group(row: &[f32]) -> (Vec<u8>, f32, Vec<f32>) {
                 .expect("nonempty NF4 table")
         })
         .collect();
-    let codes = indices
+    let codes: Vec<u8> = indices
         .chunks_exact(2)
         .map(|pair| pair[0] as u8 | ((pair[1] as u8) << 4))
         .collect();
-    let dequantized = indices
+    let dequantized = codes
         .iter()
-        .map(|index| NF4_REFERENCE[*index] * decoded)
+        .flat_map(|&byte| [byte & 15, byte >> 4])
+        .map(|index| NF4_REFERENCE[usize::from(index)] * decoded)
         .collect();
     (codes, decoded, dequantized)
 }
@@ -1383,7 +1370,7 @@ fn mixed_pair_fixture(nf4_first: bool) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
 fn mixed_pair_encodings_match_dequantized_cpu_for_decode_and_bulk_prefill_in_both_orders() {
     for nf4_first in [false, true] {
         let (config, packed, reference) = mixed_pair_fixture(nf4_first);
-        let request = Lfm2LoadRequest::discover(
+        let request = ModelLoadRequest::discover(
             config.clone(),
             digest(&config),
             &packed,
@@ -1402,7 +1389,7 @@ fn mixed_pair_encodings_match_dequantized_cpu_for_decode_and_bulk_prefill_in_bot
         .expect("mixed request");
         let mut packed_executor = finish_load_with_capacity(request, &packed, 1 << 26, 128);
         let mut reference_executor =
-            load_executor_with_capacity(&config, &reference, Lfm2WeightFormat::Dense, 1 << 26, 128);
+            load_executor_with_capacity(&config, &reference, WeightFormat::Dense, 1 << 26, 128);
         for rows in [1, 96] {
             let tokens: Vec<_> = (0..rows)
                 .map(|index| ((index * 13 + 1) % 128) as u32)

@@ -535,11 +535,9 @@ version = "0.1.0"
 dependencies = [
  "minifield-backend-cpu",
  "minifield-engine-api",
- "minifield-executor-core",
  "naga",
  "pollster",
  "portable-atomic",
- "sha2",
  "wgpu",
 ]
 
@@ -589,6 +587,7 @@ name = "minifield-infer"
 version = "0.1.0"
 dependencies = [
  "minifield-backend-cpu",
+ "minifield-backend-cuda",
  "minifield-engine-api",
  "minifield-executor-core",
  "minifield-runtime-telemetry",
@@ -636,7 +635,6 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
- "sha2",
  "thiserror",
  "unicode-general-category",
 ]

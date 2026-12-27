@@ -1,7 +1,7 @@
 # NF4 packed format v1
 
-Created September 25, 2026. Status: v1 contract, first consumer the
-polyomino classifier bundle. Format identifier: `minifield.nf4.v1`.
+Created September 25, 2026. Status: v1 contract.
+Format identifier: `minifield.nf4.v1`.
 
 This document is the versioned contract between the weight producer
 (export tooling) and the consumer (this repository's loader, ops, and
@@ -73,12 +73,13 @@ code widths inside one `X.codes`/`X.scales` pair.
 ## Reference quantizer (producer-side)
 
 The format defines the code semantics, not the quantization algorithm. The
-polyomino packer implements the reference rule:
+[offline quantizer](../tools/converters/README.md) implements the reference rule:
 
 - Per 128-weight group: `d = max |w|` computed in fp32, stored fp16.
-- `q = argmin_c |NF4[c] - w / d|` (nearest codebook level), ties to the
-  lower index.
-- All-zero group: `d = 0`, every `q = 7` (NF4 index of 0.0).
+- Divide by the stored scale in fp64 and round the quotient to fp32.
+  `q = argmin_c |NF4[c] - quotient|` (nearest level by fp32 distance),
+  ties to the lower index.
+- All-zero or fp16-underflowed group: `d = 0`, every `q = 7` (the zero level).
 - NF4 has an asymmetric codebook with a dedicated zero level, so exact
   zeros are representable.
 

@@ -4,12 +4,15 @@ This crate provides portable, bounded greedy plaintext generation over a caller-
 `TokenExecutor` and `Tokenizer`. It has no filesystem, network, prompt-template, tool, routing,
 or model-loading policy.
 
-`generate` checks the complete 65,536-logit head, rejects non-finite logits, chooses the lowest
-ID on an exact maximum tie, and stops only for an explicit caller stop ID. It checks context and
-output bounds before every candidate, validates candidate decoding, and publishes only tokens sampled from completed prefixes.
-The final output token needs no extra append. `generate_task` exposes the same loop as a
-pollable Rust future; hosts yield when it is pending and deliver its token events. Callers choose BOS insertion, special-token
-rendering, and cancellation handling through `GenerationRequest`.
+`generate` uses the executor's greedy sample from the complete admitted vocabulary. The
+executor rejects non-finite logits and breaks maximum ties by lowest ID. The model's
+`vocab_size` isn't the number of IDs mapped by the [BPE tokenizer](../text-tokenizer/README.md).
+An unmapped output ID is a decoding error, not a token to skip.
+
+`GenerationRequest` specifies BOS insertion, special-token rendering, explicit stop IDs,
+context capacity and output budget. Only completed prefixes can yield candidates. The last
+output token needs no extra append. `generate_task` exposes the same loop as a pollable
+Rust future; hosts yield on pending work, deliver token events and supply cancellation.
 
 `choose` performs typed binary-criterion choice scoring over a `TokenChoiceExecutor`. A shared
 `base_prompt` is prefilled once in a single multi-token pass with `prefill_choice_base`, then each

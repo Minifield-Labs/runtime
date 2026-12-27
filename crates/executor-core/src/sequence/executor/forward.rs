@@ -1,0 +1,495 @@
+//! Pollable causal and complete forward requests. Each slice, fence and requested
+//! readback has its own scheduling boundary; only the final poll returns state.
+
+use super::LayerKind;
+use super::{
+    CompletionPoll, ExecutorError, InferenceCompletion, InferenceOps, ModelContext, Rc, Result,
+    SequenceExecutor, SequencePrefix, TokenId, TokenIds,
+    execution::{CompleteOps, Input, LAYERS_PER_STEP, LayerCursor, Recorder, positions, score},
+    prefix_task::{Boundary, CopyState, Submission},
+    sample_epilogue,
+};
+use crate::sequence::work::Pass;
+use minifield_engine_api::{DType, EncoderOps, EncoderSegments, OperationKind};
+
+/// Requested normalized hidden rows and/or raw last-row head scores.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SequenceOutput {
+    Scores,
+    Hidden,
+    ScoresAndHidden,
+}
+
+impl SequenceOutput {
+    fn hidden(self) -> bool {
+        self != Self::Scores
+    }
+    fn scores(self) -> bool {
+        self != Self::Hidden
+    }
+}
+
+/// A confirmed sequence result. Complete sequences produce no causal prefix.
+pub struct ForwardOutput<B: InferenceOps> {
+    /// Scored vocabulary prefixes include the greedy sample for `append_argmax`.
+    /// Classifier and hidden-only prefixes carry no sample.
+    pub prefix: Option<SequencePrefix<B>>,
+    /// Time-major `[rows, hidden]`, empty when not requested.
+    pub hidden: Vec<f32>,
+    /// Raw last-row vocabulary or classifier scores, empty when not requested.
+    pub scores: Vec<f32>,
+}
+
+enum Source {
+    Tokens(Vec<TokenId>),
+    Embeddings(Vec<f32>),
+}
+
+enum Mixing<B: InferenceOps> {
+    Causal {
+        positions: Vec<u64>,
+    },
+    Complete {
+        segments: EncoderSegments,
+        ops: CompleteOps<B>,
+    },
+}
+
+struct Request<B: InferenceOps> {
+    source: Source,
+    mixing: Mixing<B>,
+}
+
+/// A staged forward request. Dropping or cancelling it cannot mutate its source.
+pub struct ForwardTask<B: InferenceOps> {
+    submission: Submission<B>,
+    request: Option<Request<B>>,
+    requested: SequenceOutput,
+    rows: u64,
+    cursor: Option<LayerCursor>,
+    normalized: Option<usize>,
+    hidden: Vec<f32>,
+}
+
+impl<B: InferenceOps> ModelContext<B> {
+    // Reject predictable per-buffer overflows before recording gathers or copies.
+    // Aggregate/pool admission remains with the backend allocator.
+    pub(super) fn validate_rows(&self, rows: u64, base: Option<u64>, all_rows: bool) -> Result<()> {
+        let config = self.config();
+        let hidden = u64::from(config.hidden_size);
+        let attention = config
+            .layers
+            .iter()
+            .any(|&kind| kind != LayerKind::ShortConv);
+        let conv = config.layers.contains(&LayerKind::ShortConv);
+        let mut width = if conv { hidden * 3 } else { hidden };
+        if attention {
+            width = width.max(u64::from(config.attention_heads) * u64::from(config.head_dim));
+        }
+        let mut elements = rows
+            .checked_mul(width)
+            .ok_or(ExecutorError::Overflow("activation extent overflows u64"))?;
+        let ffn_rows = if all_rows || config.layers.len() > 1 {
+            rows
+        } else {
+            1
+        };
+        let ffn = ffn_rows
+            .checked_mul(u64::from(config.effective_intermediate_size))
+            .ok_or(ExecutorError::Overflow("feed-forward extent overflows u64"))?;
+        elements = elements.max(ffn);
+        if let (Some(base), Some(window)) = (base, config.sliding_window)
+            && config.layers.contains(&LayerKind::SlidingAttention)
+        {
+            let retained = base.min(u64::from(window - 1));
+            let kv = u64::from(config.key_value_heads) * u64::from(config.head_dim);
+            let working = retained
+                .checked_add(rows)
+                .and_then(|total| total.checked_mul(kv))
+                .ok_or(ExecutorError::Overflow(
+                    "attention working extent overflows u64",
+                ))?;
+            elements = elements.max(working);
+        }
+        let bytes = elements
+            .checked_mul(4)
+            .ok_or(ExecutorError::Overflow("activation bytes overflow u64"))?;
+        self.borrow_backend()?.capabilities().validate(
+            DType::F32,
+            OperationKind::RowRmsNorm,
+            2,
+            elements,
+            bytes,
+        )
+    }
+}
+
+impl<B: InferenceOps> SequenceExecutor<B> {
+    /// Append host token IDs. Every submitted ID is a logical position.
+    pub fn forward_tokens(
+        &self,
+        source: Option<&SequencePrefix<B>>,
+        ids: Vec<TokenId>,
+        output: SequenceOutput,
+    ) -> Result<ForwardTask<B>> {
+        if ids.is_empty() {
+            return Err(ExecutorError::InvalidArgument(
+                "a forward pass requires at least one token",
+            ));
+        }
+        let vocab = self.config().vocab_size;
+        if vocab == 0 {
+            return Err(ExecutorError::InvalidArgument(
+                "component has no token embedding",
+            ));
+        }
+        if ids.iter().any(|&id| id >= vocab) {
+            return Err(ExecutorError::OutOfBounds("token ID exceeds vocabulary"));
+        }
+        self.causal_task(source, ids.len() as u64, Source::Tokens(ids), output)
+    }
+
+    /// Append unpadded, time-major continuous rows without fabricating token IDs.
+    pub fn forward_embeddings(
+        &self,
+        source: Option<&SequencePrefix<B>>,
+        rows: Vec<f32>,
+        output: SequenceOutput,
+    ) -> Result<ForwardTask<B>> {
+        let count = self.embedding_rows(&rows)?;
+        self.causal_task(source, count, Source::Embeddings(rows), output)
+    }
+
+    fn embedding_rows(&self, rows: &[f32]) -> Result<u64> {
+        let hidden = self.config().hidden_size as usize;
+        if rows.is_empty() || !rows.len().is_multiple_of(hidden) {
+            return Err(ExecutorError::InvalidShape(
+                "embeddings must be nonempty whole hidden rows",
+            ));
+        }
+        if rows.iter().any(|value| !value.is_finite()) {
+            return Err(ExecutorError::InvalidArgument("non-finite embedding"));
+        }
+        Ok((rows.len() / hidden) as u64)
+    }
+
+    fn causal_task(
+        &self,
+        prefix: Option<&SequencePrefix<B>>,
+        rows: u64,
+        source: Source,
+        requested: SequenceOutput,
+    ) -> Result<ForwardTask<B>> {
+        self.validate_live()?;
+        if requested.scores() && self.context.weights.output_width() == 0 {
+            return Err(ExecutorError::InvalidArgument(
+                "component has no output head",
+            ));
+        }
+        if let Some(prefix) = prefix {
+            self.context.validate_prefix(prefix)?;
+        }
+        let base = prefix.map_or(0, SequencePrefix::logical_length);
+        self.context.checked_length(base, rows)?;
+        self.context
+            .validate_rows(rows, Some(base), requested.hidden())?;
+        Ok(ForwardTask {
+            submission: Submission::new(Rc::clone(&self.context), prefix.cloned()),
+            request: Some(Request {
+                source,
+                mixing: Mixing::Causal {
+                    positions: positions(self.config(), base, rows)?,
+                },
+            }),
+            requested,
+            rows,
+            cursor: None,
+            normalized: None,
+            hidden: Vec::new(),
+        })
+    }
+
+    /// Encode isolated bidirectional segments. Positions restart at each boundary.
+    pub fn encode_embeddings(
+        &self,
+        rows: Vec<f32>,
+        segment_lengths: Vec<u32>,
+    ) -> Result<ForwardTask<B>>
+    where
+        B: EncoderOps,
+    {
+        self.validate_live()?;
+        let count = self.embedding_rows(&rows)?;
+        self.context.checked_length(0, count)?;
+        self.context.validate_rows(count, None, true)?;
+        let total = segment_lengths.iter().try_fold(0_u64, |sum, &len| {
+            if len == 0 {
+                return Err(ExecutorError::InvalidArgument("empty complete segment"));
+            }
+            sum.checked_add(u64::from(len))
+                .ok_or(ExecutorError::Overflow("segment lengths overflow u64"))
+        })?;
+        if total != count {
+            return Err(ExecutorError::InvalidShape(
+                "segment lengths must sum to embedding row count",
+            ));
+        }
+        let mut labels = Vec::new();
+        labels
+            .try_reserve_exact(
+                usize::try_from(total)
+                    .map_err(|_| ExecutorError::Overflow("segment row count exceeds usize"))?,
+            )
+            .map_err(|_| ExecutorError::ResourceLimit("segment label allocation failed"))?;
+        for (index, length) in segment_lengths.into_iter().enumerate() {
+            let label = u32::try_from(index + 1)
+                .map_err(|_| ExecutorError::Overflow("too many segments"))?;
+            labels.extend(std::iter::repeat_n(label, length as usize));
+        }
+        Ok(ForwardTask {
+            submission: Submission::new(Rc::clone(&self.context), None),
+            request: Some(Request {
+                source: Source::Embeddings(rows),
+                mixing: Mixing::Complete {
+                    segments: EncoderSegments::new(labels)?,
+                    ops: CompleteOps::new(),
+                },
+            }),
+            requested: SequenceOutput::Hidden,
+            rows: count,
+            cursor: None,
+            normalized: None,
+            hidden: Vec::new(),
+        })
+    }
+}
+
+impl<B: InferenceOps> ForwardTask<B> {
+    fn record(&mut self) -> Result<()> {
+        let task = &mut self.submission;
+        task.context.validate_backend()?;
+        task.recording();
+        let mut backend = task.context.borrow_backend()?;
+        let request = self
+            .request
+            .as_mut()
+            .ok_or(ExecutorError::CompletionConsumed)?;
+        let input = match &request.source {
+            Source::Tokens(ids) => Input::Tokens(TokenIds::Host(ids)),
+            Source::Embeddings(rows) => Input::Embeddings(rows),
+        };
+        let mut recorder = match &request.mixing {
+            Mixing::Causal { positions } => Recorder::causal(
+                &task.context,
+                &mut *backend,
+                &mut task.scratch,
+                task.staged
+                    .as_mut()
+                    .ok_or(ExecutorError::CompletionConsumed)?,
+                positions,
+                self.rows,
+            ),
+            Mixing::Complete { segments, ops } => Recorder::complete(
+                &task.context,
+                &mut *backend,
+                &mut task.scratch,
+                segments,
+                ops,
+            ),
+        };
+        let output = recorder.advance(
+            &mut self.cursor,
+            input,
+            self.requested.hidden(),
+            LAYERS_PER_STEP,
+        )?;
+        if let Source::Embeddings(rows) = &mut request.source {
+            *rows = Vec::new();
+        }
+        if let Some(normalized) = output {
+            self.normalized = Some(normalized);
+            let pass = match &request.mixing {
+                Mixing::Causal { .. } => {
+                    let state = task
+                        .staged
+                        .as_mut()
+                        .ok_or(ExecutorError::CompletionConsumed)?;
+                    let base = state.length;
+                    if self.requested.scores() {
+                        let last_rows = if self.requested.hidden() {
+                            self.rows
+                        } else {
+                            1
+                        };
+                        score(
+                            &task.context,
+                            &mut *backend,
+                            state,
+                            &mut task.scratch,
+                            normalized,
+                            last_rows,
+                        )?;
+                        if task.context.weights.classes().is_none() {
+                            sample_epilogue(&mut *backend, state, None)?;
+                        }
+                    }
+                    match &mut request.source {
+                        Source::Tokens(ids) if state.history.is_empty() => {
+                            state.history = std::mem::take(ids);
+                        }
+                        Source::Tokens(ids) => state.history.append(ids),
+                        Source::Embeddings(_) => state.continuous = true,
+                    }
+                    state.length = task.context.checked_length(base, self.rows)?;
+                    Pass::Causal {
+                        base,
+                        all_rows: self.requested.hidden(),
+                        scores: self
+                            .requested
+                            .scores()
+                            .then(|| task.context.weights.output_width()),
+                    }
+                }
+                Mixing::Complete { segments, .. } => Pass::Complete {
+                    segments,
+                    pointer: None,
+                },
+            };
+            let mut work = task.context.work.get();
+            work.record(task.context.config(), self.rows, pass);
+            task.context.work.set(work);
+            self.request = None;
+        }
+        drop(backend);
+        task.submit()
+    }
+
+    fn read(&mut self, hidden: bool) -> Result<()> {
+        let task = &mut self.submission;
+        let buffer = if hidden {
+            task.scratch
+                .buffer(self.normalized.ok_or(ExecutorError::CompletionConsumed)?)?
+        } else {
+            &task
+                .staged
+                .as_ref()
+                .and_then(|s| s.next_logits.as_ref())
+                .ok_or(ExecutorError::BackendFailure("score buffer unavailable"))?
+                .buffer
+        };
+        let readback = task.context.borrow_backend()?.read_f32_async(buffer)?;
+        task.read(readback);
+        Ok(())
+    }
+
+    fn receive(&mut self, values: Vec<f32>) -> Result<Option<ForwardOutput<B>>> {
+        const INVALID: ExecutorError =
+            ExecutorError::BackendFailure("invalid sequence readback length or non-finite values");
+        let hidden = self.requested.hidden() && self.hidden.is_empty();
+        let context = &self.submission.context;
+        let expected = if hidden {
+            self.rows
+                .checked_mul(u64::from(context.config().hidden_size))
+                .ok_or(ExecutorError::Overflow("hidden extent overflows u64"))?
+        } else {
+            u64::from(context.weights.output_width())
+        };
+        if values.len() as u64 != expected {
+            return Err(INVALID);
+        }
+        if !hidden
+            && let Some(state) = &mut self.submission.staged
+            && state.sampled.is_some()
+        {
+            // The requested scores are already on the host. Resolve the same first
+            // strict maximum as InferenceOps::argmax without another GPU readback.
+            let mut best = (0, f32::NEG_INFINITY);
+            for (id, &value) in (0_u32..).zip(&values) {
+                if !value.is_finite() {
+                    return Err(INVALID);
+                }
+                if value > best.1 {
+                    best = (id, value);
+                }
+            }
+            state.sampled_id = Some(best.0);
+        } else if values.iter().any(|x| !x.is_finite()) {
+            return Err(INVALID);
+        }
+        let scores = if hidden {
+            self.hidden = values;
+            if self.requested.scores() {
+                self.read(false)?;
+                return Ok(None);
+            }
+            Vec::new()
+        } else {
+            values
+        };
+        let prefix = self
+            .submission
+            .staged
+            .is_some()
+            .then(|| self.submission.publish())
+            .transpose()?;
+        Ok(Some(ForwardOutput {
+            prefix,
+            hidden: std::mem::take(&mut self.hidden),
+            scores,
+        }))
+    }
+
+    fn advance(&mut self) -> Result<Option<ForwardOutput<B>>> {
+        match self.submission.poll()? {
+            Boundary::Start => {
+                let request = self
+                    .request
+                    .as_ref()
+                    .ok_or(ExecutorError::CompletionConsumed)?;
+                if matches!(request.mixing, Mixing::Causal { .. }) {
+                    self.submission.prepare(CopyState::Cache)?;
+                    if let Source::Tokens(ids) = &request.source
+                        && let Some(state) = &mut self.submission.staged
+                        && !state.history.is_empty()
+                    {
+                        state.history.try_reserve(ids.len()).map_err(|_| {
+                            ExecutorError::ResourceLimit("token history allocation failed")
+                        })?;
+                    }
+                }
+                self.record()?;
+            }
+            Boundary::Fenced if self.normalized.is_none() => self.record()?,
+            Boundary::Fenced => self.read(self.requested.hidden())?,
+            Boundary::Data(values) => return self.receive(values),
+            Boundary::Pending => {}
+            Boundary::Record => {
+                return Err(ExecutorError::BackendFailure(
+                    "forward slice lacks a completion boundary",
+                ));
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl<B: InferenceOps> InferenceCompletion for ForwardTask<B> {
+    type Output = ForwardOutput<B>;
+
+    fn poll_step(&mut self) -> CompletionPoll<Self::Output> {
+        let result = match self.advance() {
+            Ok(None) => return CompletionPoll::Pending,
+            Ok(Some(output)) => Ok(output),
+            Err(error) => Err(error),
+        };
+        self.hidden = Vec::new();
+        self.request = None;
+        self.submission.finish(result)
+    }
+
+    fn cancel(&mut self) -> Result<()> {
+        self.hidden = Vec::new();
+        self.request = None;
+        self.submission.cancel()
+    }
+}

@@ -12,7 +12,7 @@ from minifield_converters.bundle import convert_bundle, validate_bundle
 from minifield_converters.config import is_quantized_role
 from minifield_converters.container import TensorFile, float_values
 from minifield_converters.fixture import write_fixture
-from minifield_converters.jsonio import digest
+from minifield_converters.jsonio import digest, json_bytes, read_json
 from minifield_converters.paths import ASSETS
 from minifield_converters.quantization import dequantize
 
@@ -66,6 +66,14 @@ def check_output(output: dict, classes: int | None) -> None:
 def check_case(repo: Path, directory: Path, classes: int | None) -> None:
     source, dense = directory / "source", directory / "dense"
     write_fixture(source, classes=classes)
+    config_path = source / "config.json"
+    config = read_json(config_path)
+    if classes is None:
+        del config["model_type"]
+    else:
+        config["model_type"] = "custom-pipeline"
+        config["architectures"] = ["Unrelated"]
+    config_path.write_bytes(json_bytes(config))
     convert_bundle(source, dense, classes=classes)
     # The dense baseline is the exact original source, including producer metadata.
     for relative in ASSETS:
@@ -79,11 +87,13 @@ def check_case(repo: Path, directory: Path, classes: int | None) -> None:
             source,
             output,
             scheme=scheme,
-            source_model="synthetic/lfm2",
+            source_model="synthetic/hybrid",
             source_revision="converter-fixture-v1",
             classes=classes,
         )
         validate_bundle(output)
+        for relative in ("config.json", "tokenizer/tokenizer.json"):
+            assert digest(source / relative) == digest(output / relative)
         packed = TensorFile(output / "model.safetensors")
         for name in original.entries:
             tensor = original.tensor(name)

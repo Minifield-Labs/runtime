@@ -78,7 +78,9 @@ impl EncoderSegments {
 /// Complete-sequence operations, separate from causal cache mutation.
 pub trait EncoderOps: InferenceOps {
     /// Noncausal GQA, attending only within the query's active segment.
-    /// Inputs use the existing packed head layouts; inactive query rows are zero.
+    /// A [`GqaSpec`] window `w` excludes keys at distance `w` or more in either
+    /// direction. Excluded keys and values contribute nothing to the softmax
+    /// or output. Inputs use packed head layouts; inactive query rows are zero.
     fn bidirectional_gqa(
         &self,
         output: &mut Self::Buffer,

@@ -1,6 +1,6 @@
 # `minifield-text-tokenizer`
 
-This crate implements the pinned LFM byte-level BPE tokenizer in Rust. It is a
+This crate implements a byte-level BPE tokenizer in Rust. It is a
 backend-neutral library: callers supply tokenizer JSON bytes and text, while
 this crate performs no filesystem, network, model, generation, prompt, or tool
 execution work.
@@ -28,23 +28,9 @@ trie byte edge, including failed edges, against `max_added_token_steps` across
 the same call. Both work limits default to 16,777,216 steps and return their
 specific work-limit error before doing work beyond the budget.
 
-Run the compact default suite with:
+Run the self-contained suite with:
 
 ```text
 cargo +1.89.0 test -p minifield-text-tokenizer --locked
 cargo +1.89.0 clippy -p minifield-text-tokenizer --all-targets --locked -- -D warnings
 ```
-
-The full generated oracle is deliberately outside Git. Run the ignored,
-hash-verified suites only with explicit artifact roots:
-
-```text
-MINIFIELD_TEXT_TOKENIZER_FIXTURE_ROOT=/absolute/.../fixtures/text-tokenizer-001 \
-MINIFIELD_TEXT_TOKENIZER_ASSET=/absolute/.../tokenizer.json \
-MINIFIELD_TEXT_TOKENIZER_UNICODE_PROFILE_ROOT=/absolute/.../fixtures/tokenizer-unicode-profile-001 \
-cargo +1.89.0 test -p minifield-text-tokenizer --locked -- --ignored
-```
-
-The tests verify the fixture and asset SHA-256 values before reading expected
-records. A missing, wrong, or altered configured path fails; no fallback source
-or retokenization substitutes for the oracle.

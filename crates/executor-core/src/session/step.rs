@@ -1,0 +1,798 @@
+//! Cooperative transactions. Starting a request admits all of its input; only a
+//! successful terminal prefill or an emission boundary publishes staged changes.
+
+use super::{
+    GenerateParams, Graph, InputChunk, OutputChunk, OutputKind, Session, SessionStep,
+    state::{MelSegment, State, Transfer},
+};
+use crate::{
+    ForwardTask, PointerTask, SequenceExecutor, SequenceOutput, SequencePrefix,
+    audio::{AudioRows, AudioTask},
+    codec::{
+        DecodeTask, DecoderState, FsqWaveformDecoder,
+        pipeline::{AudioGenerationPipeline, Frame},
+    },
+};
+use minifield_engine_api::{
+    CompletionPoll, EncoderOps, ExecutorError, InferenceCompletion, Result,
+};
+use std::{rc::Rc, vec::IntoIter};
+
+const QUANTUM: usize = 32;
+const CAPACITY: ExecutorError = ExecutorError::ResourceLimit("session context capacity exceeded");
+const CONDITIONING: ExecutorError =
+    ExecutorError::InvalidArgument("output needs compatible conditioning");
+const UNAVAILABLE: ExecutorError =
+    ExecutorError::InvalidArgument("modality unavailable for this model");
+const PARAMETERS: ExecutorError = ExecutorError::InvalidArgument("invalid generation parameters");
+const FINALIZED: ExecutorError = ExecutorError::InvalidArgument("decoder stream is finalized");
+
+fn checked_end(start: u64, rows: u64, max: u64) -> Result<u64> {
+    start
+        .checked_add(rows)
+        .filter(|&end| end <= max)
+        .ok_or(CAPACITY)
+}
+
+fn checked_rows(rows: &[Vec<f32>], width: usize) -> Result<()> {
+    if rows.is_empty() || rows.iter().any(|row| row.len() != width) {
+        return Err(ExecutorError::InvalidShape(
+            "expected nonempty time-major rows with the declared width",
+        ));
+    }
+    if rows.iter().flatten().any(|value| !value.is_finite()) {
+        return Err(ExecutorError::InvalidArgument("nonfinite conditioning"));
+    }
+    rows.len()
+        .checked_mul(width)
+        .filter(|&n| n <= isize::MAX as usize / size_of::<f32>())
+        .ok_or(CAPACITY)?;
+    Ok(())
+}
+
+fn root_output<B: EncoderOps>(graph: &Graph<B>) -> SequenceOutput {
+    let outputs = &graph.capabilities().outputs;
+    if !outputs.contains(&"logits") && !outputs.contains(&"classes") {
+        SequenceOutput::Hidden
+    } else if graph.predictor.is_some() {
+        SequenceOutput::ScoresAndHidden
+    } else {
+        SequenceOutput::Scores
+    }
+}
+
+fn decoder_capacity<B: EncoderOps>(
+    decoder: &FsqWaveformDecoder<B>,
+    state: &State<B>,
+    frames: u64,
+) -> Result<()> {
+    if state
+        .decoder
+        .as_ref()
+        .is_some_and(DecoderState::is_finished)
+    {
+        return Err(FINALIZED);
+    }
+    let pos = state.decoder.as_ref().map_or(0, DecoderState::position);
+    let rows = frames
+        .checked_mul(u64::from(decoder.config().frame_stack))
+        .ok_or(CAPACITY)?;
+    let end = checked_end(pos, rows, decoder.executor().limits().max_logical_tokens)?;
+    end.checked_mul(u64::from(decoder.config().hop_length))
+        .ok_or(CAPACITY)?;
+    Ok(())
+}
+
+fn poll_once<C: InferenceCompletion>(task: &mut C) -> Result<Option<C::Output>> {
+    match task.poll_step() {
+        CompletionPoll::Pending => Ok(None),
+        CompletionPoll::Ready(result) => result.map(Some),
+    }
+}
+
+enum Source<B: EncoderOps> {
+    Tokens(IntoIter<u32>),
+    Rows(IntoIter<Vec<f32>>),
+    Embeddings(IntoIter<f32>),
+    Mel { frames: Vec<Vec<f32>>, skip: usize },
+    Encoding(Box<AudioTask<B>>),
+}
+
+struct Prefill<B: EncoderOps> {
+    source: Source<B>,
+    prefix: Option<SequencePrefix<B>>,
+    position: u64,
+    mel: Option<MelSegment<B>>,
+    stable: usize,
+    save_edge: bool,
+    task: Option<ForwardTask<B>>,
+}
+
+impl<B: EncoderOps> Prefill<B> {
+    fn new(source: Source<B>, prefix: Option<SequencePrefix<B>>, position: u64) -> Self {
+        Self {
+            source,
+            prefix,
+            position,
+            mel: None,
+            stable: 0,
+            save_edge: false,
+            task: None,
+        }
+    }
+
+    fn mel(graph: &Graph<B>, state: &State<B>, max: u64, frames: Vec<Vec<f32>>) -> Result<Self> {
+        let encoder = graph.audio.as_ref().ok_or(UNAVAILABLE)?;
+        checked_rows(&frames, encoder.mel_bins() as usize)?;
+        if encoder.is_direct() {
+            let end = checked_end(state.position, frames.len() as u64, max)?;
+            return Ok(Self::new(
+                Source::Rows(frames.into_iter()),
+                state.prefix.clone(),
+                end,
+            ));
+        }
+        let stride = if encoder.downsampled() { 8 } else { 1 };
+        let previous = state.mel.as_ref();
+        let old = previous.map_or(0, |p| p.total);
+        let total = old.checked_add(frames.len()).ok_or(CAPACITY)?;
+        let count = total.div_ceil(stride);
+        if let Some(nested) = encoder.sequence() {
+            checked_end(0, count as u64, nested.limits().max_logical_tokens)?;
+        }
+        let position = checked_end(
+            state.position - old.div_ceil(stride) as u64,
+            count as u64,
+            max,
+        )?;
+        let complete = encoder.complete();
+        let skip = usize::from(!complete && stride > 1 && old >= stride);
+        // Retain a single aligned left stride and the unresolved right edge.
+        // Complete attention instead invalidates the whole contiguous segment.
+        let frames = if let Some(prior) = previous.filter(|p| !p.frames.is_empty()) {
+            let mut joined = Vec::new();
+            joined
+                .try_reserve_exact(prior.frames.len() + frames.len())
+                .map_err(|_| CAPACITY)?;
+            joined.extend(prior.frames.iter().cloned());
+            joined.extend(frames);
+            joined
+        } else {
+            frames
+        };
+        let keep = if complete {
+            total
+        } else if stride == 1 {
+            0
+        } else {
+            total.min(stride + total % stride)
+        };
+        let prefix = previous.map_or_else(|| state.prefix.clone(), |p| p.root_edge.clone());
+        let segment = MelSegment {
+            frames: Rc::new(frames[frames.len() - keep..].to_vec()),
+            total,
+            root_edge: prefix.clone(),
+            audio_edge: previous.and_then(|p| p.audio_edge.clone()),
+            audio_final: None,
+        };
+        let mut prefill = Self::new(Source::Mel { frames, skip }, prefix, position);
+        prefill.mel = Some(segment);
+        Ok(prefill)
+    }
+
+    fn projected(&mut self, output: AudioRows<B>) -> Result<()> {
+        let segment = self.mel.as_mut().ok_or(UNAVAILABLE)?;
+        segment.audio_edge = output.pre_edge;
+        segment.audio_final = output.prefix;
+        self.stable = output.stable_rows;
+        self.source = Source::Embeddings(output.rows.into_iter());
+        Ok(())
+    }
+
+    fn issue(&mut self, graph: &Graph<B>, root: &SequenceExecutor<B>) -> Result<()> {
+        let width = root.config().hidden_size as usize;
+        let bound = if self.stable == 0 {
+            QUANTUM
+        } else {
+            QUANTUM.min(self.stable)
+        };
+        let select = |count| {
+            if count > bound {
+                SequenceOutput::Hidden
+            } else {
+                root_output(graph)
+            }
+        };
+        let source = self.prefix.as_ref();
+        match &mut self.source {
+            Source::Mel { frames, skip } => {
+                let encoder = graph.audio.as_ref().ok_or(UNAVAILABLE)?;
+                let previous = self.mel.as_ref().and_then(|m| m.audio_edge.as_ref());
+                self.source = Source::Encoding(Box::new(encoder.begin(
+                    previous,
+                    std::mem::take(frames),
+                    *skip,
+                )?));
+            }
+            Source::Encoding(task) => {
+                if let Some(output) = poll_once(task.as_mut())? {
+                    self.projected(output)?;
+                }
+            }
+            Source::Tokens(ids) => {
+                let output = select(ids.len());
+                self.task = Some(root.forward_tokens(source, take(ids, bound), output)?);
+            }
+            Source::Rows(rows) => {
+                let output = select(rows.len());
+                let count = bound.min(rows.len());
+                let values = if count == 1 {
+                    rows.next().ok_or(CONDITIONING)?
+                } else {
+                    let mut flat = Vec::with_capacity(count * width);
+                    flat.extend(rows.by_ref().take(count).flatten());
+                    flat
+                };
+                self.task = Some(root.forward_embeddings(source, values, output)?);
+            }
+            Source::Embeddings(values) => {
+                let output = select(values.len() / width);
+                let rows = bound.min(values.len() / width);
+                self.save_edge = self.stable > 0 && rows == self.stable;
+                self.stable = self.stable.saturating_sub(rows);
+                self.task =
+                    Some(root.forward_embeddings(source, take(values, rows * width), output)?);
+            }
+        }
+        Ok(())
+    }
+
+    fn step(&mut self, graph: &Graph<B>, state: &mut State<B>) -> Result<Option<SessionStep>> {
+        let root = graph.root().ok_or(UNAVAILABLE)?;
+        let Some(task) = &mut self.task else {
+            self.issue(graph, root)?;
+            return Ok(None);
+        };
+        let Some(result) = poll_once(task)? else {
+            return Ok(None);
+        };
+        self.task = None;
+        let remaining = match &self.source {
+            Source::Tokens(ids) => ids.len(),
+            Source::Rows(rows) => rows.len(),
+            Source::Embeddings(values) => values.len(),
+            _ => return Err(UNAVAILABLE),
+        };
+        if self.save_edge
+            && let Some(segment) = &mut self.mel
+        {
+            segment.root_edge.clone_from(&result.prefix);
+        }
+        if remaining > 0 {
+            self.prefix = result.prefix;
+            return Ok(None);
+        }
+        state.set_root(result, root.config().hidden_size as usize);
+        state.position = self.position;
+        state.mel = self.mel.take();
+        Ok(Some(SessionStep::Prefilled))
+    }
+
+    fn cancel(&mut self) -> Result<()> {
+        if let Some(task) = &mut self.task {
+            task.cancel()
+        } else if let Source::Encoding(task) = &mut self.source {
+            task.cancel()
+        } else {
+            Ok(())
+        }
+    }
+}
+
+// Reuse the source allocation when it is the last (usually only) quantum.
+fn take<T>(source: &mut IntoIter<T>, count: usize) -> Vec<T> {
+    if source.len() <= count {
+        std::mem::take(source).collect()
+    } else {
+        source.by_ref().take(count).collect()
+    }
+}
+
+// Allocate the selected task slot once per request, not once per emitted step.
+// An empty slot marks the boundary immediately before starting another child.
+enum Child<B: EncoderOps> {
+    Immediate,
+    Token(Box<Option<(u32, ForwardTask<B>)>>),
+    Frame(Box<Option<AudioGenerationPipeline<B>>>),
+    Decode(Box<Option<DecodeTask<B>>>),
+}
+
+struct Generate<B: EncoderOps> {
+    request: GenerateParams,
+    remaining: u64,
+    rng: u64,
+    child: Child<B>,
+    // Allocated only for frames wholly consumed by the initial left trim.
+    unpublished: Option<Box<State<B>>>,
+}
+
+fn generated(chunk: Option<OutputChunk>, done: bool) -> SessionStep {
+    SessionStep::Generated { chunk, done }
+}
+
+fn samples(pcm: Vec<i16>, sample_rate: u32) -> Option<OutputChunk> {
+    (!pcm.is_empty()).then_some(OutputChunk::Pcm { pcm, sample_rate })
+}
+
+impl<B: EncoderOps> Generate<B> {
+    fn admit(
+        graph: &Graph<B>,
+        state: &State<B>,
+        max: u64,
+        request: GenerateParams,
+    ) -> Result<Self> {
+        let GenerateParams {
+            output,
+            max_steps,
+            sampling,
+            advance,
+            finish,
+        } = request;
+        let steps = max_steps.unwrap_or(0);
+        let outputs = &graph.capabilities().outputs;
+        let remaining = match output {
+            OutputKind::Classes | OutputKind::Pointers => {
+                if advance || max_steps.is_some() {
+                    return Err(PARAMETERS);
+                }
+                if (output == OutputKind::Classes
+                    && (!outputs.contains(&"classes") || state.scores.is_empty()))
+                    || (output == OutputKind::Pointers && state.pointer.is_none())
+                {
+                    return Err(CONDITIONING);
+                }
+                1
+            }
+            OutputKind::Tokens | OutputKind::Logits => {
+                if !outputs.contains(&"logits") || state.scores.is_empty() {
+                    return Err(CONDITIONING);
+                }
+                if steps == 0 || (!advance && (output != OutputKind::Logits || steps != 1)) {
+                    return Err(PARAMETERS);
+                }
+                sampling.validate(state.scores.len(), max)?;
+                if advance && !state.token_eos {
+                    checked_end(state.position, steps, max)?;
+                }
+                steps
+            }
+            OutputKind::Pcm if max_steps.is_none() => {
+                let decoder = graph.decoder.as_ref().ok_or(UNAVAILABLE)?;
+                let queued = (state.queue.len() - state.cursor) as u64;
+                if queued == 0 && (!finish || state.decoder.is_none()) {
+                    return Err(CONDITIONING);
+                }
+                decoder_capacity(decoder, state, queued)?;
+                queued
+            }
+            OutputKind::Codes | OutputKind::Pcm => {
+                let predictor = graph.predictor.as_ref().ok_or(UNAVAILABLE)?;
+                if steps == 0 || !advance {
+                    return Err(PARAMETERS);
+                }
+                if state.hidden.is_empty() {
+                    return Err(CONDITIONING);
+                }
+                sampling.validate(predictor.vocab_size(), max)?;
+                if !state.frame_eos {
+                    checked_end(state.position, steps, max)?;
+                }
+                if output == OutputKind::Pcm {
+                    if state.cursor != state.queue.len() {
+                        return Err(ExecutorError::InvalidArgument(
+                            "drain queued codes before prediction",
+                        ));
+                    }
+                    decoder_capacity(graph.decoder.as_ref().ok_or(UNAVAILABLE)?, state, steps)?;
+                } else if state.decoder.as_ref().is_some_and(|d| !d.is_finished()) {
+                    // A codes-only EOS cannot publish the waveform tail.
+                    return Err(ExecutorError::InvalidArgument(
+                        "finish the PCM stream before predicting codes",
+                    ));
+                }
+                steps
+            }
+        };
+        Ok(Self {
+            request,
+            remaining,
+            rng: sampling.seed.unwrap_or(state.rng),
+            child: match output {
+                OutputKind::Classes | OutputKind::Pointers => Child::Immediate,
+                OutputKind::Logits if !advance => Child::Immediate,
+                OutputKind::Tokens | OutputKind::Logits => Child::Token(Box::default()),
+                OutputKind::Pcm if max_steps.is_none() => Child::Decode(Box::default()),
+                OutputKind::Codes | OutputKind::Pcm => Child::Frame(Box::default()),
+            },
+            unpublished: None,
+        })
+    }
+
+    fn begin(&mut self, graph: &Graph<B>, state: &mut State<B>) -> Result<Option<SessionStep>> {
+        let sampling = self.request.sampling;
+        match &mut self.child {
+            Child::Immediate => {
+                let chunk = match self.request.output {
+                    OutputKind::Classes => OutputChunk::Classes(state.scores.as_ref().clone()),
+                    OutputKind::Pointers => {
+                        OutputChunk::Pointers(state.pointer.as_deref().ok_or(CONDITIONING)?.clone())
+                    }
+                    OutputKind::Logits => OutputChunk::Logits(state.scores.as_ref().clone()),
+                    _ => return Err(PARAMETERS),
+                };
+                return Ok(Some(generated(Some(chunk), true)));
+            }
+            Child::Token(slot) => {
+                if state.token_eos {
+                    return Ok(Some(generated(None, true)));
+                }
+                let root = graph.root().ok_or(UNAVAILABLE)?;
+                let prefix = state.prefix.as_ref().ok_or(CONDITIONING)?;
+                let id = sampling.sample(
+                    &state.scores,
+                    prefix.token_history().iter().copied(),
+                    &mut self.rng,
+                )?;
+                let task = root.forward_tokens(Some(prefix), vec![id], root_output(graph))?;
+                **slot = Some((id, task));
+            }
+            Child::Decode(slot) => {
+                let decoder = graph.decoder.as_ref().ok_or(UNAVAILABLE)?;
+                if self.remaining == 0 {
+                    return finish_stream(state, decoder);
+                }
+                let codes = state.queue.get(state.cursor).ok_or(CONDITIONING)?;
+                **slot = Some(match &state.decoder {
+                    Some(previous) => decoder.begin(previous, codes),
+                    None => decoder.begin(&decoder.initial_state(), codes),
+                }?);
+            }
+            Child::Frame(slot) => {
+                if state.frame_eos {
+                    return Ok(Some(generated(None, true)));
+                }
+                let predictor = graph.predictor.as_ref().ok_or(UNAVAILABLE)?;
+                let task = predictor.begin(
+                    Rc::clone(&state.hidden),
+                    Rc::clone(&state.history),
+                    sampling,
+                    self.rng,
+                )?;
+                **slot = Some(AudioGenerationPipeline::new(task));
+            }
+        }
+        Ok(None)
+    }
+
+    fn step(&mut self, graph: &Graph<B>, committed: &mut State<B>) -> Result<Option<SessionStep>> {
+        // The hidden trim transaction, when present, supplies all conditioning
+        // until a visible or terminal result makes the whole transaction public.
+        let mut staged = self.unpublished.take();
+        let state = staged.as_deref_mut().unwrap_or(committed);
+        let result = match &mut self.child {
+            Child::Token(slot) if slot.is_some() => {
+                let (id, task) = slot.as_mut().as_mut().ok_or(CONDITIONING)?;
+                let Some(result) = poll_once(task)? else {
+                    return Ok(None);
+                };
+                let id = *id;
+                let root = graph.root().ok_or(UNAVAILABLE)?;
+                **slot = None;
+                let previous =
+                    (self.request.output == OutputKind::Logits).then(|| Rc::clone(&state.scores));
+                state.set_root(result, root.config().hidden_size as usize);
+                state.position += 1;
+                state.rng = self.rng;
+                state.token_eos = Some(id) == root.config().eos_token_id;
+                self.remaining -= 1;
+                let chunk = match previous {
+                    Some(scores) => OutputChunk::Logits(Rc::unwrap_or_clone(scores)),
+                    None => OutputChunk::Token(id),
+                };
+                Some(generated(
+                    Some(chunk),
+                    self.remaining == 0 || state.token_eos,
+                ))
+            }
+            Child::Decode(slot) if slot.is_some() => {
+                let task = slot.as_mut().as_mut().ok_or(CONDITIONING)?;
+                if let Some(waveform) = poll_once(task)? {
+                    **slot = None;
+                    self.audio(graph, committed, &mut staged, None, Some(waveform))?
+                } else {
+                    None
+                }
+            }
+            Child::Frame(slot) if slot.is_some() => {
+                let pipeline = slot.as_mut().as_mut().ok_or(CONDITIONING)?;
+                let decoder = if self.request.output == OutputKind::Pcm {
+                    graph.decoder.as_ref()
+                } else {
+                    None
+                };
+                let frame = pipeline.step(
+                    graph.root().ok_or(UNAVAILABLE)?,
+                    state.prefix.as_ref(),
+                    root_output(graph),
+                    decoder,
+                    state.decoder.as_ref(),
+                )?;
+                if let Some(mut frame) = frame {
+                    **slot = None;
+                    if frame.prediction.eos {
+                        let terminal = if let Some(decoder) = decoder {
+                            finish_stream(state, decoder)?
+                        } else {
+                            Some(generated(None, true))
+                        };
+                        state.frame_eos = true;
+                        state.rng = frame.prediction.rng;
+                        state.mel = None;
+                        terminal
+                    } else {
+                        let waveform = frame.decoded.take();
+                        self.audio(graph, committed, &mut staged, Some(frame), waveform)?
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => self.begin(graph, state)?,
+        };
+        if result.is_some() {
+            if let Some(staged) = staged {
+                *committed = *staged;
+            }
+        } else {
+            self.unpublished = staged;
+        }
+        Ok(result)
+    }
+
+    fn audio(
+        &mut self,
+        graph: &Graph<B>,
+        committed: &mut State<B>,
+        staged: &mut Option<Box<State<B>>>,
+        frame: Option<Frame<B>>,
+        decoded: Option<(DecoderState<B>, Vec<i16>)>,
+    ) -> Result<Option<SessionStep>> {
+        self.remaining -= 1;
+        let done = self.remaining == 0;
+        let mut chunk = None;
+        let mut synthesis = None;
+        if let Some((mut next, mut pcm)) = decoded {
+            if done && self.request.finish {
+                pcm.extend(next.finish()?);
+            }
+            chunk = samples(
+                pcm,
+                graph
+                    .decoder
+                    .as_ref()
+                    .ok_or(UNAVAILABLE)?
+                    .config()
+                    .sample_rate,
+            );
+            synthesis = Some(next);
+        }
+        let invisible = !done && chunk.is_none() && self.request.output == OutputKind::Pcm;
+        if invisible && staged.is_none() {
+            *staged = Some(Box::new(committed.checkpoint(graph, Transfer::Save)?));
+        }
+        let target = staged.as_deref_mut().unwrap_or(committed);
+        if let Some(frame) = frame {
+            let root = graph.root().ok_or(UNAVAILABLE)?;
+            let result = frame.root.ok_or(CONDITIONING)?;
+            let prediction = frame.prediction;
+            if self.request.output == OutputKind::Codes {
+                chunk = Some(OutputChunk::Codes(prediction.codes.clone()));
+            }
+            target.set_root(result, root.config().hidden_size as usize);
+            target.position += 1;
+            self.rng = prediction.rng;
+            target.rng = self.rng;
+            Rc::make_mut(&mut target.history).push(prediction.codes);
+        } else {
+            target.mel = None;
+            target.cursor += 1;
+            if target.cursor == target.queue.len() {
+                target.cursor = 0;
+                target.queue = Rc::default();
+            }
+        }
+        if let Some(next) = synthesis {
+            target.decoder = Some(next);
+        }
+        Ok((!invisible).then_some(generated(chunk, done)))
+    }
+
+    fn cancel(&mut self) -> Result<()> {
+        match &mut self.child {
+            Child::Immediate => Ok(()),
+            Child::Token(slot) => slot
+                .as_mut()
+                .as_mut()
+                .map_or(Ok(()), |(_, task)| task.cancel()),
+            Child::Frame(slot) => slot
+                .as_mut()
+                .as_mut()
+                .map_or(Ok(()), AudioGenerationPipeline::cancel),
+            Child::Decode(slot) => slot
+                .as_mut()
+                .as_mut()
+                .map_or(Ok(()), InferenceCompletion::cancel),
+        }
+    }
+}
+
+fn finish_stream<B: EncoderOps>(
+    state: &mut State<B>,
+    decoder: &FsqWaveformDecoder<B>,
+) -> Result<Option<SessionStep>> {
+    let mut tail = state
+        .decoder
+        .clone()
+        .unwrap_or_else(|| decoder.initial_state());
+    let pcm = tail.finish()?;
+    state.decoder = Some(tail);
+    Ok(Some(generated(
+        samples(pcm, decoder.config().sample_rate),
+        true,
+    )))
+}
+
+enum Job<B: EncoderOps> {
+    Root(Box<Prefill<B>>),
+    Pointer(Box<PointerTask<B>>),
+    Codes(Vec<Vec<u32>>),
+    Generate(Generate<B>),
+}
+
+pub(super) struct Operation<B: EncoderOps>(Job<B>);
+
+impl<B: EncoderOps> Operation<B> {
+    pub fn cancel(&mut self) -> Result<()> {
+        match &mut self.0 {
+            Job::Root(task) => task.cancel(),
+            Job::Pointer(task) => task.cancel(),
+            Job::Generate(task) => task.cancel(),
+            Job::Codes(_) => Ok(()),
+        }
+    }
+
+    fn step(&mut self, graph: &Graph<B>, state: &mut State<B>) -> Result<Option<SessionStep>> {
+        graph.validate_live()?;
+        match &mut self.0 {
+            Job::Root(task) => task.step(graph, state),
+            Job::Generate(task) => task.step(graph, state),
+            Job::Pointer(task) => {
+                let Some(output) = poll_once(task.as_mut())? else {
+                    return Ok(None);
+                };
+                state.position = output.tokens as u64;
+                state.pointer = Some(Rc::new(output));
+                Ok(Some(SessionStep::Prefilled))
+            }
+            Job::Codes(rows) => {
+                state.position += rows.len() as u64;
+                state.mel = None;
+                if state.queue.is_empty() {
+                    state.queue = Rc::new(std::mem::take(rows));
+                } else {
+                    Rc::make_mut(&mut state.queue).append(rows);
+                }
+                Ok(Some(SessionStep::Prefilled))
+            }
+        }
+    }
+}
+
+impl<B: EncoderOps> Session<B> {
+    /// Admit one atomic prefill. No model work is recorded before the first poll.
+    pub fn prefill(&mut self, input: InputChunk) -> Result<()> {
+        self.check_idle()?;
+        let graph = &self.graph;
+        let max = self.limits.max_tokens;
+        let position = self.position();
+        let job = match input {
+            InputChunk::Tokens(ids) => {
+                let root = graph.root().ok_or(UNAVAILABLE)?;
+                let vocab = root.config().vocab_size;
+                if ids.is_empty() || vocab == 0 {
+                    return Err(CONDITIONING);
+                }
+                let end = checked_end(position, ids.len() as u64, max)?;
+                if ids.iter().any(|&id| id >= vocab) {
+                    return Err(ExecutorError::OutOfBounds("token outside vocabulary"));
+                }
+                Job::Root(Box::new(Prefill::new(
+                    Source::Tokens(ids.into_iter()),
+                    self.state.prefix.clone(),
+                    end,
+                )))
+            }
+            InputChunk::Embeddings(rows) => {
+                let root = graph.root().ok_or(UNAVAILABLE)?;
+                let end = checked_end(position, rows.len() as u64, max)?;
+                checked_rows(&rows, root.config().hidden_size as usize)?;
+                Job::Root(Box::new(Prefill::new(
+                    Source::Rows(rows.into_iter()),
+                    self.state.prefix.clone(),
+                    end,
+                )))
+            }
+            InputChunk::Mel(rows) => {
+                Job::Root(Box::new(Prefill::mel(graph, &self.state, max, rows)?))
+            }
+            InputChunk::Pointer(input) => {
+                checked_end(0, input.token_ids.len() as u64, max)?;
+                Job::Pointer(Box::new(
+                    graph.pointer().ok_or(UNAVAILABLE)?.begin_predict(input)?,
+                ))
+            }
+            InputChunk::Codes(rows) => {
+                let decoder = graph.decoder.as_ref().ok_or(UNAVAILABLE)?;
+                let config = decoder.config();
+                if rows.is_empty()
+                    || rows
+                        .iter()
+                        .any(|row| row.len() != config.codebook_count as usize)
+                {
+                    return Err(ExecutorError::InvalidShape("expected complete code frames"));
+                }
+                if rows
+                    .iter()
+                    .flatten()
+                    .any(|&code| code >= config.codebook_size)
+                {
+                    return Err(ExecutorError::OutOfBounds("code outside codebook"));
+                }
+                checked_end(position, rows.len() as u64, max)?;
+                let queued = self.state.queue.len() - self.state.cursor;
+                decoder_capacity(decoder, &self.state, (queued + rows.len()) as u64)?;
+                Job::Codes(rows)
+            }
+        };
+        self.start(Operation(job));
+        Ok(())
+    }
+
+    /// Admit an emission request. Sampling, decoding and prefix mutation are deferred.
+    pub fn generate(&mut self, request: GenerateParams) -> Result<()> {
+        self.check_idle()?;
+        let task = Generate::admit(&self.graph, &self.state, self.limits.max_tokens, request)?;
+        self.start(Operation(Job::Generate(task)));
+        Ok(())
+    }
+
+    /// Advance one scheduling quantum and publish at most one visible result.
+    pub fn poll(&mut self) -> CompletionPoll<SessionStep> {
+        let Some(operation) = &mut self.pending else {
+            return CompletionPoll::Ready(Err(ExecutorError::CompletionConsumed));
+        };
+        match operation.step(&self.graph, &mut self.state) {
+            Ok(None) => CompletionPoll::Pending,
+            Ok(Some(step)) => {
+                if !matches!(step, SessionStep::Generated { done: false, .. }) {
+                    self.pending = None;
+                }
+                CompletionPoll::Ready(Ok(step))
+            }
+            Err(error) => {
+                self.pending = None;
+                CompletionPoll::Ready(Err(error))
+            }
+        }
+    }
+}

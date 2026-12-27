@@ -3,8 +3,9 @@
 use minifield_backend_cpu::CpuBackend;
 use minifield_engine_api::{ExecutorError, MemoryAssetProvider, ResourceLimits, Shape};
 use minifield_executor_core::{
-    Lfm2StorageDType, Lfm2WeightFormat, Lfm2WeightPlan, LoadRequest, LoaderLimits, LoaderPoll,
-    StorageDType, WeightLayout, WeightLoadTask, WeightPlan, WeightRequirement, parse_lfm2_config,
+    LoadRequest, LoaderLimits, LoaderPoll, ModelWeightPlan, SequenceStorageDType, StorageDType,
+    WeightFormat, WeightLayout, WeightLoadTask, WeightPlan, WeightRequirement,
+    parse_sequence_config,
 };
 use sha2::{Digest, Sha256};
 
@@ -77,17 +78,17 @@ fn signed_code_admission_rejects_reserved_value_before_upload() {
 }
 #[test]
 fn f16_and_int8_role_plans_keep_protected_embedding_and_head_dense() {
-    let config=serde_json::to_vec(&serde_json::json!({"model_type":"lfm2","hidden_size":128,"intermediate_size":128,"num_attention_heads":2,"num_key_value_heads":1,"conv_L_cache":3,"vocab_size":256,"num_hidden_layers":1,"rope_theta":10000.0,"layer_types":["conv"],"dtype":"float16","tie_word_embeddings":true,"norm_eps":0.00001,"block_norm_eps":0.00001})).unwrap();
-    let config = parse_lfm2_config(&config).unwrap();
-    assert_eq!(config.weight_storage_dtype, Lfm2StorageDType::F16);
+    let config=serde_json::to_vec(&serde_json::json!({"model_type":"synthetic","hidden_size":128,"intermediate_size":128,"num_attention_heads":2,"num_key_value_heads":1,"conv_L_cache":3,"vocab_size":256,"num_hidden_layers":1,"rope_theta":10000.0,"layer_types":["conv"],"dtype":"float16","tie_word_embeddings":true,"norm_eps":0.00001,"block_norm_eps":0.00001})).unwrap();
+    let config = parse_sequence_config(&config).unwrap();
+    assert_eq!(config.weight_storage_dtype, SequenceStorageDType::F16);
     let overrides = std::collections::HashMap::from([(
         "model.layers.0.feed_forward.w1.weight".to_owned(),
-        Lfm2WeightFormat::Int8V1,
+        WeightFormat::Int8V1,
     )]);
-    let plan = Lfm2WeightPlan::from_config_classifier_with_quantization(
+    let plan = ModelWeightPlan::from_config_classifier_with_quantization(
         config,
         8,
-        Lfm2WeightFormat::MixedV1,
+        WeightFormat::MixedV1,
         &overrides,
     )
     .unwrap();

@@ -2,8 +2,9 @@
 
 use super::{CpuBackend, CpuCompletion};
 use minifield_engine_api::{
-    AllocationClass, CompletionPoll, Conv2dStride2Spec, ExecutorError, FenceRetirement, GqaSpec,
-    InferenceCompletion, InferenceOps, PackedHeadSpec, ResourceLimits, RotarySpec, Shape, TokenIds,
+    AllocationClass, CompletionPoll, Conv2dStride2Spec, EncoderOps, EncoderSegments, ExecutorError,
+    FenceRetirement, GqaSpec, InferenceCompletion, InferenceOps, PackedHeadSpec, ResourceLimits,
+    RotarySpec, Shape, TokenIds,
 };
 use std::rc::Rc;
 
@@ -507,6 +508,60 @@ fn partial_rope_rotates_prefix_and_preserves_zero_tail() {
         .expect("k_ref");
     assert_close(q_fused.as_slice(), q_ref.as_slice(), 1e-6);
     assert_close(k_fused.as_slice(), k_ref.as_slice(), 1e-6);
+}
+
+#[test]
+fn bidirectional_gqa_averages_only_the_symmetric_window_in_each_segment() {
+    let mut backend = CpuBackend::new(15, limits());
+    let segments = EncoderSegments::new(vec![3, 3, 3, 3, 4, 4, 4, 0]).expect("segments");
+    let query_shape = Shape::new(&[8, 2]).expect("query shape");
+    let kv_shape = Shape::new(&[8, 1]).expect("KV shape");
+    let query = backend.allocate_f32(query_shape).expect("zero query");
+    let key = backend.allocate_f32(kv_shape).expect("zero key");
+    let value = backend
+        .upload_f32(kv_shape, &[2.0, 4.0, 12.0, 20.0, 30.0, 60.0, 120.0, 900.0])
+        .expect("value");
+    let mut output = backend.allocate_f32(query_shape).expect("output");
+    let base = GqaSpec::new(2, 1, 1).expect("GQA");
+    let full = [9.5, 9.5, 9.5, 9.5, 70.0, 70.0, 70.0, 0.0];
+    for (window, expected) in [
+        (Some(1), [2.0, 4.0, 12.0, 20.0, 30.0, 60.0, 120.0, 0.0]),
+        (Some(2), [3.0, 6.0, 12.0, 16.0, 45.0, 70.0, 90.0, 0.0]),
+        (Some(3), [6.0, 9.5, 9.5, 12.0, 70.0, 70.0, 70.0, 0.0]),
+        (Some(u32::MAX), full),
+        (None, full),
+    ] {
+        let spec = window.map_or(base, |w| base.with_window(w).expect("window"));
+        backend
+            .bidirectional_gqa(&mut output, &query, &key, &value, &segments, spec)
+            .expect("segmented attention");
+        for (row, mean) in output.as_slice().chunks_exact(2).zip(expected) {
+            assert_close(row, &[mean; 2], 1e-5);
+        }
+    }
+}
+
+#[test]
+fn bidirectional_gqa_does_not_evaluate_excluded_dot_products() {
+    let mut backend = CpuBackend::new(16, limits());
+    let segments = EncoderSegments::single(3).expect("segments");
+    let shape = Shape::new(&[3, 1]).expect("shape");
+    let query = backend
+        .upload_f32(shape, &[f32::MAX, 0.0, 0.0])
+        .expect("query");
+    let key = backend
+        .upload_f32(shape, &[0.0, 0.0, f32::MAX])
+        .expect("key");
+    let value = backend.upload_f32(shape, &[2.0, 4.0, 12.0]).expect("value");
+    let mut output = backend.allocate_f32(shape).expect("output");
+    let spec = GqaSpec::new(1, 1, 1)
+        .expect("GQA")
+        .with_window(2)
+        .expect("window");
+    backend
+        .bidirectional_gqa(&mut output, &query, &key, &value, &segments, spec)
+        .expect("masked product must not overflow");
+    assert_close(output.as_slice(), &[3.0, 6.0, 8.0], 1e-6);
 }
 
 #[test]

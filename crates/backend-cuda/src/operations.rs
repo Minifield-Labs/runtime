@@ -1,8 +1,8 @@
 //! Checked finite CUDA operations.
 
 use crate::{
-    Bucket, CudaBackend, CudaBuffer, CudaFence, CudaFenceRetirement, CudaReadback, encode_words,
-    kernels::Kernel, p, product,
+    Bucket, CudaBackend, CudaBuffer, CudaFence, CudaFenceRetirement, CudaReadback, ReadbackStaging,
+    encode_words, kernels::Kernel, p, product,
 };
 use minifield_engine_api::{
     AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, Conv2dStride2Spec, DType,
@@ -331,11 +331,7 @@ impl CudaBackend {
         if rows == 0 {
             return Ok(());
         }
-        let window = if bidirectional {
-            0
-        } else {
-            spec.window_size().unwrap_or(0)
-        };
+        let window = spec.window_size().unwrap_or(0);
         if let Some((kv_heads, group_size, head_dim)) = Self::flash_attention_admitted(spec) {
             // Split-K FlashDecoding for T=1 long-context causal decode.
             if !bidirectional && tokens == 1 {
@@ -648,9 +644,10 @@ impl InferenceOps for CudaBackend {
     }
 
     fn fence(&self) -> Result<CudaFence> {
+        let submission = self.device.prepare_submission()?;
         Ok(CudaFence::new(
             Rc::clone(&self.device),
-            self.device.submit()?,
+            self.device.submit(submission)?,
         ))
     }
 
@@ -659,16 +656,16 @@ impl InferenceOps for CudaBackend {
         let bytes = buffer.descriptor.layout.byte_extent();
         let copy_len = usize::try_from(bytes)
             .map_err(|_| ExecutorError::ResourceLimit("CUDA readback exceeds address space"))?;
-        let alloc_len = copy_len.max(4);
-        self.device.reap();
+        let source = buffer.allocation.raw()?;
+        let mut submission = self.device.prepare_submission()?;
         let pool_bytes = self.device.pool.borrow().total_bytes;
         let reserved = self.device.accounting.borrow_mut().reserve_buffers(
             Bucket::Pending,
-            &[bytes, bytes],
+            &[bytes.max(4), bytes],
             pool_bytes,
             self.device.limits,
         )?;
-        let staging = match self.device.raw.alloc_pinned(alloc_len) {
+        let pinned = match self.device.raw.alloc_pinned(copy_len.max(4)) {
             Ok(s) => s,
             Err(err) => {
                 self.device
@@ -678,35 +675,18 @@ impl InferenceOps for CudaBackend {
                 return Err(err);
             }
         };
-        let copy_res = buffer
-            .allocation
-            .raw()
-            .and_then(|src| self.device.raw.copy_dtoh_async(&staging, src, copy_len));
-        if let Err(err) = copy_res {
-            self.device
-                .accounting
-                .borrow_mut()
-                .subtract(Bucket::Pending, reserved);
-            return Err(err);
-        }
-        self.device.retain(&[Rc::clone(&buffer.allocation)]);
-        let submission = match self.device.submit() {
-            Ok(s) => s,
-            Err(err) => {
-                self.device
-                    .accounting
-                    .borrow_mut()
-                    .subtract(Bucket::Pending, reserved);
-                return Err(err);
-            }
-        };
-        Ok(CudaReadback::new(
-            Rc::clone(&self.device),
-            submission,
-            staging,
-            bytes,
+        let staging = Rc::new(ReadbackStaging {
+            pinned,
+            bytes: copy_len,
             reserved,
-        ))
+            accounting: Rc::clone(&self.device.accounting),
+        });
+        submission.readback = Some((Rc::clone(&buffer.allocation), Rc::clone(&staging)));
+        self.device
+            .raw
+            .copy_dtoh_async(&staging.pinned, source, copy_len)?;
+        let result = self.device.submit(submission)?;
+        Ok(CudaReadback::new(Rc::clone(&self.device), result, staging))
     }
 
     fn copy(&self, output: &mut CudaBuffer, input: &CudaBuffer) -> Result<()> {

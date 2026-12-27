@@ -1,6 +1,7 @@
 // Fused and narrow-SIMD Metal 3 kernels:
 // - rms_norm_simd32: 1-SIMD (32 threads) zero-barrier norm for width in [32, 255], width % 32 == 0.
 // - add_rms_norm_simd: fused residual add + RMSNorm with 1-barrier dual-SIMD reduction.
+// - rms_norm_add and layer_norm: row normalization with post-residual or column bias.
 // - qk_norm_rope_simd: fused Q/K head RMSNorm + split-half RoPE (zero barrier, zero TG SRAM).
 // - causal_conv_step: fused T=1 depthwise causal gated short-conv + shifted history write.
 
@@ -52,7 +53,7 @@ kernel void add_rms_norm_simd(device float *sum_out [[buffer(0)]],
     device float *s_row = sum_out + row * width;
     device float *n_row = normed_out + row * width;
 
-    // Fast path: width <= 1024 and multiple of 4 (covers LFM2 H=1024) keeps
+    // Fast path: width <= 1024 and multiple of 4 keeps
     // each thread's float4 sum in registers with zero DRAM reload.
     if (width <= 1024u && (width & 3u) == 0u) {
         uint width4 = width >> 2;
@@ -110,6 +111,61 @@ kernel void add_rms_norm_simd(device float *sum_out [[buffer(0)]],
             n_row[col] = s_row[col] * inv_rms * weights[col];
         }
     }
+}
+
+// Params: [rows, width, epsilon_bits]. A row is owned by either one scalar
+// thread or one full SIMD group. Only LayerNorm centers the input; RMS uses
+// the unmodified input and adds the residual after applying the gain.
+template <bool Centered, uint Stride>
+inline void affine_norm_row(device float *out, device const float *in,
+                            device const float *weights, device const float *shift,
+                            constant Params &p, uint row, uint lane) {
+    if (row >= p.v[0]) return;
+    uint width = p.v[1], base = row * width;
+    float mean = 0.0f;
+    if (Centered) {
+        float sum = 0.0f;
+        for (uint col = lane; col < width; col += Stride) sum += in[base + col];
+        if (Stride > 1u) sum = simd_sum(sum);
+        mean = sum / float(width);
+    }
+    float squares = 0.0f;
+    for (uint col = lane; col < width; col += Stride) {
+        float x = in[base + col] - mean;
+        squares += x * x;
+    }
+    if (Stride > 1u) squares = simd_sum(squares);
+    float inverse = rsqrt(squares / float(width) + as_type<float>(p.v[2]));
+    for (uint col = lane; col < width; col += Stride) {
+        float normalized = (in[base + col] - mean) * inverse * weights[col];
+        out[base + col] = normalized + shift[Centered ? col : base + col];
+    }
+}
+
+kernel void rms_norm_add(device float *out [[buffer(0)]], device const float *in [[buffer(1)]],
+                         device const float *weights [[buffer(2)]], device const float *residual [[buffer(3)]],
+                         constant Params &p [[buffer(8)]], uint row [[thread_position_in_grid]]) {
+    affine_norm_row<false, 1u>(out, in, weights, residual, p, row, 0u);
+}
+
+kernel void rms_norm_add_simd32(device float *out [[buffer(0)]], device const float *in [[buffer(1)]],
+                                device const float *weights [[buffer(2)]], device const float *residual [[buffer(3)]],
+                                constant Params &p [[buffer(8)]], uint row [[threadgroup_position_in_grid]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+    affine_norm_row<false, 32u>(out, in, weights, residual, p, row, lane);
+}
+
+kernel void layer_norm(device float *out [[buffer(0)]], device const float *in [[buffer(1)]],
+                       device const float *weights [[buffer(2)]], device const float *bias [[buffer(3)]],
+                       constant Params &p [[buffer(8)]], uint row [[thread_position_in_grid]]) {
+    affine_norm_row<true, 1u>(out, in, weights, bias, p, row, 0u);
+}
+
+kernel void layer_norm_simd32(device float *out [[buffer(0)]], device const float *in [[buffer(1)]],
+                              device const float *weights [[buffer(2)]], device const float *bias [[buffer(3)]],
+                              constant Params &p [[buffer(8)]], uint row [[threadgroup_position_in_grid]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+    affine_norm_row<true, 32u>(out, in, weights, bias, p, row, lane);
 }
 
 // Params: [tokens, q_heads, kv_heads, head_dim, epsilon_bits].

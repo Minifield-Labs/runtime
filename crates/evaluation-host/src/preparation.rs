@@ -10,8 +10,9 @@ use crate::{
 };
 use minifield_engine_api::TokenChunk;
 use minifield_executor_core::{
-    EncoderInput, EncoderLimits, Lfm2Classifier, Lfm2ExecutionLimits, Lfm2ExecutionOptions,
-    Lfm2Lut2Mode, Lfm2PointerEncoder, Lfm2Prefix,
+    EncoderInput, EncoderLimits, SequenceClassifier, SequenceExecutionLimits,
+    SequenceExecutionOptions, SequenceLut2Mode, SequencePointerEncoder, SequencePrefix,
+    session::{ResidentModel, Session, SessionLimits},
 };
 use minifield_text_tokenizer::{EncodeOptions, Tokenizer, TokenizerLimits};
 use std::{cell::RefCell, rc::Rc, time::Instant};
@@ -21,11 +22,18 @@ pub(crate) trait PreparedModel {
     fn snapshot(&self) -> HostResult<Snapshot>;
 }
 
-fn lut2(mode: &str) -> HostResult<Lfm2Lut2Mode> {
+// Both specialized constructors already apply the request's context limit.
+fn open_session<B: HostBackend>(resident: &ResidentModel<B>) -> HostResult<Session<B>> {
+    Ok(resident.open(SessionLimits {
+        max_tokens: resident.capabilities().max_tokens,
+    })?)
+}
+
+fn lut2(mode: &str) -> HostResult<SequenceLut2Mode> {
     match mode {
-        "raw" | "off" => Ok(Lfm2Lut2Mode::Off),
-        "down" => Ok(Lfm2Lut2Mode::DownOnly),
-        "auto" => Ok(Lfm2Lut2Mode::Auto),
+        "raw" | "off" => Ok(SequenceLut2Mode::Off),
+        "down" => Ok(SequenceLut2Mode::DownOnly),
+        "auto" => Ok(SequenceLut2Mode::Auto),
         _ => Err("unknown LUT2 policy".into()),
     }
 }
@@ -88,10 +96,10 @@ fn classifier_tokens(cases: &[Case], tokenizer: &[u8], context: u64) -> HostResu
 }
 
 pub(crate) struct Classifier<B: HostBackend> {
-    model: Lfm2Classifier<B>,
+    session: Session<B>,
     encoded: Vec<Vec<u32>>,
     common: usize,
-    base: Option<Lfm2Prefix<B>>,
+    base: Option<SequencePrefix<B>>,
     classes: u32,
 }
 
@@ -115,28 +123,34 @@ impl<B: HostBackend> Classifier<B> {
         }
         let classes = request.classes.ok_or("classes missing")?;
         let weights = loading::classifier(asset, &mut backend, classes, limit)?;
-        let mut model = Lfm2Classifier::new_with_options(
+        let classifier = SequenceClassifier::new_with_options(
             backend,
             weights,
-            Lfm2ExecutionLimits {
+            SequenceExecutionLimits {
                 max_logical_tokens: request.context,
             },
-            Lfm2ExecutionOptions {
+            SequenceExecutionOptions {
                 lut2_mode: lut2(&request.lut2_mode)?,
                 max_lut2_bytes: request.max_lut2_bytes,
             },
         )?;
+        let resident = ResidentModel::from_classifier(classifier)?;
+        let vocab_size = resident.config().vocab_size;
+        if encoded.iter().flatten().any(|&id| id >= vocab_size) {
+            return Err("classifier token ID exceeds model vocabulary".into());
+        }
+        let mut session = open_session(&resident)?;
         check(limit)?;
         let base = if common > 0 {
-            Some(wait(
-                &mut model.prefill_base(TokenChunk::all(&encoded[0][..common]))?,
-                limit,
-            )?)
+            let mut task = session
+                .classifier_mut()?
+                .prefill_base(TokenChunk::all(&encoded[0][..common]))?;
+            Some(wait(&mut task, limit)?)
         } else {
             None
         };
         Ok(Self {
-            model,
+            session,
             encoded,
             common,
             base,
@@ -152,15 +166,14 @@ impl<B: HostBackend> PreparedModel for Classifier<B> {
             .encoded
             .get(index)
             .ok_or("classifier case index exceeds prepared inputs")?;
+        let classifier = self.session.classifier_mut()?;
         let output = if let Some(base) = &self.base {
             wait(
-                &mut self
-                    .model
-                    .classify_tail(base, TokenChunk::all(&ids[self.common..]))?,
+                &mut classifier.classify_tail(base, TokenChunk::all(&ids[self.common..]))?,
                 limit,
             )?
         } else {
-            wait(&mut self.model.classify(TokenChunk::all(ids))?, limit)?
+            wait(&mut classifier.classify(TokenChunk::all(ids))?, limit)?
         };
         if output.len() != usize::try_from(self.classes)? {
             return Err("classifier output width differs from classes".into());
@@ -173,12 +186,14 @@ impl<B: HostBackend> PreparedModel for Classifier<B> {
         ))
     }
     fn snapshot(&self) -> HostResult<Snapshot> {
-        self.model.inspect_backend(measurement::snapshot)?
+        self.session
+            .classifier()?
+            .inspect_backend(measurement::snapshot)?
     }
 }
 
 pub(crate) struct Pointer<B: HostBackend> {
-    model: Lfm2PointerEncoder<B>,
+    session: Session<B>,
     shared: Rc<RefCell<B>>,
     inputs: Vec<EncoderInput>,
 }
@@ -196,7 +211,7 @@ impl<B: HostBackend> Pointer<B> {
             .collect::<HostResult<Vec<_>>>()?;
         let weights = loading::pointer(asset, &mut backend, limit)?;
         let shared = Rc::new(RefCell::new(backend));
-        let model = Lfm2PointerEncoder::new(
+        let encoder = SequencePointerEncoder::new(
             Rc::clone(&shared),
             Rc::new(weights),
             EncoderLimits {
@@ -204,13 +219,14 @@ impl<B: HostBackend> Pointer<B> {
                 max_questions: 64,
             },
         )?;
+        let mut session = open_session(&ResidentModel::from_pointer(encoder)?)?;
         // Validate every frozen case without recording work, before any timed cycle.
         for input in &inputs {
-            drop(model.begin_predict(input.clone())?);
+            drop(session.pointer_mut()?.begin_predict(input.clone())?);
         }
         check(limit)?;
         Ok(Self {
-            model,
+            session,
             shared,
             inputs,
         })
@@ -223,8 +239,8 @@ impl<B: HostBackend> PreparedModel for Pointer<B> {
             .inputs
             .get(index)
             .ok_or("pointer case index exceeds prepared inputs")?;
-        let output =
-            prediction::pointer(wait(&mut self.model.begin_predict(input.clone())?, limit)?)?;
+        let mut task = self.session.pointer_mut()?.begin_predict(input.clone())?;
+        let output = prediction::pointer(wait(&mut task, limit)?)?;
         check(limit)?;
         Ok(output)
     }

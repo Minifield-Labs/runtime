@@ -1,4 +1,4 @@
-"""Deterministic synthetic LFM2 input generator for loader and converter tests."""
+"""Deterministic synthetic sequence generator for loader and converter tests."""
 
 from pathlib import Path
 
@@ -13,7 +13,7 @@ from .tokenizer import BOS, profile_components
 
 def fixture_config() -> dict:
     return {
-        "model_type": "lfm2",
+        "model_type": "synthetic-hybrid",
         "hidden_size": 128,
         "intermediate_size": 128,
         "num_attention_heads": 4,

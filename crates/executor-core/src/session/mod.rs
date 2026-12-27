@@ -1,0 +1,118 @@
+//! Single-lane admission, resident models and independent, cooperative inference sessions.
+//!
+//! Supply one backend handle per device lane. Loading a bundle publishes its complete graph
+//! after upload; opening a session shares those weights, not another session's cursor or cache.
+
+use crate::{
+    EncoderInput, LoaderLimits, PointerOutput, SequenceExecutionOptions, StorageDType, WeightFormat,
+};
+
+#[cfg(test)]
+mod fixtures;
+mod load;
+pub(crate) mod media;
+mod resident;
+pub(crate) mod schema;
+mod state;
+mod step;
+#[cfg(test)]
+mod tests;
+
+pub use crate::codec::Sampling;
+pub use load::BundleLoadTask;
+pub use resident::ResidentModel;
+pub use state::Session;
+
+use resident::{Graph, Views};
+
+/// Owned assets. The task releases source storage on cancellation or completion.
+pub enum BundleSource {
+    Safetensors { config: Vec<u8>, weights: Vec<u8> },
+    Gguf { bytes: Vec<u8>, repack_int8: bool },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BundleOptions {
+    pub loader: LoaderLimits,
+    /// Host ceiling for the logical cursor, intersected with declared model positions.
+    pub max_tokens: u64,
+    /// Supplied by the host for identity reporting; use zeroes without a tokenizer.
+    pub tokenizer_hash: [u8; 32],
+    pub execution: SequenceExecutionOptions,
+}
+
+/// Whole-bundle evidence, including auxiliary towers. A tied table contributes only once.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BundleInventory {
+    /// Logical, unpacked trainable scalars. Scale streams and runtime repacks are excluded.
+    pub parameter_count: u64,
+    /// Unique admitted floating representations, including those of packed scales.
+    pub formats: Vec<StorageDType>,
+    /// Actual matrix schemes, not the outer container or its mixed-format marker.
+    pub packed: Vec<WeightFormat>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModelCapabilities {
+    pub inputs: Vec<&'static str>,
+    pub outputs: Vec<&'static str>,
+    pub max_tokens: u64,
+    pub sample_rate: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SessionLimits {
+    pub max_tokens: u64,
+}
+
+pub type SnapshotId = u64;
+
+/// Rows are time-major. Pointer input is a single complete, segmented request.
+#[derive(Clone, Debug, PartialEq)]
+pub enum InputChunk {
+    Tokens(Vec<u32>),
+    Embeddings(Vec<Vec<f32>>),
+    Mel(Vec<Vec<f32>>),
+    Codes(Vec<Vec<u32>>),
+    Pointer(EncoderInput),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OutputKind {
+    Tokens,
+    Logits,
+    Classes,
+    Pointers,
+    Codes,
+    Pcm,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GenerateParams {
+    pub output: OutputKind,
+    pub max_steps: Option<u64>,
+    pub sampling: Sampling,
+    /// Commit the selected token or feedback after each advancing prediction.
+    pub advance: bool,
+    /// Emit the remaining waveform overlap and end this decoder stream.
+    pub finish: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SessionStep {
+    Prefilled,
+    Generated {
+        chunk: Option<OutputChunk>,
+        done: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum OutputChunk {
+    Token(u32),
+    Logits(Vec<f32>),
+    Classes(Vec<f32>),
+    Pointers(PointerOutput),
+    Codes(Vec<u32>),
+    Pcm { pcm: Vec<i16>, sample_rate: u32 },
+}

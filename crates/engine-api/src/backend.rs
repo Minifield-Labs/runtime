@@ -285,7 +285,7 @@ impl PackedHeadSpec {
 
 /// Explicit split-half `RoPE` descriptor. The first and second contiguous halves rotate together.
 ///
-/// When `rotary_dim < heads.head_dim()`, zero-tail LFM3 partial rotary applies:
+/// When `rotary_dim < heads.head_dim()`, partial rotary applies:
 /// pairs `(col, col + head_dim / 2)` for `col < rotary_dim / 2` rotate with
 /// `inv_freq = 1 / theta^(2 * col / head_dim)`, while pairs with `col >= rotary_dim / 2`
 /// pass through unchanged (`cos = 1.0, sin = 0.0`).
@@ -338,11 +338,14 @@ impl RotarySpec {
     }
 }
 
-/// Causal grouped-query attention descriptor. Each key/value head serves a contiguous group
+/// Grouped-query attention descriptor. Each key/value head serves a contiguous group
 /// of query heads; repeated physical KV buffers are deliberately unsupported.
 ///
-/// When `window_size` is `Some(w)`, a causal query at position `q_pos` attends only to
-/// `start..=q_pos` where `start = (q_pos + 1).saturating_sub(u64::from(w))`.
+/// With no window, causal queries attend to all keys up to and including the query
+/// position, and complete-sequence queries attend to their entire active segment.
+/// `Some(w)` additionally requires `q - k < w` for causal keys `k <= q` (including
+/// cached positions), or `|q - k| < w` in the same segment for bidirectional queries.
+/// The window is nonzero; a window of one permits only the query's own position.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GqaSpec {
     query_heads: PackedHeadSpec,

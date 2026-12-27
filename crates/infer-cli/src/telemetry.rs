@@ -54,9 +54,6 @@ pub fn report(mut record: Value) {
         return;
     };
     record["origin"] = origin;
-    record["hardware"] = json!({ "kind": "cpu", "vendor": null, "architecture": match std::env::consts::ARCH {
-        "aarch64" | "arm" => "arm", "x86_64" => "x64", other => other,
-    }});
     record["platform"] = json!({ "host": "native", "os": { "family": std::env::consts::OS, "major_version": null }, "browser": null });
     let body = record.to_string() + "\n";
     let (tx, rx) = mpsc::sync_channel(1);

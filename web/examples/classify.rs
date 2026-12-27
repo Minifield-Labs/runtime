@@ -8,9 +8,10 @@ use minifield_engine_api::{
     CompletionPoll, InferenceCompletion, MemoryAssetProvider, ResourceLimits, TokenChunk,
 };
 use minifield_executor_core::{
-    Lfm2Classifier, Lfm2ExecutionLimits, Lfm2ExecutionOptions, Lfm2LayerWeightRole,
-    Lfm2LoadRequest, Lfm2Lut2Mode, Lfm2TypedWeights, Lfm2WeightFormat, Lfm2WeightLoadTask,
-    Lfm2WeightRole, LoaderLimits, LoaderPoll,
+    LayerWeightRole, LoaderLimits, LoaderPoll, ModelLoadRequest, ModelTypedWeights,
+    ModelWeightLoadTask, ModelWeightRole, SequenceClassifier, SequenceExecutionLimits,
+    SequenceExecutionOptions, SequenceLut2Mode, WeightFormat,
+    session::{ResidentModel, Session, SessionLimits},
 };
 use minifield_text_tokenizer::{EncodeOptions, Tokenizer, TokenizerLimits};
 use serde_json::{Value, json};
@@ -32,7 +33,7 @@ struct Options {
     tokenizer: PathBuf,
     classes: u32,
     context: u64,
-    lut2: Lfm2Lut2Mode,
+    lut2: SequenceLut2Mode,
     cached: bool,
     max_lut2_bytes: u64,
     deadline: Duration,
@@ -48,20 +49,20 @@ fn boolean(value: &str) -> HostResult<bool> {
     }
 }
 
-fn lut2_mode(value: &str) -> HostResult<Lfm2Lut2Mode> {
+fn lut2_mode(value: &str) -> HostResult<SequenceLut2Mode> {
     match value {
-        "raw" | "off" => Ok(Lfm2Lut2Mode::Off),
-        "down" => Ok(Lfm2Lut2Mode::DownOnly),
-        "auto" => Ok(Lfm2Lut2Mode::Auto),
+        "raw" | "off" => Ok(SequenceLut2Mode::Off),
+        "down" => Ok(SequenceLut2Mode::DownOnly),
+        "auto" => Ok(SequenceLut2Mode::Auto),
         _ => Err(format!("expected raw, off, down, or auto; got {value:?}").into()),
     }
 }
 
-fn mode_name(mode: Lfm2Lut2Mode) -> &'static str {
+fn mode_name(mode: SequenceLut2Mode) -> &'static str {
     match mode {
-        Lfm2Lut2Mode::Off => "raw",
-        Lfm2Lut2Mode::DownOnly => "down",
-        Lfm2Lut2Mode::Auto => "auto",
+        SequenceLut2Mode::Off => "raw",
+        SequenceLut2Mode::DownOnly => "down",
+        SequenceLut2Mode::Auto => "auto",
     }
 }
 
@@ -175,7 +176,7 @@ fn common_prefix(encoded: &[Vec<u32>]) -> usize {
 }
 
 fn samples(
-    classifier: &mut Lfm2Classifier<WgpuBackend>,
+    classifier: &mut SequenceClassifier<WgpuBackend>,
     encoded: &[Vec<u32>],
     opts: &Options,
 ) -> HostResult<(Vec<Value>, f64)> {
@@ -229,14 +230,14 @@ fn samples(
 
 #[derive(Debug, Default)]
 struct Lut2Expectation {
-    roles: Vec<Lfm2WeightRole>,
+    roles: Vec<ModelWeightRole>,
     dispatches: BTreeMap<&'static str, u64>,
     submitted_rows: Vec<usize>,
 }
 
 fn lut2_expectation(
-    formats: &[[Lfm2WeightFormat; 3]],
-    mode: Lfm2Lut2Mode,
+    formats: &[[WeightFormat; 3]],
+    mode: SequenceLut2Mode,
     encoded: &[Vec<u32>],
     cached: bool,
     passes: usize,
@@ -259,35 +260,30 @@ fn lut2_expectation(
     let executions = u64::try_from(tiles)?
         .checked_mul(u64::try_from(passes)?)
         .ok_or("expected LUT2 dispatch count overflows")?;
-    if executions == 0 || mode == Lfm2Lut2Mode::Off {
+    if executions == 0 || mode == SequenceLut2Mode::Off {
         return Ok(expected);
     }
-    let packed = |format| {
-        matches!(
-            format,
-            Lfm2WeightFormat::TernaryV1 | Lfm2WeightFormat::Nf4V1
-        )
-    };
+    let packed = |format| matches!(format, WeightFormat::TernaryV1 | WeightFormat::Nf4V1);
     for (index, [gate, up, down]) in formats.iter().copied().enumerate() {
         if index + 1 == formats.len() || gate != up || !packed(gate) || !packed(down) {
             continue;
         }
         let mut add = |role, kernel| -> HostResult<()> {
-            expected.roles.push(Lfm2WeightRole::Layer { index, role });
+            expected.roles.push(ModelWeightRole::Layer { index, role });
             let count = expected.dispatches.entry(kernel).or_default();
             *count = count
                 .checked_add(executions)
                 .ok_or("expected LUT2 dispatch count overflows")?;
             Ok(())
         };
-        if down == Lfm2WeightFormat::TernaryV1 {
-            add(Lfm2LayerWeightRole::FfnW2, "packed_gemm_ternary_lut2")?;
+        if down == WeightFormat::TernaryV1 {
+            add(LayerWeightRole::FfnW2, "packed_gemm_ternary_lut2")?;
         }
-        if mode == Lfm2Lut2Mode::Auto && gate == Lfm2WeightFormat::TernaryV1 {
-            add(Lfm2LayerWeightRole::FfnW1, "packed_gemm_pair_swiglu_lut2")?;
-            expected.roles.push(Lfm2WeightRole::Layer {
+        if mode == SequenceLut2Mode::Auto && gate == WeightFormat::TernaryV1 {
+            add(LayerWeightRole::FfnW1, "packed_gemm_pair_swiglu_lut2")?;
+            expected.roles.push(ModelWeightRole::Layer {
                 index,
-                role: Lfm2LayerWeightRole::FfnW3,
+                role: LayerWeightRole::FfnW3,
             });
         }
     }
@@ -296,14 +292,15 @@ fn lut2_expectation(
 
 fn load(
     opts: &Options,
-    config: &[u8],
+    config: Vec<u8>,
     weights: Vec<u8>,
     backend: &mut WgpuBackend,
-) -> HostResult<Lfm2TypedWeights<WgpuBuffer>> {
+) -> HostResult<ModelTypedWeights<WgpuBuffer>> {
     let size = u64::try_from(weights.len())?;
-    let request = Lfm2LoadRequest::discover(
-        config.to_vec(),
-        Sha256::digest(config).into(),
+    let config_hash = Sha256::digest(&config).into();
+    let request = ModelLoadRequest::discover(
+        config,
+        config_hash,
         &weights,
         Sha256::digest(&weights).into(),
         LoaderLimits {
@@ -318,7 +315,7 @@ fn load(
         Some(opts.classes),
     )?;
     let mut provider = MemoryAssetProvider::new(weights, size);
-    let mut task = Lfm2WeightLoadTask::begin(request)?;
+    let mut task = ModelWeightLoadTask::begin(request)?;
     let deadline = Instant::now()
         .checked_add(opts.deadline)
         .ok_or("loader deadline overflows")?;
@@ -334,8 +331,32 @@ fn load(
     }
 }
 
+fn open_classifier(
+    backend: WgpuBackend,
+    typed: ModelTypedWeights<WgpuBuffer>,
+    opts: &Options,
+) -> HostResult<Session<WgpuBackend>> {
+    let max_logical_tokens = typed
+        .config()
+        .max_position_embeddings
+        .map_or(opts.context, |limit| opts.context.min(limit));
+    let classifier = SequenceClassifier::new_with_options(
+        backend,
+        typed,
+        SequenceExecutionLimits { max_logical_tokens },
+        SequenceExecutionOptions {
+            lut2_mode: opts.lut2,
+            max_lut2_bytes: opts.max_lut2_bytes,
+        },
+    )?;
+    let resident = ResidentModel::from_classifier(classifier)?;
+    Ok(resident.open(SessionLimits {
+        max_tokens: resident.capabilities().max_tokens,
+    })?)
+}
+
 fn diagnostics(
-    classifier: &Lfm2Classifier<WgpuBackend>,
+    classifier: &SequenceClassifier<WgpuBackend>,
     expected: &Lut2Expectation,
 ) -> HostResult<Value> {
     let (counts, stats, adapter) = classifier.inspect_backend(|backend| {
@@ -377,10 +398,10 @@ fn missing_lut2_dispatch(expected: &Lut2Expectation, counts: &BTreeMap<&str, u64
 }
 
 fn lut2_status(
-    mode: Lfm2Lut2Mode,
+    mode: SequenceLut2Mode,
     expected: &Lut2Expectation,
     counts: &BTreeMap<&str, u64>,
-    has_codes: impl Fn(Lfm2WeightRole) -> bool,
+    has_codes: impl Fn(ModelWeightRole) -> bool,
 ) -> (bool, &'static str) {
     let fallback = expected.roles.iter().any(|role| !has_codes(*role))
         || missing_lut2_dispatch(expected, counts);
@@ -393,7 +414,7 @@ fn lut2_status(
         } else {
             "raw_fallback"
         }
-    } else if expected.roles.is_empty() && mode != Lfm2Lut2Mode::Off {
+    } else if expected.roles.is_empty() && mode != SequenceLut2Mode::Off {
         "not_applicable"
     } else {
         mode_name(mode)
@@ -446,18 +467,18 @@ fn qualify(opts: &Options) -> HostResult<Value> {
             nf4_staging: Nf4Staging::default(),
         },
     )?;
-    if format!("{:?}", backend.adapter_info().device_type) == "Cpu" {
+    if backend.adapter_info().device_type == wgpu_types::DeviceType::Cpu {
         return Err("native GPU qualification rejects a software CPU adapter".into());
     }
-    let typed = load(opts, &config, weights, &mut backend)?;
+    let typed = load(opts, config, weights, &mut backend)?;
     let formats = (0..typed.config().layers.len())
         .map(|index| {
             [
-                Lfm2LayerWeightRole::FfnW1,
-                Lfm2LayerWeightRole::FfnW3,
-                Lfm2LayerWeightRole::FfnW2,
+                LayerWeightRole::FfnW1,
+                LayerWeightRole::FfnW3,
+                LayerWeightRole::FfnW2,
             ]
-            .map(|role| typed.role_quant(Lfm2WeightRole::Layer { index, role }))
+            .map(|role| typed.role_quant(ModelWeightRole::Layer { index, role }))
         })
         .collect::<Vec<_>>();
     let passes = opts
@@ -465,25 +486,16 @@ fn qualify(opts: &Options) -> HostResult<Value> {
         .checked_add(1)
         .ok_or("warmup count overflows")?;
     let expected = lut2_expectation(&formats, opts.lut2, &encoded, opts.cached, passes)?;
-    let mut classifier = Lfm2Classifier::new_with_options(
-        backend,
-        typed,
-        Lfm2ExecutionLimits {
-            max_logical_tokens: opts.context,
-        },
-        Lfm2ExecutionOptions {
-            lut2_mode: opts.lut2,
-            max_lut2_bytes: opts.max_lut2_bytes,
-        },
-    )?;
+    let mut session = open_classifier(backend, typed, opts)?;
     let initialization_seconds = started.elapsed().as_secs_f64();
     let warmup_started = Instant::now();
     for _ in 0..opts.warmups {
-        let _ = samples(&mut classifier, &encoded, opts)?;
+        let _ = samples(session.classifier_mut()?, &encoded, opts)?;
     }
     let warmup_seconds = warmup_started.elapsed().as_secs_f64();
-    let (rows, base_prefill_seconds) = samples(&mut classifier, &encoded, opts)?;
-    let mut result = diagnostics(&classifier, &expected)?;
+    let (rows, base_prefill_seconds) = samples(session.classifier_mut()?, &encoded, opts)?;
+    let mut result = diagnostics(session.classifier()?, &expected)?;
+    session.close()?;
     result["schema_version"] = json!(1);
     result["classes"] = json!(opts.classes);
     result["context"] = json!(opts.context);
@@ -515,73 +527,78 @@ fn main() -> HostResult<()> {
 #[cfg(test)]
 mod tests {
     use super::{boolean, common_prefix, lut2_expectation, lut2_mode, lut2_status, options};
-    use minifield_executor_core::{Lfm2Lut2Mode, Lfm2WeightFormat};
+    use minifield_executor_core::{SequenceLut2Mode, WeightFormat};
     use std::collections::BTreeMap;
 
     #[test]
     fn dispatch_evidence_checks_down_and_pair_separately() {
-        let formats = [[Lfm2WeightFormat::TernaryV1; 3]; 2];
-        let expected = lut2_expectation(&formats, Lfm2Lut2Mode::Auto, &[vec![1; 96]], false, 1)
+        let formats = [[WeightFormat::TernaryV1; 3]; 2];
+        let expected = lut2_expectation(&formats, SequenceLut2Mode::Auto, &[vec![1; 96]], false, 1)
             .unwrap_or_else(|error| panic!("{error}"));
         let mut counts = BTreeMap::from([("packed_gemm_ternary_lut2", 1)]);
         assert_eq!(
-            lut2_status(Lfm2Lut2Mode::Auto, &expected, &counts, |_| true),
+            lut2_status(SequenceLut2Mode::Auto, &expected, &counts, |_| true),
             (true, "partial")
         );
         counts.insert("packed_gemm_pair_swiglu_lut2", 1);
         assert_eq!(
-            lut2_status(Lfm2Lut2Mode::Auto, &expected, &counts, |_| true),
+            lut2_status(SequenceLut2Mode::Auto, &expected, &counts, |_| true),
             (false, "auto")
         );
         assert_eq!(
-            lut2_status(Lfm2Lut2Mode::Auto, &expected, &counts, |_| false),
+            lut2_status(SequenceLut2Mode::Auto, &expected, &counts, |_| false),
             (true, "partial")
         );
         assert_eq!(
-            lut2_status(Lfm2Lut2Mode::Auto, &expected, &BTreeMap::new(), |_| false),
+            lut2_status(SequenceLut2Mode::Auto, &expected, &BTreeMap::new(), |_| {
+                false
+            }),
             (true, "raw_fallback")
         );
     }
 
     #[test]
     fn short_prompts_have_no_expected_lut2_tiles_even_when_codes_are_unavailable() {
-        let formats = [[Lfm2WeightFormat::TernaryV1; 3]; 3];
-        let expected = lut2_expectation(&formats, Lfm2Lut2Mode::Auto, &[vec![1; 95]], false, 2)
+        let formats = [[WeightFormat::TernaryV1; 3]; 3];
+        let expected = lut2_expectation(&formats, SequenceLut2Mode::Auto, &[vec![1; 95]], false, 2)
             .unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(expected.submitted_rows, [95]);
         assert!(expected.dispatches.is_empty());
         assert_eq!(
-            lut2_status(Lfm2Lut2Mode::Auto, &expected, &BTreeMap::new(), |_| false),
+            lut2_status(SequenceLut2Mode::Auto, &expected, &BTreeMap::new(), |_| {
+                false
+            }),
             (false, "not_applicable")
         );
     }
 
     #[test]
     fn cached_long_base_and_short_tails_expect_only_base_tiles() {
-        let formats = [[Lfm2WeightFormat::TernaryV1; 3]; 3];
+        let formats = [[WeightFormat::TernaryV1; 3]; 3];
         let mut first = vec![1; 96];
         first.push(2);
         let mut second = vec![1; 96];
         second.extend([3, 4]);
-        let expected = lut2_expectation(&formats, Lfm2Lut2Mode::Auto, &[first, second], true, 2)
-            .unwrap_or_else(|error| panic!("{error}"));
+        let expected =
+            lut2_expectation(&formats, SequenceLut2Mode::Auto, &[first, second], true, 2)
+                .unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(expected.submitted_rows, [96, 1, 2]);
         assert_eq!(expected.dispatches["packed_gemm_ternary_lut2"], 4);
         assert_eq!(expected.dispatches["packed_gemm_pair_swiglu_lut2"], 4);
         assert_eq!(expected.roles.len(), 6);
         let counts = expected.dispatches.clone();
         assert_eq!(
-            lut2_status(Lfm2Lut2Mode::Auto, &expected, &counts, |_| true),
+            lut2_status(SequenceLut2Mode::Auto, &expected, &counts, |_| true),
             (false, "auto")
         );
     }
 
     #[test]
     fn full_long_prompts_count_each_nonfinal_layer_and_repeated_pass() {
-        let formats = [[Lfm2WeightFormat::TernaryV1; 3]; 3];
+        let formats = [[WeightFormat::TernaryV1; 3]; 3];
         let expected = lut2_expectation(
             &formats,
-            Lfm2Lut2Mode::DownOnly,
+            SequenceLut2Mode::DownOnly,
             &[vec![1; 96], vec![2; 128]],
             false,
             2,
@@ -593,21 +610,23 @@ mod tests {
         );
         let counts = BTreeMap::from([("packed_gemm_ternary_lut2", 7)]);
         assert_eq!(
-            lut2_status(Lfm2Lut2Mode::DownOnly, &expected, &counts, |_| true),
+            lut2_status(SequenceLut2Mode::DownOnly, &expected, &counts, |_| true),
             (true, "partial")
         );
     }
 
     #[test]
     fn single_layer_classifier_ffn_always_has_one_row() {
-        let formats = [[Lfm2WeightFormat::TernaryV1; 3]; 1];
+        let formats = [[WeightFormat::TernaryV1; 3]; 1];
         for cached in [false, true] {
             let expected =
-                lut2_expectation(&formats, Lfm2Lut2Mode::Auto, &[vec![1; 128]], cached, 1)
+                lut2_expectation(&formats, SequenceLut2Mode::Auto, &[vec![1; 128]], cached, 1)
                     .unwrap_or_else(|error| panic!("{error}"));
             assert!(expected.dispatches.is_empty());
             assert_eq!(
-                lut2_status(Lfm2Lut2Mode::Auto, &expected, &BTreeMap::new(), |_| true),
+                lut2_status(SequenceLut2Mode::Auto, &expected, &BTreeMap::new(), |_| {
+                    true
+                }),
                 (false, "not_applicable")
             );
         }
@@ -616,12 +635,13 @@ mod tests {
     #[test]
     fn unfused_mixed_ffn_formats_do_not_expect_lut2() {
         let formats = [[
-            Lfm2WeightFormat::Dense,
-            Lfm2WeightFormat::Dense,
-            Lfm2WeightFormat::TernaryV1,
+            WeightFormat::Dense,
+            WeightFormat::Dense,
+            WeightFormat::TernaryV1,
         ]; 2];
-        let expected = lut2_expectation(&formats, Lfm2Lut2Mode::Auto, &[vec![1; 128]], false, 1)
-            .unwrap_or_else(|error| panic!("{error}"));
+        let expected =
+            lut2_expectation(&formats, SequenceLut2Mode::Auto, &[vec![1; 128]], false, 1)
+                .unwrap_or_else(|error| panic!("{error}"));
         assert!(expected.dispatches.is_empty());
     }
 

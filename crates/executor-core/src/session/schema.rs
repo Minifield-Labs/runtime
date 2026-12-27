@@ -1,0 +1,874 @@
+//! Structural admission for one sequence bundle. All components use the same
+//! canonical names, representation policy and physical publication transaction.
+
+use std::collections::{HashMap, HashSet};
+
+use minifield_engine_api::{ExecutorError, MAX_TENSOR_REQUIREMENTS, Result, Shape};
+use serde::Deserialize;
+use serde_json::{Map, Value};
+
+use crate::{
+    EncoderConfig, EncoderWeightPlan, LoaderLimits, ModelWeightPlan, ParsedAsset, ParsedTensor,
+    SequenceModelConfig, StorageDType, WeightFormat, WeightLayout, WeightPlan, WeightRequirement,
+    loaders::gguf::{Gguf, GgufOptions},
+    sequence::{
+        config::{config_object, parse_sequence_object},
+        encoder::{parse_encoder_object, parse_pointer_width},
+        push, push_matmul,
+    },
+};
+
+mod gguf;
+#[cfg(test)]
+mod tests;
+
+type Object = Map<String, Value>;
+const CLASSIFIER: &str = "classification_head.weight";
+
+pub(crate) enum RootPlan {
+    Sequence(ModelWeightPlan),
+    Pointer(EncoderWeightPlan),
+}
+
+pub(crate) struct BundlePlan {
+    pub(crate) root: RootPlan,
+    pub(crate) audio: Option<AudioConfig>,
+    pub(crate) predictor: Option<PredictorConfig>,
+    pub(crate) codec: Option<CodecConfig>,
+    pub(crate) media: MediaPlan,
+    pub(crate) quantization: HashMap<String, WeightFormat>,
+}
+
+pub(crate) struct AudioConfig {
+    pub(crate) mel_bins: u32,
+    pub(crate) downsampler: Option<DownsamplerConfig>,
+    pub(crate) sequence: Option<ModelWeightPlan>,
+    pub(crate) causal: bool,
+    pub(crate) projector: Option<ProjectorConfig>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DownsamplerConfig {
+    pub(crate) stem_channels: u32,
+    pub(crate) output_size: u32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ProjectorConfig {
+    pub(crate) norm_eps: f32,
+}
+
+pub(crate) struct PredictorConfig {
+    pub(crate) root_width: u32,
+    pub(crate) codebook_count: u32,
+    pub(crate) vocab_size: u32,
+    pub(crate) eos_code: u32,
+    pub(crate) reveal_schedule: Vec<u32>,
+    pub(crate) sequence: ModelWeightPlan,
+}
+
+pub(crate) struct CodecConfig {
+    pub(crate) codebook_count: u32,
+    pub(crate) codebook_size: u32,
+    pub(crate) fsq_dim: u32,
+    pub(crate) frame_stack: u32,
+    pub(crate) n_fft: u32,
+    pub(crate) hop_length: u32,
+    pub(crate) sample_rate: u32,
+    pub(crate) hidden_size: u32,
+    pub(crate) projection_size: Option<u32>,
+    /// None selects the admitted learned codebook instead of implicit coordinates.
+    pub(crate) levels: Option<Vec<u32>>,
+    pub(crate) spectrum: Spectrum,
+    pub(crate) sequence: Option<ModelWeightPlan>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Spectrum {
+    Cartesian,
+    Polar,
+}
+
+pub(crate) struct MediaPlan {
+    plan: WeightPlan,
+    pub(crate) quant_by_role: HashMap<Box<str>, WeightFormat>,
+}
+
+impl MediaPlan {
+    pub(crate) fn generic_plan(&self) -> &WeightPlan {
+        &self.plan
+    }
+}
+
+impl BundlePlan {
+    pub(crate) fn safetensors(
+        config: &[u8],
+        parsed: &ParsedAsset,
+        format: WeightFormat,
+        overrides: HashMap<String, WeightFormat>,
+        limits: LoaderLimits,
+    ) -> Result<Self> {
+        limits.validate()?;
+        if config.len() as u64 > limits.max_retained_host_bytes
+            || parsed.tensors.len() > role_limit(limits)
+        {
+            return Err(ExecutorError::ResourceLimit(
+                "bundle metadata exceeds loader limits",
+            ));
+        }
+        let object = config_object(config)?;
+        let mut inventory = HashMap::with_capacity(parsed.tensors.len());
+        for tensor in &parsed.tensors {
+            if inventory.insert(tensor.name.as_str(), tensor).is_some() {
+                return Err(ExecutorError::DuplicateName);
+            }
+        }
+        Planner::new(Source::Safe(inventory), format, overrides, limits).build(&object)
+    }
+
+    fn plans(&self) -> impl Iterator<Item = &WeightPlan> {
+        [
+            Some(match &self.root {
+                RootPlan::Sequence(plan) => plan.generic_plan(),
+                RootPlan::Pointer(plan) => plan.generic_plan(),
+            }),
+            self.audio
+                .as_ref()
+                .and_then(|a| a.sequence.as_ref())
+                .map(ModelWeightPlan::generic_plan),
+            self.predictor.as_ref().map(|p| p.sequence.generic_plan()),
+            self.codec
+                .as_ref()
+                .and_then(|c| c.sequence.as_ref())
+                .map(ModelWeightPlan::generic_plan),
+            Some(self.media.generic_plan()),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    // Check once over the whole graph, not component-by-component: a stored
+    // tensor may occur twice only as an explicit direct tie to an earlier role.
+    fn validate(&self, source: &Source<'_>, limits: LoaderLimits) -> Result<()> {
+        let mut roles = HashSet::new();
+        let mut physical = HashMap::<&str, &WeightRequirement>::new();
+        let mut total = 0_u64;
+        for item in self.plans().flat_map(|plan| &plan.requirements) {
+            if roles.len() >= MAX_TENSOR_REQUIREMENTS {
+                return Err(ExecutorError::ResourceLimit(
+                    "bundle role count exceeds loader limit",
+                ));
+            }
+            if !roles.insert(item.role.as_str()) {
+                return Err(ExecutorError::DuplicateName);
+            }
+            if let Some(target) = &item.tied_to_role {
+                let original = physical
+                    .get(item.tensor_name.as_str())
+                    .ok_or(ExecutorError::InvalidTie)?;
+                if original.role != *target
+                    || original.source_shape != item.source_shape
+                    || original.storage_dtype != item.storage_dtype
+                    || original.layout != item.layout
+                {
+                    return Err(ExecutorError::InvalidTie);
+                }
+                continue;
+            }
+            if physical.len() >= limits.max_tensors {
+                return Err(ExecutorError::ResourceLimit(
+                    "bundle tensor count exceeds loader limit",
+                ));
+            }
+            if physical.insert(&item.tensor_name, item).is_some() {
+                return Err(ExecutorError::DuplicateName);
+            }
+            let bytes = item
+                .source_shape
+                .element_count()?
+                .checked_mul(item.storage_dtype.uploaded_byte_width())
+                .ok_or(ExecutorError::Overflow("decoded tensor size"))?;
+            total = total
+                .checked_add(bytes)
+                .ok_or(ExecutorError::Overflow("bundle weight bytes"))?;
+            if bytes > isize::MAX as u64 {
+                return Err(ExecutorError::ResourceLimit(
+                    "tensor exceeds addressable memory",
+                ));
+            }
+            if let Source::Safe(inventory) = source {
+                let tensor = inventory
+                    .get(item.tensor_name.as_str())
+                    .ok_or(ExecutorError::MissingRequiredTensor)?;
+                if tensor.source_shape != item.source_shape
+                    || tensor.storage_dtype != item.storage_dtype
+                {
+                    return Err(ExecutorError::InvalidShape(
+                        "stored tensor differs from its declared role",
+                    ));
+                }
+            }
+        }
+        if let Source::Safe(inventory) = source
+            && physical.len() != inventory.len()
+        {
+            return Err(ExecutorError::UnexpectedTensor);
+        }
+        // GGUF checks exhaustion against original names, including stack slices
+        // and non-weight metadata tensors, in GgufLoadTask::begin.
+        Ok(())
+    }
+
+    pub(crate) fn merged(&self) -> Result<WeightPlan> {
+        let mut requirements = Vec::new();
+        requirements
+            .try_reserve_exact(self.plans().map(|p| p.requirements.len()).sum())
+            .map_err(|_| ExecutorError::ResourceLimit("cannot reserve bundle inventory"))?;
+        for plan in self.plans() {
+            requirements.extend_from_slice(&plan.requirements);
+        }
+        let plan = WeightPlan {
+            config_name: "sequence".into(),
+            requirements,
+        };
+        plan.validate_quantization(&self.quantization)?;
+        Ok(plan)
+    }
+}
+
+enum Source<'a> {
+    Safe(HashMap<&'a str, &'a ParsedTensor>),
+    Gguf(&'a Gguf),
+}
+
+impl Source<'_> {
+    fn shape(&self, name: &str) -> Option<Shape> {
+        match self {
+            Self::Safe(inventory) => inventory.get(name).map(|tensor| tensor.source_shape),
+            Self::Gguf(index) => index.tensor_shape(name),
+        }
+    }
+
+    fn sequence(&self, object: &Object, prefix: &str) -> Result<SequenceModelConfig> {
+        match self {
+            Self::Safe(_) => parse_sequence_object(object),
+            Self::Gguf(index) => index.sequence_config(prefix),
+        }
+    }
+
+    fn media_dtype(&self, name: &str, dims: &[u64]) -> Result<StorageDType> {
+        match self {
+            Self::Safe(inventory) => match inventory.get(name).map(|tensor| tensor.storage_dtype) {
+                Some(StorageDType::U8) => Err(ExecutorError::InvalidDType(
+                    "dense media role requires floating storage",
+                )),
+                // For split matrices only the suffixed codes and scales exist.
+                dtype => Ok(dtype.unwrap_or(StorageDType::F32)),
+            },
+            Self::Gguf(index) => {
+                if index.tensor_shape(name) != Some(Shape::new(dims)?) {
+                    return Err(ExecutorError::InvalidShape(
+                        "GGUF media tensor missing or transposed",
+                    ));
+                }
+                Ok(StorageDType::F32)
+            }
+        }
+    }
+}
+
+struct Planner<'a> {
+    source: Source<'a>,
+    format: WeightFormat,
+    overrides: HashMap<String, WeightFormat>,
+    limits: LoaderLimits,
+    media: MediaPlan,
+}
+
+impl<'a> Planner<'a> {
+    fn new(
+        source: Source<'a>,
+        format: WeightFormat,
+        overrides: HashMap<String, WeightFormat>,
+        limits: LoaderLimits,
+    ) -> Self {
+        Self {
+            source,
+            format,
+            overrides,
+            limits,
+            media: MediaPlan {
+                plan: WeightPlan {
+                    config_name: "sequence".into(),
+                    requirements: Vec::new(),
+                },
+                quant_by_role: HashMap::new(),
+            },
+        }
+    }
+
+    fn build(mut self, object: &Object) -> Result<BundlePlan> {
+        let audio = optional_object(object, "audio")?;
+        let predictor = optional_object(object, "predictor")?;
+        let codec = optional_object(object, "codec")?;
+        let root = if object.contains_key("pointer_head") {
+            if audio.is_some() || predictor.is_some() || codec.is_some() {
+                return Err(ExecutorError::InvalidArgument(
+                    "pointer input cannot feed media components",
+                ));
+            }
+            let config = match &self.source {
+                Source::Safe(_) => parse_encoder_object(object)?,
+                Source::Gguf(index) => EncoderConfig {
+                    backbone: index.sequence_config("")?,
+                    pointer_width: parse_pointer_width(object)?,
+                },
+            };
+            if config.backbone.vocab_size == 0
+                || config.backbone.num_labels.is_some()
+                || self.source.shape(CLASSIFIER).is_some()
+            {
+                return Err(ExecutorError::InvalidArgument(
+                    "pointer requires token input and its own output head",
+                ));
+            }
+            self.check_layers(&config.backbone)?;
+            RootPlan::Pointer(EncoderWeightPlan::from_config_with_quantization(
+                config,
+                self.format,
+                &self.overrides,
+            )?)
+        } else {
+            RootPlan::Sequence(self.root(object)?)
+        };
+        let (audio, predictor, codec) = if let RootPlan::Sequence(plan) = &root {
+            let config = plan.config();
+            let audio = audio
+                .map(|fields| self.audio(fields, config.hidden_size))
+                .transpose()?;
+            let predictor = predictor
+                .map(|fields| self.predictor(fields, config.hidden_size))
+                .transpose()?;
+            let codec = codec.map(|fields| self.codec(fields, config)).transpose()?;
+            if config.vocab_size == 0
+                && config.num_labels.is_none()
+                && predictor.is_none()
+                && (audio.is_some() || codec.as_ref().is_none_or(|c| c.sequence.is_some()))
+            {
+                return Err(ExecutorError::InvalidArgument(
+                    "sequence has no output consumer",
+                ));
+            }
+            if let (Some(predictor), Some(codec)) = (&predictor, &codec) {
+                let last = predictor.vocab_size - 1;
+                let max_code = if predictor.eos_code == last {
+                    last.checked_sub(1)
+                } else {
+                    Some(last)
+                };
+                if predictor.codebook_count != codec.codebook_count
+                    || max_code.is_some_and(|id| id >= codec.codebook_size)
+                {
+                    return Err(ExecutorError::InvalidArgument(
+                        "predictor codes exceed decoder inventory",
+                    ));
+                }
+            }
+            (audio, predictor, codec)
+        } else {
+            (None, None, None)
+        };
+        let plan = BundlePlan {
+            root,
+            audio,
+            predictor,
+            codec,
+            media: self.media,
+            quantization: self.overrides,
+        };
+        plan.validate(&self.source, self.limits)?;
+        Ok(plan)
+    }
+
+    fn check_layers(&self, config: &SequenceModelConfig) -> Result<()> {
+        // Every supported layer consumes at least two norms, three FFN
+        // projections and three operator weights, before any split streams.
+        if config.layers.len() > role_limit(self.limits) / 8 {
+            return Err(ExecutorError::ResourceLimit(
+                "layer inventory exceeds loader limit",
+            ));
+        }
+        Ok(())
+    }
+
+    fn root(&self, object: &Object) -> Result<ModelWeightPlan> {
+        let mut config = self.source.sequence(object, "")?;
+        self.check_layers(&config)?;
+        if let Some(shape) = self.source.shape(CLASSIFIER) {
+            let classes =
+                u32::try_from(shape.dim(0)?).map_err(|_| ExecutorError::Overflow("class count"))?;
+            if shape.rank() != 2
+                || shape.dim(1)? != u64::from(config.hidden_size)
+                || config.num_labels.is_some_and(|labels| labels != classes)
+            {
+                return Err(ExecutorError::InvalidShape(
+                    "classification head width or class count mismatch",
+                ));
+            }
+            config.num_labels = Some(classes);
+        } else if config.num_labels.is_some() {
+            return Err(ExecutorError::MissingRequiredTensor);
+        }
+        ModelWeightPlan::for_component(config, "", self.format, &self.overrides)
+    }
+
+    fn nested(&self, object: &Object, prefix: &str) -> Result<ModelWeightPlan> {
+        let config = self.source.sequence(object, prefix)?;
+        self.check_layers(&config)?;
+        if config.vocab_size != 0
+            || config.num_labels.is_some()
+            || object.contains_key("pointer_head")
+        {
+            return Err(ExecutorError::InvalidArgument(
+                "media sequences consume and produce continuous rows only",
+            ));
+        }
+        ModelWeightPlan::for_component(config, prefix, self.format, &self.overrides)
+    }
+
+    fn dense<const N: usize>(&mut self, name: &str, shape: [u32; N]) -> Result<()> {
+        let dimensions = shape.map(u64::from);
+        let dtype = self.source.media_dtype(name, &dimensions)?;
+        push(
+            &mut self.media.plan.requirements,
+            name,
+            name,
+            dtype,
+            &dimensions,
+            WeightLayout::Identity,
+            None,
+        )
+    }
+
+    fn matrix(&mut self, name: &str, rows: u32, cols: u32) -> Result<()> {
+        let dimensions = [u64::from(rows), u64::from(cols)];
+        let dtype = self.source.media_dtype(name, &dimensions)?;
+        push_matmul(
+            &mut self.media.plan.requirements,
+            self.format,
+            &self.overrides,
+            &mut self.media.quant_by_role,
+            name,
+            name,
+            dtype,
+            &dimensions,
+            None,
+        )
+    }
+
+    fn linear(&mut self, stem: &str, output: u32, input: u32, bias_required: bool) -> Result<()> {
+        self.matrix(&format!("{stem}.weight"), output, input)?;
+        let bias = format!("{stem}.bias");
+        if bias_required || self.source.shape(&bias).is_some() {
+            self.dense(&bias, [output])?;
+        }
+        Ok(())
+    }
+
+    fn audio(&mut self, fields: &Object, root_width: u32) -> Result<AudioConfig> {
+        let mel_bins = positive(fields, "mel_bins")?;
+        let downsampler = optional_object(fields, "downsampler")?
+            .map(|down| self.downsampler(down, mel_bins))
+            .transpose()?;
+        let width = downsampler.map_or(mel_bins, |down| down.output_size);
+        let nested = optional_object(fields, "sequence")?;
+        let causal = nested
+            .map(cache_mode)
+            .transpose()?
+            .flatten()
+            .unwrap_or(true);
+        let sequence = nested
+            .map(|object| self.nested(object, "audio.sequence."))
+            .transpose()?;
+        if sequence
+            .as_ref()
+            .is_some_and(|plan| plan.config().hidden_size != width)
+        {
+            return Err(ExecutorError::InvalidShape(
+                "audio sequence input width mismatch",
+            ));
+        }
+        let projector = if let Some(proj) = optional_object(fields, "projector")? {
+            let hidden = positive(proj, "hidden_size")?;
+            let norm_eps = proj
+                .get("norm_eps")
+                .and_then(|value| f32::deserialize(value).ok())
+                .filter(|eps| eps.is_finite() && *eps > 0.0)
+                .ok_or(ExecutorError::InvalidArgument(
+                    "projector norm epsilon must be finite and positive",
+                ))?;
+            self.dense("audio.projector.norm.weight", [width])?;
+            self.dense("audio.projector.norm.bias", [width])?;
+            self.linear("audio.projector.linear1", hidden, width, true)?;
+            self.linear("audio.projector.linear2", root_width, hidden, true)?;
+            workspace(
+                self.limits,
+                &[(u64::from(hidden), 4), (u64::from(root_width), 4)],
+            )?;
+            Some(ProjectorConfig { norm_eps })
+        } else {
+            if width != root_width {
+                return Err(ExecutorError::InvalidShape(
+                    "audio output must match root hidden width",
+                ));
+            }
+            None
+        };
+        workspace(
+            self.limits,
+            &[(u64::from(mel_bins), 4), (u64::from(width), 4)],
+        )?;
+        Ok(AudioConfig {
+            mel_bins,
+            downsampler,
+            sequence,
+            causal,
+            projector,
+        })
+    }
+
+    fn downsampler(&mut self, fields: &Object, mel_bins: u32) -> Result<DownsamplerConfig> {
+        let stem_channels = positive(fields, "stem_channels")?;
+        let output_size = positive(fields, "output_size")?;
+        let flattened = width_product(stem_channels, mel_bins.div_ceil(8))?;
+        workspace(
+            self.limits,
+            &[(
+                u64::from(stem_channels) * u64::from(mel_bins.div_ceil(2)),
+                4,
+            )],
+        )?;
+        for name in ["conv_in", "conv_mid", "conv_end"] {
+            self.dense(
+                &format!("audio.downsampler.{name}.weight"),
+                [stem_channels, 1, 3, 3],
+            )?;
+            self.dense(&format!("audio.downsampler.{name}.bias"), [stem_channels])?;
+        }
+        self.linear(
+            "audio.downsampler.lin_mid",
+            stem_channels,
+            stem_channels,
+            true,
+        )?;
+        self.linear(
+            "audio.downsampler.lin_end",
+            stem_channels,
+            stem_channels,
+            true,
+        )?;
+        self.linear("audio.downsampler.lin_out", output_size, flattened, true)?;
+        Ok(DownsamplerConfig {
+            stem_channels,
+            output_size,
+        })
+    }
+
+    fn predictor(&mut self, fields: &Object, root_width: u32) -> Result<PredictorConfig> {
+        let codebook_count = predictor_books(fields, self.limits)?;
+        let vocab_size = positive(fields, "vocab_size")?;
+        let eos_code = integer(fields, "eos_code")?;
+        if eos_code >= vocab_size {
+            return Err(ExecutorError::InvalidArgument(
+                "predictor EOS is outside its vocabulary",
+            ));
+        }
+        let nested = optional_object(fields, "sequence")?.ok_or(ExecutorError::InvalidArgument(
+            "predictor requires a complete sequence",
+        ))?;
+        if cache_mode(nested)? == Some(true) {
+            return Err(ExecutorError::InvalidArgument(
+                "predictor cannot use causal attention",
+            ));
+        }
+        let sequence = self.nested(nested, "predictor.sequence.")?;
+        check_context(sequence.config(), codebook_count)?;
+        let width = sequence.config().hidden_size;
+        let projected = width_product(codebook_count, width)?;
+        let books = u64::from(codebook_count);
+        workspace(
+            self.limits,
+            &[
+                (books, 16),
+                (u64::from(projected), 8),
+                (books * u64::from(vocab_size), 4),
+                (books * u64::from(root_width), 4),
+            ],
+        )?;
+        let reveal_schedule = array(fields, "reveal_schedule", codebook_count)?;
+        if reveal_schedule
+            .iter()
+            .try_fold(0_u32, |n, count| n.checked_add(*count))
+            != Some(codebook_count)
+        {
+            return Err(ExecutorError::InvalidArgument(
+                "reveal counts must sum to the codebook count",
+            ));
+        }
+        self.linear("predictor.proj_in", projected, root_width, true)?;
+        self.dense("predictor.mask_embd.weight", [1, width])?;
+        self.dense("predictor.head_norm.weight", [codebook_count, width])?;
+        for book in 0..codebook_count {
+            self.matrix(
+                &format!("predictor.codebook_embds.{book}.weight"),
+                vocab_size,
+                width,
+            )?;
+            self.matrix(
+                &format!("predictor.out_embds.{book}.weight"),
+                vocab_size,
+                root_width,
+            )?;
+        }
+        Ok(PredictorConfig {
+            root_width,
+            codebook_count,
+            vocab_size,
+            eos_code,
+            reveal_schedule,
+            sequence,
+        })
+    }
+
+    fn codec(&mut self, fields: &Object, root: &SequenceModelConfig) -> Result<CodecConfig> {
+        let codebook_count = positive(fields, "codebook_count")?;
+        let codebook_size = positive(fields, "codebook_size")?;
+        let fsq_dim = positive(fields, "fsq_dim")?;
+        let frame_stack = positive(fields, "frame_stack")?;
+        let n_fft = positive(fields, "n_fft")?;
+        let hop_length = positive(fields, "hop_length")?;
+        let sample_rate = positive(fields, "sample_rate")?;
+        if codebook_size < 2 || n_fft < 2 || hop_length > n_fft {
+            return Err(ExecutorError::InvalidArgument(
+                "invalid codebook or spectral geometry",
+            ));
+        }
+        sample_rate
+            .checked_mul(2)
+            .ok_or(ExecutorError::Overflow("PCM byte rate"))?;
+        let spectrum = match fields.get("spectrum").map(Value::as_str) {
+            None | Some(Some("cartesian")) => Spectrum::Cartesian,
+            Some(Some("polar")) => Spectrum::Polar,
+            _ => {
+                return Err(ExecutorError::InvalidArgument(
+                    "unknown spectrum representation",
+                ));
+            }
+        };
+        let nested = optional_object(fields, "sequence")?;
+        if nested.map(cache_mode).transpose()?.flatten() == Some(false) {
+            return Err(ExecutorError::InvalidArgument(
+                "decoder sequence must be causal",
+            ));
+        }
+        let sequence = nested
+            .map(|object| self.nested(object, "codec.sequence."))
+            .transpose()?;
+        let backbone = sequence.as_ref().map_or(root, ModelWeightPlan::config);
+        check_context(backbone, frame_stack)?;
+        let hidden_size = backbone.hidden_size;
+        let input = width_product(codebook_count, fsq_dim)?;
+        let projection_size = fields
+            .get("projection_size")
+            .map(|_| positive(fields, "projection_size"))
+            .transpose()?;
+        let spectral_width = width_product(n_fft / 2 + 1, 2)?;
+        let rows = u64::from(frame_stack);
+        // Per transform point: tables (20), complex scratch (32), overlap
+        // state (16), and a possible final PCM tail (2). Count the expanded
+        // hidden and spectrum rows, decoded coordinates and PCM independently.
+        workspace(
+            self.limits,
+            &[
+                (u64::from(n_fft), 70),
+                (rows * u64::from(hop_length), 2),
+                (rows * u64::from(hidden_size), 4),
+                (rows * u64::from(spectral_width), 4),
+                (u64::from(input), 4),
+                (u64::from(projection_size.unwrap_or(0)), 4),
+            ],
+        )?;
+        let levels = if self.source.shape("codec.codebook.weight").is_some() {
+            if fields.contains_key("levels") {
+                return Err(ExecutorError::InvalidArgument(
+                    "learned codebook conflicts with FSQ levels",
+                ));
+            }
+            self.dense("codec.codebook.weight", [codebook_size, fsq_dim])?;
+            None
+        } else {
+            Some(fsq_levels(fields, codebook_size, fsq_dim)?)
+        };
+        if let Some(output) = projection_size {
+            self.linear("codec.quant_proj", output, input, false)?;
+        }
+        self.linear(
+            "codec.input_proj",
+            hidden_size,
+            projection_size.unwrap_or(input),
+            false,
+        )?;
+        self.linear("codec.output_proj", spectral_width, hidden_size, false)?;
+        Ok(CodecConfig {
+            codebook_count,
+            codebook_size,
+            fsq_dim,
+            frame_stack,
+            n_fft,
+            hop_length,
+            sample_rate,
+            hidden_size,
+            projection_size,
+            levels,
+            spectrum,
+            sequence,
+        })
+    }
+}
+
+fn role_limit(limits: LoaderLimits) -> usize {
+    limits.max_tensors.min(MAX_TENSOR_REQUIREMENTS)
+}
+
+fn predictor_books(fields: &Object, limits: LoaderLimits) -> Result<u32> {
+    let books = positive(fields, "codebook_count")?;
+    // Every book must bind a distinct pair of tables, including stacked GGUF.
+    if books as usize > role_limit(limits) / 2 {
+        return Err(ExecutorError::ResourceLimit(
+            "predictor table count exceeds loader limit",
+        ));
+    }
+    Ok(books)
+}
+
+fn check_context(config: &SequenceModelConfig, rows: u32) -> Result<()> {
+    if config
+        .max_position_embeddings
+        .is_some_and(|max| u64::from(rows) > max)
+    {
+        return Err(ExecutorError::ResourceLimit(
+            "one media frame exceeds sequence context",
+        ));
+    }
+    Ok(())
+}
+
+fn workspace(limits: LoaderLimits, buffers: &[(u64, u64)]) -> Result<()> {
+    let bytes = buffers.iter().try_fold(0_u64, |total, &(count, width)| {
+        count
+            .checked_mul(width)
+            .and_then(|size| total.checked_add(size))
+            .ok_or(ExecutorError::Overflow("media workspace size"))
+    })?;
+    if bytes > limits.max_retained_host_bytes.min(isize::MAX as u64) {
+        return Err(ExecutorError::ResourceLimit(
+            "media workspace exceeds host limit",
+        ));
+    }
+    Ok(())
+}
+
+fn width_product(left: u32, right: u32) -> Result<u32> {
+    left.checked_mul(right)
+        .ok_or(ExecutorError::Overflow("media projection width"))
+}
+
+fn optional_object<'a>(parent: &'a Object, name: &'static str) -> Result<Option<&'a Object>> {
+    parent
+        .get(name)
+        .map(|value| {
+            value
+                .as_object()
+                .ok_or(ExecutorError::InvalidArgument(name))
+        })
+        .transpose()
+}
+
+fn cache_mode(object: &Object) -> Result<Option<bool>> {
+    object
+        .get("use_cache")
+        .map(|flag| {
+            flag.as_bool()
+                .ok_or(ExecutorError::InvalidArgument("invalid use_cache"))
+        })
+        .transpose()
+}
+
+fn integer(object: &Object, name: &'static str) -> Result<u32> {
+    object
+        .get(name)
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or(ExecutorError::InvalidArgument(name))
+}
+
+fn positive(object: &Object, name: &'static str) -> Result<u32> {
+    match integer(object, name)? {
+        0 => Err(ExecutorError::InvalidArgument(name)),
+        value => Ok(value),
+    }
+}
+
+fn array(object: &Object, name: &'static str, maximum: u32) -> Result<Vec<u32>> {
+    let values = object
+        .get(name)
+        .and_then(Value::as_array)
+        .filter(|values| !values.is_empty() && values.len() <= maximum as usize)
+        .ok_or(ExecutorError::InvalidArgument(name))?;
+    values
+        .iter()
+        .map(|value| {
+            value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n > 0)
+                .ok_or(ExecutorError::InvalidArgument(name))
+        })
+        .collect()
+}
+
+fn fsq_levels(fields: &Object, size: u32, dim: u32) -> Result<Vec<u32>> {
+    // A product of dim radices >= 2 must be at least 2^dim. Bound the
+    // vector before constructing it, even for a hostile dimension field.
+    if dim > size.ilog2() {
+        return Err(ExecutorError::InvalidArgument(
+            "too many FSQ radices for the codebook",
+        ));
+    }
+    if fields.contains_key("levels") {
+        let levels = array(fields, "levels", dim)?;
+        if levels.len() == dim as usize
+            && levels.iter().all(|level| *level >= 2)
+            && levels
+                .iter()
+                .try_fold(1_u32, |n, level| n.checked_mul(*level))
+                == Some(size)
+        {
+            return Ok(levels);
+        }
+    } else {
+        // Integer bisection avoids accepting a rounded floating-point root.
+        let (mut lo, mut hi) = (2, size);
+        while lo <= hi {
+            let radix = lo + (hi - lo) / 2;
+            match radix.checked_pow(dim) {
+                Some(power) if power == size => return Ok(vec![radix; dim as usize]),
+                Some(power) if power < size => lo = radix + 1,
+                _ => hi = radix - 1,
+            }
+        }
+    }
+    Err(ExecutorError::InvalidArgument(
+        "FSQ levels must multiply to the codebook size",
+    ))
+}

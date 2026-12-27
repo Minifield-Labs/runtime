@@ -1,27 +1,29 @@
 #![allow(clippy::expect_used)]
 
+use std::{cell::RefCell, rc::Rc};
+
 use minifield_backend_cpu::CpuBackend;
 use minifield_engine_api::{
     CompletionPoll, InferenceCompletion, MemoryAssetProvider, ResourceLimits, TokenChunk,
     TokenExecutor,
 };
 use minifield_executor_core::{
-    Lfm2Classifier, Lfm2ExecutionLimits, Lfm2Executor, Lfm2LoadRequest, Lfm2WeightLoadTask,
-    LoaderLimits, LoaderPoll,
+    LoaderLimits, LoaderPoll, ModelLoadRequest, ModelWeightLoadTask, SequenceClassifier,
+    SequenceExecutionLimits, SequenceExecutionOptions, SequenceExecutor, SequenceOutput,
 };
 use sha2::{Digest, Sha256};
 
-const CONFIG: &[u8] = include_bytes!("fixtures/numerical-lfm-001-config.json");
-const WEIGHTS: &[u8] = include_bytes!("fixtures/numerical-lfm-001-weights.safetensors");
+const CONFIG: &[u8] = include_bytes!("fixtures/synthetic-hybrid-001-config.json");
+const WEIGHTS: &[u8] = include_bytes!("fixtures/synthetic-hybrid-001-weights.safetensors");
 const CLASSES: [usize; 3] = [2, 5, 7];
 
 #[test]
 fn automatic_cache_keeps_a_tail_and_counts_only_the_required_passes() {
     let (backend, weights) = load(classifier_weights(), Some(3));
-    let mut classifier = Lfm2Classifier::new(
+    let mut classifier = SequenceClassifier::new(
         backend,
         weights,
-        Lfm2ExecutionLimits {
+        SequenceExecutionLimits {
             max_logical_tokens: 32,
         },
     )
@@ -69,10 +71,10 @@ fn automatic_cache_keeps_a_tail_and_counts_only_the_required_passes() {
 #[test]
 fn cancelled_rebuild_and_invalid_inputs_preserve_the_published_cache() {
     let (backend, weights) = load(classifier_weights(), Some(3));
-    let mut classifier = Lfm2Classifier::new(
+    let mut classifier = SequenceClassifier::new(
         backend,
         weights,
-        Lfm2ExecutionLimits {
+        SequenceExecutionLimits {
             max_logical_tokens: 32,
         },
     )
@@ -113,10 +115,10 @@ fn cancelled_rebuild_and_invalid_inputs_preserve_the_published_cache() {
 #[test]
 fn work_counts_cached_and_full_passes_with_the_actual_head_width() {
     let (backend, weights) = load(classifier_weights(), Some(3));
-    let mut classifier = Lfm2Classifier::new(
+    let mut classifier = SequenceClassifier::new(
         backend,
         weights,
-        Lfm2ExecutionLimits {
+        SequenceExecutionLimits {
             max_logical_tokens: 32,
         },
     )
@@ -158,6 +160,97 @@ fn work_counts_cached_and_full_passes_with_the_actual_head_width() {
     assert_eq!(classifier.inference_work(), before);
 }
 
+#[test]
+fn discovered_classes_use_the_same_head_for_shared_forward_and_cached_prediction() {
+    let limits = SequenceExecutionLimits {
+        max_logical_tokens: 32,
+    };
+    let ids = [1, 3, 7];
+    let rows: Vec<usize> = (0..33).map(|index| (index * 7) % 32).collect();
+    let (backend, weights) = load(WEIGHTS.to_vec(), None);
+    let mut lm = SequenceExecutor::new(backend, weights, limits).expect("LM");
+    let prefix = ready(lm.prefill(TokenChunk::all(&ids)).expect("prefill"));
+    let logits = ready(lm.next_logits(&prefix).expect("logits"));
+    let expected: Vec<_> = rows.iter().map(|&index| logits[index].to_bits()).collect();
+    let check_scores = |scores: &[f32]| {
+        assert_eq!(scores.len(), 33);
+        assert!(scores.iter().all(|score| score.is_finite()));
+        assert!(
+            scores
+                .iter()
+                .map(|score| score.to_bits())
+                .eq(expected.iter().copied())
+        );
+    };
+
+    let mut config: serde_json::Value = serde_json::from_slice(CONFIG).expect("fixture config");
+    config.as_object_mut().expect("object").remove("model_type");
+    for identity in [None, Some("custom-classifier")] {
+        if let Some(name) = identity {
+            config["model_type"] = name.into();
+            config["num_labels"] = 33.into();
+        }
+        let config = serde_json::to_vec(&config).expect("config");
+        let (backend, weights) = load_config(&config, classifier_weights_for(&rows), None);
+        assert_eq!(weights.classes(), Some(33));
+        let mut executor = SequenceExecutor::new_shared(
+            Rc::new(RefCell::new(backend)),
+            weights,
+            limits,
+            SequenceExecutionOptions::default(),
+        )
+        .expect("shared classifier");
+        let output = ready(
+            executor
+                .forward_tokens(None, ids.to_vec(), SequenceOutput::Scores)
+                .expect("scores"),
+        );
+        check_scores(&output.scores);
+        assert!(output.hidden.is_empty());
+        let prefix = output.prefix.expect("classifier prefix");
+        assert_eq!(executor.sampled_token(&prefix).expect("no sample"), None);
+        assert_eq!(
+            executor.inference_work().estimated_flops,
+            23_712 + 2 * 16 * 33
+        );
+        let before = executor.inference_work();
+        let output = ready(
+            executor
+                .forward_tokens(None, ids.to_vec(), SequenceOutput::ScoresAndHidden)
+                .expect("scores and hidden"),
+        );
+        check_scores(&output.scores);
+        assert_eq!(output.hidden.len(), 3 * 16);
+        // The two non-final rows now need the final FFN, but not two more projections.
+        assert_eq!(
+            executor.inference_work().since(before).estimated_flops,
+            23_712 + 2 * 16 * 33 + 2 * 6 * 16 * 32
+        );
+        let mut classifier = SequenceClassifier::from_executor(executor).expect("classifier");
+        check_scores(&ready(
+            classifier
+                .classify_cached(TokenChunk::all(&ids))
+                .expect("cached"),
+        ));
+        let executor = classifier.into_executor();
+        let base = ready(
+            executor
+                .forward_tokens(None, ids[..2].to_vec(), SequenceOutput::Hidden)
+                .expect("base"),
+        );
+        let snapshot = executor
+            .snapshot_state(base.prefix.as_ref().expect("base prefix"))
+            .expect("snapshot");
+        let restored = executor.restore_state(&snapshot).expect("restore");
+        let tail = ready(
+            executor
+                .forward_tokens(Some(&restored), vec![ids[2]], SequenceOutput::Scores)
+                .expect("restored tail"),
+        );
+        check_scores(&tail.scores);
+    }
+}
+
 fn classifier_weights() -> Vec<u8> {
     classifier_weights_for(&CLASSES)
 }
@@ -173,8 +266,7 @@ fn classifier_weights_for(rows: &[usize]) -> Vec<u8> {
         usize::try_from(embedding["data_offsets"][0].as_u64().expect("offset")).expect("offset");
     let start = payload.len();
     for row in rows {
-        let bytes = payload[offset + row * 16 * 4..offset + (row + 1) * 16 * 4].to_vec();
-        payload.extend_from_slice(&bytes);
+        payload.extend_from_within(offset + row * 16 * 4..offset + (row + 1) * 16 * 4);
     }
     header["classification_head.weight"] = serde_json::json!({"dtype":"F32","shape":[rows.len(),16],"data_offsets":[start,payload.len()]});
     let mut encoded = serde_json::to_vec(&header).expect("header bytes");
@@ -195,8 +287,21 @@ fn load(
     classes: Option<u32>,
 ) -> (
     CpuBackend,
-    minifield_executor_core::Lfm2TypedWeights<minifield_backend_cpu::CpuBuffer>,
+    minifield_executor_core::ModelTypedWeights<minifield_backend_cpu::CpuBuffer>,
 ) {
+    load_config(CONFIG, bytes, classes)
+}
+
+fn load_config(
+    config: &[u8],
+    bytes: Vec<u8>,
+    classes: Option<u32>,
+) -> (
+    CpuBackend,
+    minifield_executor_core::ModelTypedWeights<minifield_backend_cpu::CpuBuffer>,
+) {
+    let config_hash: [u8; 32] = Sha256::digest(config).into();
+    let asset_hash: [u8; 32] = Sha256::digest(&bytes).into();
     let size = u64::try_from(bytes.len()).expect("size");
     let limits = LoaderLimits {
         max_asset_bytes: size,
@@ -207,11 +312,11 @@ fn load(
         max_tensors: 1024,
         max_rank: 4,
     };
-    let request = Lfm2LoadRequest::discover(
-        CONFIG.to_vec(),
-        Sha256::digest(CONFIG).into(),
+    let request = ModelLoadRequest::discover(
+        config.to_vec(),
+        config_hash,
         &bytes,
-        Sha256::digest(&bytes).into(),
+        asset_hash,
         limits,
         classes,
     )
@@ -224,12 +329,17 @@ fn load(
             max_pending_operations: 512,
         },
     );
-    let mut task = Lfm2WeightLoadTask::begin(request).expect("task");
+    let mut task = ModelWeightLoadTask::begin(request).expect("task");
     let mut provider = MemoryAssetProvider::new(bytes, size);
     loop {
         match task.poll_step(&mut provider, &mut backend) {
             LoaderPoll::Pending => {}
-            LoaderPoll::Ready(result) => return (backend, result.expect("weights")),
+            LoaderPoll::Ready(result) => {
+                let loaded = result.expect("weights");
+                assert_eq!(loaded.inner().config_sha256(), config_hash);
+                assert_eq!(loaded.inner().asset_sha256(), asset_hash);
+                return (backend, loaded);
+            }
         }
     }
 }
@@ -246,13 +356,13 @@ fn ready<T: InferenceCompletion>(mut task: T) -> T::Output {
 
 #[test]
 fn classifier_matches_selected_dense_logits_and_resets_state() {
-    let limits = Lfm2ExecutionLimits {
+    let limits = SequenceExecutionLimits {
         max_logical_tokens: 64,
     };
     let (backend, weights) = load(WEIGHTS.to_vec(), None);
-    let mut lm = Lfm2Executor::new(backend, weights, limits).expect("lm");
+    let mut lm = SequenceExecutor::new(backend, weights, limits).expect("lm");
     let (backend, weights) = load(classifier_weights(), Some(3));
-    let mut classifier = Lfm2Classifier::new(backend, weights, limits).expect("classifier");
+    let mut classifier = SequenceClassifier::new(backend, weights, limits).expect("classifier");
     for ids in [&[1, 10, 9, 3][..], &[1, 8][..], &[1, 10, 9, 3][..]] {
         let prefix = ready(lm.prefill(TokenChunk::all(ids)).expect("prefill"));
         let expected = ready(lm.next_logits(&prefix).expect("logits"));
@@ -269,23 +379,23 @@ fn classifier_matches_selected_dense_logits_and_resets_state() {
 
 #[test]
 fn classifier_and_language_model_heads_cannot_be_confused() {
-    let limits = Lfm2ExecutionLimits {
+    let limits = SequenceExecutionLimits {
         max_logical_tokens: 64,
     };
     let (backend, weights) = load(classifier_weights(), Some(3));
-    assert!(Lfm2Executor::new(backend, weights, limits).is_err());
+    assert!(SequenceExecutor::new(backend, weights, limits).is_err());
     let (backend, weights) = load(WEIGHTS.to_vec(), None);
-    assert!(Lfm2Classifier::new(backend, weights, limits).is_err());
+    assert!(SequenceClassifier::new(backend, weights, limits).is_err());
 }
 
 #[test]
 fn cached_classifier_tail_accepts_33_classes_with_a_32_token_vocabulary() {
     let rows: Vec<_> = (0..33).map(|index| index % 32).collect();
     let (backend, weights) = load(classifier_weights_for(&rows), Some(33));
-    let mut classifier = Lfm2Classifier::new(
+    let mut classifier = SequenceClassifier::new(
         backend,
         weights,
-        Lfm2ExecutionLimits {
+        SequenceExecutionLimits {
             max_logical_tokens: 64,
         },
     )
@@ -309,7 +419,7 @@ fn cached_classifier_tail_accepts_33_classes_with_a_32_token_vocabulary() {
     assert_eq!(actual, expected);
     assert_eq!(
         classifier.lut2_mode(),
-        minifield_executor_core::Lfm2Lut2Mode::Auto
+        minifield_executor_core::SequenceLut2Mode::Auto
     );
     assert_eq!(
         classifier

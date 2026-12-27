@@ -360,6 +360,13 @@ impl MetalBackend {
             OperationKind::QkNormRope,
             OperationKind::Argmax,
             OperationKind::GatherColumns,
+            OperationKind::RmsNormAdd,
+            OperationKind::SigmoidGateHeads,
+            OperationKind::LayerNorm,
+            OperationKind::AddBias,
+            OperationKind::Gelu,
+            OperationKind::Silu,
+            OperationKind::Conv2dStride2,
         ] {
             operations = operations.with(op);
         }

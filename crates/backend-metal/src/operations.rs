@@ -8,15 +8,102 @@ use crate::{
     product,
 };
 use minifield_engine_api::{
-    AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, DType, ExecutorError,
-    FenceRetirement, GatedShortConvSpec, GqaSpec, InferenceOps, PackedHeadSpec, RectCopy2d,
-    ResourceReport, Result, RotarySpec, Shape, TokenId, TokenIds,
+    AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, Conv2dStride2Spec, DType,
+    ExecutorError, FenceRetirement, GatedShortConvSpec, GqaSpec, InferenceOps, PackedHeadSpec,
+    RectCopy2d, ResourceReport, Result, RotarySpec, Shape, TokenId, TokenIds,
 };
 use std::rc::Rc;
+
+#[derive(Clone, Copy)]
+enum NormOffset<'a> {
+    Residual(&'a MetalBuffer),
+    Bias(&'a MetalBuffer),
+}
 
 impl MetalBackend {
     fn shape(b: &MetalBuffer) -> Shape {
         b.descriptor.layout.shape()
+    }
+    fn check_operands(
+        &self,
+        output: &MetalBuffer,
+        shape: Shape,
+        inputs: &[&MetalBuffer],
+    ) -> Result<()> {
+        for input in inputs {
+            self.check(input, DType::F32)?;
+        }
+        self.output(output, shape)?;
+        Self::distinct(output, inputs)
+    }
+    fn activation(
+        &self,
+        output: &mut MetalBuffer,
+        input: &MetalBuffer,
+        kernel: Kernel,
+    ) -> Result<()> {
+        let shape = Self::shape(input);
+        self.check_operands(output, shape, &[input])?;
+        let count = shape.element_count()?;
+        self.device
+            .dispatch(kernel, &[output, input], &[p(count)?], count)
+    }
+    fn affine_norm(
+        &self,
+        output: &mut MetalBuffer,
+        input: &MetalBuffer,
+        weight: &MetalBuffer,
+        offset: NormOffset<'_>,
+        epsilon: f32,
+    ) -> Result<()> {
+        let shape = Self::shape(input);
+        if shape.rank() != 2 {
+            return Err(ExecutorError::InvalidShape(
+                "Metal normalization requires rank two",
+            ));
+        }
+        let rows = shape.dim(0)?;
+        let width = shape.dim(1)?;
+        let columns = Shape::new(&[width])?;
+        let (shift, shift_shape, scalar, simd) = match offset {
+            NormOffset::Residual(residual) => (
+                residual,
+                shape,
+                Kernel::RmsNormAdd,
+                Kernel::RmsNormAddSimd32,
+            ),
+            NormOffset::Bias(bias) => (bias, columns, Kernel::LayerNorm, Kernel::LayerNormSimd32),
+        };
+        self.check_operands(output, shape, &[input, weight, shift])?;
+        if Self::shape(weight) != columns || Self::shape(shift) != shift_shape {
+            return Err(ExecutorError::InvalidShape(
+                "Metal normalization operand geometry differs",
+            ));
+        }
+        if !epsilon.is_finite() || epsilon <= 0.0 {
+            return Err(ExecutorError::InvalidArgument(
+                "Metal normalization epsilon must be finite and positive",
+            ));
+        }
+        if width > 1 << 24 {
+            return Err(ExecutorError::Unsupported(
+                "Metal normalization width exceeds exact F32 divisor range",
+            ));
+        }
+        if width == 0 || rows == 0 {
+            return Ok(());
+        }
+        let buffers = [&*output, input, weight, shift];
+        let words = [p(rows)?, p(width)?, epsilon.to_bits()];
+        if width >= 32 && self.device.raw.pipeline_caps(simd)?.admits_simd32() {
+            let groups = usize::try_from(rows).map_err(|_| {
+                ExecutorError::ResourceLimit("Metal normalization grid exceeds address space")
+            })?;
+            return self
+                .device
+                .encode(simd, &buffers, &words, Geometry::Simd32([groups, 1, 1]));
+        }
+        self.device.dispatch(scalar, &buffers, &words, rows)
     }
     fn equal(&self, output: &MetalBuffer, a: &MetalBuffer, b: &MetalBuffer) -> Result<u64> {
         self.check(a, DType::F32)?;
@@ -235,11 +322,7 @@ impl MetalBackend {
             p(key_tokens)?,
             p(offset)?,
             u32::from(bidirectional),
-            if bidirectional {
-                0
-            } else {
-                spec.window_size().unwrap_or(0)
-            },
+            spec.window_size().unwrap_or(0),
         ];
         if let Some(geometry) = self.attention_flash_geometry(tokens, key_tokens, spec)? {
             return self.device.encode(
@@ -1087,6 +1170,116 @@ impl InferenceOps for MetalBackend {
         let n = self.equal(output, gate, up)?;
         self.device
             .dispatch(Kernel::Elementwise, &[output, gate, up], &[p(n)?, 2], n)
+    }
+    fn rms_norm_add(
+        &self,
+        output: &mut MetalBuffer,
+        residual: &MetalBuffer,
+        input: &MetalBuffer,
+        weight: &MetalBuffer,
+        epsilon: f32,
+    ) -> Result<()> {
+        self.affine_norm(
+            output,
+            input,
+            weight,
+            NormOffset::Residual(residual),
+            epsilon,
+        )
+    }
+    fn sigmoid_gate_heads(
+        &self,
+        output: &mut MetalBuffer,
+        input: &MetalBuffer,
+        gate: &MetalBuffer,
+        heads: PackedHeadSpec,
+    ) -> Result<()> {
+        let shape = Self::shape(input);
+        self.check_operands(output, shape, &[input, gate])?;
+        let tokens = heads.validate_packed(shape)?;
+        let gates = Shape::new(&[tokens, u64::from(heads.heads())])?;
+        if Self::shape(gate) != gates {
+            return Err(ExecutorError::InvalidShape(
+                "Metal sigmoid gate must have shape [tokens, heads]",
+            ));
+        }
+        let count = gates.element_count()?;
+        self.device.dispatch(
+            Kernel::SigmoidGateHeads,
+            &[output, input, gate],
+            &[p(count)?, heads.head_dim()],
+            count,
+        )
+    }
+    fn layer_norm(
+        &self,
+        output: &mut MetalBuffer,
+        input: &MetalBuffer,
+        weight: &MetalBuffer,
+        bias: &MetalBuffer,
+        epsilon: f32,
+    ) -> Result<()> {
+        self.affine_norm(output, input, weight, NormOffset::Bias(bias), epsilon)
+    }
+    fn add_bias(
+        &self,
+        output: &mut MetalBuffer,
+        input: &MetalBuffer,
+        bias: &MetalBuffer,
+    ) -> Result<()> {
+        let shape = Self::shape(input);
+        self.check_operands(output, shape, &[input, bias])?;
+        if shape.rank() != 2 || Self::shape(bias) != Shape::new(&[shape.dim(1)?])? {
+            return Err(ExecutorError::InvalidShape(
+                "Metal column bias requires [rows, width] input and [width] bias",
+            ));
+        }
+        let count = shape.element_count()?;
+        self.device.dispatch(
+            Kernel::AddBias,
+            &[output, input, bias],
+            &[p(count)?, p(shape.dim(1)?)?],
+            count,
+        )
+    }
+    fn gelu(&self, output: &mut MetalBuffer, input: &MetalBuffer) -> Result<()> {
+        self.activation(output, input, Kernel::Gelu)
+    }
+    fn silu(&self, output: &mut MetalBuffer, input: &MetalBuffer) -> Result<()> {
+        self.activation(output, input, Kernel::Silu)
+    }
+    fn conv2d_3x3_stride2(
+        &self,
+        output: &mut MetalBuffer,
+        input: &MetalBuffer,
+        weight: &MetalBuffer,
+        bias: &MetalBuffer,
+        spec: Conv2dStride2Spec,
+    ) -> Result<()> {
+        let output_shape = spec.output_shape()?;
+        self.check_operands(output, output_shape, &[input, weight, bias])?;
+        if Self::shape(input) != spec.input_shape()?
+            || Self::shape(weight) != spec.weight_shape()?
+            || Self::shape(bias) != Shape::new(&[u64::from(spec.out_channels())])?
+        {
+            return Err(ExecutorError::InvalidShape("Metal Conv2d geometry differs"));
+        }
+        let count = output_shape.element_count()?;
+        self.device.dispatch(
+            Kernel::Conv2dStride2,
+            &[output, input, weight, bias],
+            &[
+                p(count)?,
+                spec.in_channels(),
+                spec.height(),
+                spec.width(),
+                spec.out_height(),
+                spec.out_width(),
+                u32::from(spec.depthwise()),
+                u32::from(spec.silu()),
+            ],
+            count,
+        )
     }
 }
 impl MetalBackend {

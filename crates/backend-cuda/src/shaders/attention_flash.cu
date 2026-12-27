@@ -102,7 +102,7 @@ __device__ __forceinline__ void attn_flash_run(
     unsigned int src = start;
 
     if (!bidirectional) {
-        for (; src + 3u < visible_tokens; src += 4u) {
+        for (; visible_tokens - src >= 4u; src += 4u) {
             float s0 = warp_sum(q_vec.dot(LaneVec<K>::load(k_base + (src + 0u) * kv_stride, lane))) * scale;
             float s1 = warp_sum(q_vec.dot(LaneVec<K>::load(k_base + (src + 1u) * kv_stride, lane))) * scale;
             float s2 = warp_sum(q_vec.dot(LaneVec<K>::load(k_base + (src + 2u) * kv_stride, lane))) * scale;
@@ -134,7 +134,7 @@ __device__ __forceinline__ void attn_flash_run(
         }
     } else {
         unsigned int q_seg = segments[token];
-        for (; src + 3u < visible_tokens; src += 4u) {
+        for (; visible_tokens - src >= 4u; src += 4u) {
             bool m0 = segments[src + 0u] == q_seg;
             bool m1 = segments[src + 1u] == q_seg;
             bool m2 = segments[src + 2u] == q_seg;
@@ -195,9 +195,7 @@ extern "C" __global__ void attention_flash_warp(
     unsigned int heads = p.v[1];
     unsigned int dimension = p.v[2];
     unsigned int kv_heads = p.v[3];
-    unsigned int key_tokens = p.v[4];
     bool bidirectional = p.v[6] != 0u;
-    unsigned int window = p.v[7];
 
     // Schedule heaviest causal query tokens first to eliminate tail imbalance.
     unsigned int token = (!bidirectional && tokens > 1u) ? (tokens - 1u - blockIdx.y) : blockIdx.y;
@@ -207,22 +205,19 @@ extern "C" __global__ void attention_flash_warp(
     unsigned int lane = threadIdx.x & 31u;
     unsigned int head = kv_head * group_size + warp_id;
     unsigned int q_row = token * heads + head;
-    unsigned int visible_tokens = bidirectional ? key_tokens : (p.v[5] + token + 1u);
-    unsigned int start = (!bidirectional && window > 0u && visible_tokens > window)
-        ? (visible_tokens - window)
-        : 0u;
+    AttentionBounds bounds = attention_bounds(token, p);
 
     float* out_row = out + q_row * dimension;
     const float* q_ptr = query + q_row * dimension;
 
     if (dimension == 32u) {
-        attn_flash_run<1>(out_row, q_ptr, key, value, segments, token, kv_head, kv_heads, start, visible_tokens, bidirectional, lane);
+        attn_flash_run<1>(out_row, q_ptr, key, value, segments, token, kv_head, kv_heads, bounds.start, bounds.end, bidirectional, lane);
     } else if (dimension == 64u) {
-        attn_flash_run<2>(out_row, q_ptr, key, value, segments, token, kv_head, kv_heads, start, visible_tokens, bidirectional, lane);
+        attn_flash_run<2>(out_row, q_ptr, key, value, segments, token, kv_head, kv_heads, bounds.start, bounds.end, bidirectional, lane);
     } else if (dimension == 96u) {
-        attn_flash_run<3>(out_row, q_ptr, key, value, segments, token, kv_head, kv_heads, start, visible_tokens, bidirectional, lane);
+        attn_flash_run<3>(out_row, q_ptr, key, value, segments, token, kv_head, kv_heads, bounds.start, bounds.end, bidirectional, lane);
     } else {
-        attn_flash_run<4>(out_row, q_ptr, key, value, segments, token, kv_head, kv_heads, start, visible_tokens, bidirectional, lane);
+        attn_flash_run<4>(out_row, q_ptr, key, value, segments, token, kv_head, kv_heads, bounds.start, bounds.end, bidirectional, lane);
     }
 }
 

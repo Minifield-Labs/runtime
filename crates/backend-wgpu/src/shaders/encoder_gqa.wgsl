@@ -27,6 +27,13 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nw: vec3
     let query_segment = segments[token];
     let scale = bitcast<f32>(pc.q.y);
 
+    // The whole workgroup visits exactly |src - token| < window. Clamp
+    // before adding/subtracting, even for a window of u32::MAX. Zero means
+    // unbounded. Only segment membership remains to mask per key.
+    let radius = select(pc.q.w, tokens, pc.q.w == 0u) - 1u;
+    let first = token - min(token, radius);
+    let end = token + min(tokens - 1u - token, radius) + 1u;
+
     if (dim <= 64u) {
         let in_dim = lane < dim;
         var q_val = 0.0;
@@ -36,9 +43,11 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nw: vec3
         var acc = 0.0;
         var has_any = false;
 
-        var src = 0u;
-        let tokens4 = tokens & ~3u;
-        for (; src < tokens4; src += 4u) {
+        var src = first;
+        // Round down the window length, not the absolute end. All four
+        // lanes stay in range even if the window starts off alignment.
+        let end4 = first + ((end - first) & ~3u);
+        for (; src < end4; src += 4u) {
             let m0 = (query_segment != 0u) && (segments[src + 0u] == query_segment);
             let m1 = (query_segment != 0u) && (segments[src + 1u] == query_segment);
             let m2 = (query_segment != 0u) && (segments[src + 2u] == query_segment);
@@ -89,7 +98,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nw: vec3
             }
         }
 
-        for (; src < tokens; src += 1u) {
+        for (; src < end; src += 1u) {
             let is_active = (query_segment != 0u) && (segments[src] == query_segment);
             var p0 = 0.0;
             if (in_dim && is_active) { p0 = q_val * key[src * kv_width + kv_head_off + lane]; }
@@ -133,7 +142,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nw: vec3
     var m = -3.402823466e+38;
     var l = 0.0;
     var has_any = false;
-    for (var src = 0u; src < tokens; src += 1u) {
+    for (var src = first; src < end; src += 1u) {
         let is_active = (query_segment != 0u) && (segments[src] == query_segment);
         var partial = 0.0;
         if (is_active) {

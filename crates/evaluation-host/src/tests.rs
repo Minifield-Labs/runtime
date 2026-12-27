@@ -1,6 +1,6 @@
 #![allow(clippy::expect_used, clippy::float_cmp)]
 use crate::{
-    HostResult, backend, completion, measurement, prediction, preparation,
+    HostResult, backend, completion, loading, measurement, prediction, preparation,
     request::{Case, Request},
     run,
 };
@@ -293,6 +293,53 @@ fn prefix_selection_leaves_a_nonempty_tail_for_every_case() {
     assert_eq!(preparation::common_prefix(&[vec![], vec![1]]), 0);
 }
 
+const CONFIG: &[u8] =
+    include_bytes!("../../executor-core/tests/fixtures/synthetic-hybrid-001-config.json");
+const WEIGHTS: &[u8] =
+    include_bytes!("../../executor-core/tests/fixtures/synthetic-hybrid-001-weights.safetensors");
+
+fn cpu() -> CpuBackend {
+    CpuBackend::new(
+        9,
+        ResourceLimits {
+            max_allocation_bytes: 1 << 24,
+            max_total_bytes: 1 << 28,
+            max_pending_operations: 4096,
+        },
+    )
+}
+
+fn backbone() -> (Value, Vec<u8>) {
+    let length = usize::try_from(u64::from_le_bytes(WEIGHTS[..8].try_into().expect("length")))
+        .expect("length");
+    let header = serde_json::from_slice(&WEIGHTS[8..8 + length]).expect("header");
+    (header, WEIGHTS[8 + length..].to_vec())
+}
+
+fn pointer_config() -> Value {
+    let mut config: Value = serde_json::from_slice(CONFIG).expect("config");
+    config["model_type"] = json!("unrelated-metadata");
+    config["architectures"] = json!(["custom-encoder"]);
+    config["use_cache"] = json!(false);
+    config["pointer_head"] = json!({"format":"minifield.joint-pointer/1","projection_dim":4});
+    config
+}
+
+fn pointer_weights() -> (Value, Vec<u8>) {
+    let (mut header, mut payload) = backbone();
+    for name in ["start_query", "start_key", "end_query", "end_key"] {
+        let start = payload.len();
+        for row in 0..4 {
+            for column in 0..16 {
+                payload.extend((if row == column { 1.0_f32 } else { 0.0 }).to_le_bytes());
+            }
+        }
+        header[format!("pointer.{name}.weight")] =
+            json!({"dtype":"F32","shape":[4,16],"data_offsets":[start,payload.len()]});
+    }
+    (header, payload)
+}
+
 struct Fixture {
     directory: PathBuf,
     request: Request,
@@ -303,7 +350,7 @@ impl Drop for Fixture {
     }
 }
 impl Fixture {
-    fn classifier() -> Self {
+    fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let directory = std::env::temp_dir().join(format!(
             "minifield-host-test-{}-{}",
@@ -311,15 +358,38 @@ impl Fixture {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&directory).expect("fixture directory");
-        let config =
-            include_bytes!("../../executor-core/tests/fixtures/numerical-lfm-001-config.json");
-        let source = include_bytes!(
-            "../../executor-core/tests/fixtures/numerical-lfm-001-weights.safetensors"
+        fs::write(directory.join("tokenizer.json"), b"{}").expect("tokenizer identity");
+        let mut request = request();
+        request.bundle = directory.clone();
+        request.tokenizer = directory.join("tokenizer.json");
+        request.inputs = directory.join("inputs.json");
+        Self { directory, request }
+    }
+
+    fn write_config(&self, config: &Value) {
+        fs::write(
+            self.directory.join("config.json"),
+            serde_json::to_vec(config).expect("config"),
+        )
+        .expect("config");
+    }
+
+    fn write_weights(&self, header: &Value, payload: &[u8]) {
+        let header = serde_json::to_vec(header).expect("header");
+        let mut bytes = Vec::with_capacity(8 + header.len() + payload.len());
+        bytes.extend(
+            u64::try_from(header.len())
+                .expect("header size")
+                .to_le_bytes(),
         );
-        let length = usize::try_from(u64::from_le_bytes(source[..8].try_into().expect("length")))
-            .expect("length");
-        let mut header: Value = serde_json::from_slice(&source[8..8 + length]).expect("header");
-        let mut payload = source[8 + length..].to_vec();
+        bytes.extend(header);
+        bytes.extend_from_slice(payload);
+        fs::write(self.directory.join("model.safetensors"), bytes).expect("weights");
+    }
+
+    fn classifier() -> Self {
+        let fixture = Self::new();
+        let (mut header, mut payload) = backbone();
         let offset = usize::try_from(
             header["model.embed_tokens.weight"]["data_offsets"][0]
                 .as_u64()
@@ -328,41 +398,73 @@ impl Fixture {
         .expect("offset");
         let start = payload.len();
         for row in [2, 5, 7] {
-            let bytes = payload[offset + row * 64..offset + (row + 1) * 64].to_vec();
-            payload.extend(bytes);
+            payload.extend_from_within(offset + row * 64..offset + (row + 1) * 64);
         }
         header["classification_head.weight"] =
             json!({"dtype":"F32","shape":[3,16],"data_offsets":[start,payload.len()]});
-        let header = serde_json::to_vec(&header).expect("header");
-        let mut bytes = u64::try_from(header.len())
-            .expect("header size")
-            .to_le_bytes()
-            .to_vec();
-        bytes.extend(header);
-        bytes.extend(payload);
-        fs::write(directory.join("config.json"), config).expect("config");
-        fs::write(directory.join("model.safetensors"), bytes).expect("weights");
-        fs::write(directory.join("tokenizer.json"), b"{}").expect("tokenizer identity");
-        fs::write(directory.join("inputs.json"),serde_json::to_vec(&json!({"schema_version":1,"task":"classifier","cases":[{"id":"one","token_ids":[1,3,5]},{"id":"two","token_ids":[1,3,7]}]})).expect("inputs")).expect("inputs");
-        let mut request = request();
-        request.bundle = directory.clone();
-        request.tokenizer = directory.join("tokenizer.json");
-        request.inputs = directory.join("inputs.json");
-        Self { directory, request }
-    }
-    fn evaluate(&self) -> HostResult<Value> {
-        run::evaluate(
-            CpuBackend::new(
-                9,
-                ResourceLimits {
-                    max_allocation_bytes: 1 << 24,
-                    max_total_bytes: 1 << 28,
-                    max_pending_operations: 4096,
-                },
-            ),
-            &self.request,
-            Instant::now(),
+        fs::write(fixture.directory.join("config.json"), CONFIG).expect("config");
+        fixture.write_weights(&header, &payload);
+        let inputs = json!({"schema_version":1,"task":"classifier","cases":[
+            {"id":"one","token_ids":[1,3,5]},
+            {"id":"two","token_ids":[1,3,7]}
+        ]});
+        fs::write(
+            &fixture.request.inputs,
+            serde_json::to_vec(&inputs).expect("inputs"),
         )
+        .expect("inputs");
+        fixture
+    }
+
+    fn pointer() -> Self {
+        let mut fixture = Self::new();
+        fixture.request.task = "pointer".into();
+        fixture.request.classes = None;
+        fixture.write_config(&pointer_config());
+        let (header, payload) = pointer_weights();
+        fixture.write_weights(&header, &payload);
+        let inputs = json!({"schema_version":1,"task":"pointer","cases":[{
+            "id":"pointer","token_ids":[1,2,3,0],"segments":[1,1,1,0],"questions":[
+                {"query_index":0,"option_indices":[1,2],"kind":{"type":"choice"}},
+                {"query_index":0,"option_indices":[],"kind":{"type":"extract","absent_index":0,
+                    "source_start":1,"selectable":[true,true,false],"presence_threshold":0.5}}
+            ]
+        }]});
+        fs::write(
+            &fixture.request.inputs,
+            serde_json::to_vec(&inputs).expect("inputs"),
+        )
+        .expect("inputs");
+        fixture
+    }
+
+    fn evaluate(&self) -> HostResult<Value> {
+        run::evaluate(cpu(), &self.request, Instant::now())
+    }
+
+    fn assert_rejected_before_timing(&self) {
+        self.request.validate().expect("valid request");
+        let limit = completion::deadline(self.request.deadline_seconds).expect("deadline");
+        let assets = loading::assets(&self.request, limit).expect("readable fixture");
+        let cases = &assets.inputs.cases;
+        if self.request.task == "classifier" {
+            assert!(
+                preparation::Classifier::prepare(
+                    cpu(),
+                    assets.model,
+                    cases,
+                    &assets.tokenizer,
+                    &self.request,
+                    limit,
+                )
+                .is_err()
+            );
+        } else {
+            assert!(
+                preparation::Pointer::prepare(cpu(), assets.model, cases, &self.request, limit,)
+                    .is_err()
+            );
+        }
     }
 }
 
@@ -377,6 +479,8 @@ fn actual_cpu_host_full_cached_parity_hashes_and_phase_work_are_stable() {
             .expect("full outputs");
         let right: Vec<f32> = serde_json::from_value(cached["cases"][index]["outputs"][0].clone())
             .expect("cached outputs");
+        assert_eq!(left.len(), 3);
+        assert_eq!(right.len(), 3);
         for (left, right) in left.iter().zip(right) {
             assert!((left - right).abs() < 0.000_01);
         }
@@ -386,13 +490,18 @@ fn actual_cpu_host_full_cached_parity_hashes_and_phase_work_are_stable() {
         );
     }
     assert_eq!(full["artifacts"], cached["artifacts"]);
-    assert_eq!(
-        full["artifacts"]["weights_sha256"],
-        format!(
-            "{:x}",
-            Sha256::digest(fs::read(fixture.directory.join("model.safetensors")).expect("weights"))
-        )
-    );
+    for (field, name) in [
+        ("weights_sha256", "model.safetensors"),
+        ("config_sha256", "config.json"),
+        ("tokenizer_sha256", "tokenizer.json"),
+        ("inputs_sha256", "inputs.json"),
+    ] {
+        let bytes = fs::read(fixture.directory.join(name)).expect("artifact");
+        assert_eq!(
+            full["artifacts"][field],
+            format!("{:x}", Sha256::digest(bytes))
+        );
+    }
     assert_eq!(full["backend"]["implementation"], "cpu_reference");
     fixture.request.phase = "measure".into();
     fixture.request.warmups = 1;
@@ -407,10 +516,60 @@ fn actual_cpu_host_full_cached_parity_hashes_and_phase_work_are_stable() {
         2
     );
     assert!(measured["warmup_seconds"].as_f64().expect("warmup") > 0.0);
+    for case in 0..2 {
+        for cycle in 0..2 {
+            for field in ["outputs", "predictions"] {
+                assert_eq!(
+                    measured["cases"][case][field][cycle],
+                    cached["cases"][case][field][0]
+                );
+            }
+        }
+    }
 }
 
 #[test]
-fn unsupported_native_metal_selection_never_falls_back_to_cpu() {
+fn classifier_rejects_disagreement_between_request_config_and_head_before_timing() {
+    let mut fixture = Fixture::classifier();
+    fixture.request.classes = Some(4);
+    fixture.assert_rejected_before_timing();
+    fixture.request.classes = Some(3);
+    let mut config: Value = serde_json::from_slice(CONFIG).expect("config");
+    config["num_labels"] = json!(4);
+    fixture.write_config(&config);
+    fixture.assert_rejected_before_timing();
+}
+
+#[test]
+fn frozen_inputs_reject_invalid_cached_tails_and_cross_segment_questions_before_timing() {
+    let mut classifier = Fixture::classifier();
+    classifier.request.mode = "cached".into();
+    let cases = json!({"schema_version":1,"task":"classifier","cases":[
+        {"id":"one","token_ids":[1,3,5]},
+        {"id":"two","token_ids":[1,3,32]}
+    ]});
+    fs::write(
+        &classifier.request.inputs,
+        serde_json::to_vec(&cases).expect("inputs"),
+    )
+    .expect("inputs");
+    classifier.assert_rejected_before_timing();
+
+    let pointer = Fixture::pointer();
+    let cases = json!({"schema_version":1,"task":"pointer","cases":[{
+        "id":"packed","token_ids":[1,2,3,4],"segments":[1,1,2,2],
+        "questions":[{"query_index":0,"option_indices":[1,2],"kind":{"type":"choice"}}]
+    }]});
+    fs::write(
+        &pointer.request.inputs,
+        serde_json::to_vec(&cases).expect("inputs"),
+    )
+    .expect("inputs");
+    pointer.assert_rejected_before_timing();
+}
+
+#[test]
+fn unsupported_backend_selection_never_falls_back_to_cpu() {
     let mut request = request();
     request.backend = "unavailable_backend".into();
     assert!(backend::evaluate(&request, Instant::now()).is_err());
@@ -419,6 +578,13 @@ fn unsupported_native_metal_selection_never_falls_back_to_cpu() {
         request.backend = "native_metal".into();
         let error =
             backend::evaluate(&request, Instant::now()).expect_err("unsupported native Metal");
+        assert!(error.to_string().contains("wasn't compiled"));
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    {
+        request.backend = "native_cuda".into();
+        let error =
+            backend::evaluate(&request, Instant::now()).expect_err("unsupported native CUDA");
         assert!(error.to_string().contains("wasn't compiled"));
     }
     #[cfg(not(feature = "wgpu"))]
@@ -430,50 +596,7 @@ fn unsupported_native_metal_selection_never_falls_back_to_cpu() {
 
 #[test]
 fn actual_pointer_host_admits_encoder_heads_and_reports_full_continuous_outputs() {
-    let mut fixture = Fixture::classifier();
-    let mut config: Value = serde_json::from_slice(include_bytes!(
-        "../../executor-core/tests/fixtures/numerical-lfm-001-config.json"
-    ))
-    .expect("config");
-    config["architectures"] = json!(["Lfm2BidirectionalForMaskedLM"]);
-    config["use_cache"] = json!(false);
-    config["minifield_pointer"] =
-        json!({"format":"minifield.magicbox-joint-pointer/1","projection_dim":4});
-    fs::write(
-        fixture.directory.join("config.json"),
-        serde_json::to_vec(&config).expect("config"),
-    )
-    .expect("config");
-    let source =
-        include_bytes!("../../executor-core/tests/fixtures/numerical-lfm-001-weights.safetensors");
-    let length = usize::try_from(u64::from_le_bytes(source[..8].try_into().expect("length")))
-        .expect("length");
-    let mut header: Value = serde_json::from_slice(&source[8..8 + length]).expect("header");
-    let mut payload = source[8 + length..].to_vec();
-    for name in ["start_query", "start_key", "end_query", "end_key"] {
-        let start = payload.len();
-        for row in 0..4 {
-            for column in 0..16 {
-                payload.extend((if row == column { 1.0_f32 } else { 0.0 }).to_le_bytes());
-            }
-        }
-        header[format!("pointer.{name}.weight")] =
-            json!({"dtype":"F32","shape":[4,16],"data_offsets":[start,payload.len()]});
-    }
-    let header = serde_json::to_vec(&header).expect("header");
-    let mut bytes = u64::try_from(header.len())
-        .expect("length")
-        .to_le_bytes()
-        .to_vec();
-    bytes.extend(header);
-    bytes.extend(payload);
-    fs::write(fixture.directory.join("model.safetensors"), bytes).expect("weights");
-    fs::write(&fixture.request.inputs,serde_json::to_vec(&json!({"schema_version":1,"task":"pointer","cases":[{"id":"pointer","token_ids":[1,2,3,0],"segments":[1,1,1,0],"questions":[
-        {"query_index":0,"option_indices":[1,2],"kind":{"type":"choice"}},
-        {"query_index":0,"option_indices":[],"kind":{"type":"extract","absent_index":0,"source_start":1,"selectable":[true,true,false],"presence_threshold":0.5}}
-    ]}]})).expect("inputs")).expect("inputs");
-    fixture.request.task = "pointer".into();
-    fixture.request.classes = None;
+    let fixture = Fixture::pointer();
     let result = fixture.evaluate().expect("pointer host");
     let output: Vec<f32> =
         serde_json::from_value(result["cases"][0]["outputs"][0].clone()).expect("output");
@@ -494,6 +617,45 @@ fn actual_pointer_host_admits_encoder_heads_and_reports_full_continuous_outputs(
                 .as_u64()
                 .expect("accounted")
     );
+}
+
+#[test]
+fn pointer_predictions_are_identical_without_identity_metadata() {
+    let fixture = Fixture::pointer();
+    let named = fixture.evaluate().expect("custom identity");
+    let mut config = pointer_config();
+    let fields = config.as_object_mut().expect("config object");
+    fields.remove("model_type");
+    fields.remove("architectures");
+    fixture.write_config(&config);
+    let anonymous = fixture.evaluate().expect("no identity");
+    assert_ne!(
+        named["artifacts"]["config_sha256"],
+        anonymous["artifacts"]["config_sha256"]
+    );
+    for field in ["outputs", "predictions"] {
+        assert_eq!(named["cases"][0][field], anonymous["cases"][0][field]);
+    }
+}
+
+#[test]
+fn pointer_rejects_causal_cache_or_changed_heads_before_timing() {
+    let fixture = Fixture::pointer();
+    let mut config = pointer_config();
+    config["use_cache"] = json!(true);
+    fixture.write_config(&config);
+    fixture.assert_rejected_before_timing();
+
+    config["use_cache"] = json!(false);
+    config["pointer_head"]["projection_dim"] = json!(5);
+    fixture.write_config(&config);
+    fixture.assert_rejected_before_timing();
+
+    fixture.write_config(&pointer_config());
+    let (mut header, payload) = pointer_weights();
+    header["pointer.end_key.weight"]["shape"] = json!([16, 4]);
+    fixture.write_weights(&header, &payload);
+    fixture.assert_rejected_before_timing();
 }
 
 #[test]
@@ -523,7 +685,7 @@ fn dispatch_snapshot_rejects_reset_or_missing_counters() {
 #[test]
 fn gpu_dispatch_total_tracks_new_kernels_and_rejects_invalid_evidence() {
     use std::collections::BTreeMap;
-    for implementation in ["wgpu_metal", "native_metal"] {
+    for implementation in ["wgpu_metal", "native_metal", "native_cuda"] {
         let before = measurement::Snapshot {
             evidence: json!({"implementation":implementation}),
             counts: BTreeMap::from([("old_kernel".into(), 3)]),

@@ -1,4 +1,4 @@
-"""The supported LFM2 numerical profile and exact physical tensor inventory."""
+"""The supported sequence profile and exact physical tensor inventory."""
 
 import math
 from dataclasses import dataclass
@@ -38,21 +38,26 @@ def _alias(config: dict[str, Any], primary: str, alias: str) -> Any:
 
 
 @dataclass(frozen=True)
-class Lfm2Config:
+class SequenceModelConfig:
     hidden: int
     intermediate: int
     heads: int
     kv_heads: int
-    conv_width: int
+    conv_width: int | None
     vocab: int
     layers: tuple[str, ...]
     dtype: str
+    num_labels: int | None
 
     @property
     def head_dim(self) -> int:
         return self.hidden // self.heads
 
     def inventory(self, classes: int | None = None) -> dict[str, tuple[int, ...]]:
+        if self.num_labels is not None and self.num_labels != classes:
+            raise ConversionError(
+                "num_labels requires a classifier with a matching class count"
+            )
         hidden, ff = self.hidden, self.intermediate
         tensors = {
             "model.embed_tokens.weight": (self.vocab, hidden),
@@ -99,10 +104,24 @@ def is_quantized_role(name: str, shape: tuple[int, ...]) -> bool:
     return len(shape) == 2 and name != "classification_head.weight"
 
 
-def validate_config(value: Any, *, allow_f16: bool = False) -> Lfm2Config:
-    if not isinstance(value, dict) or value.get("model_type") != "lfm2":
-        raise ConversionError("only config model_type=lfm2 is supported")
+def validate_config(
+    value: Any, *, allow_f16: bool = False, allow_pointer: bool = False
+) -> SequenceModelConfig:
+    if not isinstance(value, dict):
+        raise ConversionError("config must be an object")
     config = value
+    if not allow_pointer and "pointer_head" in config:
+        raise ConversionError("pointer_head requires explicit pointer-encoder mode")
+    if (
+        config.get("norm_style", "pre_norm") != "pre_norm"
+        or config.get("use_sandwich_norm", False) is not False
+        or config.get("attention_gate", False) is not False
+        or config.get("use_attn_gate", False) is not False
+        or config.get("qk_norm", True) is not True
+    ):
+        raise ConversionError(
+            "conversion requires pre-norm, ungated attention and QK normalization"
+        )
     for field in ("conv_bias", "block_auto_adjust_ff_dim", "block_use_swiglu"):
         if field in config and type(config[field]) is not bool:
             raise ConversionError(f"{field} must be Boolean")
@@ -142,6 +161,9 @@ def validate_config(value: Any, *, allow_f16: bool = False) -> Lfm2Config:
         raise ConversionError(
             "invalid attention dimensions or odd split-half RoPE width"
         )
+    head_dim = hidden // heads
+    if _integer(config.get("head_dim", head_dim), "head_dim") != head_dim:
+        raise ConversionError("head_dim must equal hidden_size / heads")
     tied = _alias(config, "tie_embedding", "tie_word_embeddings")
     if tied is not True:
         raise ConversionError(
@@ -151,8 +173,11 @@ def validate_config(value: Any, *, allow_f16: bool = False) -> Lfm2Config:
     layers = config.get("layer_types")
     if not isinstance(layers, list) or len(layers) != count:
         raise ConversionError("layer_types must match num_hidden_layers")
-    if any(layer not in ("conv", "full_attention") for layer in layers):
-        raise ConversionError("unsupported LFM2 layer type")
+    kinds = tuple("conv" if layer == "short_conv" else layer for layer in layers)
+    if any(kind not in ("conv", "full_attention") for kind in kinds):
+        raise ConversionError("unsupported sequence layer type")
+    width = _alias(config, "conv_width", "conv_L_cache")
+    conv_width = _integer(width, "conv_width") if "conv" in kinds else None
     norm = _positive_f32(config.get("norm_eps"), "norm_eps")
     _positive_f32(config.get("block_norm_eps", norm.item()), "block_norm_eps")
     rope = config.get("rope_parameters")
@@ -177,15 +202,19 @@ def validate_config(value: Any, *, allow_f16: bool = False) -> Lfm2Config:
     dtypes = {"float32": "F32", "f32": "F32", "bfloat16": "BF16", "bf16": "BF16"}
     if allow_f16:
         dtypes.update({"float16": "F16", "f16": "F16"})
-    if dtype not in dtypes:
+    if not isinstance(dtype, str) or dtype not in dtypes:
         raise ConversionError("only dense F32 and BF16 source storage is supported")
-    return Lfm2Config(
+    num_labels = None
+    if "num_labels" in config:
+        num_labels = _integer(config["num_labels"], "num_labels", 65536)
+    return SequenceModelConfig(
         hidden,
         intermediate,
         heads,
         kv_heads,
-        _integer(config.get("conv_L_cache"), "conv_L_cache"),
+        conv_width,
         _integer(config.get("vocab_size"), "vocab_size", 65536),
-        tuple(layers),
+        kinds,
         dtypes[dtype],
+        num_labels,
     )

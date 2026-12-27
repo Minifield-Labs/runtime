@@ -9,7 +9,7 @@ python3 tools/qualification/runner.py bench /path/to/profile.json \
   --output runs/qualification/result.json
 ```
 
-The check script builds the locked Rust 1.89 release example first. The direct Python command uses the already built `target/release/examples/classify`, or the profile's explicit `command` array. It never invokes a shell.
+The check script builds the locked Rust 1.89 release example first. An explicit profile `command` array always takes precedence. Otherwise the Python runner uses the already built `release/examples/classify` under `CARGO_TARGET_DIR` (default `target/`; relative paths start at the runtime root). It never invokes a shell.
 
 ## Profile
 
@@ -86,6 +86,12 @@ Memory is the backend's accounted bytes after the run, including physical GPU po
 Missing assets, empty inputs, nonfinite or incomplete output, mismatched hashes/logits, unexpected LUT2 or software-adapter fallback, missing dispatch evidence, process errors, and polling/process deadlines fail the run with a nonzero exit. Partial evidence never receives a passing status.
 
 The native example accepts explicit arguments and retains strict compatibility parsing for `MINI_FFN_LUT2`, `CLASSIFY_PREFIX`, and `MINIFIELD_WGPU_STATS`. `CLASSIFY_PREFIX=0` means false; misspelled LUT2 modes reject. Explicit arguments take precedence.
+
+## Synthetic browser comparison
+
+The [synthetic native and browser procedure](../../web/README.md#synthetic-native-and-browser-comparison) generates an eight-class fixture and repeated prompts in a fresh scratch directory. Run the native release example against those bytes with `--classes 8 --context 512 --lut2 raw --prefix false`, then pass its JSON to `scripts/check.sh browser --expected` with the same classifier and prompts. Include the separate synthetic `--generation-bundle` from that procedure to exercise streaming, choices, and grammar masks.
+
+The browser build reads `wasm32-unknown-unknown/release/minifield_web_demo.wasm` under the same Cargo target directory and publishes the JS/WASM pair to `web/pkg/`. Require a successful native comparison in the browser report. The Python harness tests and a WASM build alone don't qualify a browser or device.
 
 ## Portable checks
 

@@ -1,6 +1,6 @@
 # Where the milliseconds go
 
-346 tokens, 14 feed-forward blocks, and a small model deciding which way to move a polyomino. On our development Mac, the first recorded run took 320 milliseconds. The next 2 decisions took 269 and 219 milliseconds as the GPU warmed up.
+346 tokens, 14 feed-forward blocks, and a small classifier choosing a move. On our development Mac, the first recorded run took 320 milliseconds. The next 2 decisions took 269 and 219 milliseconds as the GPU warmed up.
 
 Those are modest numbers, but this is the kind of workload we care about at Minifield: a model operating a product on someone's device, with a person waiting for the result. Every decision should be cheap enough to make again. A quarter of a second is plenty of time to become curious about what the machine is doing.
 

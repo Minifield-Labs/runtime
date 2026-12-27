@@ -3,8 +3,8 @@
 //!
 //! The crate deliberately has no filesystem, network, model, or prompt-policy
 //! dependency. Callers supply bounded tokenizer bytes and decide when to add
-//! the single BOS token. The supported profile is the observed LFM byte-BPE
-//! profile described by the experiment packet.
+//! the single BOS token. The supported profile uses an ordered Unicode split
+//! followed by byte-level BPE.
 
 mod asset;
 mod byte_level;

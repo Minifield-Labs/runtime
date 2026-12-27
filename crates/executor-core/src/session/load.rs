@@ -1,0 +1,252 @@
+//! Adapt both format readers to the same checked publication and resident graph.
+
+use super::{
+    BundleInventory, BundleOptions, BundleSource, ResidentModel,
+    schema::{BundlePlan, RootPlan},
+};
+use crate::{
+    LoadRequest, LoaderError, LoaderLimits, LoaderPoll, StorageDType, TypedWeights, WeightFormat,
+    WeightLoadTask, WeightPlan,
+    loaders::{
+        gguf::{Gguf, GgufLoadTask, GgufOptions},
+        safetensors,
+    },
+};
+use minifield_engine_api::{
+    CompletionPoll, EncoderOps, ExecutorError, InferenceCompletion, MemoryAssetProvider,
+    MemoryAssetRead, Result,
+};
+use sha2::{Digest, Sha256};
+use std::{cell::RefCell, rc::Rc};
+
+#[cfg(test)]
+mod tests;
+
+impl BundleInventory {
+    fn collect(bundle: &BundlePlan, merged: &WeightPlan) -> Result<Self> {
+        let default = match &bundle.root {
+            RootPlan::Sequence(plan) => plan.format(),
+            RootPlan::Pointer(plan) => plan.format(),
+        };
+        let mut inventory = Self {
+            parameter_count: 0,
+            formats: Vec::new(),
+            packed: Vec::new(),
+        };
+        for item in &merged.requirements {
+            if item.tied_to_role.is_some() {
+                continue;
+            }
+            let mut count = item.source_shape.element_count()?;
+            if item.storage_dtype == StorageDType::U8 {
+                let name =
+                    item.tensor_name
+                        .strip_suffix(".codes")
+                        .ok_or(ExecutorError::InvalidLayout(
+                            "unrecognized byte stream in model inventory",
+                        ))?;
+                let scheme = bundle.quantization.get(name).copied().unwrap_or(default);
+                let per_byte = match scheme {
+                    WeightFormat::TernaryV1 => 4,
+                    WeightFormat::Nf4V1 => 2,
+                    WeightFormat::Int8V1 => 1,
+                    WeightFormat::Dense | WeightFormat::MixedV1 => {
+                        return Err(ExecutorError::InvalidLayout(
+                            "unresolved packed tensor encoding",
+                        ));
+                    }
+                };
+                count = count
+                    .checked_mul(per_byte)
+                    .ok_or(ExecutorError::Overflow("packed parameter count"))?;
+                if !inventory.packed.contains(&scheme) {
+                    inventory.packed.push(scheme);
+                }
+            } else {
+                if !inventory.formats.contains(&item.storage_dtype) {
+                    inventory.formats.push(item.storage_dtype);
+                }
+                if item.tensor_name.strip_suffix(".scales").is_some() {
+                    continue;
+                }
+            }
+            inventory.parameter_count = inventory
+                .parameter_count
+                .checked_add(count)
+                .ok_or(ExecutorError::Overflow("bundle parameter count"))?;
+        }
+        Ok(inventory)
+    }
+}
+
+struct Publication {
+    bundle: BundlePlan,
+    inventory: BundleInventory,
+}
+
+impl Publication {
+    fn prepare(mut bundle: BundlePlan) -> Result<(Box<Self>, WeightPlan)> {
+        let merged = bundle.merged()?;
+        let inventory = BundleInventory::collect(&bundle, &merged)?;
+        // Component plans already carry the resolved encodings. Do not keep a second
+        // per-name lookup table alive for the duration of the upload.
+        bundle.quantization = std::collections::HashMap::new();
+        Ok((Box::new(Self { bundle, inventory }), merged))
+    }
+}
+
+enum Reader<B: EncoderOps> {
+    Safe {
+        provider: MemoryAssetProvider,
+        task: Box<WeightLoadTask<MemoryAssetRead, B::Fence, B::Buffer>>,
+    },
+    Gguf(Box<GgufLoadTask<B>>),
+}
+
+impl<B: EncoderOps> Reader<B> {
+    fn begin(source: BundleSource, limits: LoaderLimits) -> Result<(Self, Box<Publication>)> {
+        match source {
+            BundleSource::Safetensors { config, weights } => {
+                let stored = safetensors::inspect(config.len(), &weights, limits)?;
+                let bundle = BundlePlan::safetensors(
+                    &config,
+                    &stored.header.parsed,
+                    stored.format,
+                    stored.quantization,
+                    limits,
+                )?;
+                let (publication, plan) = Publication::prepare(bundle)?;
+                let request = LoadRequest {
+                    config_name: plan.config_name.clone(),
+                    expected_config_sha256: Sha256::digest(&config).into(),
+                    config_bytes: config,
+                    declared_asset_bytes: stored.header.parsed.asset_bytes,
+                    expected_asset_sha256: Sha256::digest(&weights).into(),
+                    plan,
+                    limits,
+                };
+                let task = WeightLoadTask::begin_checked(request, Some(stored.header))
+                    .map_err(|e| e.cause)?;
+                let read_limit = limits
+                    .max_header_bytes
+                    .max(limits.max_source_tensor_bytes)
+                    .max(8);
+                let provider = MemoryAssetProvider::new(weights, read_limit);
+                Ok((
+                    Self::Safe {
+                        provider,
+                        task: Box::new(task),
+                    },
+                    publication,
+                ))
+            }
+            BundleSource::Gguf { bytes, repack_int8 } => {
+                let mut gguf = Gguf::parse(&bytes, limits)?;
+                let options = GgufOptions { repack_int8 };
+                let bundle = BundlePlan::gguf(&mut gguf, options, limits)?;
+                let (publication, plan) = Publication::prepare(bundle)?;
+                let task = GgufLoadTask::begin(gguf, bytes.into(), plan, options)?;
+                Ok((Self::Gguf(Box::new(task)), publication))
+            }
+        }
+    }
+
+    fn poll(&mut self, lane: &RefCell<B>) -> Result<LoaderPoll<TypedWeights<B::Buffer>>> {
+        let mut backend = lane
+            .try_borrow_mut()
+            .map_err(|_| ExecutorError::BackendFailure("bundle backend is busy"))?;
+        Ok(match self {
+            Self::Safe { provider, task } => task.poll_step(provider, &mut *backend),
+            Self::Gguf(task) => task.poll_step(&mut *backend),
+        })
+    }
+
+    fn cancel(&mut self) -> core::result::Result<(), LoaderError> {
+        match self {
+            Self::Safe { task, .. } => task.cancel(),
+            Self::Gguf(task) => task.cancel(),
+        }
+    }
+}
+
+enum Phase<B: EncoderOps> {
+    Reading(Reader<B>, Box<Publication>),
+    Cancelled,
+    Finished,
+}
+
+/// An unpublished graph. Each poll advances the selected reader by at most one step.
+pub struct BundleLoadTask<B: EncoderOps> {
+    // Drop the reader (including any unresolved submission) before the lane handle.
+    phase: Phase<B>,
+    backend: Rc<RefCell<B>>,
+    options: BundleOptions,
+}
+
+impl<B: EncoderOps> BundleLoadTask<B> {
+    pub fn new(
+        backend: Rc<RefCell<B>>,
+        source: BundleSource,
+        options: BundleOptions,
+    ) -> Result<Self> {
+        options.loader.validate()?;
+        if options.max_tokens == 0 {
+            return Err(ExecutorError::InvalidArgument(
+                "bundle requires a positive token ceiling",
+            ));
+        }
+        backend
+            .try_borrow()
+            .map_err(|_| ExecutorError::BackendFailure("bundle backend is busy"))?
+            .poll_retired_fences()?;
+        let (reader, publication) = Reader::begin(source, options.loader)?;
+        Ok(Self {
+            backend,
+            options,
+            phase: Phase::Reading(reader, publication),
+        })
+    }
+}
+
+impl<B: EncoderOps> InferenceCompletion for BundleLoadTask<B> {
+    type Output = ResidentModel<B>;
+
+    fn poll_step(&mut self) -> CompletionPoll<Self::Output> {
+        let (mut reader, publication) = match std::mem::replace(&mut self.phase, Phase::Finished) {
+            Phase::Reading(reader, publication) => (reader, publication),
+            Phase::Cancelled => return CompletionPoll::Ready(Err(ExecutorError::Cancelled)),
+            Phase::Finished => {
+                return CompletionPoll::Ready(Err(ExecutorError::CompletionConsumed));
+            }
+        };
+        let weights = match reader.poll(&self.backend) {
+            Err(error) => return CompletionPoll::Ready(Err(error)),
+            Ok(LoaderPoll::Pending) => {
+                self.phase = Phase::Reading(reader, publication);
+                return CompletionPoll::Pending;
+            }
+            Ok(LoaderPoll::Ready(Err(error))) => return CompletionPoll::Ready(Err(error.cause)),
+            Ok(LoaderPoll::Ready(Ok(weights))) => weights,
+        };
+        // Release the provider and the merged manifest before constructing runtime views.
+        drop(reader);
+        let Publication { bundle, inventory } = *publication;
+        CompletionPoll::Ready(ResidentModel::bind(
+            Rc::clone(&self.backend),
+            bundle,
+            weights,
+            inventory,
+            self.options,
+        ))
+    }
+
+    fn cancel(&mut self) -> Result<()> {
+        let Phase::Reading(reader, _) = &mut self.phase else {
+            return Err(ExecutorError::CompletionConsumed);
+        };
+        let result = reader.cancel().map_err(|error| error.cause);
+        // The reader's drop path retires any fence whose cancellation wasn't confirmed.
+        self.phase = Phase::Cancelled;
+        result
+    }
+}

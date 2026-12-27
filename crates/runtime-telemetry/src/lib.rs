@@ -73,8 +73,12 @@ impl Measurement {
         self.error_code = "execution_failed";
     }
 
+    /// Only autoregression has a decode phase. A single prediction can still
+    /// record more passes after preparing its input, all charged to prefill.
     pub fn prefilled(&mut self, work: InferenceWork) {
-        self.prefill_end = Some((Instant::now(), work));
+        if self.mode == Mode::Autoregressive {
+            self.prefill_end = Some((Instant::now(), work));
+        }
     }
 
     pub fn emitted(&mut self) {
@@ -207,7 +211,7 @@ mod tests {
             name: None,
             revision: "test".into(),
             bundle_sha256: "a".repeat(64),
-            architecture: "lfm2",
+            architecture: Some("synthetic-hybrid".into()),
             parameter_count: Some(100),
             weight_formats: vec!["bf16", "nf4"],
         };
@@ -235,15 +239,48 @@ mod tests {
             measured.emitted();
         }
         let value = measured.finish(&model, after, true, "cpu");
+        assert_eq!(value["schema_version"], "minifield.runtime-inference/1");
+        assert_eq!(value["model"]["architecture"], "synthetic-hybrid");
+        assert_eq!(
+            value["execution"]["flops_estimator_version"],
+            "sequence-dense-equivalent/1"
+        );
         assert_eq!(value["execution"]["estimated_flops"], "500");
+        assert_eq!(value["execution"]["prefill"]["estimated_flops"], "200");
+        assert_eq!(value["execution"]["decode"]["estimated_flops"], "300");
+        assert_eq!(value["execution"]["decode"]["forward_passes"], 2);
         assert_eq!(value["execution"]["prefill"]["forward_passes"], 2);
         assert_eq!(value["execution"]["decode"]["token_positions_processed"], 2);
         assert_eq!(value["execution"]["tokens"]["output"], 3);
         assert_eq!(value["execution"]["tokens"]["input"], 12);
         assert_eq!(value["execution"]["cache"]["token_positions_reused"], 4);
         assert!(value["single_step"].is_null());
-        assert!(value["execution"]["time_to_first_token_ms"].is_number());
+        let execution = &value["execution"];
+        let first = execution["time_to_first_token_ms"]
+            .as_f64()
+            .expect("first token time");
+        assert!(
+            execution["tokenization_ms"]
+                .as_f64()
+                .expect("tokenization time")
+                <= first
+        );
+        assert!(first <= execution["elapsed_ms"].as_f64().expect("elapsed time"));
         assert!(value.get("start").is_none() && value.get("end").is_none());
+
+        let mut score = Measurement::new(Mode::SingleStep, before);
+        score.alternatives = Some(3);
+        score.prefilled(prefill);
+        let prediction = score.finish(&model, after, true, "cuda");
+        assert_ne!(value["inference_id"], prediction["inference_id"]);
+        assert_eq!(prediction["execution"]["backend"], "cuda");
+        assert_eq!(prediction["single_step"]["predictions_produced"], 1);
+        assert_eq!(prediction["single_step"]["alternatives_evaluated"], 3);
+        assert!(prediction["execution"]["decode"].is_null());
+        assert_eq!(prediction["execution"]["prefill"]["forward_passes"], 4);
+        assert_eq!(prediction["execution"]["prefill"]["estimated_flops"], "500");
+        assert_eq!(prediction["execution"]["tokens"]["output"], 0);
+        assert!(prediction["execution"]["time_to_first_token_ms"].is_null());
         let failed =
             Measurement::new(Mode::SingleStep, before).finish(&model, before, false, "cpu");
         assert_eq!(failed["single_step"]["predictions_produced"], 0);

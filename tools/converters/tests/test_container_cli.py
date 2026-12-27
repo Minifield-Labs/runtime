@@ -66,7 +66,7 @@ def test_cli_help_fixture_convert_quantize_and_validate(tmp_path, capsys):
                 "--scheme",
                 "nf4",
                 "--source-model",
-                "synthetic/lfm2",
+                "synthetic/hybrid",
                 "--source-revision",
                 "v1",
             ]

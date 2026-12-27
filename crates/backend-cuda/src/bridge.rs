@@ -7,6 +7,7 @@ mod native {
     use crate::{CudaDeviceInfo, kernels};
     use minifield_engine_api::{ExecutorError, Result};
     use std::{
+        cell::Cell,
         ffi::{CStr, CString, c_char, c_int, c_void},
         ptr,
         rc::Rc,
@@ -105,6 +106,7 @@ mod native {
             unsafe extern "C" fn(*mut CuFunction, CuModule, *const c_char) -> c_int,
         cu_stream_create: unsafe extern "C" fn(*mut CuStream, u32) -> c_int,
         cu_stream_destroy: unsafe extern "C" fn(CuStream) -> c_int,
+        cu_stream_synchronize: unsafe extern "C" fn(CuStream) -> c_int,
         cu_event_create: unsafe extern "C" fn(*mut CuEvent, u32) -> c_int,
         cu_event_destroy: unsafe extern "C" fn(CuEvent) -> c_int,
         cu_event_record: unsafe extern "C" fn(CuEvent, CuStream) -> c_int,
@@ -154,6 +156,7 @@ mod native {
                     cu_module_get_function: lib.sym(c"cuModuleGetFunction")?,
                     cu_stream_create: lib.sym(c"cuStreamCreate")?,
                     cu_stream_destroy: lib.sym(c"cuStreamDestroy_v2")?,
+                    cu_stream_synchronize: lib.sym(c"cuStreamSynchronize")?,
                     cu_event_create: lib.sym(c"cuEventCreate")?,
                     cu_event_destroy: lib.sym(c"cuEventDestroy_v2")?,
                     cu_event_record: lib.sym(c"cuEventRecord")?,
@@ -253,6 +256,7 @@ mod native {
         ctx: CuContext,
         stream: CuStream,
         module: CuModule,
+        defer_frees: Cell<bool>,
     }
 
     impl ContextHandle {
@@ -270,8 +274,8 @@ mod native {
 
     impl Drop for ContextHandle {
         fn drop(&mut self) {
-            // SAFETY: every Buffer/Event/PinnedHost holds `Rc<ContextHandle>`,
-            // so all child allocations are already freed before this runs.
+            // SAFETY: all child handles have been dropped. If the final stream
+            // drain failed, context destruction reclaims their CUDA resources.
             unsafe {
                 let _ = (self.fns.cu_ctx_set_current)(self.ctx);
                 if let Some((cublas, handle)) = &self.cublas
@@ -310,7 +314,7 @@ mod native {
 
     impl Drop for Buffer {
         fn drop(&mut self) {
-            if self.ptr != 0 {
+            if self.ptr != 0 && !self.ctx.defer_frees.get() {
                 // SAFETY: `self.ptr` was allocated by `cuMemAlloc_v2` in `self.ctx`.
                 unsafe {
                     let _ = (self.ctx.fns.cu_ctx_set_current)(self.ctx.ctx);
@@ -326,6 +330,16 @@ mod native {
     }
 
     impl Event {
+        pub(crate) fn record(&self) -> Result<()> {
+            self.ctx.make_current()?;
+            // SAFETY: the event and stream belong to the same live context.
+            if unsafe { (self.ctx.fns.cu_event_record)(self.raw, self.ctx.stream) } != CUDA_SUCCESS
+            {
+                return Err(ExecutorError::BackendFailure("CUDA event record failed"));
+            }
+            Ok(())
+        }
+
         pub(crate) fn poll(&self) -> Option<Result<()>> {
             if let Err(err) = self.ctx.make_current() {
                 return Some(Err(err));
@@ -344,7 +358,7 @@ mod native {
 
     impl Drop for Event {
         fn drop(&mut self) {
-            if !self.raw.is_null() {
+            if !self.raw.is_null() && !self.ctx.defer_frees.get() {
                 // SAFETY: `self.raw` was created by `cuEventCreate` in `self.ctx`.
                 unsafe {
                     let _ = (self.ctx.fns.cu_ctx_set_current)(self.ctx.ctx);
@@ -384,7 +398,7 @@ mod native {
 
     impl Drop for PinnedHost {
         fn drop(&mut self) {
-            if !self.ptr.is_null() {
+            if !self.ptr.is_null() && !self.ctx.defer_frees.get() {
                 // SAFETY: `self.ptr` was allocated by `cuMemHostAlloc` in `self.ctx`.
                 unsafe {
                     let _ = (self.ctx.fns.cu_ctx_set_current)(self.ctx.ctx);
@@ -397,6 +411,19 @@ mod native {
     pub(crate) struct Device {
         ctx: Rc<ContextHandle>,
         functions: Vec<CuFunction>,
+    }
+
+    impl Drop for Device {
+        fn drop(&mut self) {
+            // Last device teardown only. The owner drops this bridge before
+            // releasing any unconfirmed submissions and pinned destinations.
+            // SAFETY: the stream belongs to this still-live context.
+            if self.ctx.make_current().is_err()
+                || unsafe { (self.ctx.fns.cu_stream_synchronize)(self.ctx.stream) } != CUDA_SUCCESS
+            {
+                self.ctx.defer_frees.set(true);
+            }
+        }
     }
 
     fn compile_ptx(nvrtc: &NvrtcFns, source: &str, arch_flag: &str) -> Result<Vec<u8>> {
@@ -665,6 +692,7 @@ mod native {
                 ctx,
                 stream,
                 module,
+                defer_frees: Cell::new(false),
             });
             let info = CudaDeviceInfo {
                 name,
@@ -812,7 +840,7 @@ mod native {
             Ok(())
         }
 
-        pub(crate) fn record_event(&self) -> Result<Event> {
+        pub(crate) fn create_event(&self) -> Result<Event> {
             self.ctx.make_current()?;
             let mut raw: CuEvent = ptr::null_mut();
             // SAFETY: creating non-timing CUDA event.
@@ -822,16 +850,10 @@ mod native {
             {
                 return Err(ExecutorError::BackendFailure("CUDA event creation failed"));
             }
-            let event = Event {
+            Ok(Event {
                 ctx: Rc::clone(&self.ctx),
                 raw,
-            };
-            // SAFETY: recording event on `self.ctx.stream`.
-            if unsafe { (self.ctx.fns.cu_event_record)(event.raw, self.ctx.stream) } != CUDA_SUCCESS
-            {
-                return Err(ExecutorError::BackendFailure("CUDA event record failed"));
-            }
-            Ok(event)
+            })
         }
 
         pub(crate) fn launch(
@@ -959,6 +981,10 @@ mod unsupported {
     pub(crate) struct Event;
 
     impl Event {
+        pub(crate) fn record(&self) -> Result<()> {
+            Err(ExecutorError::Unsupported("native CUDA requires Linux"))
+        }
+
         pub(crate) fn poll(&self) -> Option<Result<()>> {
             Some(Err(ExecutorError::Unsupported(
                 "native CUDA requires Linux",
@@ -1015,7 +1041,7 @@ mod unsupported {
             Err(ExecutorError::Unsupported("native CUDA requires Linux"))
         }
 
-        pub(crate) fn record_event(&self) -> Result<Event> {
+        pub(crate) fn create_event(&self) -> Result<Event> {
             Err(ExecutorError::Unsupported("native CUDA requires Linux"))
         }
 

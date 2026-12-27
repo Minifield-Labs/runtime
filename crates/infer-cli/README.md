@@ -1,39 +1,88 @@
 # `minifield-infer`
 
-`minifield-infer` is the native I/O adapter for a local LFM2 bundle. It reads one strict UTF-8
-prompt from stdin through EOF and writes only generated plaintext to stdout. Diagnostics use
-stderr and failures exit nonzero. It does not add a chat template or execute product actions.
+Run one prediction on a local model. The command reads stdin through EOF, writes only the
+completed prediction to stdout, and flushes it. Input, model, limit and inference errors exit
+nonzero with a diagnostic on stderr and no prediction bytes. The host adds no chat template,
+policy or trailing newline.
 
-The required model directory contains `config.json`, `model.safetensors`, and
-`tokenizer/tokenizer.json`. BOS handling and token/context limits are explicit:
-
-```text
-printf 'Hello' | cargo +1.89.0 run -p minifield-infer --locked -- \
+```sh
+printf 'Hello' | cargo +1.89.0 run --locked -p minifield-infer -- \
   --model-dir /absolute/model --bos true --max-output-tokens 12 --max-context-tokens 64
+
+printf '[1,3,4]' | minifield-infer --gguf /absolute/model.gguf --input tokens --output logits
+printf '[1,3,4]' | minifield-infer --model-dir /absolute/classifier --input tokens --output classes
+printf '[[0,3],[1,2],[2,0]]' | minifield-infer --model-dir /absolute/codec \
+  --input codes --output wav > speech.wav
 ```
 
-The executable verifies model/config bytes during the existing bounded LFM2 load. Its caller
-limits bound prompt reads, asset reads, loader staging, backend allocations, and generated tokens.
-EOS ID 7 is the only implicit artifact stop; other special IDs are ordinary generated IDs unless
-the caller changes the generic library stop list.
+## Model and device
 
-The binary reports content-free inference statistics after flushing stdout. Set
-`MINIFIELD_TELEMETRY=0` to disable delivery. The library's `run_with_io` makes no network
-requests; `run_with_reporter` provides a terminal record to an embedding host's callback.
-See [runtime telemetry](../../docs/runtime-telemetry.md) for all environment settings and fields.
+Select exactly one source: `--model-dir DIR` containing `config.json` and `model.safetensors`,
+or `--gguf FILE` for a GGUF v3 bundle. Only GGUF accepts `--repack-int8 true|false` (default
+`false`), enabling native INT8 repacking for compatible quantized matrices. If either endpoint
+is text, provide `tokenizer/tokenizer.json` in `DIR` or beside the GGUF file. Numeric input to
+scores or audio never reads a tokenizer. The bundle's declared capabilities determine whether
+the requested input and output can be paired.
 
-Run compact checks with:
+`--backend cpu|cuda|cuda:N` defaults to CPU. `cuda` selects ordinal 0. CUDA requires Linux,
+a supported device and driver, and a feature-enabled build:
 
-```text
-cargo +1.89.0 test -p minifield-infer --locked
-cargo +1.89.0 clippy -p minifield-infer --all-targets --locked -- -D warnings
+```sh
+cargo +1.89.0 build --locked --release -p minifield-infer --features cuda
 ```
 
-The full trained-tiny oracle remains external. It is hash-verified and runs both the library path
-and the compiled binary only when these variables name the immutable sources:
+An unavailable backend or invalid ordinal fails rather than falling back to CPU.
 
-```text
-MINIFIELD_TRAINED_TINY_TEXT_FIXTURE_ROOT=/absolute/fixtures/trained-tiny-text-001 \
-MINIFIELD_TRAINED_TINY_ARTIFACT=/absolute/trained-tiny-artifact \
-cargo +1.89.0 test -p minifield-infer --test trained_tiny --locked -- --ignored
+## Input and output
+
+`--input text|tokens|mel|codes` and `--output text|logits|classes|pcm|wav` both default to
+`text`. Text input is strict UTF-8 with whitespace preserved. Numeric input is exactly one
+nonempty JSON array, with no surrounding object:
+
+- `tokens`: `[id, ...]`, unsigned IDs in the model vocabulary.
+- `mel`: `[[feature, ...], ...]`, one time-ordered row of finite numbers per frame, with the
+  declared mel width. Supply model features, not waveform samples.
+- `codes`: `[[index, ...], ...]`, one time-ordered row of unsigned indices per frame, one per
+  codebook in book order, each below the codec's codebook size. Choose `pcm` or `wav`.
+
+`text` uses greedy generation, stops on the configured EOS if present and skips special
+tokens during UTF-8 decoding. `logits` and `classes` return one flat JSON array of raw
+last-position vocabulary or classifier scores, not probabilities. Neither operation samples
+or appends a token. `pcm` emits signed 16-bit little-endian mono samples at the model's sample
+rate. `wav` wraps those same bytes in a RIFF/WAVE header. Code input drains every frame,
+including the final overlap tail. Audio from text, tokens or mel requires a predictor and codec.
+
+## Limits
+
+For text to text specify all of `--bos true|false`, `--max-output-tokens N` and
+`--max-context-tokens N`. Otherwise BOS defaults to false, the generated step limit to 1 and
+context to 512 positions. BOS insertion is only valid on text input. The admitted context is
+the smaller of the host limit and the model's declared context. The output limit counts
+text tokens or predicted audio frames; zero requests no generation. It does not truncate
+one-shot scores or directly supplied code frames.
+
+`--max-prompt-bytes N` bounds stdin (default 4 MiB). `--max-asset-bytes N` bounds the weights
+or GGUF file (512 MiB), including the GGUF header and embedded tokenizer metadata.
+`--max-runtime-bytes N` bounds backend allocations and prediction storage (2 GiB) and must
+be at least the asset limit. Separate `config.json` and `tokenizer.json` files are limited
+to 1 MiB and 8 MiB respectively. Limits are unsigned decimal integers; only the generated
+step limit may be zero. Options may not be repeated.
+
+Model loading and inference use bounded polling. If a device stalls during plaintext
+generation, the command cancels the pending operation and fails without writing partial text.
+
+## Library and telemetry
+
+`run_with_io` performs no networking. `run_with_reporter` also supplies one content-free
+terminal inference record to the caller. Both return `Prediction` with text and token IDs,
+raw scores, or samples and sample rate. The binary makes a best-effort report after output
+handling. Set `MINIFIELD_TELEMETRY=0` to disable delivery. See
+[runtime telemetry](../../docs/runtime-telemetry.md) for configuration and fields.
+
+Run the self-contained checks with `cargo +1.89.0 test --locked -p minifield-infer`.
+On a Linux CUDA host, also run:
+
+```sh
+cargo +1.89.0 test --locked -p minifield-infer --features cuda --test prediction -- \
+  --ignored --exact cuda_classifier_matches_cpu
 ```

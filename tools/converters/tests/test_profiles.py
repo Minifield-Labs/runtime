@@ -12,7 +12,13 @@ from minifield_converters.tokenizer import validate_tokenizer
 @pytest.mark.parametrize(
     "field,value",
     [
-        ("model_type", "llama"),
+        ("attention_gate", True),
+        ("use_attn_gate", True),
+        ("qk_norm", False),
+        ("head_dim", 16),
+        ("norm_style", "sandwich_norm"),
+        ("use_sandwich_norm", True),
+        ("pointer_head", {"format": "minifield.joint-pointer/1", "projection_dim": 8}),
         ("conv_bias", True),
         ("tie_word_embeddings", False),
         ("num_attention_heads", 3),
@@ -21,6 +27,7 @@ from minifield_converters.tokenizer import validate_tokenizer
         ("rope_scaling", {"factor": 2}),
         ("dtype", "float16"),
         ("layer_types", ["conv", "attention"]),
+        ("layer_types", ["conv", "sliding_attention"]),
         ("hidden_size", True),
         ("block_dim", 64),
         ("block_use_swiglu", False),
@@ -31,6 +38,72 @@ def test_unsupported_config_profiles(field, value):
     config[field] = value
     with pytest.raises(ConversionError):
         validate_config(config)
+
+
+@pytest.mark.parametrize("value", [None, True, 8.0, "8", 0, -1, 65537])
+def test_num_labels_must_be_a_bounded_integer_when_present(value):
+    with pytest.raises(ConversionError, match="num_labels"):
+        validate_config({**fixture_config(), "num_labels": value})
+
+
+@pytest.mark.parametrize("value", [None, [], True, 123, "not an object"])
+def test_config_requires_an_object(value):
+    with pytest.raises(ConversionError, match="object"):
+        validate_config(value)
+
+
+@pytest.mark.parametrize(
+    "identity",
+    [
+        {},
+        {"model_type": "custom-producer/v7"},
+        {"architectures": ["Unrelated"]},
+        {"architecture": "other", "model_type": 42, "architectures": None},
+    ],
+)
+def test_identity_does_not_select_tensor_roles_or_shapes(identity):
+    config = fixture_config()
+    expected = validate_config(config).inventory()
+    del config["model_type"]
+    config.update(identity)
+    actual = validate_config(config).inventory()
+    assert actual == expected
+    assert actual["model.layers.0.conv.in_proj.weight"] == (384, 128)
+    assert actual["model.layers.1.self_attn.q_proj.weight"] == (128, 128)
+    assert actual["model.layers.1.self_attn.k_proj.weight"] == (64, 128)
+
+
+def test_convolution_width_is_only_required_for_convolution_layers():
+    config = fixture_config()
+    expected = validate_config(config).inventory()
+    width = config.pop("conv_L_cache")
+    for kind in ("conv", "short_conv"):
+        config["layer_types"][0] = kind
+        with pytest.raises(ConversionError, match="conv_width"):
+            validate_config(config)
+        assert validate_config({**config, "conv_width": width}).inventory() == expected
+    config["layer_types"][0] = "full_attention"
+    attention = validate_config(config)
+    assert attention.conv_width is None
+    assert "model.layers.0.conv.conv.weight" not in attention.inventory()
+    assert attention.inventory()["model.layers.0.self_attn.v_proj.weight"] == (64, 128)
+
+
+def test_convolution_width_aliases_require_matching_positive_integers():
+    config = fixture_config()
+    config["conv_width"] = config["conv_L_cache"]
+    assert validate_config(config).inventory()["model.layers.0.conv.conv.weight"] == (
+        128,
+        1,
+        3,
+    )
+    for invalid in (4, 3.0, True):
+        with pytest.raises(ConversionError, match="conflicting"):
+            validate_config({**config, "conv_width": invalid})
+    del config["conv_L_cache"]
+    for invalid in (0, -1, True, 1.5, None):
+        with pytest.raises(ConversionError, match="conv_width"):
+            validate_config({**config, "conv_width": invalid})
 
 
 def test_aliases_and_effective_ff_dimensions_match_runtime():
@@ -65,7 +138,7 @@ def test_profile_rejects_numeric_boolean_substitutes_and_duplicate_json_keys():
     with pytest.raises(ConversionError, match="profile"):
         validate_tokenizer(malformed, 32)
     with pytest.raises(ConversionError, match="duplicate"):
-        parse_json(b'{"model_type":"lfm2","model_type":"other"}')
+        parse_json(b'{"model_type":"custom","model_type":"other"}')
     with pytest.raises(ConversionError, match="non-finite"):
         parse_json(b'{"norm_eps":NaN}')
 

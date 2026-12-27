@@ -135,7 +135,7 @@ fn capability_identity_and_resource_contracts_reject_wrong_combinations() {
 fn asset_manifest_enforces_exact_tensor_names_shapes_ranges_and_ties() {
     let shape = Shape::new(&[2, 2]).expect("shape");
     let manifest = AssetManifest {
-        config_name: "lfm-config".to_owned(),
+        config_name: "sequence".to_owned(),
         asset_bytes: 32,
         tensors: vec![TensorRecord {
             name: "embedding".to_owned(),
@@ -161,7 +161,7 @@ fn asset_manifest_enforces_exact_tensor_names_shapes_ranges_and_ties() {
         },
     ];
     let bindings =
-        validate_asset_manifest(&manifest, "lfm-config", &requirements, limits()).expect("bind");
+        validate_asset_manifest(&manifest, "sequence", &requirements, limits()).expect("bind");
     assert_eq!(bindings.len(), 2);
     assert_eq!(bindings[0].tensor_index, bindings[1].tensor_index);
 
@@ -176,7 +176,7 @@ fn asset_manifest_enforces_exact_tensor_names_shapes_ranges_and_ties() {
         },
     ];
     assert_eq!(
-        validate_asset_manifest(&manifest, "lfm-config", &invalid_tie, limits()),
+        validate_asset_manifest(&manifest, "sequence", &invalid_tie, limits()),
         Err(ExecutorError::InvalidTie)
     );
 
@@ -185,7 +185,7 @@ fn asset_manifest_enforces_exact_tensor_names_shapes_ranges_and_ties() {
         ..manifest.clone()
     };
     assert_eq!(
-        validate_asset_manifest(&duplicate, "lfm-config", &requirements, limits()),
+        validate_asset_manifest(&duplicate, "sequence", &requirements, limits()),
         Err(ExecutorError::DuplicateName)
     );
 
@@ -202,7 +202,7 @@ fn asset_manifest_enforces_exact_tensor_names_shapes_ranges_and_ties() {
         ..manifest.clone()
     };
     assert_eq!(
-        validate_asset_manifest(&undeclared, "lfm-config", &requirements, limits()),
+        validate_asset_manifest(&undeclared, "sequence", &requirements, limits()),
         Err(ExecutorError::UnexpectedTensor)
     );
 
@@ -229,7 +229,7 @@ fn asset_manifest_enforces_exact_tensor_names_shapes_ranges_and_ties() {
         ..manifest.clone()
     };
     assert_eq!(
-        validate_asset_manifest(&overlapping, "lfm-config", &two_requirements, limits()),
+        validate_asset_manifest(&overlapping, "sequence", &two_requirements, limits()),
         Err(ExecutorError::InvalidLayout(
             "physical tensor byte ranges overlap"
         ))
@@ -243,7 +243,7 @@ fn asset_manifest_enforces_exact_tensor_names_shapes_ranges_and_ties() {
         tied_to_role: Some("embedding".to_owned()),
     }];
     assert_eq!(
-        validate_asset_manifest(&manifest, "lfm-config", &self_tie, limits()),
+        validate_asset_manifest(&manifest, "sequence", &self_tie, limits()),
         Err(ExecutorError::InvalidTie)
     );
 }

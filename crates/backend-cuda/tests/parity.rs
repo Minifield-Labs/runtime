@@ -93,6 +93,58 @@ fn synth_bytes(count: usize, seed: u64) -> Vec<u8> {
 
 #[test]
 #[ignore = "requires real native CUDA device"]
+fn abandoned_readback_does_not_corrupt_the_next_copy_or_leak_charges() {
+    let budget = ResourceLimits {
+        max_allocation_bytes: 4096,
+        max_total_bytes: 6 * 4096,
+        max_pending_operations: 2,
+    };
+    let mut gpu = CudaBackend::new(78, budget).expect("device");
+    let baseline = gpu.resource_report();
+    let shape = Shape::new(&[1024]).expect("shape");
+    let first = gpu
+        .upload_f32_classified(shape, &[-1.0; 1024], AllocationClass::Weight)
+        .expect("first source");
+    let values = synth(1024, 101);
+    let next = gpu
+        .upload_f32_classified(shape, &values, AllocationClass::Weight)
+        .expect("next source");
+    let mut abandoned = gpu.read_f32_async(&first).expect("first copy");
+    assert!(matches!(
+        abandoned.cancel(),
+        Err(ExecutorError::Unsupported(_))
+    ));
+    drop(abandoned);
+    drop(first);
+    let mut reader = gpu.read_f32_async(&next).expect("next copy");
+    let output = (0..1_000_000)
+        .find_map(|_| match reader.poll_step() {
+            CompletionPoll::Pending => {
+                std::thread::yield_now();
+                None
+            }
+            CompletionPoll::Ready(result) => Some(result.expect("copy succeeded")),
+        })
+        .expect("next readback completed");
+    assert_eq!(output, values);
+
+    let retirement = gpu.fence_retirement();
+    let fence = gpu.fence().expect("subsequent fence");
+    assert!(retirement.retire(fence, vec![next]).is_ok());
+    for _ in 0..1_000_000 {
+        gpu.poll_retired_fences().expect("retirement");
+        if !retirement.has_unresolved() {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(!retirement.has_unresolved());
+    assert_eq!(gpu.resource_report(), baseline);
+    assert!(gpu.peak_accounted_bytes().expect("peak") <= budget.max_total_bytes);
+}
+
+#[test]
+#[ignore = "requires real native CUDA device"]
 fn dense_ops_match_cpu() {
     // Dense linear, RMSNorm, add_row_rms_norm, add, multiply, swiglu, gather_rows, gather_columns,
     // copy, copy_rect_2d, argmax, argmax_masked.
@@ -199,8 +251,8 @@ fn dense_ops_match_cpu() {
 
 #[test]
 #[ignore = "requires real native CUDA device"]
-fn lfm3_and_voice_ops_match_cpu() {
-    fn exec_voice<B: InferenceOps>(b: &mut B) -> Vec<f32> {
+fn sandwich_norm_gate_and_media_ops_match_cpu() {
+    fn exec_media<B: InferenceOps>(b: &mut B) -> Vec<f32> {
         let mut out = Vec::new();
         let shape = Shape::new(&[5, 67]).expect("shape");
         let w_shape = Shape::new(&[67]).expect("w");
@@ -227,7 +279,7 @@ fn lfm3_and_voice_ops_match_cpu() {
         b.silu(&mut dst, &inp).expect("silu");
         out.extend(read(b, &dst));
 
-        // Sigmoid per-head gate (LFM3 Q=16, D=128).
+        // Sigmoid per-head gate (Q=16, D=128).
         let heads = PackedHeadSpec::new(16, 128).expect("heads");
         let gate_in_s = Shape::new(&[3, 16 * 128]).expect("s");
         let gate_s = Shape::new(&[3, 16]).expect("gs");
@@ -274,12 +326,12 @@ fn lfm3_and_voice_ops_match_cpu() {
 
     let mut cpu = CpuBackend::new(2, limits());
     let mut gpu = cuda();
-    close(&exec_voice(&mut cpu), &exec_voice(&mut gpu));
+    close(&exec_media(&mut cpu), &exec_media(&mut gpu));
 }
 
 #[test]
 #[ignore = "requires real native CUDA device"]
-fn partial_rope_and_sliding_window_gqa_across_all_voice_geometries() {
+fn partial_rope_and_sliding_window_gqa_across_head_dimensions() {
     let mut cpu = CpuBackend::new(3, limits());
     let mut gpu = cuda();
 
@@ -365,6 +417,50 @@ fn partial_rope_and_sliding_window_gqa_across_all_voice_geometries() {
         close(&cko, &gko);
         close(&cop, &gop);
         close(&cod, &god);
+    }
+}
+
+#[test]
+#[ignore = "requires real native CUDA device"]
+fn segmented_windows_match_independent_means_on_scalar_and_flash_paths() {
+    let mut gpu = cuda();
+    let segments = EncoderSegments::new(vec![3, 3, 3, 3, 4, 4, 4, 0]).expect("segments");
+    let values = [2.0, 4.0, 12.0, 20.0, 30.0, 60.0, 120.0, f32::NAN];
+    let full = [9.5, 9.5, 9.5, 9.5, 70.0, 70.0, 70.0, 0.0];
+    for (dim, kernel) in [(3_u32, "attention"), (32, "attention_flash_warp")] {
+        let width = dim as usize;
+        let query_shape = Shape::new(&[8, 2 * u64::from(dim)]).expect("query shape");
+        let kv_shape = Shape::new(&[8, u64::from(dim)]).expect("KV shape");
+        let query = gpu.allocate_f32(query_shape).expect("zero query");
+        let mut keys = vec![0.0; 8 * width];
+        keys[7 * width..].fill(f32::NAN);
+        let key = gpu.upload_f32(kv_shape, &keys).expect("key");
+        let rows: Vec<_> = values
+            .iter()
+            .flat_map(|&v| std::iter::repeat_n(v, width))
+            .collect();
+        let value = gpu.upload_f32(kv_shape, &rows).expect("value");
+        let mut output = gpu.allocate_f32(query_shape).expect("output");
+        let base = GqaSpec::new(2, 1, dim).expect("GQA");
+        gpu.reset_dispatch_counts();
+        for (window, expected) in [
+            (Some(1), [2.0, 4.0, 12.0, 20.0, 30.0, 60.0, 120.0, 0.0]),
+            (Some(2), [3.0, 6.0, 12.0, 16.0, 45.0, 70.0, 90.0, 0.0]),
+            (Some(3), [6.0, 9.5, 9.5, 12.0, 70.0, 70.0, 70.0, 0.0]),
+            (Some(u32::MAX), full),
+            (None, full),
+        ] {
+            let spec = window.map_or(base, |w| base.with_window(w).expect("window"));
+            gpu.bidirectional_gqa(&mut output, &query, &key, &value, &segments, spec)
+                .expect("segmented attention");
+            let actual = read(&gpu, &output);
+            for (row, mean) in actual.chunks_exact(2 * width).zip(expected) {
+                for value in row {
+                    close(std::slice::from_ref(&mean), std::slice::from_ref(value));
+                }
+            }
+        }
+        assert_eq!(gpu.dispatch_counts().get(kernel), Some(&5));
     }
 }
 

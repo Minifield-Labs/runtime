@@ -1,5 +1,6 @@
 """Bounded, inference-only views of the versioned full training state."""
 
+import re
 import struct
 from pathlib import Path
 from typing import Any, Literal
@@ -11,15 +12,25 @@ from .errors import ConversionError
 from .jsonio import parse_json, read_json
 
 ModelMode = Literal["classifier", "pointer-encoder"]
+POINTER_NAMES = tuple(
+    f"pointer.{end}_{role}.weight"
+    for end in ("start", "end")
+    for role in ("query", "key")
+)
 
 
 def _normalize_parameter(name: str, mode: ModelMode) -> str:
-    if mode == "pointer-encoder":
-        if name.startswith("lfm2."):
-            return "model." + name.removeprefix("lfm2.")
-        if name.startswith("magicbox.pointer."):
-            return "pointer." + name.removeprefix("magicbox.pointer.") + ".weight"
-    return name
+    if mode != "pointer-encoder":
+        return name
+    # Ignore the producer namespace, never a partial role or an arbitrary leaf.
+    backbone = re.fullmatch(
+        r".+\.(embed_tokens\.weight|embedding_norm\.weight|layers\.[0-9]+\..+)", name
+    )
+    if backbone:
+        return "model." + backbone[1]
+    parts = name.removesuffix(".weight").rsplit(".", 2)
+    projection = ".".join(parts[-2:]) + ".weight"
+    return projection if projection in POINTER_NAMES else name
 
 
 class CheckpointParameters(TensorFile):

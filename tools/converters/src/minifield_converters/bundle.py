@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 
 from . import __version__
-from .config import Lfm2Config, is_quantized_role, validate_config
+from .config import SequenceModelConfig, is_quantized_role, validate_config
 from .container import Tensor, TensorFile, float_values, write_tensors
 from .errors import ConversionError
 from .jsonio import file_record, json_bytes, read_json
@@ -50,7 +50,7 @@ def _format(artifact: TensorFile) -> str:
 
 
 def validate_weights(
-    artifact: TensorFile, config: Lfm2Config, classes: int | None = None
+    artifact: TensorFile, config: SequenceModelConfig, classes: int | None = None
 ) -> list[dict[str, Any]]:
     weight_format = _format(artifact)
     scheme = next(
@@ -119,7 +119,7 @@ def convert_bundle(
     overwrite: bool = False,
     classes: int | None = None,
 ) -> dict[str, Any]:
-    """Package dense canonical LFM2 inputs, optionally using an explicit quantizer."""
+    """Package canonical dense inputs, optionally using an explicit quantizer."""
     source = source_directory(source)
     config_path = source_asset(source, "config.json")
     weights_path = source_asset(source, "model.safetensors")
@@ -194,7 +194,9 @@ def convert_bundle(
             "producer": PRODUCER,
             "operation": {
                 "kind": "quantize" if scheme is not None else "convert",
-                "algorithm": ALGORITHMS[scheme] if scheme else "canonical-lfm2-copy/1",
+                "algorithm": ALGORITHMS[scheme]
+                if scheme
+                else "canonical-sequence-copy/1",
                 "lossless": scheme is None,
             },
             "weight_format": _format(output_artifact),

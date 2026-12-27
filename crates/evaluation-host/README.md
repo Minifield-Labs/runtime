@@ -21,7 +21,13 @@ Build the dedicated native Metal host on macOS:
 cargo build --locked --release -p minifield-evaluation --features metal
 ```
 
-Backend selection is explicit. `cpu_reference` runs the Rust CPU implementation. `wgpu_metal` requires the `wgpu` feature and a hardware Metal adapter. `native_metal` requires the `metal` feature on macOS and constructs the independent native backend. The host never substitutes WGPU or CPU for a missing backend or device.
+Build the native CUDA host on Linux:
+
+```sh
+cargo build --locked --release -p minifield-evaluation --features cuda
+```
+
+Set `backend` in the request to `cpu_reference` for the Rust CPU implementation, `wgpu_metal` for WGPU on a hardware Metal adapter, `native_metal` for native Metal on macOS, or `native_cuda` for native CUDA on Linux. GPU selections require the corresponding build feature and a usable device. The host never substitutes WGPU or CPU for a missing backend or device.
 
 ## Request contract
 
@@ -48,11 +54,22 @@ The input is strict JSON with `schema_version: 1`. Unknown fields reject.
 }
 ```
 
-The bundle contains `config.json` and `model.safetensors`. Arithmetic is fixed to F32 activation and accumulation; stored weights may use an admitted F16, INT8, NF4, ternary, or mixed representation. Each representation needs its own matched reference.
+The bundle contains a sequence `config.json` and `model.safetensors`. The configuration declares the layer order and dimensions; the tensor names, shapes and stored representations must agree. `architecture`, `model_type` and `architectures` are optional metadata and do not select the computation. Activations and accumulation use F32. Stored weights may use an admitted dense, INT8, NF4, ternary, or mixed representation. Each representation needs its own matched reference.
 
 `phase` is `correctness` or `measure`. Correctness requires `measured_cycles: 1`. Both phases use the same model, completion, readback, and decision path. Configured warmups precede the recorded cycles in either phase. The controller normally sets correctness warmups to `0`.
 
-Classifier mode is `full` or `cached`. Cached mode finds the longest shared token prefix while leaving at least `1` tail token per case. It prepares this base once outside measured work; every cycle completes a fresh tail prediction from that immutable base. Pointer tasks require `mode: full`, omit `classes`, and use a bidirectional encoder bundle with the four pointer heads.
+For `task: classifier`, `classes` must match the rows of the dense `classification_head.weight` tensor `[classes, hidden_size]` and `num_labels` if present in the config. Mode is `full` or `cached`. Cached mode finds the longest shared token prefix while leaving at least `1` tail token per case. It prepares this base once outside measured work; every cycle completes a fresh tail prediction from that immutable base.
+
+For `task: pointer`, use `mode: full` and omit `classes`. The bidirectional encoder requires these fields in `config.json` (example projection width `4`):
+
+```json
+{
+  "use_cache": false,
+  "pointer_head": {"format": "minifield.joint-pointer/1", "projection_dim": 4}
+}
+```
+
+Supply four dense tensors, `pointer.start_query.weight`, `pointer.start_key.weight`, `pointer.end_query.weight`, and `pointer.end_key.weight`, each shaped `[projection_dim, hidden_size]`. A causal cache, mismatched head dimensions, or invalid question rejects the request before warmup.
 
 `lut2_mode` is `raw`, `off`, `down`, or `auto`. It selects admitted lossless representations for the causal classifier. Pointer inference consumes its canonical stored operands. The model file and same-precision reference stay fixed when changing this runtime option.
 
@@ -104,7 +121,7 @@ To freeze texts with the actual runtime tokenizer:
 
 ## Timing and completion policy
 
-Initialization includes reading and hashing the consumed assets, admission, upload, model construction, and cached-base preparation. Warmup duration is separate. Every recorded cycle then measures one complete prediction, including host task construction, recording, submission, polling, readback, and decoded decisions.
+Initialization includes reading and hashing the consumed assets, admission, upload, opening one session, validating frozen inputs, and preparing any cached base. The same session serves warmup and all measured cycles. Warmup duration is separate. Every recorded cycle measures one complete prediction, including host task construction, recording, submission, polling, readback, and decoded decisions.
 
 The completion loop checks its deadline before and after every poll and sleeps `1` ms after `Pending`. This fixed policy contributes to end-to-end latency. CPU recording may finish inside a single poll; a late result still fails. Deadline checks also cover loading and final host decoding. A failure exits without a success record.
 
@@ -114,7 +131,7 @@ Measured cycles run back to back on fixed inputs. No sleep or optional output le
 
 Stdout contains one JSON object. Its fields are `schema_version`, `backend`, `artifacts`, `initialization_seconds`, `warmup_seconds`, `cases`, `dispatch_counts`, and `resources`.
 
-Backend evidence records `implementation`, `api`, `device`, and `driver`. WGPU preserves driver-reported strings, including empty values, inside an explicit versioned identity. Native Metal records its registry ID and Objective-C binding version, with unavailable driver versions stated explicitly. Artifact evidence hashes the exact consumed weights, config, tokenizer, and inputs.
+Backend evidence records `implementation`, `api`, `device`, and `driver`. WGPU preserves driver-reported strings, including empty values, inside an explicit versioned identity. Native Metal records its registry ID and Objective-C binding version, with unavailable driver versions stated explicitly. Native CUDA records the driver version, compute capability, and device ordinal. Artifact evidence hashes the exact consumed weights, config, tokenizer, and inputs.
 
 Each case records `completed_predictions`, `elapsed_seconds`, per-cycle `latencies_seconds`, continuous `outputs`, and discrete `predictions`. Classifier outputs are logits and predictions are stable first-maximum class indices. Pointer outputs concatenate start logits `[Q,T]`, end logits `[Q,T]`, then continuous answer values in question order:
 

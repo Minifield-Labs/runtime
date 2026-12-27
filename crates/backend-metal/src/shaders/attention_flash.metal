@@ -130,9 +130,7 @@ kernel void attention_flash_simd(device float *out [[buffer(0)]],
     uint heads = p.v[1];
     uint dimension = p.v[2];
     uint kv_heads = p.v[3];
-    uint key_tokens = p.v[4];
     bool bidirectional = p.v[6] != 0;
-    uint window = p.v[7];
 
     // Schedule heaviest causal query tokens first to eliminate tail imbalance.
     uint token = (!bidirectional && tokens > 1) ? (tokens - 1 - group.y) : group.y;
@@ -140,8 +138,8 @@ kernel void attention_flash_simd(device float *out [[buffer(0)]],
     uint group_size = heads / kv_heads;
     uint head = kv_head * group_size + simd_id;
     uint q_row = token * heads + head;
-    uint visible_tokens = bidirectional ? key_tokens : p.v[5] + token + 1;
-    uint start = (!bidirectional && window > 0 && visible_tokens > window) ? (visible_tokens - window) : 0;
+    uint2 bounds = attention_bounds(p, token);
+    uint start = bounds.x, visible_tokens = bounds.y;
 
     device float *out_row = out + q_row * dimension;
     device const float *q_ptr = query + q_row * dimension;

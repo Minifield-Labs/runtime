@@ -31,6 +31,23 @@ async function qualify() {
     runtime = await import("./pkg/minifield_web_demo.js");
     await runtime.default();
   }
+  for (const [name, methods] of [
+    ["WebDemo", ["generate", "generate_json", "warm_tools", "choose", "free"]],
+    ["WebClassifier", ["classify", "classify_cached", "free"]],
+    ["WebPointerEncoder", ["tokenize", "predict", "free"]],
+    ["load", []],
+    ["load_classifier", []],
+    ["load_pointer_encoder", []],
+    ["configure_telemetry", []],
+    ["flush_telemetry", []],
+  ]) {
+    if (typeof runtime[name] !== "function") throw new Error(`Missing callable export: ${name}`);
+    for (const method of methods) {
+      if (typeof runtime[name].prototype?.[method] !== "function") {
+        throw new Error(`Missing binding method: ${name}.${method}`);
+      }
+    }
+  }
   const { load_classifier, configure_telemetry, flush_telemetry } = runtime;
   configure_telemetry({ endpoint: `http://localhost:${location.port}/telemetry-test`, environment: "test", integrationId: "browser-qualification" });
   const assets = await Promise.all(["config.json", "model.safetensors", "tokenizer.json"].map(name => bytes(`/assets/${name}`)));

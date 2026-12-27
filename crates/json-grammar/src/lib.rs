@@ -13,10 +13,9 @@
 //! numbers, `true`/`false`/`null`, JSON whitespace, unbounded nesting),
 //! [`ToolMachine`], the fixed tool-call shape `{"<name>":true|false}` with
 //! no whitespace, and [`AssistantCallMachine`], the serialized assistant
-//! body `{"content":<value>,"tool_calls":[{"arguments":<object>,"id":"<string>","name":"<name>"}]}`
-//! emitted by the lfm2-chatml-tool-json training serializer. UTF-8
-//! continuation bytes are accepted inside strings byte-wise; the model's
-//! tokenizer still owns real UTF-8 assembly.
+//! body `{"content":<value>,"tool_calls":[{"arguments":<object>,"id":"<string>","name":"<name>"}]}`.
+//! UTF-8 continuation bytes are accepted inside strings byte-wise; the
+//! tokenizer still owns UTF-8 assembly.
 
 mod assistant;
 mod enforcer;

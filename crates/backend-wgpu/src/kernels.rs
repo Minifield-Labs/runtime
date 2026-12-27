@@ -3,8 +3,8 @@
 //! Every kernel takes kernel parameters through binding 0 as a `var<uniform>`
 //! block of `vec4<u32>` words. The backend binds a 256-byte slot of a shared
 //! uniform ring with a dynamic offset, so no push constants or immediates are
-//! required. All tensor bindings are `read_write` storage buffers so one bind
-//! group layout per binding count serves every kernel. Grids that can exceed
+//! required. Bind group layouts are shared by storage binding count and
+//! read-only mask to match the shader's declared access. Grids that can exceed
 //! `65_535` workgroups flatten `wid.z * (nx * ny) + wid.y * nx + wid.x` through
 //! `@builtin(num_workgroups)` and bounds-check inside the shader.
 
@@ -233,6 +233,12 @@ const NF4_SWIGLU_HEADER: &str = include_str!("shaders/nf4_swiglu_header.wgsl");
 pub enum Kernel {
     EncoderGqa,
     EncoderConv,
+    RmsNormAdd,
+    SigmoidGateHeads,
+    LayerNorm,
+    AddBias,
+    Activation,
+    Conv2dStride2,
     Fill,
     Binary,
     Copy2d,
@@ -294,6 +300,12 @@ impl Kernel {
     pub const ALL: &[Self] = &[
         Self::EncoderGqa,
         Self::EncoderConv,
+        Self::RmsNormAdd,
+        Self::SigmoidGateHeads,
+        Self::LayerNorm,
+        Self::AddBias,
+        Self::Activation,
+        Self::Conv2dStride2,
         Self::Fill,
         Self::Binary,
         Self::Copy2d,
@@ -358,7 +370,7 @@ impl Kernel {
     pub const fn read_only_mask(self) -> u32 {
         match self {
             Self::EncoderGqa => 0b0001_1110,
-            Self::EncoderConv => 0b1110,
+            Self::EncoderConv | Self::RmsNormAdd | Self::LayerNorm | Self::Conv2dStride2 => 0b1110,
             Self::Gemv => 0b11100, // x, w, w4
             Self::PackedGemv
             | Self::PackedGemvNf4
@@ -395,10 +407,10 @@ impl Kernel {
             | Self::PackedGemmPairSwigluLut2 => {
                 0b1111_1100 // x, a+b streams, x4
             }
-            Self::RepackTernaryLut2 => 0b10,             // src
+            Self::RepackTernaryLut2 | Self::Activation => 0b10,
             Self::Argmax | Self::ArgmaxBlocks => 0b1100, // src, allow
             Self::ArgmaxFinal => 0b100,                  // partials
-            Self::GatherColumns => 0b110,                // src, cols
+            Self::GatherColumns | Self::SigmoidGateHeads | Self::AddBias => 0b110,
             _ => 0,
         }
     }
@@ -409,6 +421,12 @@ impl Kernel {
         let body = match self {
             Self::EncoderGqa => include_str!("shaders/encoder_gqa.wgsl"),
             Self::EncoderConv => include_str!("shaders/encoder_conv.wgsl"),
+            Self::RmsNormAdd => include_str!("shaders/rms_norm_add.wgsl"),
+            Self::SigmoidGateHeads => include_str!("shaders/sigmoid_gate_heads.wgsl"),
+            Self::LayerNorm => include_str!("shaders/layer_norm.wgsl"),
+            Self::AddBias => include_str!("shaders/add_bias.wgsl"),
+            Self::Activation => include_str!("shaders/activation.wgsl"),
+            Self::Conv2dStride2 => include_str!("shaders/conv2d_stride2.wgsl"),
             Self::PackedGatherInt8 => include_str!("shaders/packed_gather_int8.wgsl"),
             Self::PackedGemmPairSwigluInt8 => include_str!("shaders/int8_pair_swiglu_header.wgsl"),
             Self::PackedSwigluGemmInt8 => include_str!("shaders/int8_swiglu_header.wgsl"),
@@ -603,8 +621,10 @@ impl Kernel {
     pub const fn storage_bindings(self) -> u32 {
         match self {
             Self::Fill => 1,
-            Self::ArgmaxFinal | Self::Copy2d | Self::RepackTernaryLut2 => 2,
-            Self::Argmax
+            Self::ArgmaxFinal | Self::Copy2d | Self::RepackTernaryLut2 | Self::Activation => 2,
+            Self::SigmoidGateHeads
+            | Self::AddBias
+            | Self::Argmax
             | Self::ArgmaxBlocks
             | Self::Binary
             | Self::Gather
@@ -615,6 +635,9 @@ impl Kernel {
             | Self::ConvGate
             | Self::SwiGlu => 3,
             Self::EncoderConv
+            | Self::RmsNormAdd
+            | Self::LayerNorm
+            | Self::Conv2dStride2
             | Self::Gemv
             | Self::Conv
             | Self::PackedGather
@@ -664,6 +687,12 @@ impl Kernel {
         match self {
             Self::EncoderGqa => "encoder_gqa",
             Self::EncoderConv => "encoder_conv",
+            Self::RmsNormAdd => "rms_norm_add",
+            Self::SigmoidGateHeads => "sigmoid_gate_heads",
+            Self::LayerNorm => "layer_norm",
+            Self::AddBias => "add_bias",
+            Self::Activation => "activation",
+            Self::Conv2dStride2 => "conv2d_stride2",
             Self::Fill => "fill",
             Self::Binary => "binary",
             Self::Copy2d => "copy2d",

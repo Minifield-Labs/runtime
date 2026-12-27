@@ -1,6 +1,6 @@
 // Fused and vectorized SM 86 kernels:
 // - rms_norm_warp / rms_norm_warp32
-// - add_rms_norm_warp / rms_norm_add_warp (LFM3 sandwich post-norm + residual add)
+// - add_rms_norm_warp / rms_norm_add_warp (sandwich post-norm + residual add)
 // - qk_norm_rope_warp (D in {32, 64, 96, 128}, zero SMEM, zero barriers)
 // - causal_conv_fused (T=1 in-place gated short conv + history shift, zero scratch)
 // - layer_norm_warp (register-cached float4 two-pass LayerNorm)
@@ -204,7 +204,7 @@ extern "C" __global__ void add_rms_norm_warp(
 }
 
 // Params: [rows, width, epsilon_bits]. Grid: (rows, 1, 1), Block: (256, 1, 1).
-// LFM3 sandwich post-norm + residual add: out = residual + rms_norm(in, weights, eps).
+// Sandwich post-norm + residual add: out = residual + rms_norm(in, weights, eps).
 extern "C" __global__ void rms_norm_add_warp(
     float* out,
     const float* residual,

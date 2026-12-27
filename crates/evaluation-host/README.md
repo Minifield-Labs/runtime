@@ -29,6 +29,42 @@ cargo build --locked --release -p minifield-evaluation --features cuda
 
 Set `backend` in the request to `cpu_reference` for the Rust CPU implementation, `wgpu_metal` for WGPU on a hardware Metal adapter, `native_metal` for native Metal on macOS, or `native_cuda` for native CUDA on Linux. GPU selections require the corresponding build feature and a usable device. The host never substitutes WGPU or CPU for a missing backend or device.
 
+## Native kernel disk cache
+
+Add `--kernel-cache DIR` to `--request PATH` for native CUDA or Metal. This process option isn't a JSON field or a tokenization option. It defaults off and does nothing on CPU or WGPU. Use a physical local path without symlinks to a trusted private directory owned by you (mode `0700`). The compiled code isn't authenticated. Incompatible entries and entries unused for over seven days are purged. Cache failures fall back to live compilation.
+
+With a directory, `--kernel-cache-max-mb N` overrides the 64 MiB cap in positive whole MiB. Entries can exceed half the cap; eviction targets half only under pressure. Writes that can't fit are skipped. Run `minifield-eval --clear-kernel-cache DIR` alone for [scoped cleanup](../../README.md#native-kernel-disk-cache). Neither the request nor the result schema changes. Backend construction still counts toward initialization time.
+
+### Qualify cross-process reuse
+
+Use a fresh physical scratch directory `Q` outside Git. Set `FEATURE=metal DEVICE=metal` on macOS with the Metal compiler available or `FEATURE=cuda DEVICE=cuda:0` on Linux. Build once and run each route in a fresh process:
+
+```sh
+cargo +1.89.0 build --locked --release -p minifield-evaluation --features "$FEATURE" --bin minifield-eval --example kernel_cache
+EVAL="${CARGO_TARGET_DIR:-target}/release/minifield-eval"
+PROBE="${CARGO_TARGET_DIR:-target}/release/examples/kernel_cache"
+"$PROBE" --backend "$DEVICE" --expect disabled > "$Q/disabled.json"
+"$PROBE" --backend "$DEVICE" --kernel-cache "$Q/probe" --kernel-cache-max-mb 64 --expect populated > "$Q/populated.json"
+"$PROBE" --backend "$DEVICE" --kernel-cache "$Q/probe" --expect hit > "$Q/hit.json"
+"$PROBE" --backend "$DEVICE" --kernel-cache "$Q/matched" --rounds 6 > "$Q/matched.json"
+"$EVAL" --clear-kernel-cache "$Q/probe"
+"$EVAL" --clear-kernel-cache "$Q/matched"
+```
+
+Require identical device identity, output bits and nonzero dispatch counts across routes. A hit must load the complete CUDA module without NVRTC or all Metal pipelines from the archive without recompiling source. A file alone isn't proof. Compare paired constructor samples separately from first population and full evaluation.
+
+For a full-host comparison use identical native requests, first in correctness phase, then in measure phase with two warmups and six cycles. Keep the [frozen baseline](../../docs/procedure.md#four-measurements) at `BASE`. Prime the cache with correctness and verify it with the probe:
+
+```sh
+"$BASE" --request "$Q/correct.json" > "$Q/base-correct.json"
+"$EVAL" --request "$Q/correct.json" > "$Q/off-correct.json"
+"$EVAL" --request "$Q/correct.json" --kernel-cache "$Q/eval-cache" > "$Q/fill-correct.json"
+"$EVAL" --request "$Q/correct.json" --kernel-cache "$Q/eval-cache" > "$Q/hit-correct.json"
+"$PROBE" --backend "$DEVICE" --kernel-cache "$Q/eval-cache" --expect hit > "$Q/eval-cache-proof.json"
+```
+
+Check matching hashes, finite nonconstant scores with identical bits, predictions, completed counts and raw dispatches. Repeat with `measure.json` for at least six rounds, alternating order and leaving 15 seconds between measured processes. Give each fill a new directory, keeping the primed one for hits. Report medians and spread for process wall time, initialization, warmup and measured cycles separately. Repeat full and cached classification independently. Clear each trial directory with the standalone command.
+
 ## Request contract
 
 The input is strict JSON with `schema_version: 1`. Unknown fields reject.

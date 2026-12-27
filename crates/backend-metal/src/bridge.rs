@@ -12,14 +12,14 @@ use minifield_engine_api::{ExecutorError, Result};
 mod native {
     use super::{ExecutorError, Geometry, Kernel, PipelineCaps, Result};
     use objc2::{rc::Retained, runtime::ProtocolObject};
-    use objc2_foundation::NSString;
     use objc2_metal::{
         MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus,
-        MTLCommandEncoder, MTLCommandQueue, MTLCompileOptions, MTLComputeCommandEncoder,
-        MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary,
-        MTLResourceOptions, MTLSize,
+        MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePipelineState,
+        MTLCreateSystemDefaultDevice, MTLDevice, MTLResourceOptions, MTLSize,
     };
     use std::{cell::RefCell, collections::BTreeMap, ptr::NonNull};
+
+    mod archive;
 
     // MTLCreateSystemDefaultDevice requires CoreGraphics to be loaded.
     #[link(name = "CoreGraphics", kind = "framework")]
@@ -41,6 +41,7 @@ mod native {
         gpu: Retained<ProtocolObject<dyn MTLDevice>>,
         queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
         pipelines: BTreeMap<Kernel, Pipeline>,
+        pub(crate) report: minifield_kernel_cache::KernelCacheReport,
     }
     struct Pipeline {
         raw: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -53,7 +54,13 @@ mod native {
     }
 
     impl Device {
+        #[cfg(test)]
         pub fn new() -> Result<Self> {
+            Self::new_with_kernel_cache(&minifield_kernel_cache::KernelCacheConfig::default())
+        }
+        pub fn new_with_kernel_cache(
+            cache: &minifield_kernel_cache::KernelCacheConfig,
+        ) -> Result<Self> {
             let device = MTLCreateSystemDefaultDevice().ok_or(ExecutorError::Unsupported(
                 "native Metal device unavailable",
             ))?;
@@ -62,46 +69,12 @@ mod native {
                 .ok_or(ExecutorError::BackendFailure(
                     "Metal command queue creation failed",
                 ))?;
-            let options = MTLCompileOptions::new();
-            #[allow(deprecated)]
-            options.setFastMathEnabled(false);
-            let library = device
-                .newLibraryWithSource_options_error(
-                    &NSString::from_str(&crate::kernels::library_source()),
-                    Some(&options),
-                )
-                .map_err(|error| {
-                    eprintln!("Metal shader compiler: {error}");
-                    ExecutorError::BackendFailure("Metal shader compilation failed")
-                })?;
-            let mut pipelines = BTreeMap::new();
-            for kernel in Kernel::ALL {
-                let function = library
-                    .newFunctionWithName(&NSString::from_str(kernel.name()))
-                    .ok_or(ExecutorError::BackendFailure(
-                        "Metal shader function missing",
-                    ))?;
-                let pipeline = device
-                    .newComputePipelineStateWithFunction_error(&function)
-                    .map_err(|_| ExecutorError::BackendFailure("Metal pipeline creation failed"))?;
-                let caps = PipelineCaps {
-                    execution_width: pipeline.threadExecutionWidth(),
-                    max_threads: pipeline.maxTotalThreadsPerThreadgroup(),
-                    static_bytes: pipeline.staticThreadgroupMemoryLength(),
-                    device_threadgroup_bytes: device.maxThreadgroupMemoryLength(),
-                };
-                pipelines.insert(
-                    kernel,
-                    Pipeline {
-                        raw: pipeline,
-                        caps,
-                    },
-                );
-            }
+            let (pipelines, report) = archive::load(&device, cache)?;
             Ok(Self {
                 gpu: device,
                 queue,
                 pipelines,
+                report,
             })
         }
         pub fn info(&self) -> (String, u64, u64) {
@@ -347,14 +320,18 @@ pub use native::*;
 #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
 mod unsupported {
     use super::{ExecutorError, Geometry, Kernel, PipelineCaps, Result};
-    pub struct Device;
+    pub struct Device {
+        pub(crate) report: minifield_kernel_cache::KernelCacheReport,
+    }
     pub struct Buffer;
     pub struct Command;
     fn unavailable<T>() -> Result<T> {
         Err(ExecutorError::Unsupported("native Metal requires macOS"))
     }
     impl Device {
-        pub fn new() -> Result<Self> {
+        pub fn new_with_kernel_cache(
+            _: &minifield_kernel_cache::KernelCacheConfig,
+        ) -> Result<Self> {
             unavailable()
         }
         pub fn info(&self) -> (String, u64, u64) {

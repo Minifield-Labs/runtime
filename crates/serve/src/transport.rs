@@ -1,3 +1,4 @@
+use minifield_engine_api::KernelCacheConfig;
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     io::Errno,
@@ -53,11 +54,30 @@ fn positive(value: &str) -> io::Result<u64> {
         .ok_or_else(|| invalid("limits must be positive decimal integers in range"))
 }
 
+fn cache_directory(path: OsString) -> io::Result<PathBuf> {
+    if path.is_empty() || path.as_encoded_bytes().starts_with(b"-") {
+        return Err(invalid("expected a kernel cache directory"));
+    }
+    Ok(path.into())
+}
+
+fn cache_bytes(value: &std::ffi::OsStr) -> io::Result<u64> {
+    positive(
+        value
+            .to_str()
+            .ok_or_else(|| invalid("invalid kernel cache limit"))?,
+    )?
+    .checked_mul(1 << 20)
+    .ok_or_else(|| invalid("kernel cache limit out of range"))
+}
+
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
     let mut socket = None;
     let mut limits = BTreeMap::new();
     let mut max_sessions = None;
     let mut max_sessions_per_model = None;
+    let mut kernel_cache = KernelCacheConfig::default();
+    let mut cache_limit = None;
     let mut args = args.into_iter();
     while let Some(option) = args.next() {
         let value = args
@@ -68,6 +88,18 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
             Some("--socket") => {
                 if socket.replace(PathBuf::from(value)).is_some() {
                     return Err(invalid("duplicate --socket"));
+                }
+            }
+            Some("--kernel-cache") => {
+                if kernel_cache.enabled {
+                    return Err(invalid("duplicate --kernel-cache"));
+                }
+                kernel_cache.directory = cache_directory(value)?;
+                kernel_cache.enabled = true;
+            }
+            Some("--kernel-cache-max-mb") => {
+                if cache_limit.replace(cache_bytes(&value)?).is_some() {
+                    return Err(invalid("duplicate --kernel-cache-max-mb"));
                 }
             }
             Some("--memory-limit") => {
@@ -101,6 +133,13 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
             _ => return Err(invalid("unknown host option")),
         }
     }
+    if let Some(bytes) = cache_limit {
+        if !kernel_cache.enabled {
+            return Err(invalid("--kernel-cache-max-mb requires --kernel-cache"));
+        }
+        kernel_cache.max_bytes = bytes;
+        kernel_cache.target_bytes_after_evict = bytes / 2;
+    }
     if limits.is_empty() {
         return Err(invalid("at least one --memory-limit is required"));
     }
@@ -122,6 +161,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
     }
     Ok(Config {
         socket: socket.ok_or_else(|| invalid("missing --socket"))?,
+        kernel_cache: Arc::new(kernel_cache),
         limits,
         max_sessions: max_sessions.ok_or_else(|| invalid("missing --max-sessions"))?,
         max_sessions_per_model: max_sessions_per_model
@@ -180,7 +220,14 @@ impl Drop for Signal {
 }
 
 pub(crate) fn run() -> io::Result<()> {
-    let config = parse_args(std::env::args_os().skip(1))?;
+    let mut args = std::env::args_os().skip(1).peekable();
+    if args.next_if(|arg| arg == "--clear-kernel-cache").is_some() {
+        let (Some(path), None) = (args.next(), args.next()) else {
+            return Err(invalid("expected --clear-kernel-cache DIR alone"));
+        };
+        return minifield_kernel_cache::clear(&cache_directory(path)?);
+    }
+    let config = parse_args(args)?;
     coordinator::check_config(&config)?;
     // Register before binding. Both handlers wake the same blocking accept
     // poll; unregistering them also closes its write end on any other exit.

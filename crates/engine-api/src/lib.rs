@@ -14,6 +14,7 @@ mod backend;
 mod encoder;
 mod error;
 mod inference;
+mod kernel_cache;
 mod resources;
 mod tensor;
 mod tokens;
@@ -31,6 +32,7 @@ pub use backend::{
 pub use encoder::{EncoderOps, EncoderSegments};
 pub use error::{ExecutorError, Result};
 pub use inference::{InferenceOps, TokenIds};
+pub use kernel_cache::KernelCacheConfig;
 pub use resources::{
     AllocationClass, CompletionPoll, FenceRetirement, InferenceCompletion, ReadyCompletion,
     ResourceLimits, ResourceReport, RetirementRejection,

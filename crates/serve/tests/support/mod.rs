@@ -82,8 +82,12 @@ impl Process {
         limits: &[(&str, u64)],
         total: usize,
         per_model: usize,
+        cache: Option<&Path>,
     ) -> Result<Self> {
         let mut cmd = command(socket);
+        if let Some(path) = cache {
+            cmd.arg("--kernel-cache").arg(path);
+        }
         for (device, bytes) in limits {
             cmd.arg("--memory-limit").arg(format!("{device}={bytes}"));
         }
@@ -122,8 +126,17 @@ impl Process {
 
 impl Server {
     pub fn start(limits: &[(&str, u64)], total: usize, per_model: usize) -> Result<Self> {
+        Self::start_with_cache(limits, total, per_model, None)
+    }
+
+    pub fn start_with_cache(
+        limits: &[(&str, u64)],
+        total: usize,
+        per_model: usize,
+        cache: Option<&Path>,
+    ) -> Result<Self> {
         let dir = Directory::new()?;
-        let process = Process::start(&dir.0.join("s"), limits, total, per_model)?;
+        let process = Process::start(&dir.0.join("s"), limits, total, per_model, cache)?;
         // First real hardware use can include shader or kernel compilation.
         let timeout = if limits.iter().any(|&(device, _)| device != "cpu") {
             Duration::from_secs(120)

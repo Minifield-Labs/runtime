@@ -1,5 +1,6 @@
 //! One explicit evaluation request produces one complete JSON record.
 mod backend;
+mod cache_args;
 mod completion;
 mod loading;
 mod measurement;
@@ -11,10 +12,10 @@ mod run;
 mod tests;
 
 use request::Request;
-use std::{env, fs, time::Instant};
+use std::{env, fs, path::Path, time::Instant};
 type HostResult<T> = Result<T, Box<dyn std::error::Error>>;
 
-fn tokenize(tokenizer_path: &str, texts_path: &str) -> HostResult<()> {
+fn tokenize(tokenizer_path: &Path, texts_path: &Path) -> HostResult<()> {
     let bytes = fs::read(tokenizer_path)?;
     let tokenizer = minifield_text_tokenizer::Tokenizer::from_json_bytes(
         &bytes,
@@ -37,18 +38,23 @@ fn tokenize(tokenizer_path: &str, texts_path: &str) -> HostResult<()> {
 }
 
 fn main() -> HostResult<()> {
-    let args = env::args().skip(1).collect::<Vec<_>>();
-    if args.first().map(String::as_str) == Some("--tokenize") && args.len() == 3 {
-        return tokenize(&args[1], &args[2]);
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    match args.as_slice() {
+        [flag, path] if flag == "--clear-kernel-cache" && cache_args::valid_path(path) => {
+            return Ok(minifield_kernel_cache::clear(path.as_ref())?);
+        }
+        [flag, tokenizer, texts] if flag == "--tokenize" => {
+            return tokenize(tokenizer.as_ref(), texts.as_ref());
+        }
+        _ => {}
     }
-    if args.len() != 2 || args[0] != "--request" {
-        return Err(
-            "usage: minifield-eval --request PATH (or --tokenize TOKENIZER TEXTS_JSON)".into(),
-        );
+    let (args, cache) = cache_args::parse(args)?;
+    if args.len() != 2 || args[0] != "--request" || !cache_args::valid_path(&args[1]) {
+        return Err("usage: minifield-eval --request PATH [--kernel-cache DIR [--kernel-cache-max-mb N]] | --tokenize TOKENIZER TEXTS_JSON | --clear-kernel-cache DIR".into());
     }
     let request: Request = serde_json::from_slice(&fs::read(&args[1])?)?;
     request.validate()?;
-    let result = backend::evaluate(&request, Instant::now())?;
+    let result = backend::evaluate(&request, Instant::now(), &cache)?;
     println!("{}", serde_json::to_string(&result)?);
     Ok(())
 }

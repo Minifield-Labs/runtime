@@ -1,7 +1,11 @@
 //! Owned messages only: sockets stay with the host, backend handles with their lane.
 
 use std::{
-    collections::BTreeMap, io, os::unix::net::UnixStream, path::PathBuf, sync::mpsc::SyncSender,
+    collections::BTreeMap,
+    io,
+    os::unix::net::UnixStream,
+    path::PathBuf,
+    sync::{Arc, mpsc::SyncSender},
 };
 
 use minifield_executor_core::session::{GenerateParams, InputChunk, SessionStep};
@@ -13,6 +17,7 @@ pub(crate) const WRITER_CAPACITY: usize = 16;
 #[derive(Debug)]
 pub(crate) struct Config {
     pub socket: PathBuf,
+    pub kernel_cache: Arc<minifield_engine_api::KernelCacheConfig>,
     pub limits: BTreeMap<Device, u64>,
     pub max_sessions: usize,
     pub max_sessions_per_model: usize,

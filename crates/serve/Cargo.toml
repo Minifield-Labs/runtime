@@ -19,6 +19,7 @@ wgpu = ["dep:minifield-backend-wgpu", "dep:wgpu-types"]
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.189"
 minifield-engine-api = { path = "../engine-api" }
+minifield-kernel-cache = { path = "../kernel-cache" }
 minifield-executor-core = { path = "../executor-core" }
 minifield-backend-cpu = { path = "../backend-cpu" }
 minifield-backend-wgpu = { path = "../backend-wgpu", optional = true }

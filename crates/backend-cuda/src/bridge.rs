@@ -1,9 +1,18 @@
-//! Narrow CUDA Driver + NVRTC dynamic FFI bridge. Zero external crate dependencies.
+//! Narrow CUDA Driver + NVRTC dynamic FFI bridge.
 //!
 //! All `unsafe` FFI calls are isolated here; other modules remain safe Rust.
 
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn valid_ptx(bytes: &[u8]) -> Option<&std::ffi::CStr> {
+    let ptx = std::ffi::CStr::from_bytes_with_nul(bytes).ok()?;
+    // Do not let a binary image header select the driver's unbounded ELF loader.
+    let text = ptx.to_str().ok()?.trim_start();
+    (text.starts_with("//") || text.starts_with(".version")).then_some(ptx)
+}
+
 #[cfg(target_os = "linux")]
 mod native {
+    mod module;
     use crate::{CudaDeviceInfo, kernels};
     use minifield_engine_api::{ExecutorError, Result};
     use std::{
@@ -100,7 +109,13 @@ mod native {
         cu_ctx_create: unsafe extern "C" fn(*mut CuContext, u32, CuDevice) -> c_int,
         cu_ctx_destroy: unsafe extern "C" fn(CuContext) -> c_int,
         cu_ctx_set_current: unsafe extern "C" fn(CuContext) -> c_int,
-        cu_module_load_data: unsafe extern "C" fn(*mut CuModule, *const c_void) -> c_int,
+        cu_module_load_data_ex: unsafe extern "C" fn(
+            *mut CuModule,
+            *const c_void,
+            u32,
+            *mut c_int,
+            *mut *mut c_void,
+        ) -> c_int,
         cu_module_unload: unsafe extern "C" fn(CuModule) -> c_int,
         cu_module_get_function:
             unsafe extern "C" fn(*mut CuFunction, CuModule, *const c_char) -> c_int,
@@ -151,7 +166,7 @@ mod native {
                     cu_ctx_create: lib.sym(c"cuCtxCreate_v2")?,
                     cu_ctx_destroy: lib.sym(c"cuCtxDestroy_v2")?,
                     cu_ctx_set_current: lib.sym(c"cuCtxSetCurrent")?,
-                    cu_module_load_data: lib.sym(c"cuModuleLoadData")?,
+                    cu_module_load_data_ex: lib.sym(c"cuModuleLoadDataEx")?,
                     cu_module_unload: lib.sym(c"cuModuleUnload")?,
                     cu_module_get_function: lib.sym(c"cuModuleGetFunction")?,
                     cu_stream_create: lib.sym(c"cuStreamCreate")?,
@@ -249,8 +264,7 @@ mod native {
     /// `CudaBackend` still free cleanly before `cuCtxDestroy_v2`.
     struct ContextHandle {
         _cuda_lib: DynLib,
-        _nvrtc_lib: DynLib,
-        _cublas_lib: Option<DynLib>,
+        cublas_lib: Option<DynLib>,
         cublas: Option<(CublasFns, CublasHandle)>,
         fns: DriverFns,
         ctx: CuContext,
@@ -426,103 +440,29 @@ mod native {
         }
     }
 
-    fn compile_ptx(nvrtc: &NvrtcFns, source: &str, arch_flag: &str) -> Result<Vec<u8>> {
-        let c_source = CString::new(source)
-            .map_err(|_| ExecutorError::BackendFailure("CUDA kernel source contains NUL"))?;
-        let c_name = c"kernels.cu";
-        let c_arch = CString::new(arch_flag)
-            .map_err(|_| ExecutorError::BackendFailure("CUDA arch flag invalid"))?;
-        let options = [
-            c_arch.as_ptr(),
-            c"--fmad=false".as_ptr(),
-            c"--std=c++17".as_ptr(),
-        ];
-
-        let mut prog: NvrtcProgram = ptr::null_mut();
-        // SAFETY: valid C strings passed to `nvrtcCreateProgram`.
-        let rc = unsafe {
-            (nvrtc.create_program)(
-                &raw mut prog,
-                c_source.as_ptr(),
-                c_name.as_ptr(),
-                0,
-                ptr::null(),
-                ptr::null(),
-            )
-        };
-        if rc != NVRTC_SUCCESS || prog.is_null() {
-            return Err(ExecutorError::BackendFailure(
-                "CUDA NVRTC program creation failed",
-            ));
-        }
-
-        // SAFETY: `prog` is live and `options` has 3 valid C string pointers.
-        let compile_rc = unsafe {
-            (nvrtc.compile_program)(
-                prog,
-                c_int::try_from(options.len()).unwrap_or(0),
-                options.as_ptr(),
-            )
-        };
-        if compile_rc != NVRTC_SUCCESS {
-            let mut log_size = 0_usize;
-            // SAFETY: querying compile log on failed `prog`.
-            unsafe {
-                let _ = (nvrtc.get_program_log_size)(prog, &raw mut log_size);
-                if log_size > 1 {
-                    let mut log_buf = vec![0_u8; log_size];
-                    if (nvrtc.get_program_log)(prog, log_buf.as_mut_ptr().cast::<c_char>())
-                        == NVRTC_SUCCESS
-                    {
-                        let text = String::from_utf8_lossy(&log_buf);
-                        eprintln!("NVRTC compile error:\n{text}");
-                    }
-                }
-                let _ = (nvrtc.destroy_program)(&raw mut prog);
-            }
-            return Err(ExecutorError::BackendFailure(
-                "CUDA NVRTC compilation failed",
-            ));
-        }
-
-        let mut ptx_size = 0_usize;
-        // SAFETY: `prog` compiled successfully.
-        let size_rc = unsafe { (nvrtc.get_ptx_size)(prog, &raw mut ptx_size) };
-        if size_rc != NVRTC_SUCCESS || ptx_size == 0 {
-            // SAFETY: destroying `prog`.
-            unsafe {
-                let _ = (nvrtc.destroy_program)(&raw mut prog);
-            }
-            return Err(ExecutorError::BackendFailure(
-                "CUDA NVRTC PTX size query failed",
-            ));
-        }
-        let mut ptx = vec![0_u8; ptx_size];
-        // SAFETY: `ptx` has `ptx_size` writable bytes.
-        let get_rc = unsafe { (nvrtc.get_ptx)(prog, ptx.as_mut_ptr().cast::<c_char>()) };
-        // SAFETY: destroying `prog`.
-        unsafe {
-            let _ = (nvrtc.destroy_program)(&raw mut prog);
-        }
-        if get_rc != NVRTC_SUCCESS {
-            return Err(ExecutorError::BackendFailure(
-                "CUDA NVRTC PTX retrieval failed",
-            ));
-        }
-        Ok(ptx)
-    }
-
     impl Device {
+        pub(crate) fn new(
+            ordinal: u32,
+            cache: &crate::KernelCacheConfig,
+        ) -> Result<(Self, CudaDeviceInfo, crate::KernelCacheReport)> {
+            Self::with_opener(ordinal, cache, DynLib::open)
+        }
+
+        #[cfg(test)]
+        pub(crate) fn without_nvrtc(
+            cache: &crate::KernelCacheConfig,
+        ) -> Result<(Self, CudaDeviceInfo, crate::KernelCacheReport)> {
+            Self::with_opener(0, cache, |_| None)
+        }
+
         #[allow(clippy::too_many_lines)]
-        pub(crate) fn new(ordinal: u32) -> Result<(Self, CudaDeviceInfo)> {
+        fn with_opener(
+            ordinal: u32,
+            cache: &crate::KernelCacheConfig,
+            open: fn(&[&str]) -> Option<DynLib>,
+        ) -> Result<(Self, CudaDeviceInfo, crate::KernelCacheReport)> {
             let cuda_lib = DynLib::open(&["libcuda.so.1", "libcuda.so"])
                 .ok_or(ExecutorError::Unsupported("CUDA driver library not found"))?;
-            let nvrtc_lib = DynLib::open(&[
-                "/usr/local/cuda-12.8/targets/x86_64-linux/lib/libnvrtc.so.12",
-                "/usr/local/cuda/targets/x86_64-linux/lib/libnvrtc.so.12",
-                "libnvrtc.so.12",
-            ])
-            .ok_or(ExecutorError::Unsupported("CUDA NVRTC library not found"))?;
             let cublas_lib = DynLib::open(&[
                 "/usr/local/cuda-12.8/targets/x86_64-linux/lib/libcublas.so.12",
                 "/usr/local/cuda/targets/x86_64-linux/lib/libcublas.so.12",
@@ -530,7 +470,6 @@ mod native {
             ]);
 
             let fns = DriverFns::load(&cuda_lib)?;
-            let nvrtc = NvrtcFns::load(&nvrtc_lib)?;
 
             // SAFETY: `cuInit(0)` is safe to call repeatedly.
             if unsafe { (fns.cu_init)(0) } != CUDA_SUCCESS {
@@ -541,7 +480,9 @@ mod native {
 
             let mut driver_version: c_int = 0;
             // SAFETY: valid out pointer.
-            let _ = unsafe { (fns.cu_driver_get_version)(&raw mut driver_version) };
+            if unsafe { (fns.cu_driver_get_version)(&raw mut driver_version) } != CUDA_SUCCESS {
+                driver_version = 0;
+            }
 
             let mut count: c_int = 0;
             // SAFETY: valid out pointer.
@@ -604,10 +545,6 @@ mod native {
                 ));
             }
 
-            let arch_flag = format!("--gpu-architecture=compute_{major}{minor}");
-            let source = kernels::library_source();
-            let ptx = compile_ptx(&nvrtc, &source, &arch_flag)?;
-
             let mut ctx: CuContext = ptr::null_mut();
             // SAFETY: creating context on valid device `dev`.
             if unsafe { (fns.cu_ctx_create)(&raw mut ctx, 0, dev) } != CUDA_SUCCESS || ctx.is_null()
@@ -630,44 +567,31 @@ mod native {
                 return Err(ExecutorError::BackendFailure("CUDA stream creation failed"));
             }
 
-            let mut module: CuModule = ptr::null_mut();
-            // SAFETY: `ptx` is a NUL-terminated PTX buffer from NVRTC.
-            if unsafe { (fns.cu_module_load_data)(&raw mut module, ptx.as_ptr().cast::<c_void>()) }
-                != CUDA_SUCCESS
-                || module.is_null()
-            {
-                // SAFETY: cleanup stream and context on failure.
-                unsafe {
-                    let _ = (fns.cu_stream_destroy)(stream);
-                    let _ = (fns.cu_ctx_destroy)(ctx);
-                }
-                return Err(ExecutorError::BackendFailure("CUDA module load failed"));
+            let mut handle = ContextHandle {
+                _cuda_lib: cuda_lib,
+                cublas_lib,
+                cublas: None,
+                fns,
+                ctx,
+                stream,
+                module: ptr::null_mut(),
+                defer_frees: Cell::new(false),
+            };
+            let info = CudaDeviceInfo {
+                name,
+                ordinal,
+                compute_major: u32::try_from(major).unwrap_or(0),
+                compute_minor: u32::try_from(minor).unwrap_or(0),
+                driver_version: u32::try_from(driver_version).unwrap_or(0),
+                api: "cuda",
+            };
+            if major <= 0 || minor < 0 {
+                return Err(ExecutorError::BackendFailure(
+                    "invalid CUDA compute capability",
+                ));
             }
-
-            let mut functions = Vec::with_capacity(kernels::Kernel::ALL.len());
-            for kernel in kernels::Kernel::ALL {
-                let cname = CString::new(kernel.name())
-                    .map_err(|_| ExecutorError::BackendFailure("CUDA kernel name invalid"))?;
-                let mut func: CuFunction = ptr::null_mut();
-                // SAFETY: `module` is live and `cname` is NUL-terminated.
-                if unsafe { (fns.cu_module_get_function)(&raw mut func, module, cname.as_ptr()) }
-                    != CUDA_SUCCESS
-                    || func.is_null()
-                {
-                    // SAFETY: cleanup on failure.
-                    unsafe {
-                        let _ = (fns.cu_module_unload)(module);
-                        let _ = (fns.cu_stream_destroy)(stream);
-                        let _ = (fns.cu_ctx_destroy)(ctx);
-                    }
-                    return Err(ExecutorError::BackendFailure(
-                        "CUDA kernel function lookup failed",
-                    ));
-                }
-                functions.push(func);
-            }
-
-            let cublas = cublas_lib.as_ref().and_then(|lib| {
+            let (functions, report) = module::initialize(&mut handle, &info, cache, open)?;
+            handle.cublas = handle.cublas_lib.as_ref().and_then(|lib| {
                 let cfns = CublasFns::load(lib)?;
                 let mut h: CublasHandle = ptr::null_mut();
                 // SAFETY: current context is active; creating cuBLAS handle bound to `stream`.
@@ -683,31 +607,13 @@ mod native {
                 Some((cfns, h))
             });
 
-            let handle = Rc::new(ContextHandle {
-                _cuda_lib: cuda_lib,
-                _nvrtc_lib: nvrtc_lib,
-                _cublas_lib: cublas_lib,
-                cublas,
-                fns,
-                ctx,
-                stream,
-                module,
-                defer_frees: Cell::new(false),
-            });
-            let info = CudaDeviceInfo {
-                name,
-                ordinal,
-                compute_major: u32::try_from(major).unwrap_or(0),
-                compute_minor: u32::try_from(minor).unwrap_or(0),
-                driver_version: u32::try_from(driver_version).unwrap_or(0),
-                api: "cuda",
-            };
             Ok((
                 Self {
-                    ctx: handle,
+                    ctx: Rc::new(handle),
                     functions,
                 },
                 info,
+                report,
             ))
         }
 
@@ -1003,7 +909,10 @@ mod unsupported {
     pub(crate) struct Device;
 
     impl Device {
-        pub(crate) fn new(_ordinal: u32) -> Result<(Self, CudaDeviceInfo)> {
+        pub(crate) fn new(
+            _ordinal: u32,
+            _cache: &crate::KernelCacheConfig,
+        ) -> Result<(Self, CudaDeviceInfo, crate::KernelCacheReport)> {
             Err(ExecutorError::Unsupported("native CUDA requires Linux"))
         }
 

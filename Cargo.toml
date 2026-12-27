@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/engine-api",
+    "crates/kernel-cache",
     "crates/backend-wgpu",
     "crates/backend-metal",
     "crates/backend-cuda",

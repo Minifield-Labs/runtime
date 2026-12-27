@@ -35,6 +35,90 @@ const CANCEL: u8 = 9;
 const CPU_BYTES: u64 = 64 << 20;
 const PROMPT: [u32; 7] = [2, 4, 7, 1, 9, 6, 3];
 
+#[test]
+fn kernel_cache_cpu_does_not_create_storage_or_accept_client_policy() -> Result {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = Directory::new()?;
+    let cache = dir
+        .0
+        .canonicalize()?
+        .join(std::ffi::OsStr::from_bytes(b"cache-\xff"));
+    let server = Server::start_with_cache(&[("cpu", CPU_BYTES)], 2, 2, Some(&cache))?;
+    let path = server.path("bundle");
+    Bundle::hybrid().save(&path)?;
+    let mut client = server.connect()?;
+    client.reject(
+        LOAD,
+        0,
+        &json!({"model_id":"a","device":"cpu","path":path,"kernel_cache":"client"}),
+        "invalid_request",
+    )?;
+    client.load("a", &path, "cpu")?;
+    client.start("a")?;
+    server.terminate()?;
+    assert!(!cache.try_exists()?);
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn kernel_cache_clear_is_exclusive_and_scoped_before_startup() -> Result {
+    use minifield_kernel_cache::{Key, Kind};
+    use std::{os::unix::fs::OpenOptionsExt, process::Command};
+
+    let dir = Directory::new()?;
+    let root = dir.0.canonicalize()?;
+    let socket = root.join("s");
+    let payload = b"test PTX\0";
+    let name = Key::new(Kind::Ptx, "arch", "driver", b"source", &[]).filename(payload);
+    let entry = root.join(name);
+    let temp = root.join(format!("{}.tmp.123", "a".repeat(64)));
+    let foreign = root.join("other.tmp.123");
+    for path in [&entry, &temp, &foreign] {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?
+            .write_all(payload)?;
+    }
+    let binary = env!("CARGO_BIN_EXE_minifield-serve");
+    let clear = "--clear-kernel-cache";
+    for output in [
+        Command::new(binary).arg(clear).output()?,
+        Command::new(binary).args([clear, ""]).output()?,
+        Command::new(binary).args([clear, "--socket"]).output()?,
+        Command::new(binary)
+            .arg(clear)
+            .arg(&root)
+            .arg(clear)
+            .arg(&root)
+            .output()?,
+        Command::new(binary)
+            .arg(clear)
+            .arg(&root)
+            .arg("--socket")
+            .arg(&socket)
+            .output()?,
+        command(&socket).arg(clear).arg(&root).output()?,
+    ] {
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(!socket.try_exists()?);
+    }
+    assert_eq!(fs::read(&entry)?, payload);
+    assert_eq!(fs::read(&temp)?, payload);
+    let missing = root.join("missing");
+    for path in [&root, &missing] {
+        let output = Command::new(binary).arg(clear).arg(path).output()?;
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty() && output.stderr.is_empty());
+    }
+    assert!(!entry.try_exists()? && !temp.try_exists()? && !missing.try_exists()?);
+    assert_eq!(fs::read(foreign)?, payload);
+    Ok(())
+}
+
 fn cpu() -> Result<(Server, Client)> {
     let server = Server::start(&[("cpu", CPU_BYTES)], 12, 8)?;
     let client = server.connect()?;
@@ -250,11 +334,11 @@ fn signals_release_the_socket_for_restart_with_idle_or_blocked_clients() -> Resu
     let bundle = dir.0.join("bundle");
     Bundle::hybrid().save(&bundle)?;
     for signal in ["TERM", "INT"] {
-        let mut idle = Process::start(&socket, &[("cpu", CPU_BYTES)], 2, 2)?;
+        let mut idle = Process::start(&socket, &[("cpu", CPU_BYTES)], 2, 2, None)?;
         idle.stop(signal)?;
         assert!(!socket.try_exists()?);
 
-        let mut server = Process::start(&socket, &[("cpu", CPU_BYTES)], 2, 2)?;
+        let mut server = Process::start(&socket, &[("cpu", CPU_BYTES)], 2, 2, None)?;
         let mut client = Client::connect(&socket, WAIT)?;
         client.load("a", &bundle, "cpu")?;
         let session = client.start("a")?;
@@ -280,7 +364,7 @@ fn signals_release_the_socket_for_restart_with_idle_or_blocked_clients() -> Resu
 fn signal_cleanup_preserves_another_listener_at_the_original_path() -> Result {
     let dir = Directory::new()?;
     let socket = dir.0.join("s");
-    let mut server = Process::start(&socket, &[("cpu", CPU_BYTES)], 2, 2)?;
+    let mut server = Process::start(&socket, &[("cpu", CPU_BYTES)], 2, 2, None)?;
     fs::rename(&socket, dir.0.join("moved"))?;
     let _replacement = UnixListener::bind(&socket)?;
     let before = fs::symlink_metadata(&socket)?;

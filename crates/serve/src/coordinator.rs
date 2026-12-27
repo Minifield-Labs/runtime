@@ -13,6 +13,7 @@ use crate::{
         Op, Priority, Request,
     },
 };
+use minifield_engine_api::KernelCacheConfig;
 use minifield_executor_core::session::{InputChunk, SessionStep};
 use scheduler::{Control, LastTurn, Ready, Stream};
 use serde::Serialize;
@@ -22,7 +23,10 @@ use std::{
     net::Shutdown,
     os::unix::net::UnixStream,
     rc::Rc,
-    sync::mpsc::{Receiver, RecvTimeoutError, SyncSender},
+    sync::{
+        Arc,
+        mpsc::{Receiver, RecvTimeoutError, SyncSender},
+    },
     thread::JoinHandle,
     time::Instant,
 };
@@ -43,6 +47,7 @@ struct Client {
 struct Lane {
     owner: u64,
     bytes: u64,
+    kernel_cache: Arc<KernelCacheConfig>,
     sender: Option<SyncSender<Work>>,
     worker: Option<JoinHandle<()>>,
     failed: bool,
@@ -56,10 +61,11 @@ struct Lane {
 }
 
 impl Lane {
-    fn new(owner: u64, bytes: u64) -> Self {
+    fn new(owner: u64, bytes: u64, kernel_cache: Arc<KernelCacheConfig>) -> Self {
         Self {
             owner,
             bytes,
+            kernel_cache,
             sender: None,
             worker: None,
             failed: false,
@@ -77,7 +83,13 @@ impl Lane {
         let sender = match &mut self.sender {
             Some(sender) => sender,
             slot @ None => {
-                let (sender, worker) = lane::spawn(device, self.owner, self.bytes, events.clone())?;
+                let (sender, worker) = lane::spawn(
+                    device,
+                    self.owner,
+                    self.bytes,
+                    Arc::clone(&self.kernel_cache),
+                    events.clone(),
+                )?;
                 self.worker = Some(worker);
                 slot.insert(sender)
             }
@@ -265,7 +277,10 @@ impl Coordinator {
         for (&device, &bytes) in &config.limits {
             let id =
                 allocate(&mut owner).map_err(|_| io::Error::other("device owner IDs exhausted"))?;
-            lanes.insert(device, Lane::new(id, bytes));
+            lanes.insert(
+                device,
+                Lane::new(id, bytes, Arc::clone(&config.kernel_cache)),
+            );
         }
         Ok(Self {
             clients: BTreeMap::new(),
@@ -981,7 +996,7 @@ impl Coordinator {
         if let Some(worker) = lane.worker.take() {
             self.retiring.push(worker);
         }
-        *lane = Lane::new(lane.owner, lane.bytes);
+        *lane = Lane::new(lane.owner, lane.bytes, Arc::clone(&lane.kernel_cache));
         lane.failed = true;
         self.streams.retain(|key, stream| {
             if stream.device != device {

@@ -8,6 +8,28 @@ use minifield_engine_api::{
     TensorRequirement, validate_asset_manifest,
 };
 
+#[test]
+fn kernel_cache_is_explicit_and_inert_by_default() {
+    use minifield_engine_api::KernelCacheConfig;
+
+    let disabled = KernelCacheConfig {
+        enabled: false,
+        directory: std::path::PathBuf::new(),
+        max_bytes: 67_108_864,
+        target_bytes_after_evict: 33_554_432,
+        max_age_secs: 604_800,
+        purge_mismatched_on_open: true,
+    };
+    assert_eq!(KernelCacheConfig::default(), disabled);
+    let enabled = KernelCacheConfig {
+        enabled: true,
+        directory: "private/native".into(),
+        ..disabled.clone()
+    };
+    assert_ne!(enabled, disabled);
+    assert_eq!(enabled.directory, std::path::Path::new("private/native"));
+}
+
 fn limits() -> AssetLimits {
     AssetLimits {
         max_asset_bytes: 128,

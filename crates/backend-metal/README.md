@@ -15,6 +15,28 @@ let backend = MetalBackend::new(1, ResourceLimits {
 
 Construction requires macOS and an actual Metal device. Other targets compile a construction rejection, preserving portable workspace builds.
 
+## Optional pipeline cache
+
+`MetalBackend::new` compiles MSL at runtime and doesn't open a cache. To reuse pipelines across processes on macOS 13 or later, use `MetalBackend::new_with_kernel_cache(owner, limits, &config)` with a `minifield_engine_api::KernelCacheConfig`:
+
+```rust,ignore
+let config = minifield_engine_api::KernelCacheConfig {
+    enabled: true,
+    directory: private_cache_path,
+    ..Default::default()
+};
+let backend = MetalBackend::new_with_kernel_cache(1, limits, &config)?;
+let report = backend.kernel_cache_report();
+```
+
+Use a physical path with no symlinks or `..`, for example a dedicated directory under `/private/tmp` rather than `/tmp`. The runtime creates a missing directory privately. An existing one must belong to you and have mode 0700. The default limit is 64 MiB. When an admission would exceed the limit, eviction aims for 32 MiB including the new file. Don't share the directory with untrusted writers. The cache holds compiled shaders, not model inputs or weights. `minifield-eval --clear-kernel-cache DIR` removes runtime entries without loading a device.
+
+For source-free startup, install Xcode with its Metal toolchain before building on macOS. `xcrun -sdk macosx metal -v` should find the compiler. Cargo embeds a Metal 3 library built with fast math disabled. Without those tools the backend can still use binary archives, but must compile the source library at startup. Rebuild the crate after installing the toolchain. Shader compilation errors with a supported compiler fail the build.
+
+Only successful archive-only creation of **every** registered compute pipeline counts as a hit. Check `report.route`, `report.archive_pipelines`, `report.registered_kernels` and `report.source_compiles` together. A hit is source-free only when the last count is zero. Changed shaders, library bytes, compilation options, device or OS build invalidate reuse. Rejected archives are rebuilt. Storage errors, unsupported archive functionality and insufficient space leave ordinary native execution available.
+
+Metal reads and writes archives through file URLs. A locked, private compiler scratch slot under `/private/tmp` holds at most one transient archive per user outside the cache-directory limit. Metal doesn't expose the output length before serialization. The runtime checks the size before transferring it into the cache, removes the scratch file after use, and recovers abandoned output on the next enabled open or a clear for its owning directory. Disabled construction doesn't touch the slot.
+
 ## Execution and ownership
 
 Operations record adjacent dispatches through one serial compute encoder in a retained-reference `MTLCommandBuffer`. Copies and submission end the encoder; a later dispatch starts a new one. `fence()` and `read_f32_async()` submit. Their `poll_step()` reads command status and returns pending or terminal completion without blocking.
@@ -61,6 +83,8 @@ Metal fast math is disabled. Rotary parameters reproduce the portable contract's
 | --- | --- |
 | `lib.rs` | Device/batch ownership, accounting, admission and public construction |
 | `bridge.rs` | Audited Objective-C calls and synchronized shared-storage access |
+| `bridge/native/archive.rs` | Metal library loading, binary archives and observed pipeline limits |
+| `build.rs`, `library_source.rs` | Optional offline compiler and shared shader source |
 | `operations.rs` | Finite inference operations and checked dispatch geometry |
 | `packed.rs` | Canonical format inference, fixed tile selection and complete groups |
 | `kernels.rs` | Finite typed native registry and stable counter names |
@@ -71,7 +95,7 @@ Metal fast math is disabled. Rotary parameters reproduce the portable contract's
 | `shaders/attention_flash.metal` | Online softmax for causal and complete attention |
 | `shaders/fused_ops.metal` | Fused residual, normalization, rotary and short-convolution operations |
 
-Unsafe code is denied throughout the crate and allowed only in `bridge.rs`. The workspace policy remains unchanged.
+Unsafe code is denied throughout the crate and allowed only in the `bridge` module. The workspace policy remains unchanged.
 
 ## Checks
 

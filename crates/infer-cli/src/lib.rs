@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! One bounded native prediction over a caller-owned local bundle.
 //!
-//! This library reads local assets and streams only. The binary owns telemetry transport.
+//! Native kernel persistence requires explicit opt-in. The binary owns telemetry transport.
 
 mod prediction;
 
@@ -17,7 +17,7 @@ use std::{
 
 use minifield_backend_cpu::CpuBackend;
 use minifield_engine_api::{
-    BackendKind, CompletionPoll, EncoderOps, InferenceCompletion, ResourceLimits,
+    BackendKind, CompletionPoll, EncoderOps, InferenceCompletion, KernelCacheConfig, ResourceLimits,
 };
 use minifield_executor_core::{
     LoaderLimits, SequenceExecutionOptions,
@@ -391,9 +391,12 @@ fn parse_backend(value: &str) -> Result<Backend, CliError> {
 pub const fn help_text() -> &'static str {
     "Usage: minifield-infer (--model-dir DIR | --gguf FILE [--companion FILE [--companion-config FILE]])\n\
      [--backend cpu|cuda|cuda:N]\n\
+     [--kernel-cache DIR [--kernel-cache-max-mb N]]\n\
      [--repack-int8 true|false] [--input text|tokens|mel|codes] [--output text|logits|classes|pcm|wav]\n\
      [--bos true|false] [--max-output-tokens N] [--max-context-tokens N]\n\
      [--max-prompt-bytes N] [--max-asset-bytes N] [--max-runtime-bytes N]\n\n\
+Or: minifield-infer --clear-kernel-cache DIR\n\
+CUDA disk caching is off unless a private directory is supplied (default cap 64 MiB).\n\
 DIR contains config.json and model.safetensors. CPU is default; CUDA requires a Linux cuda build.\n\
 Repacking is opt-in and GGUF-only. The asset limit covers both GGUF files plus optional JSON (max 1 MiB).\n\
 Text input or output requires tokenizer/tokenizer.json in DIR or beside the primary GGUF.\n\
@@ -439,16 +442,40 @@ pub fn run_with_reporter(
     output: &mut impl Write,
     report: impl FnMut(serde_json::Value),
 ) -> Result<Prediction, CliError> {
-    run_bounded(options, input, output, report, MAX_PENDING_POLLS)
+    run_with_reporter_and_kernel_cache(
+        options,
+        &KernelCacheConfig::default(),
+        input,
+        output,
+        report,
+    )
+}
+
+/// Like [`run_with_reporter`], with an explicit CUDA kernel cache policy.
+/// CPU predictions ignore the cache.
+///
+/// # Errors
+/// Returns the same errors as [`run_with_reporter`] or an invalid CUDA cache policy error.
+pub fn run_with_reporter_and_kernel_cache(
+    options: &CliOptions,
+    cache: &KernelCacheConfig,
+    input: impl Read,
+    output: &mut impl Write,
+    report: impl FnMut(serde_json::Value),
+) -> Result<Prediction, CliError> {
+    run_bounded(options, cache, input, output, report, MAX_PENDING_POLLS)
 }
 
 fn run_bounded(
     options: &CliOptions,
+    cache: &KernelCacheConfig,
     input: impl Read,
     output: &mut impl Write,
     report: impl FnMut(serde_json::Value),
     text_poll_limit: usize,
 ) -> Result<Prediction, CliError> {
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    let _ = cache;
     options.validate()?;
     let bytes = read_bounded(input, options.max_prompt_bytes, "stdin")?;
     let limits = ResourceLimits {
@@ -466,8 +493,12 @@ fn run_bounded(
         ),
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         Backend::Cuda(ordinal) => {
-            let device =
-                minifield_backend_cuda::CudaBackend::new_on_device(BACKEND_OWNER, ordinal, limits)?;
+            let device = minifield_backend_cuda::CudaBackend::new_on_device_with_kernel_cache(
+                BACKEND_OWNER,
+                ordinal,
+                limits,
+                cache,
+            )?;
             infer(device, options, &bytes, report, text_poll_limit)
         }
         #[cfg(not(all(feature = "cuda", target_os = "linux")))]
@@ -919,18 +950,48 @@ mod tests {
     }
 
     #[test]
-    fn plaintext_poll_exhaustion_reports_failure_without_output()
+    fn kernel_cache_cpu_prediction_does_not_create_a_directory()
     -> Result<(), Box<dyn std::error::Error>> {
-        use std::fs;
+        let bundle = text_bundle("cpu")?;
+        let cache = KernelCacheConfig {
+            enabled: true,
+            directory: bundle.0.join("cache"),
+            ..KernelCacheConfig::default()
+        };
+        let options = parse_args([
+            "--model-dir".into(),
+            bundle.0.clone().into_os_string(),
+            "--input".into(),
+            "tokens".into(),
+            "--output".into(),
+            "logits".into(),
+            "--max-context-tokens".into(),
+            "16".into(),
+        ])?;
+        let mut output = Vec::new();
+        run_with_reporter_and_kernel_cache(
+            &options,
+            &cache,
+            Cursor::new("[1,3]"),
+            &mut output,
+            |_| {},
+        )?;
+        let scores: Vec<f32> = serde_json::from_slice(&output)?;
+        assert!(!scores.is_empty() && scores.iter().all(|score| score.is_finite()));
+        assert!(!cache.directory.exists());
+        Ok(())
+    }
 
-        struct Bundle(PathBuf);
-        impl Drop for Bundle {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
+    struct Bundle(PathBuf);
+    impl Drop for Bundle {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
 
-        let path = std::env::temp_dir().join(format!("minifield-poll-{}", std::process::id()));
+    fn text_bundle(case: &str) -> io::Result<Bundle> {
+        use std::fs;
+        let path = std::env::temp_dir().join(format!("minifield-{case}-{}", std::process::id()));
         fs::create_dir(&path)?;
         let bundle = Bundle(path);
         fs::create_dir(bundle.0.join("tokenizer"))?;
@@ -955,6 +1016,13 @@ mod tests {
         ] {
             fs::write(bundle.0.join(name), bytes)?;
         }
+        Ok(bundle)
+    }
+
+    #[test]
+    fn plaintext_poll_exhaustion_reports_failure_without_output()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let bundle = text_bundle("poll")?;
         let options = parse_args([
             "--model-dir".into(),
             bundle.0.clone().into_os_string(),
@@ -970,6 +1038,7 @@ mod tests {
         // Even on CPU the first prefill poll stages work and returns Pending.
         let result = run_bounded(
             &options,
+            &KernelCacheConfig::default(),
             Cursor::new("a"),
             &mut output,
             |r| records.push(r),

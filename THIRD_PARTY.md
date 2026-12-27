@@ -11,3 +11,34 @@ Kernel algorithms in `crates/backend-metal` and `crates/backend-wgpu` adapt tech
 - [mlxfast-qwen4-35b-a3b-engine](https://github.com/Layr-Labs/mlxfast-qwen4-35b-a3b-engine) (MIT, including MLX and Eigen Labs MIT components): butterfly-halving 4-row SIMD reductions, reads-first weight loading, single-barrier dual-SIMD reductions, and two-pass multi-workgroup argmax chunking.
 
 Model weights, tokenizers, datasets, and external oracle assets aren't included under this repository's license. Synthetic fixtures created by this repository are identified as such. A converter records source identity and hashes; that record doesn't grant rights to redistribute a source model.
+
+## Native compilation cache
+
+The opt-in persistent compilation cache and aggressive clearing technique are
+adapted from [Strata](https://github.com/Niko1221/Strata) in a clean-room Rust
+and native API implementation. [MIT license](https://github.com/Niko1221/Strata/blob/main/LICENSE)
+(blob `6687a423dde6b7aff1b748c07f5ee93ff788089c`):
+
+```text
+MIT License
+
+Copyright (c) 2026 Niko1221 and the Strata contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

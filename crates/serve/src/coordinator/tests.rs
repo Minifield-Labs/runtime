@@ -15,11 +15,30 @@ const OTHER: Device = Device::Cuda(1);
 fn coordinator(devices: &[Device]) -> Coordinator {
     Coordinator::new(&Config {
         socket: "unused".into(),
+        kernel_cache: Arc::default(),
         limits: devices.iter().map(|&device| (device, 1 << 20)).collect(),
         max_sessions: 4,
         max_sessions_per_model: 2,
     })
     .expect("valid baseline")
+}
+
+#[test]
+fn kernel_cache_survives_lane_failure() {
+    let config = Config {
+        socket: "unused".into(),
+        kernel_cache: Arc::new(KernelCacheConfig {
+            enabled: true,
+            directory: "private".into(),
+            ..KernelCacheConfig::default()
+        }),
+        limits: BTreeMap::from([(OTHER, 1 << 20)]),
+        max_sessions: 1,
+        max_sessions_per_model: 1,
+    };
+    let mut host = Coordinator::new(&config).expect("valid baseline");
+    host.lane_failed(OTHER);
+    assert_eq!(host.lanes[&OTHER].kernel_cache, config.kernel_cache);
 }
 
 // Exercise the coordinator's two channel boundaries, controlling each yield explicitly.

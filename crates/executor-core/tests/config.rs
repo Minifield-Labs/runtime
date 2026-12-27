@@ -428,6 +428,25 @@ fn conflicting_aliases_are_rejected_before_model_allocation() {
 }
 
 #[test]
+fn untied_projection_adds_one_vocabulary_matrix_to_the_inventory() {
+    let mut root = attention();
+    let tied = ModelWeightPlan::from_config(parsed(&root).expect("tied")).expect("plan");
+    root["tie_word_embeddings"] = json!(false);
+    root["tie_embedding"] = json!(false);
+    let config = parsed(&root).expect("matching untied declarations");
+    let parameters = u64::from(config.vocab_size) * u64::from(config.hidden_size);
+    let untied = ModelWeightPlan::from_config(config).expect("plan");
+    assert_eq!(
+        untied.physical_tensor_count(),
+        tied.physical_tensor_count() + 1
+    );
+    assert_eq!(
+        untied.physical_parameter_count().expect("untied count"),
+        tied.physical_parameter_count().expect("tied count") + parameters
+    );
+}
+
+#[test]
 fn unsupported_or_ambiguous_math_declarations_are_rejected() {
     for (key, value, reason) in [
         (
@@ -461,11 +480,6 @@ fn unsupported_or_ambiguous_math_declarations_are_rejected() {
             "only SwiGLU blocks are supported",
         ),
         ("conv_bias", json!(true), "convolution bias is unsupported"),
-        (
-            "tie_embedding",
-            json!(false),
-            "untied embedding and language-model head are unsupported",
-        ),
     ] {
         let mut root: Value = serde_json::from_slice(LARGE_CONFIG).expect("large JSON");
         root[key] = value;

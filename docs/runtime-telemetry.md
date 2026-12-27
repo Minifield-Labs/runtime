@@ -128,8 +128,12 @@ The bundle fingerprint is
 `SHA256("minifield.runtime-bundle/1\0" || config_digest || weights_digest || tokenizer_digest)`.
 The separator ends with one zero byte. Each digest is 32 raw bytes, not hexadecimal text.
 For a directory the first two digests cover the exact config and SafeTensors file bytes.
-For GGUF they cover the original header up to the aligned tensor-data start (including
-alignment padding) and the entire file, respectively. The final digest covers the tokenizer
+For a single GGUF they cover the original header up to the aligned tensor-data start
+(including alignment padding) and the entire file, respectively. For a pair, the config
+digest hashes the primary and companion aligned headers followed by the exact JSON
+supplement bytes (empty if absent). The weights digest hashes both complete files in
+primary, companion order. Each part in either paired digest is prefixed by its byte length
+as a little-endian unsigned 64-bit integer. The final digest covers the tokenizer
 bytes if consumed, or is 32 zero bytes if not. Renaming files doesn't change identity;
 changing a consumed file, even its descriptive metadata, changes its fingerprint.
 

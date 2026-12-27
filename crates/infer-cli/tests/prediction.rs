@@ -86,6 +86,25 @@ impl Bundle {
         .expect("valid CLI options")
     }
 
+    fn pair_options(&self, flags: &str, sidecar: bool, limit: usize) -> CliOptions {
+        let path = |name: &str| self.dir.join(name).into_os_string();
+        let mut argv = vec![OsString::from("--companion"), path("media")];
+        if sidecar {
+            argv.extend(["--companion-config".into(), path("supplement")]);
+        }
+        argv.extend([
+            "--gguf".into(),
+            path("root"),
+            "--max-asset-bytes".into(),
+            limit.to_string().into(),
+        ]);
+        parse_args(
+            argv.into_iter()
+                .chain(flags.split_whitespace().map(OsString::from)),
+        )
+        .expect("pair")
+    }
+
     fn classifier(&mut self) {
         let rows = self.tensor("model.embed_tokens.weight");
         let head: Vec<_> = [2, 5, 7]
@@ -500,19 +519,160 @@ fn attention_gguf(reference: &mut Bundle, large_tokenizer: bool) -> Vec<u8> {
             &shape,
             tensor,
         );
-        gguf_string(&mut bytes, &target);
-        bytes.extend_from_slice(&u32::try_from(shape.len()).expect("rank").to_le_bytes());
-        for dim in shape.into_iter().rev() {
-            bytes.extend_from_slice(&(dim as u64).to_le_bytes());
-        }
-        bytes.extend_from_slice(&0_u32.to_le_bytes());
-        data.resize(data.len().next_multiple_of(32), 0);
-        bytes.extend_from_slice(&(data.len() as u64).to_le_bytes());
-        data.extend_from_slice(tensor);
+        gguf_tensor(&mut bytes, &mut data, &target, &shape, tensor);
     }
     bytes.resize(bytes.len().next_multiple_of(32), 0);
     bytes.extend_from_slice(&data);
     bytes
+}
+
+fn gguf_tensor(
+    bytes: &mut Vec<u8>,
+    data: &mut Vec<u8>,
+    name: &str,
+    shape: &[usize],
+    tensor: &[u8],
+) {
+    gguf_string(bytes, name);
+    bytes.extend_from_slice(&u32::try_from(shape.len()).expect("rank").to_le_bytes());
+    for &dim in shape.iter().rev() {
+        bytes.extend_from_slice(&(dim as u64).to_le_bytes());
+    }
+    bytes.extend_from_slice(&0_u32.to_le_bytes());
+    data.resize(data.len().next_multiple_of(32), 0);
+    bytes.extend_from_slice(&(data.len() as u64).to_le_bytes());
+    data.extend_from_slice(tensor);
+}
+
+fn media_gguf(reference: &Bundle, inline_rate: bool) -> Vec<u8> {
+    let mut bytes = b"GGUF".to_vec();
+    bytes.extend_from_slice(&3_u32.to_le_bytes());
+    let tensors = ["codec.input_proj.weight", "codec.output_proj.weight"];
+    bytes.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    let mut fields = reference.config["codec"]
+        .as_object()
+        .expect("codec")
+        .clone();
+    if !inline_rate {
+        fields.remove("sample_rate");
+    }
+    bytes.extend_from_slice(&(fields.len() as u64 + 1).to_le_bytes());
+    for (key, value) in fields
+        .iter()
+        .map(|(k, v)| (format!("other.codec.{k}"), v))
+        .chain([(
+            "other.audio.mel_bins".into(),
+            &reference.config["audio"]["mel_bins"],
+        )])
+    {
+        gguf_string(&mut bytes, &key);
+        bytes.extend_from_slice(&4_u32.to_le_bytes());
+        bytes.extend_from_slice(
+            &value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .expect("field")
+                .to_le_bytes(),
+        );
+    }
+    let mut data = Vec::new();
+    for name in tensors {
+        let shape: Vec<usize> =
+            serde_json::from_value(reference.header[name]["shape"].clone()).expect("dimensions");
+        gguf_tensor(&mut bytes, &mut data, name, &shape, reference.tensor(name));
+    }
+    bytes.resize(bytes.len().next_multiple_of(32), 0);
+    bytes.extend_from_slice(&data);
+    bytes
+}
+
+#[test]
+fn split_gguf_matches_dense_predictions_and_tracks_each_asset() {
+    let mut reference = Bundle::new();
+    let mut primary = attention_gguf(&mut reference, false);
+    reference.config["audio"] = json!({"mel_bins": 16});
+    reference.codec(2);
+    reference.save();
+    let mut media = media_gguf(&reference, false);
+    let root = reference.dir.join("root");
+    let companion = reference.dir.join("media");
+    let config = reference.dir.join("supplement");
+    let supplement = br#"{"codec":{"sample_rate":8000}}"#;
+    fs::write(&root, &primary).expect("primary");
+    fs::write(&companion, &media).expect("media");
+    fs::write(&config, supplement).expect("supplement");
+    let limit = primary.len() + media.len() + supplement.len();
+    let pair = |flags: &str, sidecar| reference.pair_options(flags, sidecar, limit);
+    let tokens = "--input tokens --output logits";
+    let frames = b"[[0,3],[1,2],[2,0]]";
+    let mel = serde_json::to_vec(&[vec![0.25_f32; 16]]).expect("features");
+    let mut options = pair(tokens, true);
+    let (_, logits, record) = run(&options, TOKENS);
+    assert!(!record.to_string().contains("minifield-predict-"));
+    assert_eq!(record["model"]["parameter_count"], reference.data.len() / 4);
+    close(
+        &scores(&logits),
+        &scores(&run(&reference.options(tokens), TOKENS).1),
+    );
+    let features = "--input mel --output logits";
+    close(
+        &scores(&run(&pair(features, true), &mel).1),
+        &scores(&run(&reference.options(features), &mel).1),
+    );
+    let codes = "--input codes --output wav";
+    let expected = run(&reference.options(codes), frames).1;
+    assert_eq!(run(&pair(codes, true), frames).1, expected);
+    reject(&pair(codes, false), frames);
+    options.max_asset_bytes -= 1;
+    reject(&options, TOKENS);
+    options.max_asset_bytes = (primary.len() + media.len() - 1) as u64;
+    reject(&options, TOKENS);
+    options.max_asset_bytes = (limit + 1024) as u64;
+    let identity = |options: &CliOptions| run(options, TOKENS).2["model"]["id"].clone();
+    let initial = &record["model"]["id"];
+    assert_eq!(&identity(&options), initial);
+    for (path, bytes) in [(&root, &mut primary), (&companion, &mut media)] {
+        let offset = bytes.len() - 4;
+        bytes[offset] ^= 1;
+        fs::write(path, bytes.as_slice()).expect("change tensor");
+        assert_ne!(&identity(&options), initial);
+        bytes[offset] ^= 1;
+        fs::write(path, bytes.as_slice()).expect("restore tensor");
+    }
+    fs::write(&config, br#"{"codec":{"sample_rate":9000}}"#).expect("change config");
+    assert_ne!(&identity(&options), initial);
+    fs::write(&companion, media_gguf(&reference, true)).expect("complete media");
+    reject(&options, TOKENS);
+    assert_eq!(
+        run(&reference.pair_options(codes, false, limit + 1024), frames).1,
+        expected
+    );
+}
+
+#[test]
+fn split_gguf_limits_the_supplement_independently_of_the_asset_budget() {
+    let mut reference = Bundle::new();
+    let primary = attention_gguf(&mut reference, false);
+    reference.config["audio"] = json!({"mel_bins": 16});
+    reference.codec(2);
+    let media = media_gguf(&reference, false);
+    fs::write(reference.dir.join("root"), &primary).expect("primary");
+    fs::write(reference.dir.join("media"), &media).expect("media");
+    let config = reference.dir.join("supplement");
+    let mut supplement = br#"{"codec":{"sample_rate":8000}}"#.to_vec();
+    supplement.resize(1024 * 1024, b' ');
+    let options = reference.pair_options(
+        "--input codes --output wav",
+        true,
+        primary.len() + media.len() + supplement.len() + 1,
+    );
+    fs::write(&config, &supplement).expect("at limit");
+    let frames = b"[[0,3]]";
+    let (_, wave, _) = run(&options, frames);
+    assert_eq!(&wave[..4], b"RIFF");
+    supplement.push(b' ');
+    fs::write(&config, supplement).expect("above limit");
+    reject(&options, frames);
 }
 
 #[test]

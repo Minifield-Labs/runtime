@@ -3,7 +3,7 @@ use crate::session::{BundleLoadTask, BundleOptions, BundleSource, Sampling};
 use crate::{LoaderLimits, SequenceExecutionOptions};
 use minifield_backend_cpu::CpuBackend;
 use minifield_engine_api::{
-    CompletionPoll, ExecutorError, InferenceCompletion, ResourceLimits, Result,
+    CompletionPoll, ExecutorError, InferenceCompletion, InferenceOps, ResourceLimits, Result,
 };
 use serde_json::{Value, json};
 use std::{cell::RefCell, rc::Rc};
@@ -218,24 +218,20 @@ fn complete<C: InferenceCompletion>(mut task: C) -> Result<C::Output> {
     panic!("tiny CPU task did not complete");
 }
 
-fn begin(
-    packed: bool,
-    eos: u32,
-    sampling: Sampling,
-    rng: u64,
-    history: Vec<Vec<u32>>,
-) -> Result<PredictTask<CpuBackend>> {
-    let backend = CpuBackend::new(
+fn backend() -> Rc<RefCell<CpuBackend>> {
+    Rc::new(RefCell::new(CpuBackend::new(
         17,
         ResourceLimits {
             max_allocation_bytes: 1 << 20,
             max_total_bytes: 8 << 20,
             max_pending_operations: 128,
         },
-    );
-    let (source, hidden) = fixture(packed, eos);
-    let model = complete(BundleLoadTask::new(
-        Rc::new(RefCell::new(backend)),
+    )))
+}
+
+fn load(lane: Rc<RefCell<CpuBackend>>, source: BundleSource) -> Result<BundleLoadTask<CpuBackend>> {
+    BundleLoadTask::new(
+        lane,
         source,
         BundleOptions {
             loader: LoaderLimits {
@@ -251,13 +247,101 @@ fn begin(
             tokenizer_hash: [0; 32],
             execution: SequenceExecutionOptions::default(),
         },
-    )?)?;
+    )
+}
+
+fn begin(
+    packed: bool,
+    eos: u32,
+    sampling: Sampling,
+    rng: u64,
+    history: Vec<Vec<u32>>,
+) -> Result<PredictTask<CpuBackend>> {
+    let (source, hidden) = fixture(packed, eos);
+    let model = complete(load(backend(), source)?)?;
     let predictor = model
         .graph
         .predictor
         .as_ref()
         .ok_or(ExecutorError::MissingRequiredTensor)?;
     predictor.begin(hidden, Rc::new(history), sampling, rng)
+}
+
+#[test]
+fn predictor_gain_is_resident_across_frames_and_cancelled_scoring() -> Result<()> {
+    let lane = backend();
+    let (source, hidden) = fixture(false, 3);
+    let model = complete(load(Rc::clone(&lane), source)?)?;
+    let predictor = model
+        .graph
+        .predictor
+        .as_ref()
+        .ok_or(ExecutorError::MissingRequiredTensor)?;
+    let parameters = model
+        .inventory()
+        .ok_or(ExecutorError::MissingRequiredTensor)?
+        .parameter_count;
+    let width = u64::from(predictor.executor().config().hidden_size);
+    let resident = 4 * (parameters + width);
+    assert_eq!(model.resident_bytes(), resident);
+    assert_eq!(
+        lane.borrow().resource_report().total_owned_bytes()?,
+        resident
+    );
+
+    for cancel in [false, true, false] {
+        let mut task =
+            predictor.begin(Rc::clone(&hidden), Rc::default(), Sampling::default(), 0)?;
+        for _ in 0..256 {
+            if matches!(task.stage, Stage::Logits(_)) {
+                break;
+            }
+            if matches!(task.stage, Stage::Score(_)) {
+                // Between passes only the projected and masked rows need frame storage.
+                let report = lane.borrow().resource_report();
+                assert_eq!(report.resident_weight_bytes, resident);
+                assert!(report.scratch_bytes <= 2 * TABLES.len() as u64 * width * 4);
+            }
+            assert!(matches!(task.poll_step(), CompletionPoll::Pending));
+        }
+        assert!(matches!(task.stage, Stage::Logits(_)));
+        if cancel {
+            task.cancel()?;
+            assert!(matches!(complete(task), Err(ExecutorError::Cancelled)));
+            lane.borrow().poll_retired_fences()?;
+        } else {
+            let frame = complete(task)?;
+            assert_eq!(frame.codes, [0, 1, 2]);
+            assert_eq!(frame.feedback.as_deref(), Some([7., 4., 0., 0.].as_slice()));
+        }
+        assert_eq!(
+            lane.borrow().resource_report().total_owned_bytes()?,
+            resident
+        );
+    }
+    drop(model);
+    assert_eq!(lane.borrow().resource_report().total_owned_bytes()?, 0);
+    Ok(())
+}
+
+#[test]
+fn abandoned_predictor_load_retires_the_gain_with_its_weights() -> Result<()> {
+    let lane = backend();
+    let mut task = load(Rc::clone(&lane), fixture(false, 3).0)?;
+    for _ in 0..2048 {
+        assert!(matches!(task.poll_step(), CompletionPoll::Pending));
+        if lane.borrow().resource_report().pending_operations != 0 {
+            break;
+        }
+    }
+    let staged = lane.borrow().resource_report();
+    assert!(staged.pending_operations > 0);
+    drop(task);
+    lane.borrow().poll_retired_fences()?;
+    assert_eq!(lane.borrow().resource_report().total_owned_bytes()?, 0);
+    let model = complete(load(Rc::clone(&lane), fixture(false, 3).0)?)?;
+    assert_eq!(staged.resident_weight_bytes, model.resident_bytes());
+    Ok(())
 }
 
 // Scalar two-live-lane reference: biased projection + mask, uniform complete attention,

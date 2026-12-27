@@ -57,6 +57,7 @@ pub struct SequenceModelConfig {
     pub sliding_rope_dim: u32,
     pub attention_gate: bool,
     pub qk_norm: bool,
+    /// Whether a vocabulary projection shares the input embedding matrix.
     pub tie_embedding: bool,
     pub norm_style: NormStyle,
     pub norm_epsilon: f32,
@@ -106,11 +107,6 @@ impl SequenceModelConfig {
         if self.vocab_size == 0 && self.tie_embedding {
             return Err(ExecutorError::InvalidArgument(
                 "an embedding-free sequence cannot tie a token head",
-            ));
-        }
-        if self.vocab_size != 0 && !self.tie_embedding {
-            return Err(ExecutorError::Unsupported(
-                "untied embedding and language-model head are unsupported",
             ));
         }
         if self.bos_token_id.is_some_and(|id| id >= self.vocab_size)

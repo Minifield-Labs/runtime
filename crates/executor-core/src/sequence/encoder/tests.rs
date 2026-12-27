@@ -414,7 +414,8 @@ fn tiny_weights_on_backend(
             .generic_plan()
             .requirements
             .iter()
-            .any(|item| item.role.starts_with("tied_lm_head"))
+            .any(|item| item.role.starts_with("tied_lm_head")
+                || item.tensor_name == "lm_head.weight")
     );
     let mut header = serde_json::Map::new();
     let mut payload = Vec::new();
@@ -592,8 +593,9 @@ fn encoder_preserves_distinct_block_and_final_normalization_epsilons() {
 #[test]
 fn encoder_loader_and_pointer_heads_keep_all_final_ffn_tokens() {
     let mut workspace_bytes = None;
-    for layers in [2, 6] {
+    for (layers, tied) in [(2, true), (6, true), (2, false)] {
         let mut config: serde_json::Value = serde_json::from_slice(&tiny_config()).expect("config");
+        config["tie_word_embeddings"] = serde_json::json!(tied);
         config["num_hidden_layers"] = serde_json::json!(layers);
         config["layer_types"] = serde_json::json!(
             ["conv", "full_attention"]

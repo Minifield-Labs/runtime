@@ -23,7 +23,7 @@ Hosts choose a backend, bound reads, supply bytes and settings, tokenize when ne
 
 ## Bundle admission
 
-`BundleLoadTask` accepts one `config.json` plus one `model.safetensors`, or a single little-endian GGUF v3 file. Both loaders produce `SequenceModelConfig` and checked role bindings. They bound metadata, offsets, extents, staging and uploads, check shapes rather than element counts alone, and reject missing, duplicate, unexpected or ambiguous roles. Each physical weight is consumed once, including declared ties and slices. Hashes bind the exact input bytes. No graph is published before its uploads and final fence complete.
+`BundleLoadTask` accepts `config.json` plus `model.safetensors`, one little-endian GGUF v3 container, or a primary GGUF and an explicit media companion (`BundleSource::GgufPair`). Both loaders produce `SequenceModelConfig` and checked role bindings. They bound metadata, offsets, extents, staging and uploads, check shapes rather than element counts alone, and reject missing, duplicate, unexpected or ambiguous roles. Each physical weight is consumed once, including declared ties and slices. Hashes bind the exact input bytes. No graph is published before its uploads and final fence complete.
 
 Identity is optional and opaque. JSON checks `architecture`, then `model_type`, then `architectures[0]` for a string. GGUF uses `general.architecture` or a scoped `model_type`. None is a required prefix or an admission test. Different labels can change hashes, not numerical behavior. [Telemetry](runtime-telemetry.md) separately filters labels for safe reporting.
 
@@ -55,7 +55,7 @@ Identity is optional and opaque. JSON checks `architecture`, then `model_type`, 
 - For attention, `num_attention_heads` (or `num_heads`) must be a positive multiple of `num_key_value_heads`. `head_dim` (`D`) defaults to `H / heads` only for exact division. Explicit `heads * D` can differ from `H`: the example has query width 8 and KV width 4.
 - `norm_style` is `pre_norm` (default) or `sandwich_norm`. Both use input RMS normalization. Sandwich mode also normalizes each branch before residual addition. `norm_eps` and `block_norm_eps` (defaults to `norm_eps`) must be finite and positive. `attention_gate` defaults to false; if set, apply one sigmoid per head before the output projection. `qk_norm` defaults to true. Boolean aliases `use_sandwich_norm` and `use_attn_gate` must agree with explicit settings.
 - Full attention uses `rope_theta` and `rope_dim` (default `D`). `sliding_rope_theta` and `sliding_rope_dim` inherit the full settings unless specified. Matching `full_attn_theta`, `full_attn_rotary_dim`, `sliding_attn_theta`, `sliding_attn_rotary_dim` and default `rope_parameters.rope_theta` are accepted. Use positive finite bases and positive even rotary widths at most `D`. Rotate the first `rope_dim / 2` split-half pairs across the full head, retaining denominator `D`; scaled RoPE isn't supported.
-- `max_position_embeddings`, when present, bounds logical context. Optional `bos_token_id` and `eos_token_id` must lie in the vocabulary. Token models declare a positive `vocab_size` and `tie_word_embeddings: true` (alias `tie_embedding`). Continuous-only sequences omit the vocabulary or set it to zero, with no tie, token IDs, embedding or LM head. A root without a prediction head needs a consumer for its hidden rows, such as a predictor or shared decoder.
+- `max_position_embeddings`, when present, bounds logical context. Optional `bos_token_id` and `eos_token_id` must lie in the vocabulary. Token models declare a positive `vocab_size` and an explicit boolean `tie_word_embeddings` (alias `tie_embedding`). Continuous-only sequences omit the vocabulary or set it to zero, with no tie, token IDs, embedding or LM head. A root without a prediction head needs a consumer for its hidden rows, such as a predictor or shared decoder.
 
 ### Roles and heads
 
@@ -74,7 +74,7 @@ Shapes below are logical row-major `[out,in]` for matrices, before packing. `mod
 
 Where accepted, `model.norm`, `o_proj`, `q_norm`, `k_norm`, `post_attention_norm` and `post_ffw_norm` are alternative spellings, not extra weights. Never supply both names for one role.
 
-- **Language model:** the embedding also serves as the vocabulary projection. There's no separate `lm_head.weight`. Raw logits have `vocab_size` entries, not necessarily the number of mapped tokenizer IDs.
+- **Language model:** with `tie_word_embeddings: true`, the input embedding also projects to vocabulary logits. With `false`, supply a separate `lm_head.weight` of shape `[vocab_size,H]`; mixed storage can encode the two matrices independently. Raw logits have `vocab_size` entries, not necessarily the number of mapped tokenizer IDs. Classifier and pointer heads replace this projection and don't admit a separate LM weight.
 - **Classifier:** a dense `classification_head.weight` of shape `[C,H]` replaces the vocabulary projection even with tied input embeddings. Its class count must agree with any explicit class count and `num_labels` (`1..=65536`). Predictions are raw last-position class scores, not probabilities.
 - **Joint pointer:** declare `"use_cache": false` and `"pointer_head": {"format":"minifield.joint-pointer/1","projection_dim":64}` with width `1..=4096`. Supply four dense `pointer.{start_query,start_key,end_query,end_key}.weight` matrices `[projection_dim,H]`. This is a complete-sequence, pointer-only graph. Questions and selectable positions stay within active segments; segment zero is padding. The [evaluation host](../crates/evaluation-host/README.md) supports up to 8192 tokens and 64 questions; the [browser](../web/README.md) caps these at 512 and 32. Caller and model limits can be tighter.
 
@@ -95,9 +95,35 @@ Absent `__metadata__.format` or `pt` selects dense storage. `dtype` supports `fl
 GGUF resolves complete, scoped metadata suffixes independently of the namespace spelling. Conflicting matches reject. Root lookup excludes nested `audio.`, `predictor.` and `codec.` keys. Dimensions must agree with the contiguous block inventory and reversed GGML tensor dimensions. Missing dimensions must be unambiguous; the loader never fills gaps from a named preset.
 
 - Geometry uses `block_count`, `embedding_length`, `context_length`, `feed_forward_length`, `vocab_size`, `attention.head_count`, `attention.head_count_kv`, `attention.key_length` or `head_dim`, `attention.layer_norm_rms_epsilon` and `shortconv.l_cache`. The convolution roles identify short-convolution blocks. Other blocks default to full attention. `attention.sliding_window_pattern` can mark sliding blocks with a per-block boolean or 0/1 array, or give a period `N` with every Nth attention full. It doesn't replace convolution blocks. `attention.sliding_window` gives the window size.
-- `rope.freq_base`, `rope.dimension_count`, `rope.freq_base_swa` and `rope.dimension_count_swa` describe full and sliding rotation. Without explicit widths, a compatible scoped frequency vector supplies twice its pair count; otherwise use the full head. Projection width alone doesn't identify partial rotation.
+- `attention.head_count_kv` accepts a scalar or one integer per block in order. In the array, convolution entries must be zero. Full and sliding attention must share one positive count consistent with both K and V projections. A list of attention layers alone doesn't cover a hybrid tower.
+- `rope.freq_base`, `rope.dimension_count`, `rope.freq_base_swa` and `rope.dimension_count_swa` describe full and sliding rotation. Each scope checks its own vectors. With neither a width nor a vector, use the full head. Projection width alone doesn't identify partial rotation.
+- For pair `i` starting at zero, raw inverse frequencies must match `theta^(-2*i/D)` even for partial rotation. Metadata arrays `rope.freqs` and `rope.inv_freq` and explicit `rope.inv_freq` tensors are raw only. F32 vector tensors `rope_freqs.weight`, `rope_freqs` and `rope.freqs` also accept a divisor mask: one or more exact ones followed by zero or more finite values at least `1e10`. Only the leading ones rotate. Arbitrary scaling and holes in the active prefix aren't supported. For sliding attention append `_swa` before any `.weight` suffix.
+- A vector of `P` pairs must fit the head (`2*P <= D`). All raw pairs are active. For a mask with `A` active pairs, the effective width is `2*A` even if `dimension_count` gives the padded width `2*P`. An explicit width must match the active or stored extent.
+- A rotary tensor requires enough information in its own GGUF to determine the sequence geometry and rotary base. Neither the other container nor supplemental JSON can supply missing information for that check or reinterpret a validated tensor.
+- For a token LM, `output.weight` of shape `[vocab_size,H]` selects an independent vocabulary projection. Without it, reuse `token_embd.weight`. Explicit tie flags must agree with this inventory.
 - `token_embd.weight`, `output_norm.weight` and optional `classification_head.weight` bind the root. `blk.I.` roles, each with `.weight`, are `attn_norm`, `ffn_norm`, `post_attention_norm`, `post_ffw_norm`, `attn_q_norm`, `attn_k_norm`, `attn_gate`, `attn_q`, `attn_k`, `attn_v`, `attn_output`, `ffn_gate`, `ffn_down`, `ffn_up` and `shortconv.{in_proj,conv,out_proj}`. Post-norm and Q/K norm pairs and gate presence determine their options consistently across applicable layers.
 - Supported tensors are F32 or Q8_0. A Q8_0 block holds a little-endian F16 scale and 32 signed bytes (34 bytes total); rows must contain complete blocks. The default decodes to F32. Opting into `--repack-int8 true` recomputes a scale from four decoded blocks per row-local group of 128 for eligible matrices: `absmax / 127` (1 for a zero group), then round and clamp to `[-127,127]`. This is a lossy in-memory conversion with F32 scales, not a byte reinterpretation. Dense-only roles and incompatible widths stay dense. The source file doesn't change.
+
+### Split media metadata
+
+Pass `--gguf FILE --companion FILE` to the [CLI](../crates/infer-cli/README.md). The host doesn't search for a companion. Each file has its own header, alignment and tensor offsets. One load task checks the combined roles and dimensions; neither file overrides the other. The asset limit covers both files and any JSON supplement together.
+
+Header and physical tensor limits apply across both containers. For a pair, `weights_hash` hashes both complete GGUFs in primary-then-companion order. `config_hash` hashes their aligned headers in that order followed by the raw JSON bytes (empty if absent). Both use SHA-256 with each input prefixed by its byte length as a little-endian `u64`, including the zero length for an absent supplement. Single-GGUF hashes don't use these prefixes.
+
+The companion can describe the encoder under `audio` and code prediction under `gen.audio`. The two scopes are distinct: `embedding_length`, `feed_forward_length`, `block_count`, attention head counts and normalization epsilon apply to their own sequences. `audio.num_mel_bins` specifies feature width. `audio.window_size` makes all encoder attention sliding. Don't combine it with `sliding`, `sliding_window` or `sliding_window_pattern` under `audio.sequence.attention`, even if the values agree. The loader checks projection widths, book counts, vocabulary and table shapes against the inventory. Tensor shapes alone don't identify rotary bases, a reveal schedule, EOS semantics or timing.
+
+If required settings are missing, supply `--companion-config FILE` (at most 1 MiB). Use one JSON object with nested keys, not dotted strings. Omit it when the pair is complete. Supply only missing fields, not a second root config. Unknown keys, duplicate declarations, overlap with existing metadata and conflicts with the weights reject.
+
+| Object | Supplemental fields |
+| --- | --- |
+| `audio` | `mel_bins`, `projector.norm_eps`, `sequence` |
+| `predictor` | `eos_code`, `reveal_schedule`, `sequence` |
+| `codec` | `frame_stack`, `n_fft`, `hop_length`, `sample_rate`, `spectrum`, `sequence` |
+| Each `sequence` | `norm_eps`, `block_norm_eps`, `use_cache`, `context_length`, `rope`, `attention` |
+| `sequence.rope` | `freq_base`, `freq_base_swa`, `dimension_count`, `dimension_count_swa` |
+| `sequence.attention` | `sliding_window`, `sliding`, `sliding_window_pattern` |
+
+For example, `{"audio":{"sequence":{"use_cache":false}}}` supplies only a missing encoder execution mode. Supply `n_fft` explicitly when absent: adjacent even and odd transform sizes can produce the same bin count.
 
 ## Optional media components
 
@@ -117,7 +143,7 @@ Consecutive mel chunks continue one segment. A downsampler may revise its last i
 
 `predictor` declares `codebook_count` (`K`), its own `vocab_size` (`V`), `eos_code` (`E < V`), `reveal_schedule` and a complete `sequence` of width `U` and capacity at least `K`. Positive reveal counts must sum to `K`. The sequence is noncausal (`use_cache: false` if specified).
 
-Under `predictor.`, `proj_in` `[K*U,H]` with `[K*U]` bias projects the last root hidden row. `mask_embd` `[1,U]` marks unknown codes. Each pass scores all books with `head_norm` `[K,U]` and tied `codebook_embds.I` `[V,U]` tables, revealing the scheduled count before the next pass. `I` is the decimal book index. EOS in any book ends the frame without decoding or feedback. Otherwise sum `out_embds.I` `[V,H]` rows for feedback. A compatible decoder needs the same book count and must admit every possible non-EOS code. Code prediction can coexist with a tied LM head.
+Under `predictor.`, `proj_in` `[K*U,H]` with `[K*U]` bias projects the last root hidden row. `mask_embd` `[1,U]` marks unknown codes. Each pass scores all books with `head_norm` `[K,U]` and tied `codebook_embds.I` `[V,U]` tables, revealing the scheduled count before the next pass. `I` is the decimal book index. EOS in any book ends the frame without decoding or feedback. Otherwise sum `out_embds.I` `[V,H]` rows for feedback. A compatible decoder needs the same book count and must admit every possible non-EOS code. Code prediction can coexist with a tied or independent LM head.
 
 ### Waveform decoding
 
@@ -138,7 +164,11 @@ Each input frame contains `codebook_count` (`K`) unsigned indices below `codeboo
 - Concatenate coordinates in book order. Optional `projection_size` (`Q`) adds `codec.quant_proj.weight` `[Q,K*F]`. `codec.input_proj.weight` is `[U,Q]` with that projection or `[U,K*F]` without. Repeat each projected row `frame_stack` times. `codec.output_proj.weight` is `[2*bins,U]`, where `bins = floor(n_fft/2)+1`. Each projection can have an output-width `.bias`.
 - `spectrum` defaults to `cartesian` (real bins then imaginary bins); `polar` means log magnitude then phase. Require `n_fft >= 2`, `0 < hop_length <= n_fft` and a positive sample rate. Streaming inverse FFT and windowed overlap-add trim the boundaries once. Finished length is decoded frames times `frame_stack * hop_length`. PCM is mono signed i16, clipped to `[-1,1]` before scaling by 32767 and rounding. WAV wraps the same little-endian samples at `sample_rate`.
 
-GGUF companion layouts can name predictor and decoder sequences under `a.gen.code.` and `a.gen.wav.tfm.`. Their block spellings include `ln1`, `ln2`, `attn_out`, `attn_post_norm`, `ffn_post_norm` and `conv_pw1/conv_dw/conv_pw2`. Stacked `a.gen.code.embd.weight` and `out_embd.weight` split into contiguous per-book slices. The same scope binds `proj_in`, `mask_embd` and `head_norm`. `a.gen.wav.quant.first.{codebook,out_proj}` binds the table and quant projection; `a.gen.wav.tfm.{in_proj,out_proj}` binds the decoder projections. These are alternative physical spellings, not extra components or sources of default geometry.
+### GGUF companion tensor names
+
+Encoder, predictor and decoder sequences can use `a.`, `a.gen.code.` and `a.gen.wav.tfm.` respectively. Block spellings include `ln1`, `ln2`, `attn_out`, `attn_post_norm`, `ffn_post_norm` and `conv_pw1/conv_dw/conv_pw2`. The encoder downsampler uses `a.conv1d.` and the projector uses `mm.a.mlp.`. These are alternative physical spellings, not extra components or sources of default geometry.
+
+Under `a.gen.code.`, `embd.weight` and `out_embd.weight` split into contiguous book slices. The code embedding stack must be `[K,V,U]`. Only the feedback stack accepts either `[K,V,H]` or `[K*V,H]`. The same scope binds `proj_in`, the raw `[U]` vector `mask_embd` and `head_norm`. `a.gen.wav.quant.first.{codebook,out_proj}` binds the table and quant projection; `a.gen.wav.tfm.{in_proj,out_proj}` binds the decoder projections.
 
 ## Sessions and completion
 
@@ -160,7 +190,7 @@ Packed gate/up and K/V pairs need matching formats for paired dispatch. Mixed pa
 
 Backends own their dispatch and synchronization. WGPU uses WGSL and asynchronous readback, including single-pass online-softmax encoder attention. Native Metal uses independent MSL pipelines and an Objective-C bridge. Linux CUDA dynamically loads the driver, NVRTC and cuBLAS; specialized warp attention for head dimensions 32, 64, 96 and 128 isn't a schema restriction. `WgpuOptions` controls diagnostics and optional NF4 staging precision. Research kernels require explicit opt-in. No host silently substitutes a different device.
 
-Every buffer belongs to one backend instance and generation. Stale or foreign values reject. Abandoned work keeps storage charged until confirmed completion; an unconfirmed backend failure can quarantine the context. `resident_bytes()` counts distinct weight storage including admitted repacks, not source bytes. Backend resource reports also cover live caches, scratch and retained work. WebGPU includes physical padding, pools, staging and uniform storage. `peak_accounted_bytes` isn't process RSS, driver memory or a measure of CPU mathematical temporaries.
+Every buffer belongs to one backend instance and generation. Stale or foreign values reject. Abandoned work keeps storage charged until confirmed completion; an unconfirmed backend failure can quarantine the context. `resident_bytes()` counts distinct weight storage, admitted repacks and immutable device constants, not source bytes. The predictor's unit RMS gain counts once per resident graph, not once per session or frame. It isn't a learned parameter. Backend resource reports also cover live caches, scratch and retained work. WebGPU includes physical padding, pools, staging and uniform storage. `peak_accounted_bytes` isn't process RSS, driver memory or a measure of CPU mathematical temporaries.
 
 ## Host and conversion boundaries
 

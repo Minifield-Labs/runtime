@@ -437,7 +437,8 @@ fn inventory_unpacks_only_canonical_weights_including_nested_tower() -> Result<(
         assert!(inventory.packed.contains(&scheme));
     }
     let uploaded = 4 * (expected - 3 * 128 * 128) + 128 * (32 + 64 + 128) + 3 * 128 * 4;
-    assert_eq!(model.resident_bytes(), uploaded);
+    // The unit RMS gain is resident but isn't a trainable parameter.
+    assert_eq!(model.resident_bytes(), uploaded + 128 * 4);
     let frame = run(&model, InputChunk::Tokens(vec![2]), OutputKind::Codes)?;
     assert!(
         matches!(frame,OutputChunk::Codes(codes) if codes.len()==2 && codes.iter().all(|c| *c<4))
@@ -562,35 +563,45 @@ fn metadata(width: u32, composed: bool, architecture: Option<&str>) -> Vec<(Stri
     fields
 }
 
-// Independent v3 writer. Wide inputs store exactly representable signed Q8_0 embedding rows.
+type Tensors = std::collections::BTreeMap<String, (Vec<usize>, Vec<f32>)>;
+
+fn stack_books(tensors: &mut Tensors, flat: bool) {
+    for (stem, short) in [("codebook_embds", "embd"), ("out_embds", "out_embd")] {
+        let mut combined = Vec::new();
+        for book in 0..2 {
+            let Some((_, table)) = tensors.remove(&format!("predictor.{stem}.{book}.weight"))
+            else {
+                unreachable!()
+            };
+            combined.extend(table);
+        }
+        let width = combined.len() / 10;
+        let shape = if flat && stem == "out_embds" {
+            vec![10, width]
+        } else {
+            vec![2, 5, width]
+        };
+        tensors.insert(format!("a.gen.code.{short}.weight"), (shape, combined));
+    }
+}
+
 fn gguf(mut fixture: Fixture, architecture: Option<&str>, repack_int8: bool) -> BundleSource {
     let composed = fixture.config.get("predictor").is_some();
-    let width = fixture.tensors["model.embedding_norm.weight"].1.len();
-    if composed {
-        for (stem, short) in [("codebook_embds", "embd"), ("out_embds", "out_embd")] {
-            let mut combined = Vec::new();
-            for book in 0..2 {
-                let Some((_, table)) = fixture
-                    .tensors
-                    .remove(&format!("predictor.{stem}.{book}.weight"))
-                else {
-                    unreachable!()
-                };
-                combined.extend(table);
-            }
-            fixture.tensors.insert(
-                format!("a.gen.code.{short}.weight"),
-                (vec![2, 5, 4], combined),
-            );
-        }
-    }
-    let Ok(width) = u32::try_from(width) else {
+    let Ok(width) = u32::try_from(fixture.tensors["model.embedding_norm.weight"].1.len()) else {
         unreachable!()
     };
-    let fields = metadata(width, composed, architecture);
+    if composed {
+        stack_books(&mut fixture.tensors, false);
+    }
+    let (bytes, _) = gguf_file(fixture.tensors, metadata(width, composed, architecture));
+    BundleSource::Gguf { bytes, repack_int8 }
+}
+
+// Independent v3 writer. Wide inputs store exactly representable signed Q8_0 embedding rows.
+fn gguf_file(tensors: Tensors, fields: Vec<(String, u32, Vec<u8>)>) -> (Vec<u8>, usize) {
     let mut header = b"GGUF".to_vec();
     header.extend(3_u32.to_le_bytes());
-    header.extend((fixture.tensors.len() as u64).to_le_bytes());
+    header.extend((tensors.len() as u64).to_le_bytes());
     header.extend((fields.len() as u64).to_le_bytes());
     for (name, dtype, bytes) in fields {
         string(&mut header, &name);
@@ -598,9 +609,15 @@ fn gguf(mut fixture: Fixture, architecture: Option<&str>, repack_int8: bool) -> 
         header.extend(bytes);
     }
     let mut data = Vec::new();
-    for (name, (shape, values)) in fixture.tensors {
+    for (name, (shape, values)) in tensors {
         data.resize(data.len().next_multiple_of(32), 0);
-        let packed = width == 128 && name == "model.embed_tokens.weight";
+        let packed = shape.last() == Some(&128)
+            && matches!(
+                name.as_str(),
+                "model.embed_tokens.weight"
+                    | "a.gen.code.embd.weight"
+                    | "a.gen.code.out_embd.weight"
+            );
         string(&mut header, &gguf_name(&name));
         let Ok(rank) = u32::try_from(shape.len()) else {
             unreachable!()
@@ -614,18 +631,328 @@ fn gguf(mut fixture: Fixture, architecture: Option<&str>, repack_int8: bool) -> 
         if packed {
             for block in values.chunks_exact(32) {
                 data.extend(0x2000_u16.to_le_bytes());
-                data.extend(block.iter().map(|x| if *x < 0.0 { 129 } else { 127 }));
+                data.extend(block.iter().map(|x| {
+                    if *x < 0.0 {
+                        129
+                    } else if *x > 0.0 {
+                        127
+                    } else {
+                        0
+                    }
+                }));
             }
         } else {
             data.extend(values.into_iter().flat_map(f32::to_le_bytes));
         }
     }
     header.resize(header.len().next_multiple_of(32), 0);
+    let data_base = header.len();
     header.extend(data);
-    BundleSource::Gguf {
-        bytes: header,
-        repack_int8,
+    (header, data_base)
+}
+
+fn pair(fixture: Fixture, flat: bool, repack_int8: bool) -> (BundleSource, usize, usize) {
+    let (root, mut media): (Tensors, Tensors) = fixture
+        .tensors
+        .into_iter()
+        .partition(|(name, _)| name.starts_with("model.") || name.starts_with("a.gen.wav."));
+    let Ok(width) = u32::try_from(root["model.embedding_norm.weight"].1.len()) else {
+        unreachable!()
+    };
+    let (bytes, base) = gguf_file(root, metadata(width, false, Some("primary")));
+    let codec = media.contains_key("codec.input_proj.weight");
+    let predictor = media.contains_key("predictor.head_norm.weight");
+    if predictor {
+        stack_books(&mut media, flat);
     }
+    let mut fields = metadata(128, true, Some("auxiliary"));
+    fields.retain(|(name, _, _)| {
+        name == "general.architecture"
+            || (predictor && name.starts_with("ordinary.predictor."))
+            || (codec
+                && name.starts_with("ordinary.codec.")
+                && !name.ends_with("spectrum")
+                && !name.ends_with("sample_rate"))
+    });
+    let (companion, companion_base) = gguf_file(media, fields);
+    let source = BundleSource::GgufPair {
+        bytes,
+        companion,
+        config: codec.then(|| br#"{"codec":{"sample_rate":8000}}"#.to_vec()),
+        repack_int8,
+    };
+    (source, base, companion_base)
+}
+
+fn framed_hash(parts: &[&[u8]]) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    for part in parts {
+        digest.update((part.len() as u64).to_le_bytes());
+        digest.update(part);
+    }
+    digest.finalize().into()
+}
+
+#[test]
+fn split_graph_hashes_all_sources_and_binds_file_local_offsets() -> Result<()> {
+    let fixture = Fixture::text().codec();
+    let (mut source, base, companion_base) = pair(fixture.clone(), false, false);
+    let BundleSource::GgufPair {
+        bytes,
+        companion,
+        config: Some(config),
+        ..
+    } = &mut source
+    else {
+        unreachable!()
+    };
+    bytes.extend([0x11, 0x22]);
+    companion.extend([0x33, 0x44]);
+    let expected_weights = framed_hash(&[bytes, companion]);
+    let expected_config = framed_hash(&[&bytes[..base], &companion[..companion_base], config]);
+    let model = load(source)?;
+    assert_eq!(model.weights_hash(), expected_weights);
+    assert_eq!(model.config_hash(), expected_config);
+    assert_eq!(model.config().architecture.as_deref(), Some("primary"));
+    let input = InputChunk::Codes(vec![vec![1, 3]]);
+    assert_eq!(
+        run(&model, input.clone(), OutputKind::Pcm)?,
+        run(&load(fixture.source())?, input, OutputKind::Pcm)?
+    );
+    Ok(())
+}
+
+#[test]
+fn split_graph_rejects_combined_limits_collisions_and_truncation_before_upload() -> Result<()> {
+    let lane = backend();
+    let fixture = Fixture::text().codec();
+    let make = || pair(fixture.clone(), false, false);
+    let (source, base, companion_base) = make();
+    let BundleSource::GgufPair {
+        bytes,
+        companion,
+        config: Some(config),
+        ..
+    } = &source
+    else {
+        unreachable!()
+    };
+    let total = (bytes.len() + companion.len() + config.len()) as u64;
+    let mut exact = options();
+    exact.loader.max_asset_bytes = total;
+    exact.loader.max_header_bytes = (base + companion_base) as u64;
+    exact.loader.max_tensors = fixture.tensors.len();
+    let allocated = (bytes.capacity() + companion.capacity() + config.capacity()) as u64;
+    exact.loader.max_retained_host_bytes = allocated + 10 * 4 * 4;
+    for limit in 0..4 {
+        let mut policy = exact;
+        match limit {
+            0 => policy.loader.max_asset_bytes -= 1,
+            1 => policy.loader.max_header_bytes -= 1,
+            2 => policy.loader.max_tensors -= 1,
+            _ => policy.loader.max_retained_host_bytes -= 1,
+        }
+        assert!(matches!(
+            BundleLoadTask::new(Rc::clone(&lane), make().0, policy),
+            Err(ExecutorError::ResourceLimit(_))
+        ));
+    }
+    let mut duplicate = fixture.clone();
+    duplicate.tensors.insert(
+        "a.gen.wav.tfm.in_proj.weight".into(),
+        fixture.tensors["codec.input_proj.weight"].clone(),
+    );
+    assert!(matches!(
+        BundleLoadTask::new(Rc::clone(&lane), pair(duplicate, false, false).0, options()),
+        Err(ExecutorError::DuplicateName)
+    ));
+    assert!(matches!(
+        BundleLoadTask::new(
+            Rc::clone(&lane),
+            pair(Fixture::text(), false, false).0,
+            options()
+        ),
+        Err(ExecutorError::MissingRequiredTensor)
+    ));
+    let mut root_in_companion = make().0;
+    if let BundleSource::GgufPair { companion, .. } = &mut root_in_companion {
+        let mut extra = Tensors::new();
+        extra.insert("output.weight".into(), (vec![6, 4], vec![0.0; 24]));
+        *companion = gguf_file(extra, Vec::new()).0;
+    }
+    assert!(matches!(
+        BundleLoadTask::new(Rc::clone(&lane), root_in_companion, options()),
+        Err(ExecutorError::UnexpectedTensor)
+    ));
+    let mut truncated = make().0;
+    if let BundleSource::GgufPair { companion, .. } = &mut truncated {
+        companion.pop();
+    }
+    assert!(matches!(
+        BundleLoadTask::new(Rc::clone(&lane), truncated, options()),
+        Err(ExecutorError::OutOfBounds(_))
+    ));
+    assert_eq!(lane.borrow().resource_report().resident_weight_bytes, 0);
+    let model = finish_load(BundleLoadTask::new(lane, source, exact)?)?;
+    assert_eq!(model.resident_bytes(), (ROOT_PARAMS + 4 * 4 + 10 * 4) * 4);
+    Ok(())
+}
+
+#[test]
+fn gguf_rejects_spare_capacity_in_each_owned_input_before_upload() {
+    let lane = backend();
+    for oversized in 0..3 {
+        let (mut source, _, _) = pair(Fixture::text().codec(), false, false);
+        let BundleSource::GgufPair {
+            bytes,
+            companion,
+            config: Some(config),
+            ..
+        } = &mut source
+        else {
+            unreachable!()
+        };
+        let mut policy = options();
+        policy.loader.max_asset_bytes = (bytes.len() + companion.len() + config.len()) as u64;
+        let inputs = [bytes, companion, config];
+        let target = &mut *inputs[oversized];
+        let len = target.len();
+        target.resize(target.capacity() + 512, 0);
+        target.truncate(len);
+        // All other allocations fit, even alongside the largest decoded matrix.
+        let allocated = inputs
+            .iter()
+            .map(|input| input.capacity() as u64)
+            .sum::<u64>();
+        policy.loader.max_retained_host_bytes = allocated - 1;
+        assert!(matches!(
+            BundleLoadTask::new(Rc::clone(&lane), source, policy),
+            Err(ExecutorError::ResourceLimit(_))
+        ));
+    }
+    let mut source = gguf(Fixture::text(), None, false);
+    let BundleSource::Gguf { bytes, .. } = &mut source else {
+        unreachable!()
+    };
+    bytes.reserve_exact(512);
+    let mut policy = options();
+    policy.loader.max_asset_bytes = bytes.len() as u64;
+    // The allocation fits by itself, but not alongside the decoded embedding.
+    policy.loader.max_retained_host_bytes = bytes.capacity() as u64 + 6 * 4 * 4 - 1;
+    assert!(matches!(
+        BundleLoadTask::new(Rc::clone(&lane), source, policy),
+        Err(ExecutorError::ResourceLimit(_))
+    ));
+    assert_eq!(lane.borrow().resource_report().resident_weight_bytes, 0);
+}
+
+fn after_feedback(model: &Model) -> Result<Vec<f32>> {
+    let mut session = model.open(SessionLimits { max_tokens: 4 })?;
+    session.prefill(InputChunk::Tokens(vec![1, 2]))?;
+    assert_eq!(step(&mut session)?, SessionStep::Prefilled);
+    let frame = GenerateParams {
+        output: OutputKind::Codes,
+        sampling: Sampling::default(),
+        max_steps: Some(1),
+        advance: true,
+        finish: false,
+    };
+    session.generate(frame)?;
+    assert!(matches!(
+        step(&mut session)?,
+        SessionStep::Generated {
+            chunk: Some(OutputChunk::Codes(_)),
+            done: true
+        }
+    ));
+    session.generate(GenerateParams {
+        output: OutputKind::Logits,
+        advance: false,
+        ..frame
+    })?;
+    let SessionStep::Generated {
+        chunk: Some(OutputChunk::Logits(values)),
+        done: true,
+    } = step(&mut session)?
+    else {
+        panic!("expected feedback logits")
+    };
+    Ok(values)
+}
+
+#[test]
+fn quantized_books_repack_with_flat_or_rank_three_feedback_tables() -> Result<()> {
+    let mut fixture = Fixture::wide(128).predictor_width(128);
+    for (name, (shape, values)) in &mut fixture.tensors {
+        if name == "predictor.proj_in.weight" || name.starts_with("predictor.out_embds.") {
+            // Widen the synthetic fixture's root-facing columns to one complete group.
+            *values = values.repeat(128 / shape[1]);
+            shape[1] = 128;
+        }
+        if name.starts_with("predictor.codebook_embds.")
+            || name.starts_with("predictor.out_embds.")
+            || name == "model.embed_tokens.weight"
+        {
+            for value in values {
+                if *value != 0.0 {
+                    *value = value.signum() * (127.0 / 128.0);
+                }
+            }
+        }
+    }
+    let reference = load(fixture.clone().source())?;
+    let expected = after_feedback(&reference)?;
+    for (flat, repack) in [(true, false), (true, true), (false, true)] {
+        let model = load(pair(fixture.clone(), flat, repack).0)?;
+        let saving = if repack {
+            (6 + 10 + 10) * (128 * 3 - 4)
+        } else {
+            0
+        };
+        assert_eq!(model.resident_bytes() + saving, reference.resident_bytes());
+        let actual = after_feedback(&model)?;
+        assert_eq!(actual.len(), expected.len());
+        assert!(
+            actual
+                .iter()
+                .zip(&expected)
+                .all(|(a, b)| (a - b).abs() <= 1e-4 * (1.0 + b.abs()))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn split_graph_failure_or_cancel_never_publishes_partial_weights() -> Result<()> {
+    let lane = backend();
+    let new_load =
+        |fixture| BundleLoadTask::new(Rc::clone(&lane), pair(fixture, false, false).0, options());
+    let mut corrupt = Fixture::text().codec();
+    if let Some((_, values)) = corrupt.tensors.get_mut("model.embedding_norm.weight") {
+        values[0] = f32::NAN;
+    }
+    assert!(matches!(
+        finish_load(new_load(corrupt)?),
+        Err(ExecutorError::InvalidLayout(_))
+    ));
+    assert_eq!(lane.borrow().resource_report().resident_weight_bytes, 0);
+    let mut task = new_load(Fixture::text().codec())?;
+    // Both projections precede the root in canonical order.
+    let media_bytes = (4 * 4 + 10 * 4) * 4;
+    for _ in 0..50 {
+        assert!(matches!(task.poll_step(), CompletionPoll::Pending));
+        if lane.borrow().resource_report().resident_weight_bytes > media_bytes {
+            break;
+        }
+    }
+    assert!(lane.borrow().resource_report().resident_weight_bytes > media_bytes);
+    task.cancel()?;
+    assert!(matches!(
+        task.poll_step(),
+        CompletionPoll::Ready(Err(ExecutorError::Cancelled))
+    ));
+    assert_eq!(lane.borrow().resource_report().resident_weight_bytes, 0);
+    Ok(())
 }
 
 #[test]

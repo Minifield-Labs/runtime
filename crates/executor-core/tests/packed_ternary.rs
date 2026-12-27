@@ -1114,8 +1114,19 @@ fn packed_gated_sliding_attention_matches_dense_and_serial_across_window_wraps()
 /// Mixed bundle: every rank-two matmul packs ternary except the token
 /// embedding, which stays dense exactly as a QAT-eval scope would leave it.
 /// Returns (config, mixed safetensors, expected-dense safetensors).
-fn tiny_mixed_fixture() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-    let (config, dense) = tiny_dense_base();
+fn tiny_mixed_fixture(tied: bool) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let (mut config, mut dense) = tiny_dense_base();
+    if !tied {
+        let mut object: Value = serde_json::from_slice(&config).expect("config");
+        object["tie_word_embeddings"] = json!(false);
+        config = serde_json::to_vec(&object).expect("untied config");
+        // Exactly representable in packed ternary. Every score selects one hidden feature.
+        let mut identity = vec![0.0; 128 * 128];
+        for (index, row) in identity.chunks_exact_mut(128).enumerate() {
+            row[index] = 1.0;
+        }
+        dense.push(("lm_head.weight".into(), vec![128, 128], identity));
+    }
     let mut mixed_tensors: Vec<(String, String, Vec<u64>, Vec<u8>)> = Vec::new();
     let mut expected_tensors: Vec<(String, String, Vec<u64>, Vec<u8>)> = Vec::new();
     let mut quantization = serde_json::Map::new();
@@ -1182,7 +1193,7 @@ fn tiny_mixed_fixture() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
 
 #[test]
 fn mixed_bundle_loads_dense_embedding_and_packed_matmuls() {
-    let (config, mixed_bytes, expected_bytes) = tiny_mixed_fixture();
+    let (config, mixed_bytes, expected_bytes) = tiny_mixed_fixture(true);
 
     let request = ModelLoadRequest::discover(
         config.clone(),
@@ -1244,6 +1255,22 @@ fn mixed_bundle_loads_dense_embedding_and_packed_matmuls() {
             &format!("step {step}: mixed bundle diverged from expected dense"),
         );
     }
+}
+
+#[test]
+fn packed_lm_head_scores_dense_input_embeddings_independently() {
+    let (config, mixed, reference) = tiny_mixed_fixture(false);
+    let mut executor = load_executor(&config, &mixed, WeightFormat::MixedV1, 1 << 24);
+    let dense = load_executor(&config, &reference, WeightFormat::Dense, 1 << 24);
+    let ids = [1, 5, 9];
+    let expected = ready(
+        &mut dense
+            .forward_tokens(None, ids.to_vec(), SequenceOutput::Hidden)
+            .expect("dense rows"),
+    );
+    let prefix = ready(&mut executor.prefill(TokenChunk::all(&ids)).expect("prefill"));
+    let scores = ready(&mut executor.next_logits(&prefix).expect("logits"));
+    assert_within_reorder(&scores, &expected.hidden[2 * 128..], "packed identity head");
 }
 
 // Independent NF4 codebook used to build dequantized reference tensors.

@@ -21,24 +21,94 @@ fn scope(name: &str) -> (&'static str, &str) {
     if let Some(rest) = name.strip_prefix("a.gen.wav.tfm.") {
         return ("codec.sequence.", rest);
     }
+    if let Some(rest) = name.strip_prefix("a.") {
+        return ("audio.sequence.", rest);
+    }
     ("", name)
 }
 
-pub(super) fn canonical(name: &str) -> Result<(String, bool)> {
+pub(super) fn is_media(name: &str) -> bool {
+    name.starts_with("audio.")
+        || name.starts_with("predictor.")
+        || name.starts_with("codec.")
+        || matches!(
+            name,
+            "a.gen.code.embd.weight" | "a.gen.code.out_embd.weight"
+        )
+}
+
+// The physical adapter handles only documented singleton axes of these
+// particular roles. The planner still checks every remaining dimension.
+fn media(name: &str, tensor: &mut Tensor) -> Result<Option<String>> {
+    if name == "a.gen.code.mask_embd" {
+        if tensor.shape.rank() == 1 {
+            tensor.shape = Shape::new(&[1, tensor.shape.dim(0)?])?;
+        }
+        return Ok(Some("predictor.mask_embd.weight".into()));
+    }
+    let Some((stem, suffix @ ("weight" | "bias"))) = name.rsplit_once('.') else {
+        return Ok(None);
+    };
+    let target = match stem {
+        "a.conv1d.0" => "audio.downsampler.conv_in",
+        "a.conv1d.2" => "audio.downsampler.conv_mid",
+        "a.conv1d.3" => "audio.downsampler.lin_mid",
+        "a.conv1d.5" => "audio.downsampler.conv_end",
+        "a.conv1d.6" => "audio.downsampler.lin_end",
+        "a.pre_encode.out" => "audio.downsampler.lin_out",
+        "mm.a.mlp.0" => "audio.projector.norm",
+        "mm.a.mlp.1" => "audio.projector.linear1",
+        "mm.a.mlp.3" => "audio.projector.linear2",
+        "a.gen.code.proj_in" => "predictor.proj_in",
+        "a.gen.code.head_norm" if suffix == "weight" => "predictor.head_norm",
+        "a.gen.wav.quant.first.codebook" if suffix == "weight" => "codec.codebook",
+        "a.gen.wav.quant.first.out_proj" => "codec.quant_proj",
+        "a.gen.wav.tfm.in_proj" => "codec.input_proj",
+        "a.gen.wav.tfm.out_proj" => "codec.output_proj",
+        _ => return Ok(None),
+    };
+    let shape = tensor.shape;
+    if stem.starts_with("a.conv1d.")
+        && suffix == "bias"
+        && shape.rank() == 3
+        && shape.dim(1)? == 1
+        && shape.dim(2)? == 1
+    {
+        tensor.shape = Shape::new(&[shape.dim(0)?])?;
+    } else if matches!(stem, "a.conv1d.3" | "a.conv1d.6")
+        && suffix == "weight"
+        && shape.rank() == 4
+        && shape.dim(2)? == 1
+        && shape.dim(3)? == 1
+    {
+        tensor.shape = Shape::new(&[shape.dim(0)?, shape.dim(1)?])?;
+    }
+    Ok(Some(format!("{target}.{suffix}")))
+}
+
+pub(super) fn canonical(name: &str, tensor: &mut Tensor) -> Result<(String, bool)> {
+    if let Some(canonical) = media(name, tensor)? {
+        return Ok((canonical, false));
+    }
     let (prefix, local) = scope(name);
     let simple = match local {
         "token_embd.weight" => "model.embed_tokens.weight",
+        "output.weight" => "lm_head.weight",
         "output_norm.weight" => "model.embedding_norm.weight",
+        "post_ln.weight" if name == "a.post_ln.weight" => "model.embedding_norm.weight",
         "classification_head.weight" => "classification_head.weight",
-        "rope_freqs.weight" | "rope_freqs" | "rope.freqs" | "rope.inv_freq" => {
+        "rope.inv_freq" | "rope.inv_freq_swa" => {
+            return Ok((format!("{prefix}{local}"), true));
+        }
+        "rope_freqs.weight" | "rope_freqs" | "rope.freqs" => {
             return Ok((format!("{prefix}rope.freqs"), true));
         }
-        "rope_freqs_swa.weight" | "rope_freqs_swa" | "rope.freqs_swa" | "rope.inv_freq_swa" => {
+        "rope_freqs_swa.weight" | "rope_freqs_swa" | "rope.freqs_swa" => {
             return Ok((format!("{prefix}rope.freqs_swa"), true));
         }
         _ => {
             let Some(block) = local.strip_prefix("blk.") else {
-                // Media registers non-backbone companions explicitly before quantization.
+                // Leave canonical names and unsplit tables intact.
                 return Ok((name.to_owned(), false));
             };
             let (index, role) = block
@@ -91,6 +161,9 @@ impl Tensor {
         }
         let count = usize::try_from(self.shape.dim(0)?)
             .map_err(|_| ExecutorError::Overflow("GGUF stack count"))?;
+        if !self.len.is_multiple_of(count) {
+            return Err(ExecutorError::InvalidShape("incomplete GGUF stack"));
+        }
         let len = self.len / count;
         // Leading-axis slices preserve both row boundaries and source block alignment.
         let shape = Shape::new(&[self.shape.dim(1)?, self.shape.dim(2)?])?;
@@ -103,7 +176,7 @@ impl Tensor {
             shape,
             offset,
             len,
-            encoding: self.encoding,
+            ..self
         })
     }
 
@@ -145,6 +218,41 @@ impl Gguf {
             .get(name)
             .map(|tensor| tensor.shape)
             .or_else(|| self.stacks.get(name).map(|stack| stack.source.shape))
+    }
+
+    /// Partition a stack without copying its payload. A flattened stack has
+    /// exactly `books * rows` complete rows; no padding or unused tail is legal.
+    pub(crate) fn alias_stack(
+        &mut self,
+        stem: &str,
+        source: &str,
+        books: u32,
+        rows: u32,
+    ) -> Result<()> {
+        let count = u64::from(books);
+        let rows = u64::from(rows);
+        let tensor = self
+            .tensors
+            .get_mut(source)
+            .ok_or(ExecutorError::MissingRequiredTensor)?;
+        let shape = tensor.shape;
+        match shape.rank() {
+            3 if shape.dim(0)? == count && shape.dim(1)? == rows => {}
+            2 if shape.dim(0)? == count * rows => {
+                // Only the outer axes change; the contiguous GGML block axis
+                // and the original encoded byte range are unchanged.
+                tensor.shape = Shape::new(&[count, rows, shape.dim(1)?])?;
+            }
+            _ => {
+                return Err(ExecutorError::InvalidShape(
+                    "invalid stacked predictor table",
+                ));
+            }
+        }
+        for index in 0..books {
+            self.alias(&format!("{stem}.{index}.weight"), source, Some(index))?;
+        }
+        Ok(())
     }
 
     /// Move a source spelling, or register one contiguous leading-axis matrix.
@@ -222,6 +330,7 @@ impl Gguf {
         self,
         plan: WeightPlan,
         options: GgufOptions,
+        retained_sources: u64,
         publication: &mut Publication<Fence, Buffer>,
     ) -> Result<Vec<Upload>> {
         self.check_stacks()?;
@@ -255,11 +364,11 @@ impl Gguf {
                 }
                 (target, None, elements.checked_mul(4))
             };
-            // The immutable source is retained once for the entire transaction. Only
-            // one decoded matrix (or codes + F32 scales) can live alongside it.
+            // Every input is charged once, plus the largest single decoded
+            // matrix (or codes + F32 scales), never a whole decoded stack.
             let decoded = decoded.ok_or(ExecutorError::Overflow("GGUF decoded byte count"))?;
             let retained = decoded
-                .checked_add(self.asset_len as u64)
+                .checked_add(retained_sources)
                 .ok_or(ExecutorError::Overflow("GGUF staging byte count"))?;
             if retained > self.limits.max_retained_host_bytes || isize::try_from(decoded).is_err() {
                 return Err(ExecutorError::ResourceLimit(

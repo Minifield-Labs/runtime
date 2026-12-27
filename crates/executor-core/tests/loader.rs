@@ -1078,6 +1078,29 @@ fn packed_projection_requires_one_spelling_for_discovered_and_explicit_formats()
 }
 
 #[test]
+fn independent_lm_head_requires_exact_inventory_and_cannot_replace_another_output() {
+    let mut cpu = backend(64 * 1024);
+    let mut config = gated_config();
+    config["tie_word_embeddings"] = json!(false);
+    let mut inventory = gated_inventory();
+    assert!(load_gated(&config, &dense_asset(&inventory), None, &mut cpu).is_err());
+    for shape in [vec![12, 5], vec![5, 11], vec![6, 12], vec![60]] {
+        inventory.push(("lm_head.weight", shape));
+        assert!(load_gated(&config, &dense_asset(&inventory), None, &mut cpu).is_err());
+        inventory.pop();
+    }
+    inventory.push(("lm_head.weight", vec![5, 12]));
+    let bytes = dense_asset(&inventory);
+    assert!(load_gated(&gated_config(), &bytes, None, &mut cpu).is_err());
+    inventory.push(("classification_head.weight", vec![3, 12]));
+    assert!(load_gated(&config, &dense_asset(&inventory), None, &mut cpu).is_err());
+    inventory.retain(|(name, _)| *name != "model.embed_tokens.weight");
+    config["vocab_size"] = json!(0);
+    assert!(load_gated(&config, &dense_asset(&inventory), None, &mut cpu).is_err());
+    assert_eq!(cpu.resource_report().resident_weight_bytes, 0);
+}
+
+#[test]
 fn classifier_width_must_agree_even_when_embeddings_are_tied() {
     let mut cpu = backend(64 * 1024);
     let mut inventory = gated_inventory();
@@ -1098,6 +1121,14 @@ fn classifier_width_must_agree_even_when_embeddings_are_tied() {
         );
     }
     assert!(load_gated(&config, &bytes, Some(2), &mut cpu).is_err());
+    let mut untied = config.clone();
+    untied["tie_word_embeddings"] = json!(false);
+    assert_eq!(
+        load_gated(&untied, &bytes, None, &mut cpu)
+            .expect("classifier replaces independent projection")
+            .classes(),
+        Some(3)
+    );
     config["num_labels"] = json!(4);
     assert!(load_gated(&config, &bytes, None, &mut cpu).is_err());
     assert!(load_gated(&config, &bytes, Some(3), &mut cpu).is_err());

@@ -532,6 +532,8 @@ version = "0.1.0"
 dependencies = [
  "minifield-backend-cpu",
  "minifield-engine-api",
+ "minifield-executor-core",
+ "serde_json",
 ]
 
 [[package]]

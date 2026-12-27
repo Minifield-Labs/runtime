@@ -54,11 +54,14 @@ pub(crate) enum Kernel {
     PackedLinearMma = 47,
     PackedPairMma = 48,
     DenseLinearGemm = 49,
+    Int8Quantize = 50,
+    Int8LinearDp4a = 51,
+    Int8PairDp4a = 52,
 }
 
 impl Kernel {
     #[cfg(any(target_os = "linux", test))]
-    pub(crate) const ALL: [Self; 50] = [
+    pub(crate) const ALL: [Self; 53] = [
         Self::Elementwise,
         Self::RectCopy,
         Self::Gather,
@@ -109,6 +112,9 @@ impl Kernel {
         Self::PackedLinearMma,
         Self::PackedPairMma,
         Self::DenseLinearGemm,
+        Self::Int8Quantize,
+        Self::Int8LinearDp4a,
+        Self::Int8PairDp4a,
     ];
 
     pub(crate) const fn name(self) -> &'static str {
@@ -163,6 +169,9 @@ impl Kernel {
             Self::PackedLinearMma => "packed_linear_mma",
             Self::PackedPairMma => "packed_pair_mma",
             Self::DenseLinearGemm => "dense_linear_gemm",
+            Self::Int8Quantize => "int8_quantize",
+            Self::Int8LinearDp4a => "int8_linear_dp4a",
+            Self::Int8PairDp4a => "int8_pair_dp4a",
         }
     }
 }
@@ -175,21 +184,8 @@ pub(crate) fn library_source() -> String {
     let fused = include_str!("shaders/fused_ops.cu");
     let gemv = include_str!("shaders/packed_gemv.cu");
     let mma = include_str!("shaders/mma_gemm.cu");
-    let mut source = String::with_capacity(
-        baseline.len() + flash.len() + argmax.len() + fused.len() + gemv.len() + mma.len() + 5,
-    );
-    source.push_str(baseline);
-    source.push('\n');
-    source.push_str(flash);
-    source.push('\n');
-    source.push_str(argmax);
-    source.push('\n');
-    source.push_str(fused);
-    source.push('\n');
-    source.push_str(gemv);
-    source.push('\n');
-    source.push_str(mma);
-    source
+    let int8 = include_str!("shaders/int8_gemv.cu");
+    [baseline, flash, argmax, fused, gemv, mma, int8].join("\n")
 }
 
 #[cfg(test)]

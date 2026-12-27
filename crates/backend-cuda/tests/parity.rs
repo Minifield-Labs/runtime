@@ -20,6 +20,11 @@ use minifield_engine_api::{
 };
 use std::time::{Duration, Instant};
 
+#[path = "../examples/ampere/fixture.rs"]
+mod fixture;
+#[path = "parity/int8.rs"]
+mod int8;
+
 fn limits() -> ResourceLimits {
     ResourceLimits {
         max_allocation_bytes: 64 << 20,

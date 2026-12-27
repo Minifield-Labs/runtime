@@ -1,4 +1,4 @@
-//! Decode dispatch after packed storage, alias and lease validation.
+//! Signed projection dispatch after packed storage, alias and lease validation.
 use super::{
     AllocationClass, CudaBackend, CudaBuffer, DType, ExecutorError, Format, Kernel, Result, Shape,
     p, product,
@@ -13,9 +13,8 @@ pub(super) fn admit(
     a: Format,
     b: Format,
 ) -> bool {
-    options.int8_decode
-        && sm >= (8, 6)
-        && (1..=4).contains(&tokens)
+    ((options.int8_decode && sm >= (8, 6) && (1..=4).contains(&tokens))
+        || (options.int8_prefill && sm >= (8, 0) && tokens >= 16))
         && width > 0
         && width % 128 == 0
         && matches!((a, b), (Format::Int8, Format::Int8))
@@ -27,6 +26,34 @@ pub(super) fn grid(rows: u64, tokens: u64) -> Result<[u32; 3]> {
         return Err(ExecutorError::ResourceLimit("CUDA INT8 grid exceeds limit"));
     }
     Ok([p(blocks)?, 1, 1])
+}
+
+fn mma_grid(rows: u64, tokens: u64) -> Result<[u32; 3]> {
+    let columns = rows.div_ceil(64);
+    let tiles = tokens.div_ceil(32);
+    if columns > i32::MAX as u64 || tiles > u64::from(u16::MAX) {
+        return Err(ExecutorError::ResourceLimit(
+            "CUDA INT8 matrix grid exceeds limit",
+        ));
+    }
+    Ok([p(columns)?, p(tiles)?, 1])
+}
+
+pub(super) fn consumer(rows: u64, tokens: u64, pair: bool) -> Result<(Kernel, [u32; 3])> {
+    let (single, paired, extent) = if tokens >= 16 {
+        (
+            Kernel::Int8LinearMma,
+            Kernel::Int8PairMma,
+            mma_grid(rows, tokens)?,
+        )
+    } else {
+        (
+            Kernel::Int8LinearDp4a,
+            Kernel::Int8PairDp4a,
+            grid(rows, tokens)?,
+        )
+    };
+    Ok((if pair { paired } else { single }, extent))
 }
 
 impl CudaBackend {
@@ -84,7 +111,10 @@ mod tests {
 
     #[test]
     fn int8_decode_admission_and_extents() -> Result<()> {
-        let enabled = CudaOptions { int8_decode: true };
+        let enabled = CudaOptions {
+            int8_decode: true,
+            int8_prefill: false,
+        };
         let int = Format::Int8;
         for t in 0..=16 {
             assert_eq!(
@@ -113,6 +143,43 @@ mod tests {
     }
 
     #[test]
+    fn int8_prefill_admission_and_tiles() -> Result<()> {
+        let prefill = CudaOptions {
+            int8_decode: false,
+            int8_prefill: true,
+        };
+        let both = CudaOptions {
+            int8_decode: true,
+            ..prefill
+        };
+        let int = Format::Int8;
+        for sm in [(8, 0), (8, 6), (9, 0)] {
+            for t in [
+                0, 1, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 95, 96, 97, 128, 318, 345,
+            ] {
+                assert_eq!(admit(prefill, sm, t, 128, int, int), t >= 16);
+                assert_eq!(
+                    admit(both, sm, t, 128, int, int),
+                    t >= 16 || (sm >= (8, 6) && (1..=4).contains(&t))
+                );
+            }
+        }
+        assert!(!admit(prefill, (7, 5), 16, 128, int, int));
+        assert!(!admit(CudaOptions::default(), (8, 6), 16, 128, int, int));
+        for k in [0, 1, 127, 129, 255] {
+            assert!(!admit(prefill, (8, 6), 16, k, int, int));
+        }
+        for other in [Format::Nf4, Format::Ternary] {
+            assert!(!admit(prefill, (8, 6), 16, 128, int, other));
+            assert!(!admit(prefill, (8, 6), 16, 128, other, int));
+        }
+        assert_eq!(mma_grid(65, 33)?, [2, 2, 1]);
+        assert!(mma_grid(u64::MAX, 16).is_err());
+        assert!(mma_grid(1, 65536 * 32).is_err());
+        Ok(())
+    }
+
+    #[test]
     #[allow(clippy::cast_possible_truncation)]
     fn int8_decode_signed_packs() {
         let encode = |x: f32| (x.round_ties_even().clamp(-127., 127.) as i8).to_ne_bytes()[0];
@@ -124,8 +191,20 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires native CUDA"]
-    #[allow(clippy::float_cmp)]
     fn int8_decode_basis_and_alias() -> Result<()> {
+        basis_and_alias(4, "int8_linear_dp4a")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires sm_80+"]
+    fn int8_prefill_basis_and_alias() -> Result<()> {
+        basis_and_alias(17, "int8_linear_mma")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::float_cmp)]
+    fn basis_and_alias(rows: u8, kernel: &str) -> Result<()> {
         use minifield_engine_api::{CompletionPoll, InferenceCompletion, ResourceLimits};
         let mut gpu = CudaBackend::new_with_options(
             101,
@@ -134,9 +213,12 @@ mod tests {
                 max_allocation_bytes: 1 << 22,
                 max_pending_operations: 16,
             },
-            CudaOptions { int8_decode: true },
+            CudaOptions {
+                int8_decode: rows == 4,
+                int8_prefill: rows >= 16,
+            },
         )?;
-        let shape = Shape::new(&[4, 256])?;
+        let shape = Shape::new(&[u64::from(rows), 256])?;
         let mut basis = vec![0; 256 * 256];
         for i in 0..256 {
             basis[i * 257] = 1;
@@ -155,7 +237,7 @@ mod tests {
                 .is_err()
         );
         for poison in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            let mut values = vec![0.; 1024];
+            let mut values = vec![0.; usize::from(rows) * 256];
             for (i, v) in (0_u8..128).zip(&mut values[..128]) {
                 *v = f32::from(i) - 64.5;
             }
@@ -166,6 +248,12 @@ mod tests {
             values[512] = f32::from_bits(1);
             values[640] = 1e30;
             values[768] = poison;
+            for (row, spike) in values[1024..]
+                .chunks_exact_mut(256)
+                .zip([3, 4, 15, 16, 31, 32, 63, 64, 95, 96, 127, 128, 255])
+            {
+                row[spike] = if spike % 2 == 0 { 127. } else { -254. };
+            }
             let x = gpu.upload_f32(shape, &values)?;
             gpu.packed_linear(&mut out, &x, &codes, &scales)?;
             let mut task = gpu.read_f32_async(&out)?;
@@ -183,9 +271,11 @@ mod tests {
             assert!(actual[131..512].iter().all(|&x| x == 0.));
             assert_eq!(actual[512], values[512]);
             assert!((actual[640] / values[640] - 1.).abs() < 1e-6);
-            assert!(actual[768..].iter().all(|x| x.is_nan()));
+            assert!(actual[768..1024].iter().all(|x| x.is_nan()));
+            assert_eq!(actual[1024..], values[1024..]);
         }
-        assert_eq!(gpu.dispatch_counts().get("int8_linear_dp4a"), Some(&3));
+        assert_eq!(gpu.dispatch_counts().get(kernel), Some(&3));
+        assert_eq!(gpu.dispatch_counts().get("int8_quantize"), Some(&3));
         Ok(())
     }
 }

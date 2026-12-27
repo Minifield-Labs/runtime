@@ -234,11 +234,11 @@ impl CudaBackend {
             format,
             format,
         ) {
-            let grid = int8::grid(rows, tokens)?;
+            let (kernel, grid) = int8::consumer(rows, tokens, false)?;
             let [output, input, codes, scales, up] = buffers;
             let (bytes, xs) = self.quantize_int8(tokens, width, input, up, fused)?;
             self.device.launch(
-                Kernel::Int8LinearDp4a,
+                kernel,
                 &[output, &bytes, &xs, codes, scales],
                 words,
                 grid,
@@ -312,11 +312,11 @@ impl CudaBackend {
             formats[0],
             formats[1],
         ) {
-            let grid = int8::grid(rows, tokens)?;
+            let (kernel, grid) = int8::consumer(rows, tokens, true)?;
             let [output, other, input, ca, sa, cb, sb] = buffers;
             let (bytes, xs) = self.quantize_int8(tokens, width, input, input, false)?;
             self.device.launch(
-                Kernel::Int8PairDp4a,
+                kernel,
                 &[output, other, &bytes, &xs, ca, sa, cb, sb],
                 words,
                 grid,

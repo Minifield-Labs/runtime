@@ -18,7 +18,7 @@ The runtime independently implements techniques described by [Strata](https://gi
 
 - Immutable snapshot payloads, shared KV pages and tail copy-on-write.
 - Group-64 paged KV, indirect append and fused attention.
-- Group-128 activation quantization and signed DP4A projection kernels.
+- Group-128 activation quantization, signed DP4A projection kernels and signed `m16n8k32` Tensor Core prefill kernels.
 
 CUDA virtual memory chunk arithmetic alone also draws on [perence](https://github.com/PcificLtd/perence/blob/main/LICENSE). The following MIT license applies to each project:
 

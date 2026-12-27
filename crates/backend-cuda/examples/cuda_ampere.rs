@@ -34,7 +34,39 @@ mod linux {
         max_total_bytes: 2 << 30,
         max_pending_operations: 256,
     };
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Case {
+        Dp4a,
+        Mma,
+    }
+    impl Case {
+        fn name(self) -> &'static str {
+            match self {
+                Self::Dp4a => "dp4a",
+                Self::Mma => "mma",
+            }
+        }
+        fn options(self) -> CudaOptions {
+            CudaOptions {
+                int8_decode: self == Self::Dp4a,
+                int8_prefill: self == Self::Mma,
+            }
+        }
+        fn projections(self) -> &'static [usize] {
+            match self {
+                Self::Dp4a => &[1, 4],
+                Self::Mma => &[16, 47, 128, 345],
+            }
+        }
+        fn math(self) -> &'static str {
+            match self {
+                Self::Dp4a => "group-128 signed INT8 DP4A dots, F32 group accumulation, T=1..4",
+                Self::Mma => "group-128 signed INT8 m16n8k32 dots, F32 group accumulation, T>=16",
+            }
+        }
+    }
     struct Args {
+        case: Case,
         warmups: usize,
         cycles: usize,
         prompt: usize,
@@ -48,7 +80,11 @@ mod linux {
                 let value = args.next().expect("missing option value");
                 assert!(flags.insert(key, value).is_none(), "duplicate option");
             }
-            assert_eq!(flags.remove("--compare").as_deref(), Some("dp4a"));
+            let case = match flags.remove("--compare").as_deref() {
+                Some("dp4a") => Case::Dp4a,
+                Some("mma") => Case::Mma,
+                _ => panic!("expected --compare dp4a or --compare mma"),
+            };
             let mut number = |key: &str, min, max| {
                 let n: usize = flags
                     .remove(key)
@@ -59,9 +95,10 @@ mod linux {
                 n
             };
             let result = Self {
+                case,
                 warmups: number("--warmups", 2, 100),
                 cycles: number("--cycles", 5, 200),
-                prompt: number("--prompt", 1, 4094),
+                prompt: number("--prompt", if case == Case::Mma { 16 } else { 1 }, 4094),
                 steps: number("--steps", 2, 4095),
             };
             assert!(
@@ -82,9 +119,9 @@ mod linux {
         dev.sort_by(f64::total_cmp);
         json!({"median":mid,"mad":median(&dev),"min":xs[0],"max":xs[n-1]})
     }
-    fn summarize(samples: &[Value], keys: &[&str]) -> Value {
+    fn summarize(case: Case, samples: &[Value], keys: &[&str]) -> Value {
         let mut result = json!({});
-        for arm in ["default", "dp4a"] {
+        for arm in ["default", case.name()] {
             for &key in keys {
                 result[arm][key] = distribution(
                     samples
@@ -100,9 +137,10 @@ mod linux {
         let mut warm = Vec::new();
         let mut samples = Vec::new();
         for i in 0..args.warmups + args.cycles {
-            let mut record = json!({"first":if i%2==0{"default"}else{"dp4a"}});
+            let names = ["default", args.case.name()];
+            let mut record = json!({"first":names[i%2]});
             for arm in [i % 2, 1 - i % 2] {
-                record[["default", "dp4a"][arm]] = measure(arm);
+                record[names[arm]] = measure(arm);
             }
             if i < args.warmups {
                 warm.push(record);
@@ -146,20 +184,19 @@ mod linux {
     }
 
     struct Arm {
+        options: CudaOptions,
         backend: Rc<RefCell<CudaBackend>>,
         model: ResidentModel<CudaBackend>,
         init: f64,
     }
     impl Arm {
-        fn new(assets: &Assets, enabled: bool, capacity: u64) -> Self {
+        fn new(assets: &Assets, options: CudaOptions, capacity: u64) -> Self {
             let start = Instant::now();
             let gpu = CudaBackend::new_on_device_with_options(
-                21 + u64::from(enabled),
+                21 + u64::from(options.int8_decode) + 2 * u64::from(options.int8_prefill),
                 0,
                 LIMITS,
-                CudaOptions {
-                    int8_decode: enabled,
-                },
+                options,
             )
             .expect("native CUDA device zero");
             let info = gpu.device_info();
@@ -167,6 +204,7 @@ mod linux {
             let backend = Rc::new(RefCell::new(gpu));
             let model = assets.load(backend.clone(), capacity);
             Self {
+                options,
                 backend,
                 model,
                 init: start.elapsed().as_secs_f64(),
@@ -186,7 +224,7 @@ mod linux {
 
     // Conv in/out, FFN pair/down, attention Q/KV/O, final FFN pair/down and LM.
     // Only the final FFN and LM prune the prompt to one row.
-    fn require_model(counts: &Counts, t: usize, steps: u64, enabled: bool) {
+    fn require_model(counts: &Counts, t: usize, steps: u64, options: CudaOptions) {
         let mut expected = Counts::new();
         for (rows, n, pair) in [
             (t, 3072, false),
@@ -200,7 +238,14 @@ mod linux {
             (1, 1024, false),
             (1, 128, false),
         ] {
-            let name = if rows <= 4 && enabled {
+            let name = if rows >= 16 && options.int8_prefill {
+                *expected.entry("int8_quantize").or_default() += steps;
+                if pair {
+                    "int8_pair_mma"
+                } else {
+                    "int8_linear_mma"
+                }
+            } else if rows <= 4 && options.int8_decode {
                 *expected.entry("int8_quantize").or_default() += steps;
                 if pair {
                     "int8_pair_dp4a"
@@ -239,7 +284,7 @@ mod linux {
             .collect();
         assert_eq!(actual, expected, "wrong model launches");
     }
-    fn model_bench(args: &Args, ids: &[u32], arms: &[Arm; 2], cpu: &Run) -> Value {
+    fn model_bench(args: &Args, ids: &[u32], arms: &[Arm; 2], cpu: &Run, assets: &Assets) -> Value {
         let controls = arms.each_ref().map(|arm| arm.run(ids, args.steps, true).0);
         for run in &controls {
             assert_eq!(run.history, cpu.history);
@@ -249,24 +294,38 @@ mod linux {
         let reference = scores(cpu);
         let off = scores(&controls[0]);
         let on = scores(&controls[1]);
-        let evidence = json!({"cpu":errors(&reference,&on,128,None),"cuda":errors(&off,&on,128,None),"history":cpu.history,"first_maxima":cpu.logits.iter().map(|row|first(row)).collect::<Vec<_>>()});
+        let mut evidence = json!({"cpu":errors(&reference,&on,128,None),"cuda":errors(&off,&on,128,None),"history":cpu.history,"first_maxima":cpu.logits.iter().map(|row|first(row)).collect::<Vec<_>>()});
+        if args.case == Case::Mma {
+            // Independent correctness run only. Neither timed arm enables both switches.
+            let both = CudaOptions {
+                int8_decode: true,
+                int8_prefill: true,
+            };
+            let arm = Arm::new(assets, both, (args.prompt + args.steps) as u64);
+            let (run, phases) = arm.run(ids, args.steps, true);
+            assert_eq!(run.history, cpu.history);
+            require_model(&phases[0], ids.len(), 1, both);
+            require_model(&phases[1], 1, args.steps as u64, both);
+            let combined = scores(&run);
+            evidence["combined_untimed"] = json!({"cpu":errors(&reference,&combined,128,None),"cuda":errors(&off,&combined,128,None),"prompt_dispatch":phases[0],"decode_dispatch":phases[1],"history":run.history});
+        }
         let (warm, samples) = paired(args, |arm| {
             // Activate this arm's context using a separate, completed session.
             // The timed session starts fresh and collects its own dispatch deltas.
             let prime = Instant::now();
             let (_, prime_phases) = arms[arm].run(&ids[..1], 2, false);
             let prime_us = prime.elapsed().as_secs_f64() * 1e6;
-            require_model(&prime_phases[0], 1, 1, arm == 1);
-            require_model(&prime_phases[1], 1, 2, arm == 1);
+            require_model(&prime_phases[0], 1, 1, arms[arm].options);
+            require_model(&prime_phases[1], 1, 2, arms[arm].options);
             let (run, phases) = arms[arm].run(ids, args.steps, false);
             assert_eq!(run.history, cpu.history);
-            require_model(&phases[0], ids.len(), 1, arm == 1);
-            require_model(&phases[1], 1, args.steps as u64, arm == 1);
+            require_model(&phases[0], ids.len(), 1, arms[arm].options);
+            require_model(&phases[1], 1, args.steps as u64, arms[arm].options);
             let host: Vec<_> = run.enqueue.iter().map(|s| s.as_secs_f64() * 1e6).collect();
             assert_eq!(host.len(), args.steps);
             json!({"context_prime_us":prime_us,"prompt_s":run.prompt.as_secs_f64(),"decode_s":run.decode.as_secs_f64(),"wall_s":(run.prompt+run.decode).as_secs_f64(),"prompt_tok_s":ids.len() as f64/run.prompt.as_secs_f64(),"decode_tok_s":args.steps as f64/run.decode.as_secs_f64(),"encode_enqueue_us":host,"mean_encode_enqueue_us":host.iter().sum::<f64>()/args.steps as f64,"prompt_dispatch":phases[0],"decode_dispatch":phases[1],"peak_accounted_bytes":arms[arm].backend.borrow().peak_accounted_bytes().expect("accounting")})
         });
-        json!({"correctness":evidence,"warmup":warm,"pairs":samples,"summary":summarize(&samples,&["prompt_s","decode_s","prompt_tok_s","decode_tok_s","wall_s","mean_encode_enqueue_us"])})
+        json!({"correctness":evidence,"warmup":warm,"pairs":samples,"summary":summarize(args.case,&samples,&["prompt_s","decode_s","prompt_tok_s","decode_tok_s","wall_s","mean_encode_enqueue_us"])})
     }
     fn result<B: InferenceOps>(b: &B, work: &mut Bound<B>, op: Op) -> Vec<f32> {
         work.run(b, op);
@@ -280,7 +339,7 @@ mod linux {
         let mut reports = Vec::new();
         let mut cpu = CpuBackend::new(10, LIMITS);
         for (n, k) in [(7680, 2048), (512, 1024)] {
-            for t in [1, 4] {
+            for &t in args.case.projections() {
                 let data = Projection::new(t, n, k);
                 let mut reference = data.bind(&mut cpu, [1, 1]);
                 let mut work = arms
@@ -301,7 +360,7 @@ mod linux {
                         work[arm].run(&b, op);
                         finish(b.fence().expect("context warmup"));
                         let prime_us = prime.elapsed().as_secs_f64() * 1e6;
-                        assert_eq!(b.dispatch_counts(), data.launches(op, arm == 1));
+                        assert_eq!(b.dispatch_counts(), data.launches(op, arms[arm].options));
                         b.reset_dispatch_counts();
                         let start = Instant::now();
                         work[arm].run(&b, op);
@@ -310,14 +369,50 @@ mod linux {
                         finish(fence);
                         let elapsed = start.elapsed();
                         let counts = b.dispatch_counts();
-                        assert_eq!(counts, data.launches(op, arm == 1));
+                        assert_eq!(counts, data.launches(op, arms[arm].options));
                         json!({"context_prime_us":prime_us,"wall_us":elapsed.as_secs_f64()*1e6,"encode_enqueue_us":host.as_secs_f64()*1e6,"dispatch":counts,"peak_accounted_bytes":b.peak_accounted_bytes().expect("accounting")})
                     });
-                    reports.push(json!({"operation":format!("{op:?}"),"t":t,"n":n,"k":k,"correctness":evidence,"warmup":warm,"pairs":samples,"summary":summarize(&samples,&["wall_us","encode_enqueue_us"])}));
+                    reports.push(json!({"operation":format!("{op:?}"),"t":t,"n":n,"k":k,"correctness":evidence,"warmup":warm,"pairs":samples,"summary":summarize(args.case,&samples,&["wall_us","encode_enqueue_us"])}));
                 }
             }
         }
         reports
+    }
+
+    // Use the same partial column tile on both sides of the admission boundary.
+    fn prefill_transition(arms: &[Arm; 2]) -> Vec<Value> {
+        let mut cpu = CpuBackend::new(11, LIMITS);
+        let mut evidence = Vec::new();
+        for t in [15, 16] {
+            let data = Projection::new(t, 65, 384);
+            let mut reference = data.bind(&mut cpu, [1, 1]);
+            let mut work = arms
+                .each_ref()
+                .map(|arm| data.bind(&mut *arm.backend.borrow_mut(), [1, 1]));
+            for op in OPS {
+                let expected = result(&cpu, &mut reference, op);
+                let mut run = |index: usize| {
+                    let arm = &arms[index];
+                    let backend = arm.backend.borrow();
+                    backend.reset_dispatch_counts();
+                    let output = result(&*backend, &mut work[index], op);
+                    let counts = backend.dispatch_counts();
+                    assert_eq!(counts, data.launches(op, arm.options));
+                    (output, counts)
+                };
+                let (off, baseline) = run(0);
+                let (on, candidate) = run(1);
+                let quantized = (t == 16).then(|| data.oracle(op));
+                let oracle = quantized.as_deref().unwrap_or(&expected);
+                evidence.push(json!({
+                    "t": t, "operation":format!("{op:?}"),
+                    "default":baseline, "mma":candidate,
+                    "cpu":errors(&expected,&on,data.n,Some(oracle)),
+                    "cuda":errors(&off,&on,data.n,Some(oracle))
+                }));
+            }
+        }
+        evidence
     }
 
     pub fn compare() {
@@ -330,11 +425,18 @@ mod linux {
         let cpu = assets.load(Rc::new(RefCell::new(CpuBackend::new(3, LIMITS))), capacity);
         let reference = play(&cpu, &ids, args.steps, true, || {});
         drop(cpu);
-        let arms = [false, true].map(|enabled| Arm::new(&assets, enabled, capacity));
-        let model = model_bench(&args, &ids, &arms, &reference);
+        let arms = [CudaOptions::default(), args.case.options()]
+            .map(|options| Arm::new(&assets, options, capacity));
+        let model = model_bench(&args, &ids, &arms, &reference, &assets);
         let cases = projections(&args, &arms);
         let devices=arms.each_ref().map(|arm|{let b=arm.backend.borrow();let d=b.device_info();json!({"device":d.name,"ordinal":d.ordinal,"sm":[d.compute_major,d.compute_minor],"driver":d.driver_version,"initialization_s":arm.init})});
-        let report = json!({"compare":"dp4a","math":{"default":"F32 activations, existing packed kernels","dp4a":"group-128 signed INT8 activation and weight dots, F32 group accumulation, T=1..4"},"prompt":args.prompt,"steps":args.steps,"warmups":args.warmups,"cycles":args.cycles,"limits":{"total_bytes":LIMITS.max_total_bytes,"allocation_bytes":LIMITS.max_allocation_bytes,"pending":LIMITS.max_pending_operations},"devices_default_then_dp4a":devices,"model":model,"projections":cases});
+        let mut math = json!({"default":"F32 activations, existing packed kernels"});
+        math[args.case.name()] = json!(args.case.math());
+        let mut report = json!({"compare":args.case.name(),"math":math,"prompt":args.prompt,"steps":args.steps,"warmups":args.warmups,"cycles":args.cycles,"limits":{"total_bytes":LIMITS.max_total_bytes,"allocation_bytes":LIMITS.max_allocation_bytes,"pending":LIMITS.max_pending_operations},"model":model,"projections":cases});
+        report[format!("devices_default_then_{}", args.case.name())] = json!(devices);
+        if args.case == Case::Mma {
+            report["prefill_transition_untimed"] = json!(prefill_transition(&arms));
+        }
         println!("{report}");
     }
 }

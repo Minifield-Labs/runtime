@@ -40,6 +40,11 @@ const BACKEND_OWNER: u64 = 0x4D49_4E49_4649_454C;
 pub enum ModelSource {
     Directory(PathBuf),
     Gguf(PathBuf),
+    GgufPair {
+        primary: PathBuf,
+        companion: PathBuf,
+        config: Option<PathBuf>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -161,6 +166,8 @@ impl From<minifield_text_generation::GenerationError> for CliError {
 #[derive(Default)]
 struct Arguments {
     source: Option<ModelSource>,
+    companion: Option<PathBuf>,
+    companion_config: Option<PathBuf>,
     backend: Option<Backend>,
     repack: Option<bool>,
     input: Option<InputKind>,
@@ -175,6 +182,12 @@ struct Arguments {
 
 impl Arguments {
     fn set(&mut self, flag: &str, value: OsString) -> Result<(), CliError> {
+        if flag == "--companion" {
+            return assign_once(&mut self.companion, value.into(), flag);
+        }
+        if flag == "--companion-config" {
+            return assign_once(&mut self.companion_config, value.into(), flag);
+        }
         if matches!(flag, "--model-dir" | "--gguf") {
             let path = PathBuf::from(value);
             let model = if flag == "--gguf" {
@@ -261,6 +274,20 @@ pub fn parse_args(arguments: impl IntoIterator<Item = OsString>) -> Result<CliOp
             help_text()
         ))
     })?;
+    let source = match (source, args.companion, args.companion_config) {
+        (ModelSource::Gguf(primary), Some(companion), config) => ModelSource::GgufPair {
+            primary,
+            companion,
+            config,
+        },
+        (source, None, None) => source,
+        (_, None, Some(_)) => {
+            return Err(CliError::Usage(
+                "--companion-config requires --companion".into(),
+            ));
+        }
+        _ => return Err(CliError::Usage("--companion requires --gguf".into())),
+    };
     let input = args.input.unwrap_or(InputKind::Text);
     let output = args.output.unwrap_or(OutputFormat::Text);
     if input == InputKind::Text
@@ -304,7 +331,7 @@ impl CliOptions {
                 "code input requires PCM or WAV output".into(),
             ));
         }
-        if self.repack_int8 && !matches!(self.source, ModelSource::Gguf(_)) {
+        if self.repack_int8 && matches!(self.source, ModelSource::Directory(_)) {
             return Err(CliError::Usage("--repack-int8 requires --gguf".into()));
         }
         if self.max_context_tokens == 0 || self.max_prompt_bytes == 0 || self.max_asset_bytes == 0 {
@@ -362,12 +389,14 @@ fn parse_backend(value: &str) -> Result<Backend, CliError> {
 /// Command usage, endpoint formats and default limits.
 #[must_use]
 pub const fn help_text() -> &'static str {
-    "Usage: minifield-infer (--model-dir DIR | --gguf FILE) [--backend cpu|cuda|cuda:N]\n\
+    "Usage: minifield-infer (--model-dir DIR | --gguf FILE [--companion FILE [--companion-config FILE]])\n\
+     [--backend cpu|cuda|cuda:N]\n\
      [--repack-int8 true|false] [--input text|tokens|mel|codes] [--output text|logits|classes|pcm|wav]\n\
      [--bos true|false] [--max-output-tokens N] [--max-context-tokens N]\n\
      [--max-prompt-bytes N] [--max-asset-bytes N] [--max-runtime-bytes N]\n\n\
 DIR contains config.json and model.safetensors. CPU is default; CUDA requires a Linux cuda build.\n\
-Repacking is opt-in and GGUF-only. Text input or output requires tokenizer/tokenizer.json beside the weights.\n\
+Repacking is opt-in and GGUF-only. The asset limit covers both GGUF files plus optional JSON (max 1 MiB).\n\
+Text input or output requires tokenizer/tokenizer.json in DIR or beside the primary GGUF.\n\
 Default text to text requires explicit BOS and both token limits. Reads strict UTF-8 through EOF; no template or newline.\n\
 Other modes default to no BOS, one generated step and at most 512 context positions. BOS is text input only.\n\
 JSON stdin: tokens [id,...], mel [[feature,...],...], codes [[index,...],...] in time order.\n\
@@ -602,7 +631,7 @@ fn load_tokenizer(options: &CliOptions) -> Result<(Option<Tokenizer>, [u8; 32]),
     }
     let directory = match &options.source {
         ModelSource::Directory(path) => path.as_path(),
-        ModelSource::Gguf(path) => path
+        ModelSource::Gguf(path) | ModelSource::GgufPair { primary: path, .. } => path
             .parent()
             .ok_or_else(|| CliError::Usage("GGUF requires a file path".into()))?,
     };
@@ -630,7 +659,7 @@ fn load_bundle<B: EncoderOps>(
             max_header_bytes: match &options.source {
                 ModelSource::Directory(_) => MAX_CONFIG_BYTES,
                 // Embedded tokenizer tables are part of the bounded GGUF asset.
-                ModelSource::Gguf(_) => options.max_asset_bytes,
+                ModelSource::Gguf(_) | ModelSource::GgufPair { .. } => options.max_asset_bytes,
             },
             max_source_tensor_bytes: options.max_asset_bytes,
             max_retained_host_bytes: loader_retained_host_bound(options.max_asset_bytes)?,
@@ -652,6 +681,27 @@ fn load_bundle<B: EncoderOps>(
             bytes: read_file(path, options.max_asset_bytes, "GGUF")?,
             repack_int8: options.repack_int8,
         },
+        ModelSource::GgufPair {
+            primary,
+            companion,
+            config,
+        } => {
+            let mut remaining = options.max_asset_bytes;
+            let mut read = |path: &Path, cap, label: &str| -> Result<_, CliError> {
+                let bytes = read_file(path, remaining.min(cap), label)?;
+                remaining -= bytes.len() as u64;
+                Ok(bytes)
+            };
+            BundleSource::GgufPair {
+                bytes: read(primary, options.max_asset_bytes, "GGUF")?,
+                companion: read(companion, options.max_asset_bytes, "companion GGUF")?,
+                config: config
+                    .as_deref()
+                    .map(|path| read(path, MAX_CONFIG_BYTES, "companion config"))
+                    .transpose()?,
+                repack_int8: options.repack_int8,
+            }
+        }
     };
     let mut task = BundleLoadTask::new(Rc::new(RefCell::new(backend)), source, admission)?;
     for _ in 0..MAX_PENDING_POLLS {
@@ -811,6 +861,13 @@ mod tests {
             "--model-dir a --model-dir b --input tokens",
             "--gguf a --gguf b --input tokens",
             "--model-dir a --repack-int8 false --input tokens",
+            "--model-dir a --companion b --input tokens",
+            "--model-dir a --companion-config b --input tokens",
+            "--gguf a --companion-config c --input tokens",
+            "--gguf a --companion b --companion b --input tokens",
+            "--gguf a --companion b --companion-config c --companion-config c --input tokens",
+            "--gguf a --input tokens --companion",
+            "--gguf a --companion b --input tokens --companion-config",
             "--gguf a --input codes --output classes",
             "--gguf a --input mel --output logits --bos true",
             "--gguf a --input tokens --input tokens",

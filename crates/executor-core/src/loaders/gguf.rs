@@ -42,7 +42,14 @@ enum Encoding {
 }
 
 #[derive(Clone, Copy)]
+enum Origin {
+    Primary,
+    Companion,
+}
+
+#[derive(Clone, Copy)]
 struct Tensor {
+    origin: Origin,
     shape: Shape,
     encoding: Encoding,
     offset: usize,
@@ -97,6 +104,7 @@ impl Tensor {
             ));
         }
         Ok(Self {
+            origin: Origin::Primary,
             shape,
             encoding,
             offset,
@@ -197,12 +205,14 @@ fn reserved<T>(capacity: usize) -> Result<Vec<T>> {
 /// Checked metadata and byte ranges only. The caller retains the source asset.
 pub struct Gguf {
     limits: LoaderLimits,
-    asset_len: usize,
+    asset_len: u64,
     data_base: usize,
-    index_hash: [u8; 32],
+    // Only the public, detached index can later be given a different buffer.
+    index_hash: Option<[u8; 32]>,
     metadata: BTreeMap<String, Value>,
     tensors: BTreeMap<String, Tensor>,
     frequencies: BTreeMap<String, Tensor>,
+    rotary_widths: BTreeMap<String, metadata::RotaryGeometry>,
     stacks: BTreeMap<String, bindings::Stack>,
 }
 
@@ -214,6 +224,15 @@ impl Gguf {
                 "GGUF asset exceeds loader limit",
             ));
         }
+        let mut budget = limits.max_retained_host_bytes;
+        let mut index = Self::index(bytes, limits, &mut budget)?;
+        let mut digest = Sha256::new();
+        digest.update(&bytes[..index.data_base]);
+        index.index_hash = Some(index_digest(digest, &index.frequencies, bytes)?);
+        Ok(index)
+    }
+
+    fn index(bytes: &[u8], limits: LoaderLimits, budget: &mut u64) -> Result<Self> {
         let mut cursor = Cursor {
             bytes,
             pos: 0,
@@ -239,7 +258,7 @@ impl Gguf {
                 .and_then(|n| n.checked_add(kv_count.checked_mul(14)?))
                 .ok_or(ExecutorError::Overflow("GGUF directory size"))?,
         )?;
-        let (metadata, alignment) = metadata::read(&mut cursor, kv_count, limits)?;
+        let (metadata, alignment) = metadata::read(&mut cursor, kv_count, limits, budget)?;
         let mut entries = reserved(count)?;
         let mut names = BTreeSet::new();
         for _ in 0..count {
@@ -269,7 +288,7 @@ impl Gguf {
             if end > bytes.len() {
                 return Err(ExecutorError::OutOfBounds("truncated GGUF tensor"));
             }
-            let (canonical, frequency) = bindings::canonical(name)?;
+            let (canonical, frequency) = bindings::canonical(name, &mut tensor)?;
             let map = if frequency {
                 &mut frequencies
             } else {
@@ -279,21 +298,55 @@ impl Gguf {
                 return Err(ExecutorError::DuplicateName);
             }
         }
-        let mut digest = Sha256::new();
-        digest.update(&bytes[..data_base]);
-        let index_hash = index_digest(digest, &frequencies, bytes)?;
-        let index = Self {
+        let mut index = Self {
             limits,
-            asset_len: bytes.len(),
+            asset_len: bytes.len() as u64,
             data_base,
-            index_hash,
+            index_hash: None,
             metadata,
             tensors,
             frequencies,
+            rotary_widths: BTreeMap::new(),
             stacks: BTreeMap::new(),
         };
         index.validate_frequencies(bytes)?;
         Ok(index)
+    }
+
+    fn merge_companion(&mut self, companion: Self) -> Result<()> {
+        if companion.tensors.is_empty() {
+            return Err(ExecutorError::MissingRequiredTensor);
+        }
+        for (key, value) in companion.metadata {
+            // These describe this file only. They must not replace root identity
+            // or change the other directory's independently checked alignment.
+            if !matches!(
+                key.as_str(),
+                "general.alignment" | "general.architecture" | "model_type"
+            ) {
+                self.insert_media_metadata(key, value)?;
+            }
+        }
+        for (target, entries) in [
+            (&mut self.tensors, companion.tensors),
+            (&mut self.frequencies, companion.frequencies),
+        ] {
+            for (name, mut tensor) in entries {
+                if !bindings::is_media(&name) {
+                    return Err(ExecutorError::UnexpectedTensor);
+                }
+                tensor.origin = Origin::Companion;
+                if target.insert(name, tensor).is_some() {
+                    return Err(ExecutorError::DuplicateName);
+                }
+            }
+        }
+        for (name, geometry) in companion.rotary_widths {
+            if self.rotary_widths.insert(name, geometry).is_some() {
+                return Err(ExecutorError::DuplicateName);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -408,13 +461,33 @@ struct Upload {
     scales: Option<Destination>,
 }
 
+// Retain an existing shared slice for the public indexed API. Bundle loads
+// move the original Vec allocations here; converting a Vec to Rc<[u8]> would
+// allocate and copy the entire asset.
+enum SourceBytes {
+    Shared(Rc<[u8]>),
+    Owned {
+        bytes: Vec<u8>,
+        companion: Option<Vec<u8>>,
+    },
+}
+
+impl SourceBytes {
+    fn parts(&self) -> (&[u8], Option<&[u8]>) {
+        match self {
+            Self::Shared(bytes) => (bytes, None),
+            Self::Owned { bytes, companion } => (bytes, companion.as_deref()),
+        }
+    }
+}
+
 struct Source {
-    bytes: Rc<[u8]>,
+    bytes: SourceBytes,
     uploads: std::vec::IntoIter<Upload>,
     // Split streams are uploaded in separate polls, without decoding the group twice.
     pending_scales: Option<(Destination, Vec<f32>)>,
     digest: Sha256,
-    hashed: usize,
+    hashed: [usize; 2],
 }
 
 impl Source {
@@ -431,12 +504,22 @@ impl Source {
             stage: LoaderStage::Upload,
             cause,
         };
-        if self.hashed < self.bytes.len() {
-            // Cover gaps, metadata tensors and trailing padding, independent of plan order.
-            let end = self.hashed.saturating_add(1 << 20).min(self.bytes.len());
-            self.digest.update(&self.bytes[self.hashed..end]);
-            self.hashed = end;
-            return Ok(false);
+        let (primary, companion) = self.bytes.parts();
+        // Cover gaps, metadata tensors and trailing padding in file order,
+        // independent of plan order. Frame both files, but not legacy singles.
+        for (bytes, hashed) in std::iter::once(primary)
+            .chain(companion)
+            .zip(&mut self.hashed)
+        {
+            if *hashed < bytes.len() {
+                if *hashed == 0 && companion.is_some() {
+                    self.digest.update((bytes.len() as u64).to_le_bytes());
+                }
+                let end = hashed.saturating_add(1 << 20).min(bytes.len());
+                self.digest.update(&bytes[*hashed..end]);
+                *hashed = end;
+                return Ok(false);
+            }
         }
         let (target, values) = if let Some(scales) = self.pending_scales.take() {
             scales
@@ -446,9 +529,15 @@ impl Source {
             scales,
         }) = self.uploads.next()
         {
+            let bytes = match tensor.origin {
+                Origin::Primary => primary,
+                Origin::Companion => {
+                    companion.ok_or_else(|| decode_error(ExecutorError::MissingRequiredTensor))?
+                }
+            };
             if let Some(scales_target) = scales {
-                let (codes, values) = repack(tensor.bytes(&self.bytes).map_err(decode_error)?)
-                    .map_err(decode_error)?;
+                let (codes, values) =
+                    repack(tensor.bytes(bytes).map_err(decode_error)?).map_err(decode_error)?;
                 let buffer = backend
                     .upload_u8_classified(target.operator, &codes, AllocationClass::Weight)
                     .map_err(upload_error)?;
@@ -458,7 +547,7 @@ impl Source {
                 self.pending_scales = Some((scales_target, values));
                 return Ok(false);
             }
-            (target, decode(tensor, &self.bytes).map_err(decode_error)?)
+            (target, decode(tensor, bytes).map_err(decode_error)?)
         } else {
             return Ok(true);
         };
@@ -487,26 +576,121 @@ impl<B: InferenceOps> GgufLoadTask<B> {
         plan: WeightPlan,
         options: GgufOptions,
     ) -> Result<Self> {
-        if bytes.len() != gguf.asset_len {
+        if bytes.len() as u64 != gguf.asset_len {
             return Err(ExecutorError::InvalidArgument(
                 "GGUF asset size differs from index",
             ));
         }
         let mut digest = Sha256::new();
         digest.update(&bytes[..gguf.data_base]);
-        if index_digest(digest.clone(), &gguf.frequencies, &bytes)? != gguf.index_hash {
+        let index_hash = index_digest(digest.clone(), &gguf.frequencies, &bytes)?;
+        if Some(index_hash) != gguf.index_hash {
             return Err(ExecutorError::InvalidArgument(
                 "GGUF asset differs from indexed metadata",
             ));
         }
         let config_hash = if gguf.frequencies.is_empty() {
-            gguf.index_hash
+            index_hash
         } else {
             digest.clone().finalize().into()
         };
-        let hashed = gguf.data_base;
+        Self::start(
+            gguf.asset_len,
+            gguf,
+            SourceBytes::Shared(bytes),
+            plan,
+            options,
+            digest,
+            config_hash,
+        )
+    }
+
+    /// The owner never releases or replaces either buffer between indexing and
+    /// publication. Only the combined, validated inventory goes to the planner.
+    pub(crate) fn begin_owned<P>(
+        bytes: Vec<u8>,
+        companion: Option<Vec<u8>>,
+        config: Option<&Vec<u8>>,
+        limits: LoaderLimits,
+        options: GgufOptions,
+        plan: impl FnOnce(&mut Gguf) -> Result<(P, WeightPlan)>,
+    ) -> Result<(Self, P)> {
+        limits.validate()?;
+        // Only initialized bytes belong to the asset and its digest. Moving a
+        // truncated Vec into the reader still retains the entire allocation.
+        let (stored, retained) = std::iter::once(&bytes)
+            .chain(companion.as_ref())
+            .chain(config)
+            .try_fold((0_u64, 0_u64), |(stored, retained), input| {
+                Some((
+                    stored.checked_add(input.len() as u64)?,
+                    retained.checked_add(input.capacity() as u64)?,
+                ))
+            })
+            .ok_or(ExecutorError::Overflow("GGUF bundle byte count"))?;
+        if stored > limits.max_asset_bytes {
+            return Err(ExecutorError::ResourceLimit(
+                "GGUF bundle exceeds asset limit",
+            ));
+        }
+        let mut budget = limits.max_retained_host_bytes.checked_sub(retained).ok_or(
+            ExecutorError::ResourceLimit("GGUF sources exceed retained byte limit"),
+        )?;
+        let mut index = Gguf::index(&bytes, limits, &mut budget)?;
+        let companion_header = if let Some(extra) = companion.as_deref() {
+            // Debit both directories against one allowance before allocating
+            // the second, including frequency vectors that won't be uploaded.
+            let remaining = LoaderLimits {
+                max_header_bytes: limits.max_header_bytes - index.data_base as u64,
+                max_tensors: limits.max_tensors - index.tensors.len() - index.frequencies.len(),
+                ..limits
+            };
+            let auxiliary = Gguf::index(extra, remaining, &mut budget)?;
+            let header = &extra[..auxiliary.data_base];
+            index.merge_companion(auxiliary)?;
+            Some(header)
+        } else {
+            None
+        };
+        let primary_header = &bytes[..index.data_base];
+        let (publication, plan) = plan(&mut index)?;
+        let mut digest = Sha256::new();
+        let config_hash = if let Some(header) = companion_header {
+            let mut headers = Sha256::new();
+            for part in [
+                primary_header,
+                header,
+                config.map_or(&[][..], Vec::as_slice),
+            ] {
+                headers.update((part.len() as u64).to_le_bytes());
+                headers.update(part);
+            }
+            headers.finalize().into()
+        } else {
+            digest.update(primary_header);
+            digest.clone().finalize().into()
+        };
+        let sources = SourceBytes::Owned { bytes, companion };
+        let task = Self::start(retained, index, sources, plan, options, digest, config_hash)?;
+        Ok((task, publication))
+    }
+
+    fn start(
+        retained: u64,
+        gguf: Gguf,
+        bytes: SourceBytes,
+        plan: WeightPlan,
+        options: GgufOptions,
+        digest: Sha256,
+        config_hash: [u8; 32],
+    ) -> Result<Self> {
+        let hashed = if bytes.parts().1.is_some() {
+            0
+        } else {
+            gguf.data_base
+        };
         let mut publication = Publication::new();
-        let uploads = gguf.prepare(plan, options, &mut publication)?;
+        let uploads = gguf.prepare(plan, options, retained, &mut publication)?;
         Ok(Self {
             publication,
             source: Some(Source {
@@ -514,7 +698,7 @@ impl<B: InferenceOps> GgufLoadTask<B> {
                 uploads: uploads.into_iter(),
                 pending_scales: None,
                 digest,
-                hashed,
+                hashed: [hashed, 0],
             }),
             config_hash,
             asset_hash: [0; 32],

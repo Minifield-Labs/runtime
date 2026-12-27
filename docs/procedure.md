@@ -107,6 +107,31 @@ The runner records hashes, source identity, adapter, requested/effective policy,
 
 Historical [FFN measurements](ffn-prefill-experiments.md) explain LUT2 and useful shapes. They belong to their recorded revision/device. Use a fresh matched baseline when accepting a change.
 
+### Split GGUF prediction checks
+
+Use the [prediction CLI](../crates/infer-cli/README.md) directly for paired media paths. Keep manual checks separate from the synthetic repository tests. Prepare a matched primary and companion, their reference outputs and an empty scratch directory `Q` outside Git. Record the revision, backend, hashes of both containers, any JSON supplement and each input, and the comparison tolerances before the run. Use raw JSON arrays: token IDs, time-major mel rows at the declared width and code frames in book order. Don't add a BOS, text wrapper or tokenizer.
+
+Set `INFER` to the built binary, `PRIMARY` and `COMPANION` to the input paths and `CONFIG` only if missing media settings require a [JSON supplement](architecture.md#split-media-metadata). Set `ASSET` to cover both containers and the optional JSON together, `RUNTIME` to at least that limit with room for decoded weights and working storage, and `CONTEXT` to cover the inputs and expanded decoder rows. Set `DEVICE` to `cpu` or an explicit CUDA ordinal such as `cuda:0`. Place `tokens.json`, `mel.json` and `codes.json` in `Q`. For a pair supporting all these paths, run in Bash:
+
+```bash
+pair=(--gguf "$PRIMARY" --companion "$COMPANION" --backend "$DEVICE"
+      --max-asset-bytes "$ASSET" --max-runtime-bytes "$RUNTIME"
+      --max-context-tokens "$CONTEXT")
+if [[ -n ${CONFIG:-} ]]; then pair+=(--companion-config "$CONFIG"); fi
+predict() {
+  MINIFIELD_TELEMETRY=0 "$INFER" "${pair[@]}" --input "$1" --output "$2" "${@:3}" \
+    < "$Q/$1.json" > "$Q/$DEVICE-$1.$2"
+}
+predict tokens logits || exit 1
+predict mel logits || exit 1
+predict tokens wav --max-output-tokens 1 || exit 1
+predict codes wav || exit 1
+```
+
+Require one finite score per vocabulary row and compare scores and argmax with the matching references. Direct codes test the decoder, not prediction: check mono 16-bit WAV headers, sample rate, exactly `frames * frame_stack * hop_length` samples and reference PCM. For conditioned synthesis use an input known to produce a non-EOS frame; an empty WAV doesn't demonstrate synthesis. Record unsupported paths separately. Repeat on each claimed device; compare `--repack-int8 true` against a reference for that lossy conversion, not byte equality with the default decode.
+
+With synthetic pairs, compare scalar KV counts with equivalent block arrays containing zeros for convolution. Compare raw frequencies and padded rotary masks with their explicit active widths. Use different input and output matrices so an accidental tie changes logits. Require inconsistent attention counts, a conflicting supplement, a missing required field, duplicate or unused weights and an aggregate asset limit one byte short to fail with a diagnostic and empty stdout.
+
 ## Browser gate
 
 Run `scripts/check.sh wasm` and `npm test`, then [actual browser qualification](../web/README.md) with installed Chrome, hardware WebGPU and the `wasm-bindgen` CLI matching `web/Cargo.toml`. Use a synthetic eight-class classifier, repeated prompts sharing a prefix and a separate synthetic generation bundle with compositional choice tails, selectors and grammar coverage. The converter's small classifier tokenizer alone isn't a generation fixture.

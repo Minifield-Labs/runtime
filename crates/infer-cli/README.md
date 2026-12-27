@@ -20,9 +20,24 @@ printf '[[0,3],[1,2],[2,0]]' | minifield-infer --model-dir /absolute/codec \
 Select exactly one source: `--model-dir DIR` containing `config.json` and `model.safetensors`,
 or `--gguf FILE` for a GGUF v3 bundle. Only GGUF accepts `--repack-int8 true|false` (default
 `false`), enabling native INT8 repacking for compatible quantized matrices. If either endpoint
-is text, provide `tokenizer/tokenizer.json` in `DIR` or beside the GGUF file. Numeric input to
+is text, provide `tokenizer/tokenizer.json` in `DIR` or beside the primary GGUF. Numeric input to
 scores or audio never reads a tokenizer. The bundle's declared capabilities determine whether
 the requested input and output can be paired.
+
+For a split bundle, pass the sequence weights as `--gguf FILE` and the media weights as
+`--companion FILE`. Add `--companion-config FILE` only with a companion to supply missing
+[media settings](../../docs/architecture.md) as JSON. Conflicting declarations fail.
+The CLI never searches for a companion or a supplement. Both GGUF files use the same
+backend, repack setting and limits.
+
+```sh
+minifield-infer --gguf "$PRIMARY" --companion "$MEDIA" --companion-config "$CONFIG" \
+  --max-asset-bytes "$ASSET_LIMIT" --max-runtime-bytes "$RUNTIME_LIMIT" \
+  --input mel --output logits < features.json
+```
+
+Use `--input tokens --output logits` for token IDs or `--input codes --output wav` for
+code frames on the same bundle when those endpoints are declared.
 
 `--backend cpu|cuda|cuda:N` defaults to CPU. `cuda` selects ordinal 0. CUDA requires Linux,
 a supported device and driver, and a feature-enabled build:
@@ -62,7 +77,9 @@ text tokens or predicted audio frames; zero requests no generation. It does not 
 one-shot scores or directly supplied code frames.
 
 `--max-prompt-bytes N` bounds stdin (default 4 MiB). `--max-asset-bytes N` bounds the weights
-or GGUF file (512 MiB), including the GGUF header and embedded tokenizer metadata.
+or the combined GGUF inputs (default 512 MiB), including headers, embedded tokenizer metadata
+and any companion JSON. That JSON is also limited to 1 MiB. For larger bundles, raise both
+the asset and runtime limits, allowing for expanded weights, caches and working storage.
 `--max-runtime-bytes N` bounds backend allocations and prediction storage (2 GiB) and must
 be at least the asset limit. Separate `config.json` and `tokenizer.json` files are limited
 to 1 MiB and 8 MiB respectively. Limits are unsigned decimal integers; only the generated

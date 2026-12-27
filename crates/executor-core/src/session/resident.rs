@@ -185,9 +185,13 @@ impl<B: EncoderOps> Graph<B> {
     fn owned_bytes(&self) -> Result<u64> {
         let pointer = self.pointer().map_or(0, |p| p.session_info().5);
         let media = self.media.as_ref().map_or(0, |w| w.owned_uploaded_bytes());
+        let predictor_scale = self
+            .predictor
+            .as_ref()
+            .map_or(0, MaskedCodePredictor::unit_scale_bytes);
         self.sequences()
             .map(|executor| executor.session_info().5)
-            .chain([media])
+            .chain([media, predictor_scale])
             .try_fold(pointer, |sum, bytes| {
                 sum.checked_add(bytes)
                     .ok_or(ExecutorError::Overflow("resident weight bytes"))
@@ -242,6 +246,7 @@ impl<B: EncoderOps> Graph<B> {
         backend: Rc<RefCell<B>>,
         bundle: BundlePlan,
         mut weights: TypedWeights<B::Buffer>,
+        predictor_scale: Option<B::Buffer>,
         options: BundleOptions,
     ) -> Result<Self> {
         let BundlePlan {
@@ -290,6 +295,7 @@ impl<B: EncoderOps> Graph<B> {
                     config,
                     executor,
                     Rc::clone(&operands),
+                    predictor_scale.ok_or(ExecutorError::MissingRequiredTensor)?,
                 )?);
                 graph.capabilities.outputs.push("codes");
             }
@@ -352,10 +358,11 @@ impl<B: EncoderOps> ResidentModel<B> {
         backend: Rc<RefCell<B>>,
         bundle: BundlePlan,
         weights: TypedWeights<B::Buffer>,
+        predictor_scale: Option<B::Buffer>,
         inventory: BundleInventory,
         options: BundleOptions,
     ) -> Result<Self> {
-        let graph = Graph::bind(backend, bundle, weights, options)?;
+        let graph = Graph::bind(backend, bundle, weights, predictor_scale, options)?;
         Self::publish(graph, Some(inventory), options.tokenizer_hash)
     }
 
@@ -397,7 +404,7 @@ impl<B: EncoderOps> ResidentModel<B> {
     pub fn inventory(&self) -> Option<&BundleInventory> {
         self.inventory.as_ref()
     }
-    /// Uploaded bytes for this graph only, including admitted backend repacks.
+    /// Uploaded bytes for this graph only, including constants and admitted backend repacks.
     #[must_use]
     pub fn resident_bytes(&self) -> u64 {
         self.resident_bytes

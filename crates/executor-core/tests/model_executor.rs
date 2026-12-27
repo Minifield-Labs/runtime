@@ -440,7 +440,7 @@ fn hybrid_reference(weights: &Dense, ids: &[u32]) -> Vec<f32> {
     attention_rows(weights, 1, &conv_rows, 4, &[1.0, 0.001], ids.len(), EPS)
 }
 
-fn sliding_weights() -> Vec<u8> {
+fn sliding_weights(tied: bool) -> Vec<u8> {
     let mut header = serde_json::Map::new();
     let mut payload = Vec::new();
     for (index, (role, shape)) in [
@@ -460,6 +460,7 @@ fn sliding_weights() -> Vec<u8> {
         ("model.layers.0.feed_forward.w3", vec![20, 12]),
     ]
     .into_iter()
+    .chain((!tied).then(|| ("lm_head", vec![13, 12])))
     .enumerate()
     {
         let start = payload.len();
@@ -488,18 +489,27 @@ fn sliding_weights() -> Vec<u8> {
 
 #[test]
 fn gated_sandwich_sliding_attention_matches_scalar_rows_and_work() {
+    check_sliding_projection(true);
+}
+
+#[test]
+fn independent_vocabulary_projection_matches_scalar_and_cached_choice_scores() {
+    check_sliding_projection(false);
+}
+
+fn check_sliding_projection(tied: bool) {
     let config = serde_json::to_vec(&json!({
         "hidden_size": 12, "intermediate_size": 20, "head_dim": 8,
         "num_attention_heads": 2, "num_key_value_heads": 1,
         "num_hidden_layers": 1, "layer_types": ["sliding_attention"], "sliding_window": 3,
         "rope_theta": 1024.0, "rope_dim": 8, "sliding_rope_theta": 16.0, "sliding_rope_dim": 4,
         "norm_style": "sandwich_norm", "norm_eps": 0.00001, "block_norm_eps": 0.02,
-        "attention_gate": true, "qk_norm": false, "tie_word_embeddings": true, "vocab_size": 13
+        "attention_gate": true, "qk_norm": false, "tie_word_embeddings": tied, "vocab_size": 13
     }))
     .expect("config");
-    let bytes = sliding_weights();
+    let bytes = sliding_weights(tied);
     let weights = dense_weights(&bytes);
-    let executor = load(&config, bytes);
+    let mut executor = load(&config, bytes);
     let ids = [1, 5, 12, 3, 8, 10, 4];
     let input: Vec<_> = embeddings(&weights, &ids, 12)
         .chunks_exact(12)
@@ -507,7 +517,18 @@ fn gated_sandwich_sliding_attention_matches_scalar_rows_and_work() {
         .collect();
     // Only pairs (0,4) and (1,5) rotate. The second frequency is 16^(-2/8), not 16^(-2/4).
     let hidden = attention_rows(&weights, 0, &input, 8, &[1.0, 0.5], 3, 0.02);
-    let expected = project(&weights["model.embed_tokens.weight"], &hidden[6 * 12..]);
+    let head = if tied {
+        "model.embed_tokens.weight"
+    } else {
+        "lm_head.weight"
+    };
+    let expected = project(&weights[head], &hidden[6 * 12..]);
+    if !tied {
+        assert_ne!(
+            expected,
+            project(&weights["model.embed_tokens.weight"], &hidden[6 * 12..])
+        );
+    }
     let output = ready(
         &mut executor
             .forward_tokens(None, ids.to_vec(), SequenceOutput::ScoresAndHidden)
@@ -539,6 +560,23 @@ fn gated_sandwich_sliding_attention_matches_scalar_rows_and_work() {
     assert_close(&tail.hidden, &hidden[4 * 12..]);
     assert_close(&tail.scores, &expected);
     assert_eq!(tail.prefix.expect("published prefix").logical_length(), 7);
+
+    let base = prefix_for(&mut executor, &ids[..4]);
+    let base_scores = project(&weights[head], &hidden[3 * 12..4 * 12]);
+    assert_close(&logits_for(&mut executor, &base), &base_scores);
+    let selected = ready(
+        &mut executor
+            .append_choice_logits(&base, TokenChunk::all(&ids[4..]), &[12, 1])
+            .expect("branch"),
+    );
+    assert_close(&selected, &[expected[12], expected[1]]);
+    let appended = ready(
+        &mut executor
+            .append_known(&base, TokenChunk::all(&ids[4..]))
+            .expect("append"),
+    );
+    assert_close(&logits_for(&mut executor, &appended), &expected);
+    assert_close(&logits_for(&mut executor, &base), &base_scores);
 }
 
 fn prefix_for<B: InferenceOps>(

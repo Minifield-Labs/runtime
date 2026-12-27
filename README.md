@@ -4,7 +4,7 @@ Local inference in Rust on CPU, WebGPU, native Metal and native CUDA. One sequen
 
 ## Run a prediction
 
-Use [minifield-infer](crates/infer-cli/README.md) with one local source: `--model-dir DIR` containing `config.json` and `model.safetensors`, or `--gguf FILE` for a supported GGUF v3 file. The default backend is CPU.
+Use [minifield-infer](crates/infer-cli/README.md) with one local source: `--model-dir DIR` containing `config.json` and `model.safetensors`, or `--gguf FILE` for a supported GGUF v3 bundle. For split bundles, add `--companion FILE` and, only if needed, `--companion-config FILE` for missing media settings. No companion files are discovered automatically. The default backend is CPU.
 
 ```sh
 printf 'Hello' | cargo run --locked --release -p minifield-infer -- \

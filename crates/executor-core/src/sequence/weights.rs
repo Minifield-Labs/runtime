@@ -20,6 +20,7 @@ use crate::{
 pub use crate::loaders::safetensors::{detect_weight_format, parse_tensor_quantization};
 
 const CONFIG_NAME: &str = "sequence";
+const TOKEN_EMBEDDING: &str = "model.embed_tokens";
 
 /// Stored weight representation for a sequence asset.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -58,6 +59,7 @@ impl WeightFormat {
 pub enum ModelWeightRole {
     TokenEmbedding,
     TiedLmHead,
+    UntiedLmHead,
     ClassificationHead,
     EmbeddingNorm,
     Layer { index: usize, role: LayerWeightRole },
@@ -85,11 +87,20 @@ pub enum LayerWeightRole {
 }
 
 impl ModelWeightRole {
+    fn lm_head(tied: bool) -> (Self, &'static str) {
+        if tied {
+            (Self::TiedLmHead, TOKEN_EMBEDDING)
+        } else {
+            (Self::UntiedLmHead, "lm_head")
+        }
+    }
+
     /// Logical spelling is used only during planning, never in the recorder.
     fn logical_name(self, prefix: &str) -> String {
         let suffix = match self {
             Self::TokenEmbedding => "token_embedding",
             Self::TiedLmHead => "tied_lm_head",
+            Self::UntiedLmHead => "untied_lm_head",
             Self::ClassificationHead => "classification_head",
             Self::EmbeddingNorm => "embedding_norm",
             Self::Layer { index, role } => {
@@ -309,17 +320,11 @@ impl ModelWeightPlan {
         let hidden = u64::from(config.hidden_size);
         let vocab = u64::from(config.vocab_size);
         if vocab != 0 {
-            inventory.add(
-                ModelWeightRole::TokenEmbedding,
-                "model.embed_tokens",
-                &[vocab, hidden],
-            )?;
+            let shape = [vocab, hidden];
+            inventory.add(ModelWeightRole::TokenEmbedding, TOKEN_EMBEDDING, &shape)?;
             if with_output && config.num_labels.is_none() {
-                inventory.add(
-                    ModelWeightRole::TiedLmHead,
-                    "model.embed_tokens",
-                    &[vocab, hidden],
-                )?;
+                let (role, name) = ModelWeightRole::lm_head(config.tie_embedding);
+                inventory.add(role, name, &shape)?;
             }
         }
         inventory.add(
@@ -348,7 +353,7 @@ impl ModelWeightPlan {
         })
     }
 
-    pub(super) fn pointer_backbone(
+    pub(crate) fn pointer_backbone(
         config: SequenceModelConfig,
         format: WeightFormat,
         overrides: &HashMap<String, WeightFormat>,
@@ -937,7 +942,7 @@ impl<Buffer> ModelTypedWeights<Buffer> {
         if self.classes().is_some() {
             ModelWeightRole::ClassificationHead
         } else {
-            ModelWeightRole::TiedLmHead
+            ModelWeightRole::lm_head(self.config.tie_embedding).0
         }
     }
 

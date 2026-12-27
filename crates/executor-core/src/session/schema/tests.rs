@@ -9,6 +9,8 @@ use serde_json::json;
 use super::*;
 use crate::{ParsedTensor, loaders::gguf::GgufLoadTask};
 
+mod companion;
+
 const LIMITS: LoaderLimits = LoaderLimits {
     max_asset_bytes: 1 << 20,
     max_header_bytes: 1 << 16,
@@ -271,7 +273,7 @@ impl Fixture {
         let options = GgufOptions {
             repack_int8: repack,
         };
-        let plan = BundlePlan::gguf(&mut index, options, LIMITS)?;
+        let plan = BundlePlan::gguf(&mut index, options, LIMITS, None)?;
         // The adapter also checks that the physical inventory is exhausted before upload.
         let _task =
             GgufLoadTask::<CpuBackend>::begin(index, Rc::from(bytes), plan.merged()?, options)?;
@@ -285,6 +287,10 @@ fn text(bytes: &mut Vec<u8>, value: &str) {
 }
 
 fn gguf_bytes(fixture: &Fixture) -> Vec<u8> {
+    gguf_data(fixture, |_, _| {})
+}
+
+fn gguf_data(fixture: &Fixture, mut fill: impl FnMut(&str, &mut [u8])) -> Vec<u8> {
     let mut bytes = b"GGUF\x03\0\0\0".to_vec();
     bytes.extend_from_slice(&(fixture.gguf_tensors.len() as u64).to_le_bytes());
     bytes.extend_from_slice(&(fixture.kv.len() as u64).to_le_bytes());
@@ -318,6 +324,7 @@ fn gguf_bytes(fixture: &Fixture) -> Vec<u8> {
         }
     }
     let mut offset = 0_u64;
+    let mut extents = Vec::with_capacity(fixture.gguf_tensors.len());
     for (name, dims) in &fixture.gguf_tensors {
         text(&mut bytes, name);
         bytes.extend_from_slice(&u32::try_from(dims.len()).expect("rank").to_le_bytes());
@@ -328,17 +335,22 @@ fn gguf_bytes(fixture: &Fixture) -> Vec<u8> {
         bytes.extend_from_slice(&(if packed { 8_u32 } else { 0 }).to_le_bytes());
         bytes.extend_from_slice(&offset.to_le_bytes());
         let elements = dims.iter().product::<u64>();
+        let start = offset;
         offset += if packed {
             elements / 32 * 34
         } else {
             elements * 4
         };
+        extents.push((name, start..offset));
         offset = offset.next_multiple_of(32);
     }
-    bytes.resize(
-        bytes.len().next_multiple_of(32) + usize::try_from(offset).expect("data size"),
-        0,
-    );
+    let base = bytes.len().next_multiple_of(32);
+    bytes.resize(base + usize::try_from(offset).expect("data size"), 0);
+    for (name, range) in extents {
+        let start = base + usize::try_from(range.start).expect("offset");
+        let end = base + usize::try_from(range.end).expect("end");
+        fill(name, &mut bytes[start..end]);
+    }
     bytes
 }
 

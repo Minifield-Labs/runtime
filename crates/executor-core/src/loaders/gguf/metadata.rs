@@ -3,7 +3,7 @@
 use super::{
     BTreeMap, BTreeSet, Cursor, Encoding, ExecutorError, Gguf, HashMap, LayerKind, LoaderLimits,
     ModelWeightPlan, NormStyle, NumericalMode, Result, SequenceModelConfig, SequenceStorageDType,
-    Shape, Tensor, Value, WeightFormat, reserved,
+    Shape, Value, WeightFormat, reserved,
 };
 use serde_json::{Map, Number};
 
@@ -151,6 +151,42 @@ fn suffix(key: &str) -> Option<&str> {
     })
 }
 
+// Companion headers may put sequence geometry directly under the encoder
+// or generation scope. Keep media-specific fields out of the backbone.
+fn media_key(component: &str, local: &str, field: Option<&str>) -> Option<String> {
+    let target = if component == "gen.audio." {
+        "predictor."
+    } else {
+        component
+    };
+    if component == "audio." && local == "num_mel_bins" {
+        return Some("audio.mel_bins".to_owned());
+    }
+    if let Some(field) = field
+        && local.starts_with("sequence.")
+    {
+        return Some(format!("{target}sequence.{field}"));
+    }
+    if field.is_none() && local.split('.').any(|segment| segment == "tokenizer") {
+        return None;
+    }
+    if matches!(component, "audio." | "gen.audio.") {
+        if local == "attention.layer_norm_epsilon" {
+            return Some(format!("{target}sequence.attention.layer_norm_rms_epsilon"));
+        }
+        if field == Some(local)
+            && (matches!(
+                local,
+                "block_count" | "embedding_length" | "feed_forward_length"
+            ) || local.starts_with("attention.")
+                || local.starts_with("rope."))
+        {
+            return Some(format!("{target}sequence.{local}"));
+        }
+    }
+    Some(format!("{target}{local}"))
+}
+
 fn normalized(key: &str) -> Result<Option<String>> {
     if matches!(key, "general.alignment" | "general.architecture") {
         return Ok(Some(key.to_owned()));
@@ -158,21 +194,22 @@ fn normalized(key: &str) -> Result<Option<String>> {
     let field = suffix(key);
     let mut path = key;
     loop {
-        if let Some(component) = COMPONENTS.iter().find(|prefix| path.starts_with(**prefix)) {
+        match path {
+            "has_audio_encoder" => return Ok(Some("audio.enabled".to_owned())),
+            "has_gen_audio_encoder" => return Ok(Some("predictor.enabled".to_owned())),
+            _ => {}
+        }
+        if let Some(component) = COMPONENTS
+            .into_iter()
+            .chain(["gen.audio."])
+            .find(|prefix| path.starts_with(*prefix))
+        {
             if path.split('.').count() > 16 {
                 return Err(ExecutorError::InvalidLayout(
                     "GGUF metadata nesting is too deep",
                 ));
             }
-            let local = &path[component.len()..];
-            if let Some(field) = field {
-                if local.starts_with("sequence.") {
-                    return Ok(Some(format!("{component}sequence.{field}")));
-                }
-            } else if local.split('.').any(|segment| segment == "tokenizer") {
-                return Ok(None);
-            }
-            return Ok(Some(path.to_owned()));
+            return Ok(media_key(component, &path[component.len()..], field));
         }
         let Some((_, next)) = path.split_once('.') else {
             break;
@@ -186,17 +223,17 @@ pub(super) fn read(
     cursor: &mut Cursor<'_>,
     count: usize,
     limits: LoaderLimits,
+    budget: &mut u64,
 ) -> Result<(BTreeMap<String, Value>, usize)> {
     let mut values = BTreeMap::new();
     let mut keys = BTreeSet::new();
-    let mut budget = limits.max_retained_host_bytes;
     for _ in 0..count {
         let key = cursor.name(limits.max_tensor_name_bytes)?;
         if !keys.insert(key) {
             return Err(ExecutorError::DuplicateName);
         }
         let field = normalized(key)?;
-        let value = cursor.value(field.is_some(), &mut budget)?;
+        let value = cursor.value(field.is_some(), budget)?;
         if let Some(field) = field
             && values.insert(field, value).is_some()
         {
@@ -282,6 +319,14 @@ fn divide(width: u32, heads: u32) -> Result<u32> {
 struct Scope<'a> {
     file: &'a Gguf,
     prefix: &'a str,
+    // Only the initial parse needs access to frequency payloads.
+    bytes: Option<&'a [u8]>,
+}
+
+pub(super) struct RotaryGeometry {
+    width: u32,
+    head_dim: u32,
+    theta: f32,
 }
 
 impl<'a> Scope<'a> {
@@ -359,7 +404,7 @@ impl<'a> Scope<'a> {
         let mut sandwich = None;
         let mut qk_norm = None;
         let mut gate = None;
-        let mut attention = None;
+        let mut projections = None;
         for index in 0..count {
             let prefix = format!("{}model.layers.{index}.", self.prefix);
             let role = |key: &str| self.file.tensor_shape(&format!("{prefix}{key}.weight"));
@@ -398,18 +443,23 @@ impl<'a> Scope<'a> {
                 agree(&mut qk_norm, role("self_attn.k_layernorm").is_some())?;
                 let projection = role("self_attn.gate_proj");
                 agree(&mut gate, projection.is_some())?;
-                if attention.is_none() {
-                    attention = Some(self.attention(
+                if projections.is_none() {
+                    projections = Some((
                         role("self_attn.q_proj").ok_or(ExecutorError::MissingRequiredTensor)?,
                         role("self_attn.k_proj").ok_or(ExecutorError::MissingRequiredTensor)?,
                         query_norm_shape,
                         projection,
-                    )?);
+                    ));
                 }
                 layers.push(LayerKind::FullAttention);
             }
         }
-        self.apply_pattern(&mut layers)?;
+        let sliding_window = self.apply_pattern(&mut layers)?;
+        let kv_heads = self.kv_heads(&layers)?;
+        let attention = match projections {
+            Some((q, k, norm, gate)) => self.attention(q, k, norm, gate, kv_heads)?,
+            None => Attention::default(),
+        };
         let sandwich = sandwich.unwrap_or(false);
         let qk_norm = qk_norm.unwrap_or(false);
         let gate = gate.unwrap_or(false);
@@ -424,6 +474,18 @@ impl<'a> Scope<'a> {
             flag,
             gate,
         )?;
+        Ok(Inventory {
+            layers,
+            conv_width,
+            sliding_window,
+            norm_style: self.norm_style(sandwich)?,
+            qk_norm,
+            gate,
+            attention,
+        })
+    }
+
+    fn norm_style(&self, sandwich: bool) -> Result<NormStyle> {
         let norm_style = if sandwich {
             NormStyle::SandwichNorm
         } else {
@@ -441,14 +503,32 @@ impl<'a> Scope<'a> {
                 ));
             }
         }
-        Ok(Inventory {
-            layers,
-            conv_width,
-            norm_style,
-            qk_norm,
-            gate,
-            attention: attention.unwrap_or_default(),
-        })
+        Ok(norm_style)
+    }
+
+    fn kv_heads(&self, layers: &[LayerKind]) -> Result<Option<u32>> {
+        let counts = match self.value("attention.head_count_kv") {
+            Some(Value::Array(counts)) => counts,
+            scalar => return scalar.map(dimension).transpose(),
+        };
+        if counts.len() != layers.len() {
+            return Err(ExecutorError::InvalidShape(
+                "GGUF KV head counts must cover all blocks",
+            ));
+        }
+        let mut heads = None;
+        for (count, layer) in counts.iter().zip(layers) {
+            let count = dimension(count)?;
+            if (count == 0) != (*layer == LayerKind::ShortConv) {
+                return Err(ExecutorError::InvalidShape(
+                    "GGUF KV head counts must be zero exactly on convolution blocks",
+                ));
+            }
+            if count != 0 {
+                agree(&mut heads, count)?;
+            }
+        }
+        Ok(heads)
     }
 
     fn attention(
@@ -457,6 +537,7 @@ impl<'a> Scope<'a> {
         key: Shape,
         norm: Option<Shape>,
         gate: Option<Shape>,
+        kv_heads: Option<u32>,
     ) -> Result<Attention> {
         let q = dim(query, 0)?;
         let k = dim(key, 0)?;
@@ -478,7 +559,7 @@ impl<'a> Scope<'a> {
         if let Some(heads) = self.number("attention.head_count")? {
             agree(&mut size, divide(q, heads)?)?;
         }
-        if let Some(heads) = self.number("attention.head_count_kv")? {
+        if let Some(heads) = kv_heads {
             agree(&mut size, divide(k, heads)?)?;
         }
         let size = size.ok_or(ExecutorError::InvalidShape(
@@ -491,9 +572,23 @@ impl<'a> Scope<'a> {
         })
     }
 
-    fn apply_pattern(&self, layers: &mut [LayerKind]) -> Result<()> {
-        let declaration = self.value("attention.sliding").map(flag).transpose()?;
+    fn apply_pattern(&self, layers: &mut [LayerKind]) -> Result<Option<u32>> {
+        let mut declaration = self.value("attention.sliding").map(flag).transpose()?;
         let pattern = self.value("attention.sliding_window_pattern");
+        let mut window = self.number("attention.sliding_window")?;
+        // An encoder window applies to every attention block. Resolve it here
+        // both for initial rotary validation and after companion metadata merges.
+        if self.prefix == "audio.sequence."
+            && let Some(size) = self.file.metadata.get("audio.window_size")
+        {
+            if declaration.is_some() || pattern.is_some() || window.is_some() {
+                return Err(ExecutorError::InvalidArgument(
+                    "ambiguous audio window declaration",
+                ));
+            }
+            declaration = Some(true);
+            window = Some(dimension(size)?);
+        }
         let mut ordinal = 0;
         if let Some(Value::Array(values)) = pattern
             && values.len() != layers.len()
@@ -529,6 +624,58 @@ impl<'a> Scope<'a> {
                 "conflicting GGUF sliding declaration",
             ));
         }
+        Ok(window)
+    }
+
+    fn table_width(
+        &self,
+        key: &str,
+        alias: &str,
+        head_dim: u32,
+        theta: f32,
+        extent: &mut Option<u32>,
+    ) -> Result<()> {
+        if self.file.frequencies.is_empty() {
+            return Ok(());
+        }
+        let mut found = false;
+        for field in [key, alias] {
+            let name = format!("{}{field}", self.prefix);
+            let Some(&tensor) = self.file.frequencies.get(&name) else {
+                continue;
+            };
+            if found {
+                return Err(ExecutorError::DuplicateName);
+            }
+            found = true;
+            if tensor.shape.rank() != 1 || tensor.encoding != Encoding::F32 {
+                return Err(ExecutorError::InvalidShape(
+                    "GGUF rotary frequencies require an F32 vector",
+                ));
+            }
+            let raw = twice(dim(tensor.shape, 0)?)?;
+            if raw > head_dim {
+                return Err(ExecutorError::InvalidShape(
+                    "GGUF rotary table exceeds head width",
+                ));
+            }
+            let active = if let Some(geometry) = self.file.rotary_widths.get(&name) {
+                if geometry.head_dim != head_dim || geometry.theta.to_bits() != theta.to_bits() {
+                    return Err(ExecutorError::InvalidShape("GGUF rotary geometry changed"));
+                }
+                geometry.width
+            } else {
+                let bytes = self.bytes.ok_or(ExecutorError::MissingRequiredTensor)?;
+                active_width(tensor.bytes(bytes)?, head_dim, theta, field == key)?
+            };
+            // A mask can be accompanied by the physical table width or by
+            // its active width. Only the latter controls execution.
+            if *extent == Some(raw) {
+                *extent = Some(active);
+            } else {
+                agree(extent, active)?;
+            }
+        }
         Ok(())
     }
 
@@ -543,14 +690,7 @@ impl<'a> Scope<'a> {
             ("rope.dimension_count", "rope.freqs", "rope.inv_freq")
         };
         let mut extent = self.number(dimension_key)?;
-        if let Some(tensor) = self.file.frequencies.get(&format!("{}{key}", self.prefix)) {
-            if tensor.shape.rank() != 1 || tensor.encoding != Encoding::F32 {
-                return Err(ExecutorError::InvalidShape(
-                    "GGUF rotary frequencies require an F32 vector",
-                ));
-            }
-            agree(&mut extent, twice(dim(tensor.shape, 0)?)?)?;
-        }
+        self.table_width(key, alias, head_dim, theta, &mut extent)?;
         for name in [key, alias] {
             if let Some(value) = self.value(name) {
                 let vector = value.as_array().ok_or(ExecutorError::InvalidShape(
@@ -593,11 +733,27 @@ impl<'a> Scope<'a> {
         Ok(())
     }
 
+    fn embedding_tied(&self, vocab: u32, replacement: bool) -> Result<bool> {
+        let separate = self.shape("lm_head.weight").is_some();
+        if separate && (vocab == 0 || replacement) {
+            return Err(ExecutorError::UnexpectedTensor);
+        }
+        let mut declared = self.scalar(&["tie_embedding", "tie_word_embeddings"], flag)?;
+        if replacement && vocab != 0 {
+            // A classifier or pointer uses the table for input only.
+            return Ok(declared.unwrap_or(true));
+        }
+        let tied = vocab != 0 && !separate;
+        agree(&mut declared, tied)?;
+        Ok(tied)
+    }
+
     fn config(&self) -> Result<SequenceModelConfig> {
         self.check_rope_scaling()?;
         let Inventory {
             layers,
             conv_width,
+            sliding_window,
             norm_style,
             qk_norm,
             gate,
@@ -617,7 +773,8 @@ impl<'a> Scope<'a> {
         self.check(&["embedding_length"], dimension, hidden)?;
         self.check(&["feed_forward_length"], dimension, intermediate)?;
         self.check(&["vocab_size"], dimension, vocab)?;
-        self.check(&["tie_embedding", "tie_word_embeddings"], flag, vocab != 0)?;
+        let pointer = self.prefix.is_empty() && self.value("pointer_head.projection_dim").is_some();
+        let tie_embedding = self.embedding_tied(vocab, pointer || labels.is_some())?;
         if let Some(declared) = self.number("num_labels")?
             && labels != Some(declared)
         {
@@ -657,8 +814,8 @@ impl<'a> Scope<'a> {
             sliding_rope_theta,
             rope_dim: self.rotary_dim(false, attention.size, rope_theta)?,
             sliding_rope_dim: self.rotary_dim(true, attention.size, sliding_rope_theta)?,
-            sliding_window: self.number("attention.sliding_window")?,
-            tie_embedding: vocab != 0,
+            sliding_window,
+            tie_embedding,
             norm_epsilon,
             block_norm_epsilon: self
                 .scalar(&["block_norm_eps"], positive)?
@@ -670,14 +827,23 @@ impl<'a> Scope<'a> {
             numerical_mode: NumericalMode::F32ReciprocalSqrtMultiply,
             weight_storage_dtype: SequenceStorageDType::F32,
         };
+        self.validate_plan(&config, pointer)?;
+        Ok(config)
+    }
+
+    fn validate_plan(&self, config: &SequenceModelConfig, pointer: bool) -> Result<()> {
         // Reuse the shared role inventory to validate every projection, kernel
         // and vector, even those not used to infer a dimension above.
-        let plan = ModelWeightPlan::for_component(
-            config.clone(),
-            self.prefix,
-            WeightFormat::Dense,
-            &HashMap::new(),
-        )?;
+        let plan = if pointer {
+            ModelWeightPlan::pointer_backbone(config.clone(), WeightFormat::Dense, &HashMap::new())?
+        } else {
+            ModelWeightPlan::for_component(
+                config.clone(),
+                self.prefix,
+                WeightFormat::Dense,
+                &HashMap::new(),
+            )?
+        };
         for requirement in &plan.generic_plan().requirements {
             let tensor = self
                 .file
@@ -690,7 +856,7 @@ impl<'a> Scope<'a> {
                 ));
             }
         }
-        Ok(config)
+        Ok(())
     }
 }
 
@@ -704,6 +870,7 @@ struct Attention {
 struct Inventory {
     layers: Vec<LayerKind>,
     conv_width: Option<u32>,
+    sliding_window: Option<u32>,
     norm_style: NormStyle,
     qk_norm: bool,
     gate: bool,
@@ -748,7 +915,29 @@ fn check_prefix(prefix: &str) -> Result<()> {
 impl Gguf {
     pub fn sequence_config(&self, prefix: &str) -> Result<SequenceModelConfig> {
         check_prefix(prefix)?;
-        Scope { file: self, prefix }.config()
+        Scope {
+            file: self,
+            prefix,
+            bytes: None,
+        }
+        .config()
+    }
+
+    pub(crate) fn insert_media_metadata(&mut self, key: String, value: Value) -> Result<()> {
+        if !COMPONENTS[..3].iter().any(|prefix| key.starts_with(prefix))
+            || key.split('.').any(str::is_empty)
+        {
+            return Err(ExecutorError::InvalidLayout(
+                "expected scoped GGUF media metadata",
+            ));
+        }
+        match self.metadata.entry(key) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(value);
+                Ok(())
+            }
+            std::collections::btree_map::Entry::Occupied(_) => Err(ExecutorError::DuplicateName),
+        }
     }
 
     /// Materialize just this component. A missing component is an empty object.
@@ -786,32 +975,57 @@ impl Gguf {
         Ok(Value::Object(result))
     }
 
-    pub(super) fn validate_frequencies(&self, bytes: &[u8]) -> Result<()> {
-        for (name, tensor) in &self.frequencies {
-            let (prefix, sliding) = if let Some(prefix) = name.strip_suffix("rope.freqs_swa") {
-                (prefix, true)
+    pub(super) fn validate_frequencies(&mut self, bytes: &[u8]) -> Result<()> {
+        for name in self.frequencies.keys() {
+            let (prefix, field) = name
+                .rsplit_once("rope.")
+                .ok_or(ExecutorError::InvalidLayout("GGUF frequency scope"))?;
+            let config = Scope {
+                file: self,
+                prefix,
+                bytes: Some(bytes),
+            }
+            .config()?;
+            let (width, theta) = if field.ends_with("_swa") {
+                (config.sliding_rope_dim, config.sliding_rope_theta)
             } else {
-                (
-                    name.strip_suffix("rope.freqs")
-                        .ok_or(ExecutorError::InvalidLayout("GGUF frequency scope"))?,
-                    false,
-                )
+                (config.rope_dim, config.rope_theta)
             };
-            let config = self.sequence_config(prefix)?;
-            let theta = if sliding {
-                config.sliding_rope_theta
-            } else {
-                config.rope_theta
-            };
-            validate_tensor(*tensor, bytes, config.head_dim, theta)?;
+            self.rotary_widths.insert(
+                name.clone(),
+                RotaryGeometry {
+                    width,
+                    head_dim: config.head_dim,
+                    theta,
+                },
+            );
         }
         Ok(())
     }
 }
 
-fn validate_tensor(tensor: Tensor, bytes: &[u8], head_dim: u32, theta: f32) -> Result<()> {
-    for (index, word) in tensor.bytes(bytes)?.as_chunks::<4>().0.iter().enumerate() {
+fn active_width(bytes: &[u8], head_dim: u32, theta: f32, allow_divisors: bool) -> Result<u32> {
+    let words = bytes.as_chunks::<4>().0;
+    if allow_divisors {
+        // Unit divisors retain the unscaled base. Only a contiguous suffix
+        // may suppress pairs; a table of arbitrary scales is not a mask.
+        let active = words
+            .iter()
+            .take_while(|word| **word == 1_f32.to_le_bytes())
+            .count();
+        if active != 0
+            && words[active..].iter().all(|word| {
+                let divisor = f32::from_le_bytes(*word);
+                divisor.is_finite() && divisor >= 1e10
+            })
+        {
+            return twice(
+                u32::try_from(active).map_err(|_| ExecutorError::Overflow("GGUF active pairs"))?,
+            );
+        }
+    }
+    for (index, word) in words.iter().enumerate() {
         check_frequency(index, f64::from(f32::from_le_bytes(*word)), head_dim, theta)?;
     }
-    Ok(())
+    twice(u32::try_from(words.len()).map_err(|_| ExecutorError::Overflow("GGUF rotary pairs"))?)
 }

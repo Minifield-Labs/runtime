@@ -1,7 +1,6 @@
-//! Media names only. Transformer aliases, layout reversal, slice bounds and
-//! the final physical source accounting belong to the common GGUF adapter.
+//! Adapt scoped GGUF metadata and checked physical roles to the common graph.
 
-use minifield_engine_api::{ExecutorError, Result};
+use minifield_engine_api::{ExecutorError, Result, Shape};
 use serde_json::Value;
 
 use super::{
@@ -9,13 +8,19 @@ use super::{
     optional_object, positive, predictor_books,
 };
 
+mod sidecar;
+
 impl BundlePlan {
     pub(crate) fn gguf(
         index: &mut Gguf,
         options: GgufOptions,
         limits: LoaderLimits,
+        config: Option<&[u8]>,
     ) -> Result<Self> {
         limits.validate()?;
+        if let Some(bytes) = config {
+            sidecar::merge(index, bytes, limits)?;
+        }
         let Value::Object(mut root) = index.component_json("")? else {
             return Err(ExecutorError::InvalidArgument("invalid GGUF root metadata"));
         };
@@ -25,7 +30,41 @@ impl BundlePlan {
                     "invalid GGUF component metadata",
                 ));
             };
+            if let Some(enabled) = fields.remove("enabled") {
+                match enabled {
+                    Value::Bool(false) if fields.is_empty() => continue,
+                    Value::Bool(true) => {
+                        child(&mut fields, "sequence")?;
+                    }
+                    _ => {
+                        return Err(ExecutorError::InvalidArgument(
+                            "conflicting GGUF encoder declaration",
+                        ));
+                    }
+                }
+            }
+            if index.has_tensor(&format!("{name}.sequence.model.embedding_norm.weight")) {
+                child(&mut fields, "sequence")?;
+            }
+            if let Some(sequence) = optional_object(&fields, "sequence")?
+                && sequence.contains_key("norm_eps")
+                && optional_object(sequence, "attention")?
+                    .is_some_and(|attention| attention.contains_key("layer_norm_rms_epsilon"))
+            {
+                return Err(ExecutorError::DuplicateName);
+            }
+            match name {
+                "audio" => audio(index, &mut fields)?,
+                "predictor" => predictor(index, &mut fields, limits)?,
+                _ => codec(index, &mut fields)?,
+            }
             if !fields.is_empty() {
+                if fields.contains_key("projection_dim") {
+                    let root_norm = index
+                        .tensor_shape("model.embedding_norm.weight")
+                        .ok_or(ExecutorError::MissingRequiredTensor)?;
+                    declare(&mut fields, "projection_dim", root_norm.dim(0)?)?;
+                }
                 normalize_array(&mut fields, "levels")?;
                 normalize_array(&mut fields, "reveal_schedule")?;
                 if root.insert(name.into(), Value::Object(fields)).is_some() {
@@ -33,7 +72,6 @@ impl BundlePlan {
                 }
             }
         }
-        companion_aliases(index, &root, limits)?;
         let overrides = index.quantization(options)?;
         let format = if overrides.values().any(|scheme| scheme.is_packed()) {
             WeightFormat::MixedV1
@@ -42,6 +80,109 @@ impl BundlePlan {
         };
         Planner::new(Source::Gguf(index), format, overrides, limits).build(&root)
     }
+}
+
+fn child<'a>(fields: &'a mut Object, key: &'static str) -> Result<&'a mut Object> {
+    fields
+        .entry(key)
+        .or_insert_with(|| Value::Object(Object::new()))
+        .as_object_mut()
+        .ok_or(ExecutorError::InvalidArgument(key))
+}
+
+// A declared dimension is a constraint, never a replacement for physical shape.
+fn declare(fields: &mut Object, key: &'static str, observed: u64) -> Result<()> {
+    if fields
+        .entry(key)
+        .or_insert_with(|| observed.into())
+        .as_u64()
+        != Some(observed)
+    {
+        return Err(ExecutorError::InvalidShape(
+            "GGUF media dimensions disagree",
+        ));
+    }
+    Ok(())
+}
+
+fn ranked(shape: Shape, rank: u8) -> Result<Shape> {
+    if shape.rank() != rank {
+        return Err(ExecutorError::InvalidShape(
+            "invalid GGUF media tensor rank",
+        ));
+    }
+    Ok(shape)
+}
+
+fn audio(index: &Gguf, fields: &mut Object) -> Result<()> {
+    if fields.contains_key("window_size") {
+        child(fields, "sequence")?;
+    }
+    if let Some(shape) = index.tensor_shape("audio.downsampler.conv_in.weight") {
+        let down = child(fields, "downsampler")?;
+        declare(down, "stem_channels", ranked(shape, 4)?.dim(0)?)?;
+        let out = index
+            .tensor_shape("audio.downsampler.lin_out.weight")
+            .ok_or(ExecutorError::MissingRequiredTensor)?;
+        declare(down, "output_size", ranked(out, 2)?.dim(0)?)?;
+    }
+    if let Some(shape) = index.tensor_shape("audio.projector.linear1.weight") {
+        declare(
+            child(fields, "projector")?,
+            "hidden_size",
+            ranked(shape, 2)?.dim(0)?,
+        )?;
+    }
+    Ok(())
+}
+
+fn predictor(index: &mut Gguf, fields: &mut Object, limits: LoaderLimits) -> Result<()> {
+    const INPUT: &str = "a.gen.code.embd.weight";
+    const OUTPUT: &str = "a.gen.code.out_embd.weight";
+    if let Some(shape) = index.tensor_shape(INPUT) {
+        declare(fields, "codebook_count", ranked(shape, 3)?.dim(0)?)?;
+        declare(fields, "vocab_size", shape.dim(1)?)?;
+    } else if let Some(shape) = index.tensor_shape("predictor.codebook_embds.0.weight") {
+        declare(fields, "vocab_size", ranked(shape, 2)?.dim(0)?)?;
+    }
+    if let Some(shape) = index.tensor_shape("predictor.head_norm.weight") {
+        declare(fields, "codebook_count", ranked(shape, 2)?.dim(0)?)?;
+    }
+    for (stem, source) in [("codebook_embds", INPUT), ("out_embds", OUTPUT)] {
+        if index.has_tensor(source) {
+            let count = predictor_books(fields, limits)?;
+            let vocab = positive(fields, "vocab_size")?;
+            index.alias_stack(&format!("predictor.{stem}"), source, count, vocab)?;
+        }
+    }
+    Ok(())
+}
+
+fn codec(index: &Gguf, fields: &mut Object) -> Result<()> {
+    if let Some(table) = index.tensor_shape("codec.codebook.weight") {
+        declare(fields, "codebook_size", ranked(table, 2)?.dim(0)?)?;
+        declare(fields, "fsq_dim", table.dim(1)?)?;
+    }
+    let input = if let Some(projection) = index.tensor_shape("codec.quant_proj.weight") {
+        declare(fields, "projection_size", ranked(projection, 2)?.dim(0)?)?;
+        Some(projection)
+    } else {
+        index.tensor_shape("codec.input_proj.weight")
+    };
+    if let Some(shape) = input
+        && fields.contains_key("fsq_dim")
+    {
+        let width = ranked(shape, 2)?.dim(1)?;
+        let dim = u64::from(positive(fields, "fsq_dim")?);
+        if !width.is_multiple_of(dim) {
+            return Err(ExecutorError::InvalidShape(
+                "unaligned GGUF codebook projection",
+            ));
+        }
+        declare(fields, "codebook_count", width / dim)?;
+    }
+    // Output rows determine the bin count but cannot distinguish odd from even FFTs.
+    Ok(())
 }
 
 // GGUF metadata arrays can use string entries for the decimal integers.
@@ -58,65 +199,6 @@ fn normalize_array(fields: &mut Object, name: &'static str) -> Result<()> {
                     .map_err(|_| ExecutorError::InvalidArgument(name))?;
                 *value = n.into();
             }
-        }
-    }
-    Ok(())
-}
-
-fn companion_aliases(index: &mut Gguf, root: &Object, limits: LoaderLimits) -> Result<()> {
-    for (canonical, source) in [
-        ("predictor.proj_in.weight", "a.gen.code.proj_in.weight"),
-        ("predictor.proj_in.bias", "a.gen.code.proj_in.bias"),
-        ("predictor.mask_embd.weight", "a.gen.code.mask_embd"),
-        ("predictor.head_norm.weight", "a.gen.code.head_norm.weight"),
-        (
-            "codec.codebook.weight",
-            "a.gen.wav.quant.first.codebook.weight",
-        ),
-        (
-            "codec.quant_proj.weight",
-            "a.gen.wav.quant.first.out_proj.weight",
-        ),
-        (
-            "codec.quant_proj.bias",
-            "a.gen.wav.quant.first.out_proj.bias",
-        ),
-        ("codec.input_proj.weight", "a.gen.wav.tfm.in_proj.weight"),
-        ("codec.input_proj.bias", "a.gen.wav.tfm.in_proj.bias"),
-        ("codec.output_proj.weight", "a.gen.wav.tfm.out_proj.weight"),
-        ("codec.output_proj.bias", "a.gen.wav.tfm.out_proj.bias"),
-    ] {
-        if index.has_tensor(source) {
-            index.alias(canonical, source, None)?;
-        }
-    }
-    for (stem, source) in [
-        ("codebook_embds", "a.gen.code.embd.weight"),
-        ("out_embds", "a.gen.code.out_embd.weight"),
-    ] {
-        let Some(shape) = index.tensor_shape(source) else {
-            continue;
-        };
-        let fields = optional_object(root, "predictor")?.ok_or(ExecutorError::UnexpectedTensor)?;
-        let count = predictor_books(fields, limits)?;
-        let vocab = positive(fields, "vocab_size")?;
-        // Each slice's final width is checked against the inferred sequence
-        // geometry in media_dtype, after all aliases have been registered.
-        if shape.rank() != 3
-            || shape.dim(0)? != u64::from(count)
-            || shape.dim(1)? != u64::from(vocab)
-            || shape.dim(2)? == 0
-        {
-            return Err(ExecutorError::InvalidShape(
-                "invalid stacked predictor table",
-            ));
-        }
-        for book in 0..count {
-            index.alias(
-                &format!("predictor.{stem}.{book}.weight"),
-                source,
-                Some(book),
-            )?;
         }
     }
     Ok(())

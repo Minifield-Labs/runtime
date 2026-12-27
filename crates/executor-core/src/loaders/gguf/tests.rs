@@ -103,6 +103,16 @@ impl Entry {
         }
     }
 
+    fn frequencies(name: &str, values: &[f32]) -> Self {
+        Self {
+            name: name.to_owned(),
+            canonical: name.to_owned(),
+            shape: vec![values.len() as u64],
+            kind: 0,
+            data: values.iter().copied().flat_map(f32::to_le_bytes).collect(),
+        }
+    }
+
     fn q8(name: &str, width: u64) -> Self {
         let mut data = Vec::new();
         for block in 0..i8::try_from(width / 32).expect("blocks") {
@@ -302,6 +312,344 @@ fn load(
         }
     }
     panic!("GGUF loader failed to finish")
+}
+
+fn gguf_scores(file: &File) -> Vec<f32> {
+    let (plan, task) = task_for(file);
+    let mut backend = cpu();
+    let loaded = load(task, &mut backend).expect("GGUF weights");
+    scores(backend, plan.bind(loaded).expect("bind"))
+}
+
+#[test]
+fn separate_output_projects_with_its_own_rows_and_checks_ties() {
+    let mut file = model();
+    let mut reference = gguf_scores(&file);
+    reference.reverse();
+    let mut head = Entry::dense("output.weight", "lm_head.weight", &[5, 12]);
+    head.data = file.tensors[0]
+        .data
+        .chunks_exact(12 * 4)
+        .rev()
+        .flatten()
+        .copied()
+        .collect();
+    file.tensors.push(head);
+    assert!(!file.config().expect("untied").tie_embedding);
+    assert_eq!(gguf_scores(&file), reference);
+    file.meta("tie_word_embeddings", json!(true));
+    assert!(file.config().is_err());
+    file.metadata.pop();
+    file.meta("tie_word_embeddings", json!(false));
+    assert_eq!(gguf_scores(&file), reference);
+    file.meta("tie_embedding", json!(true));
+    assert!(file.config().is_err());
+    file.metadata.pop();
+    file.tensors.pop();
+    assert!(file.config().is_err());
+    file.tensors
+        .push(Entry::dense("output.weight", "", &[12, 5]));
+    assert!(file.config().is_err());
+    file.tensors.pop();
+    file.tensors
+        .push(Entry::dense("output.weight", "", &[5, 12]));
+    file.tensors
+        .push(Entry::dense("classification_head.weight", "", &[3, 12]));
+    assert!(file.config().is_err());
+    file.tensors.pop();
+    file.tensors.remove(0);
+    assert!(file.config().is_err());
+}
+
+#[test]
+fn replacement_heads_accept_untied_inputs_but_exclude_vocabulary_projections() {
+    for pointer in [false, true] {
+        let mut file = model();
+        if pointer {
+            file.meta("pointer_head.projection_dim", json!(2));
+        } else {
+            file.tensors
+                .push(Entry::dense("classification_head.weight", "", &[3, 12]));
+        }
+        file.meta("tie_embedding", json!(false));
+        assert!(!file.config().expect("replacement head").tie_embedding);
+        file.tensors
+            .push(Entry::dense("output.weight", "", &[5, 12]));
+        assert!(file.config().is_err());
+    }
+}
+
+#[test]
+fn per_block_kv_counts_follow_the_operator_inventory_and_both_projections() {
+    let mut file = model();
+    file.layer(1, true);
+    file.layer(2, false);
+    file.meta("x.attention.sliding_window", json!(2));
+    file.meta(
+        "x.attention.sliding_window_pattern",
+        json!([false, false, true]),
+    );
+    let key = "x.attention.head_count_kv";
+    file.meta(key, json!(1));
+    let reference = gguf_scores(&file);
+    file.metadata.pop();
+    for invalid in [
+        json!([1, 0]),
+        json!([1, 0, 1, 0]),
+        json!([1, 1, 1]),
+        json!([1, 0, 0]),
+        json!([0, 0, 1]),
+        json!([1, 0, 2]),
+        json!([2, 0, 2]),
+        json!([true, false, true]),
+    ] {
+        file.meta(key, invalid);
+        assert!(file.config().is_err());
+        file.metadata.pop();
+    }
+    file.meta(key, json!([1, 0, 1]));
+    file.metadata
+        .retain(|(name, _)| name != "opaque.attention.head_count");
+    let config = file
+        .config()
+        .expect("infer solely from per-layer KV counts");
+    assert_eq!(
+        (
+            config.attention_heads,
+            config.key_value_heads,
+            config.head_dim
+        ),
+        (2, 1, 4)
+    );
+    assert_eq!(gguf_scores(&file), reference);
+    for name in ["blk.2.attn_v.weight", "blk.2.attn_k.weight"] {
+        let tensor = file
+            .tensors
+            .iter_mut()
+            .find(|t| t.name == name)
+            .expect("projection");
+        tensor.shape = vec![8, 6];
+        assert!(file.config().is_err());
+        file.tensors
+            .iter_mut()
+            .find(|t| t.name == name)
+            .expect("projection")
+            .shape = vec![4, 12];
+    }
+}
+
+#[test]
+fn rotary_divisors_select_active_pairs_for_full_and_sliding_logits() {
+    let mut file = model();
+    file.layer(1, false);
+    file.metadata
+        .retain(|(name, _)| name != "opaque.attention.head_count");
+    file.meta("x.attention.head_count", json!(1));
+    for tensor in &mut file.tensors {
+        if tensor.name.ends_with("attn_k.weight") || tensor.name.ends_with("attn_v.weight") {
+            *tensor = Entry::dense(&tensor.name, "", &[8, 12]);
+        }
+    }
+    file.meta("x.attention.sliding_window", json!(3));
+    file.meta("x.attention.sliding_window_pattern", json!([false, true]));
+    file.meta("x.rope.freq_base_swa", json!(16));
+    let both_full = gguf_scores(&file);
+    file.meta("x.rope.dimension_count", json!(4));
+    let partial = gguf_scores(&file);
+    assert_ne!(partial, both_full);
+    file.metadata.pop();
+    file.tensors.push(Entry::frequencies(
+        "rope_freqs.weight",
+        &[1.0, 1.0, 1e10, f32::MAX],
+    ));
+    for width in [None, Some(4), Some(8)] {
+        if let Some(width) = width {
+            file.meta("x.rope.dimension_count", json!(width));
+        }
+        let config = file.config().expect("masked rotation");
+        assert_eq!((config.rope_dim, config.sliding_rope_dim), (4, 8));
+        assert_eq!(gguf_scores(&file), partial);
+        if width.is_some() {
+            file.metadata.pop();
+        }
+    }
+    file.tensors.pop();
+    file.meta("x.rope.dimension_count_swa", json!(4));
+    let sliding_partial = gguf_scores(&file);
+    assert_ne!(sliding_partial, both_full);
+    file.metadata.pop();
+    file.tensors
+        .push(Entry::frequencies("rope_freqs.weight", &[1.0; 4]));
+    assert_eq!(gguf_scores(&file), both_full);
+    file.tensors.push(Entry::frequencies(
+        "rope_freqs_swa.weight",
+        &[1.0, 1.0, 1e10, 1e10],
+    ));
+    file.meta("x.rope.dimension_count_swa", json!(8));
+    assert_eq!(gguf_scores(&file), sliding_partial);
+    file.tensors.pop();
+    file.tensors.push(Entry::frequencies(
+        "rope.inv_freq_swa",
+        &[1.0, 0.5, 0.25, 0.125],
+    ));
+    assert_eq!(gguf_scores(&file), both_full);
+}
+
+#[test]
+fn rotary_tables_reject_non_masks_bad_raw_values_and_conflicting_widths() {
+    let mut file = scoped_tower();
+    file.tensors.pop();
+    let name = "codec.sequence.rope_freqs.weight";
+    for values in [
+        &[1.0, 1e10, 1.0][..],
+        &[1.0, 2.0],
+        &[1.0, 1e9],
+        &[1e10, 1e10],
+        &[1.0 + f32::EPSILON, 1e10],
+        &[1.0, f32::NAN],
+        &[1.0, f32::INFINITY],
+        &[1.0, -1e10],
+        &[1.0, 1.0, 1e10, 1e10, 1e10],
+    ] {
+        file.tensors.push(Entry::frequencies(name, values));
+        assert!(Gguf::parse(&file.binary(), limits()).is_err(), "{values:?}");
+        file.tensors.pop();
+    }
+    for (name, values) in [
+        ("rope.inv_freq", [1.0, 1e10]),
+        ("rope.inv_freq", [1.0, 1.0]),
+        ("rope_freqs.weight", [1.0, 0.2]),
+    ] {
+        file.tensors.push(Entry::frequencies(name, &values));
+        assert!(file.config().is_err());
+        file.tensors.pop();
+    }
+    file.tensors
+        .push(Entry::frequencies(name, &[1.0, 1e10, 1e10, 1e10]));
+    let bytes = file.binary();
+    let index = Gguf::parse(&bytes, limits()).expect("scoped mask");
+    assert_eq!(index.sequence_config("").expect("root").rope_dim, 4);
+    assert_eq!(
+        index
+            .sequence_config("codec.sequence.")
+            .expect("tower")
+            .rope_dim,
+        2
+    );
+    file.meta("codec.sequence.rope.dimension_count", json!(4));
+    assert!(Gguf::parse(&file.binary(), limits()).is_err());
+    file.metadata.pop();
+    file.meta("codec.sequence.rope.inv_freq", json!([1]));
+    let compatible = Gguf::parse(&file.binary(), limits()).expect("matching raw metadata");
+    assert_eq!(
+        compatible
+            .sequence_config("codec.sequence.")
+            .expect("tower")
+            .rope_dim,
+        2
+    );
+    file.tensors.pop();
+    file.tensors
+        .push(Entry::frequencies(name, &[1.0, 1.0, 1e10, 1e10]));
+    assert!(Gguf::parse(&file.binary(), limits()).is_err());
+}
+
+#[test]
+fn upload_rejects_changed_rotary_payload_even_when_both_tables_are_valid() {
+    let mut file = model();
+    file.tensors
+        .push(Entry::frequencies("rope_freqs.weight", &[1.0, 1e10]));
+    let mut bytes = file.binary();
+    let index = Gguf::parse(&bytes, limits()).expect("partial rotation");
+    let config = index.sequence_config("").expect("sequence");
+    let plan = ModelWeightPlan::from_config(config).expect("plan");
+    let last = bytes.len() - 4;
+    bytes[last..].copy_from_slice(&1_f32.to_le_bytes());
+    assert!(
+        GgufLoadTask::<CpuBackend>::begin(
+            index,
+            bytes.into(),
+            plan.generic_plan().clone(),
+            GgufOptions::default(),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn encoder_window_selects_sliding_geometry_before_frequency_validation() {
+    let mut file = model();
+    file.tensors.remove(0);
+    for tensor in &mut file.tensors {
+        tensor.name = format!("a.{}", tensor.name);
+    }
+    file.tensors
+        .push(Entry::frequencies("a.rope_freqs_swa.weight", &[1.0, 0.25]));
+    file.metadata.clear();
+    file.meta("anon.audio.attention.head_count", json!(2));
+    file.meta("anon.audio.attention.layer_norm_epsilon", json!(0.001));
+    file.meta("anon.audio.rope.freq_base_swa", json!(16));
+    file.meta("anon.audio.window_size", json!(3));
+    let index = Gguf::parse(&file.binary(), limits()).expect("sliding encoder table");
+    let config = index.sequence_config("audio.sequence.").expect("encoder");
+    assert_eq!(config.layers, [LayerKind::SlidingAttention]);
+    assert_eq!(config.sliding_window, Some(3));
+    assert_eq!(config.sliding_rope_dim, 4);
+    for (field, value) in [
+        ("sliding", json!(true)),
+        ("sliding", json!(false)),
+        ("sliding_window", json!(3)),
+        ("sliding_window_pattern", json!([true])),
+    ] {
+        file.meta(&format!("audio.sequence.attention.{field}"), value);
+        assert!(Gguf::parse(&file.binary(), limits()).is_err(), "{field}");
+        file.metadata.pop();
+    }
+}
+
+#[test]
+fn standard_media_geometry_stays_scoped_and_conflicting_aliases_reject() {
+    let mut file = model();
+    for (source, target) in [("audio", "audio"), ("gen.audio", "predictor")] {
+        let mut sequence = model();
+        sequence.tensors.remove(0);
+        for mut tensor in sequence.tensors {
+            tensor.name = format!("{target}.sequence.{}", tensor.name);
+            file.tensors.push(tensor);
+        }
+        for (field, value) in [
+            ("block_count", json!(1)),
+            ("embedding_length", json!(12)),
+            ("feed_forward_length", json!(16)),
+            ("attention.head_count_kv", json!([1])),
+            ("attention.layer_norm_epsilon", json!(0.001)),
+            ("rope.freq_base", json!(9)),
+        ] {
+            file.meta(&format!("anon.{source}.{field}"), value);
+        }
+    }
+    file.meta("anon.audio.num_mel_bins", json!(7));
+    file.meta("anon.has_audio_encoder", json!(true));
+    file.meta("anon.has_gen_audio_encoder", json!(true));
+    let index = Gguf::parse(&file.binary(), limits()).expect("independent components");
+    assert_eq!(index.sequence_config("").expect("root").head_dim, 4);
+    for name in ["audio", "predictor"] {
+        let config = index
+            .sequence_config(&format!("{name}.sequence."))
+            .expect("scoped");
+        assert_eq!(config.norm_epsilon.to_bits(), 0.001_f32.to_bits());
+        assert_eq!(config.key_value_heads, 1);
+        assert_eq!(
+            index.component_json(&format!("{name}.")).expect("media")["enabled"],
+            true
+        );
+    }
+    assert_eq!(
+        index.component_json("audio.").expect("audio")["mel_bins"],
+        7
+    );
+    file.meta("predictor.sequence.embedding_length", json!(11));
+    assert!(Gguf::parse(&file.binary(), limits()).is_err());
 }
 
 #[test]

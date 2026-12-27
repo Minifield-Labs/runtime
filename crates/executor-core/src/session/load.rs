@@ -8,7 +8,7 @@ use crate::{
     LoadRequest, LoaderError, LoaderLimits, LoaderPoll, StorageDType, TypedWeights, WeightFormat,
     WeightLoadTask, WeightPlan,
     loaders::{
-        gguf::{Gguf, GgufLoadTask, GgufOptions},
+        gguf::{GgufLoadTask, GgufOptions},
         safetensors,
     },
 };
@@ -79,19 +79,27 @@ impl BundleInventory {
     }
 }
 
-struct Publication {
+struct Publication<Buffer> {
     bundle: BundlePlan,
     inventory: BundleInventory,
+    predictor_scale: Option<Buffer>,
 }
 
-impl Publication {
+impl<Buffer> Publication<Buffer> {
     fn prepare(mut bundle: BundlePlan) -> Result<(Box<Self>, WeightPlan)> {
         let merged = bundle.merged()?;
         let inventory = BundleInventory::collect(&bundle, &merged)?;
         // Component plans already carry the resolved encodings. Do not keep a second
         // per-name lookup table alive for the duration of the upload.
         bundle.quantization = std::collections::HashMap::new();
-        Ok((Box::new(Self { bundle, inventory }), merged))
+        Ok((
+            Box::new(Self {
+                bundle,
+                inventory,
+                predictor_scale: None,
+            }),
+            merged,
+        ))
     }
 }
 
@@ -104,8 +112,11 @@ enum Reader<B: EncoderOps> {
 }
 
 impl<B: EncoderOps> Reader<B> {
-    fn begin(source: BundleSource, limits: LoaderLimits) -> Result<(Self, Box<Publication>)> {
-        match source {
+    fn begin(
+        source: BundleSource,
+        limits: LoaderLimits,
+    ) -> Result<(Self, Box<Publication<B::Buffer>>)> {
+        let (bytes, companion, config, repack_int8) = match source {
             BundleSource::Safetensors { config, weights } => {
                 let stored = safetensors::inspect(config.len(), &weights, limits)?;
                 let bundle = BundlePlan::safetensors(
@@ -132,29 +143,54 @@ impl<B: EncoderOps> Reader<B> {
                     .max(limits.max_source_tensor_bytes)
                     .max(8);
                 let provider = MemoryAssetProvider::new(weights, read_limit);
-                Ok((
+                return Ok((
                     Self::Safe {
                         provider,
                         task: Box::new(task),
                     },
                     publication,
-                ))
+                ));
             }
-            BundleSource::Gguf { bytes, repack_int8 } => {
-                let mut gguf = Gguf::parse(&bytes, limits)?;
-                let options = GgufOptions { repack_int8 };
-                let bundle = BundlePlan::gguf(&mut gguf, options, limits)?;
-                let (publication, plan) = Publication::prepare(bundle)?;
-                let task = GgufLoadTask::begin(gguf, bytes.into(), plan, options)?;
-                Ok((Self::Gguf(Box::new(task)), publication))
-            }
-        }
+            BundleSource::Gguf { bytes, repack_int8 } => (bytes, None, None, repack_int8),
+            BundleSource::GgufPair {
+                bytes,
+                companion,
+                config,
+                repack_int8,
+            } => (bytes, Some(companion), config, repack_int8),
+        };
+        let options = GgufOptions { repack_int8 };
+        let (task, publication) = GgufLoadTask::begin_owned(
+            bytes,
+            companion,
+            config.as_ref(),
+            limits,
+            options,
+            |index| {
+                let bundle = BundlePlan::gguf(index, options, limits, config.as_deref())?;
+                Publication::prepare(bundle)
+            },
+        )?;
+        Ok((Self::Gguf(Box::new(task)), publication))
     }
 
-    fn poll(&mut self, lane: &RefCell<B>) -> Result<LoaderPoll<TypedWeights<B::Buffer>>> {
+    fn poll(
+        &mut self,
+        lane: &RefCell<B>,
+        publication: &mut Publication<B::Buffer>,
+    ) -> Result<LoaderPoll<TypedWeights<B::Buffer>>> {
         let mut backend = lane
             .try_borrow_mut()
             .map_err(|_| ExecutorError::BackendFailure("bundle backend is busy"))?;
+        // Stage the constant under the same borrow that binds the reader's lease.
+        // Its upload then shares the final weight fence, without a per-frame transfer.
+        if publication.predictor_scale.is_none()
+            && let Some(config) = &publication.bundle.predictor
+        {
+            publication.predictor_scale = Some(
+                crate::codec::MaskedCodePredictor::upload_unit_scale(&mut *backend, config)?,
+            );
+        }
         Ok(match self {
             Self::Safe { provider, task } => task.poll_step(provider, &mut *backend),
             Self::Gguf(task) => task.poll_step(&mut *backend),
@@ -170,7 +206,7 @@ impl<B: EncoderOps> Reader<B> {
 }
 
 enum Phase<B: EncoderOps> {
-    Reading(Reader<B>, Box<Publication>),
+    Reading(Reader<B>, Box<Publication<B::Buffer>>),
     Cancelled,
     Finished,
 }
@@ -212,14 +248,15 @@ impl<B: EncoderOps> InferenceCompletion for BundleLoadTask<B> {
     type Output = ResidentModel<B>;
 
     fn poll_step(&mut self) -> CompletionPoll<Self::Output> {
-        let (mut reader, publication) = match std::mem::replace(&mut self.phase, Phase::Finished) {
-            Phase::Reading(reader, publication) => (reader, publication),
-            Phase::Cancelled => return CompletionPoll::Ready(Err(ExecutorError::Cancelled)),
-            Phase::Finished => {
-                return CompletionPoll::Ready(Err(ExecutorError::CompletionConsumed));
-            }
-        };
-        let weights = match reader.poll(&self.backend) {
+        let (mut reader, mut publication) =
+            match std::mem::replace(&mut self.phase, Phase::Finished) {
+                Phase::Reading(reader, publication) => (reader, publication),
+                Phase::Cancelled => return CompletionPoll::Ready(Err(ExecutorError::Cancelled)),
+                Phase::Finished => {
+                    return CompletionPoll::Ready(Err(ExecutorError::CompletionConsumed));
+                }
+            };
+        let weights = match reader.poll(&self.backend, &mut publication) {
             Err(error) => return CompletionPoll::Ready(Err(error)),
             Ok(LoaderPoll::Pending) => {
                 self.phase = Phase::Reading(reader, publication);
@@ -230,11 +267,16 @@ impl<B: EncoderOps> InferenceCompletion for BundleLoadTask<B> {
         };
         // Release the provider and the merged manifest before constructing runtime views.
         drop(reader);
-        let Publication { bundle, inventory } = *publication;
+        let Publication {
+            bundle,
+            inventory,
+            predictor_scale,
+        } = *publication;
         CompletionPoll::Ready(ResidentModel::bind(
             Rc::clone(&self.backend),
             bundle,
             weights,
+            predictor_scale,
             inventory,
             self.options,
         ))

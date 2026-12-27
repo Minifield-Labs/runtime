@@ -9,8 +9,8 @@ use crate::{
     },
 };
 use minifield_engine_api::{
-    AllocationClass, CompletionPoll, EncoderOps, ExecutorError, InferenceCompletion, RectCopy2d,
-    Result, Shape,
+    AllocationClass, CompletionPoll, DType, EncoderOps, ExecutorError, InferenceCompletion,
+    RectCopy2d, Result, Shape,
 };
 use std::{ops::Range, rc::Rc};
 
@@ -43,14 +43,28 @@ struct Model<B: EncoderOps> {
     rows: Shape,
     elements: usize,
     logits: usize,
-    unit_scale: Vec<f32>,
+    unit_scale: B::Buffer,
 }
 
 impl<B: EncoderOps> MaskedCodePredictor<B> {
+    // The learned gain varies by book, so the shared row normalization needs a unit gain.
+    pub(crate) fn upload_unit_scale(
+        backend: &mut B,
+        config: &PredictorConfig,
+    ) -> Result<B::Buffer> {
+        let width = config.sequence.config().hidden_size;
+        backend.upload_f32_classified(
+            Shape::new(&[u64::from(width)])?,
+            &vec![1.; width as usize],
+            AllocationClass::Weight,
+        )
+    }
+
     pub(crate) fn new(
         config: PredictorConfig,
         sequence: SequenceExecutor<B>,
         weights: Rc<MediaWeights<B>>,
+        unit_scale: B::Buffer,
     ) -> Result<Self> {
         sequence.validate_live()?;
         weights.validate_live()?;
@@ -78,7 +92,6 @@ impl<B: EncoderOps> MaskedCodePredictor<B> {
                 scores: start..start + vocab,
             });
         }
-        let unit_scale = vec![1.; sequence.config().hidden_size as usize];
         Ok(Self {
             model: Rc::new(Model {
                 sequence,
@@ -101,6 +114,10 @@ impl<B: EncoderOps> MaskedCodePredictor<B> {
 
     pub(crate) fn executor(&self) -> &SequenceExecutor<B> {
         &self.model.sequence
+    }
+
+    pub(crate) fn unit_scale_bytes(&self) -> u64 {
+        self.model.width * DType::F32.byte_width()
     }
 
     pub(crate) fn vocab_size(&self) -> usize {
@@ -150,7 +167,6 @@ impl<B: EncoderOps> MaskedCodePredictor<B> {
 struct Prepared<B: EncoderOps> {
     projection: B::Buffer,
     embeddings: B::Buffer,
-    unit: B::Buffer,
     // Reuse one slot for every reveal pass instead of boxing each forward request.
     forward: Option<ForwardTask<B>>,
 }
@@ -185,11 +201,9 @@ impl<B: EncoderOps> Model<B> {
                 )?;
             }
             scratch.push(flat);
-            let unit = backend.upload_f32(Shape::new(&[self.width])?, &self.unit_scale)?;
             let rows = prepared.insert(Box::new(Prepared {
                 projection,
                 embeddings,
-                unit,
                 forward: None,
             }));
             self.combine(backend, rows)
@@ -223,7 +237,7 @@ impl<B: EncoderOps> Model<B> {
         })
     }
 
-    fn scores(&self, hidden: &[f32], unit: &B::Buffer) -> Result<MediaTask<B>> {
+    fn scores(&self, hidden: &[f32]) -> Result<MediaTask<B>> {
         self.weights.record(self.logits, |backend, scratch| {
             let input = backend.upload_f32(self.rows, hidden)?;
             let mut normalized =
@@ -231,7 +245,7 @@ impl<B: EncoderOps> Model<B> {
             backend.row_rms_norm(
                 &mut normalized,
                 &input,
-                unit,
+                &self.unit_scale,
                 self.sequence.config().norm_epsilon,
             )?;
             let scale = self.weights.dense("predictor.head_norm.weight")?;
@@ -352,13 +366,7 @@ impl<B: EncoderOps> PredictTask<B> {
                 prepared.forward = None;
                 Stage::Score(output?.hidden)
             }
-            Stage::Score(hidden) => {
-                let rows = self
-                    .prepared
-                    .as_ref()
-                    .ok_or(ExecutorError::CompletionConsumed)?;
-                Stage::Logits(model.scores(hidden, &rows.unit)?)
-            }
+            Stage::Score(hidden) => Stage::Logits(model.scores(hidden)?),
             Stage::Logits(task) => match task.poll_step() {
                 CompletionPoll::Pending => return Ok(None),
                 CompletionPoll::Ready(logits) => Stage::Reveal(logits?),

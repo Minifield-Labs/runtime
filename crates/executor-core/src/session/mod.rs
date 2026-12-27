@@ -27,8 +27,22 @@ use resident::{Graph, Views};
 
 /// Owned assets. The task releases source storage on cancellation or completion.
 pub enum BundleSource {
-    Safetensors { config: Vec<u8>, weights: Vec<u8> },
-    Gguf { bytes: Vec<u8>, repack_int8: bool },
+    Safetensors {
+        config: Vec<u8>,
+        weights: Vec<u8>,
+    },
+    Gguf {
+        bytes: Vec<u8>,
+        repack_int8: bool,
+    },
+    /// Primary sequence and explicitly supplied media container, optionally
+    /// completed by a bounded JSON declaration for missing media fields.
+    GgufPair {
+        bytes: Vec<u8>,
+        companion: Vec<u8>,
+        config: Option<Vec<u8>>,
+        repack_int8: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

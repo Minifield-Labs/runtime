@@ -86,7 +86,7 @@ struct Client {
 impl Client {
     fn cpu(owner: u64, budget: u64) -> io::Result<Self> {
         let (events, rx) = sync_channel(0);
-        let (tx, worker) = spawn(Device::Cpu, owner, budget, events)?;
+        let (tx, worker) = spawn(Device::Cpu, owner, budget, Arc::default(), events)?;
         Ok(Self {
             tx,
             rx,

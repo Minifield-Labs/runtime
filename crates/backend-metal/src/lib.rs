@@ -13,6 +13,8 @@ mod completion;
 mod encoder;
 mod kernels;
 mod kv;
+#[cfg(any(target_os = "macos", test))]
+mod library_source;
 mod operations;
 mod packed;
 

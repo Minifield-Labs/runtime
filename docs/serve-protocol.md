@@ -25,6 +25,8 @@ Model IDs are nonempty opaque strings, unique in the server registry. A loaded m
 
 The operator can set `--prefix-sharing isolated|resident` once at startup. The default, `isolated`, keeps independent opens from reusing one another's prefills. With `resident`, sessions on the same loaded model with equal limits can reuse a committed token prefill from a matching starting state, including across connections. Send identical token IDs with matching prefill boundaries. Reuse is optional, not a latency guarantee. Enable it only when all clients trust each other: timing and device byte counts can reveal matching prompts. Clients can't select the policy in a frame.
 
+The operator can separately enable the [CUDA kernel disk cache](../README.md#native-kernel-disk-cache) with `--kernel-cache DIR` and an optional `--kernel-cache-max-mb N`. Only a CUDA worker accesses this directory, on first use. It stores compiled code, not weights, prompts or session state. Cache options aren't accepted in `Load` or any other frame.
+
 ## Frames
 
 Use a Unix stream. Read a fixed **28-byte** header and then exactly `payload_len` bytes. Both reads and writes may be short. All integers are unsigned little-endian, with no ABI padding (`<4sBBHQQI`).

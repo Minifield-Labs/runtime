@@ -15,6 +15,12 @@ let backend = MetalBackend::new(1, ResourceLimits {
 
 Construction requires macOS and an actual Metal device. Other targets compile a construction rejection, preserving portable workspace builds.
 
+## Shader compilation
+
+Metal ignores kernel cache settings and never accesses the cache directory. On macOS with the optional Metal 3 toolchain, Cargo embeds a compiled library. If the toolchain is absent or the device rejects the embedded library or its pipelines, the backend compiles the built-in MSL source at startup. Both paths disable fast math.
+
+To enable offline compilation, install the Metal toolchain before building and check that `xcrun -sdk macosx metal -v` finds the compiler. Rebuild the crate after installing the toolchain. Shader compilation errors with a supported compiler fail the build.
+
 ## Execution and ownership
 
 Operations record adjacent dispatches through one serial compute encoder in a retained-reference `MTLCommandBuffer`. Copies and submission end the encoder; a later dispatch starts a new one. `fence()` and `read_f32_async()` submit. Their `poll_step()` reads command status and returns pending or terminal completion without blocking.
@@ -65,6 +71,8 @@ Metal fast math is disabled. Rotary parameters reproduce the portable contract's
 | --- | --- |
 | `lib.rs` | Device/batch ownership, accounting, admission and public construction |
 | `bridge.rs` | Audited Objective-C calls and synchronized shared-storage access |
+| `bridge/native/library.rs` | Embedded library loading, MSL compilation and observed pipeline limits |
+| `build.rs`, `library_source.rs` | Optional offline compiler and shared shader source |
 | `operations.rs` | Finite inference operations and checked dispatch geometry |
 | `packed.rs` | Canonical format inference, fixed tile selection and complete groups |
 | `kernels.rs` | Finite typed native registry and stable counter names |
@@ -76,7 +84,7 @@ Metal fast math is disabled. Rotary parameters reproduce the portable contract's
 | `kv.rs`, `shaders/kv.metal` | Optional packed causal slots, append, branch copy and online attention |
 | `shaders/fused_ops.metal` | Fused residual, normalization, rotary and short-convolution operations |
 
-Unsafe code is denied throughout the crate and allowed only in `bridge.rs`. The workspace policy remains unchanged.
+Unsafe code is denied throughout the crate and allowed only in the `bridge` module. The workspace policy remains unchanged.
 
 ## Checks
 

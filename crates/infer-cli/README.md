@@ -48,6 +48,14 @@ cargo +1.89.0 build --locked --release -p minifield-infer --features cuda
 
 An unavailable backend or invalid ordinal fails rather than falling back to CPU.
 
+CUDA builds can persist compiled PTX across processes. Caching is off by default. Add
+`--kernel-cache DIR` and optionally `--kernel-cache-max-mb N` (positive whole MiB, default 64).
+Use a trusted local directory you own (mode `0700`, no symlinks): compiled code isn't authenticated.
+CPU ignores the cache. Incompatible entries and entries unused for more than seven days are
+removed. Under pressure the cache evicts toward half the cap and skips writes that can't fit.
+Cache failures fall back to live compilation. To [clear the cache](../../README.md#native-kernel-disk-cache)
+without reading stdin or sending telemetry, run `minifield-infer --clear-kernel-cache DIR` alone.
+
 ## Input and output
 
 `--input text|tokens|mel|codes` and `--output text|logits|classes|pcm|wav` both default to
@@ -95,6 +103,9 @@ terminal inference record to the caller. Both return `Prediction` with text and 
 raw scores, or samples and sample rate. The binary makes a best-effort report after output
 handling. Set `MINIFIELD_TELEMETRY=0` to disable delivery. See
 [runtime telemetry](../../docs/runtime-telemetry.md) for configuration and fields.
+
+Library callers can pass a typed `KernelCacheConfig` to `run_with_reporter_and_kernel_cache`.
+The original entry points leave disk caching disabled.
 
 Run the self-contained checks with `cargo +1.89.0 test --locked -p minifield-infer`.
 On a Linux CUDA host, also run:

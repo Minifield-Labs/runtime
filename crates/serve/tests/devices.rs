@@ -13,6 +13,99 @@ mod support;
 use serde_json::json;
 use support::{Bundle, CREDIT, Result, Server, device, model, number};
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+#[ignore = "requires a native Metal device"]
+fn kernel_cache_metal_load_leaves_storage_untouched() -> Result {
+    use std::{
+        fs,
+        io::Write as _,
+        os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    };
+
+    let dir = support::Directory::new()?;
+    let cache = dir.0.canonicalize()?.join("cache");
+    let bundle = dir.0.join("bundle");
+    Bundle::new(true, true).save(&bundle)?;
+    let run = || -> Result {
+        let server = Server::with_options(&[("metal", 512 << 20)], 2, 2, None, Some(&cache))?;
+        let mut client = server.connect()?;
+        client.load("native", &bundle, "metal")?;
+        assert_eq!(model(&client.inspect()?, "native")?["device"], "metal");
+        server.terminate()
+    };
+    run()?;
+    assert!(!cache.try_exists()?);
+
+    // A cache open would purge this incompatible PTX entry.
+    fs::DirBuilder::new().mode(0o700).create(&cache)?;
+    let key = minifield_kernel_cache::Key::new("arch", "driver", b"source", &[]);
+    let entry = cache.join(key.filename(b"ptx"));
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&entry)?
+        .write_all(b"ptx")?;
+    run()?;
+    assert_eq!(fs::read(entry)?, b"ptx");
+    assert_eq!(fs::read_dir(cache)?.count(), 1);
+    Ok(())
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[test]
+#[ignore = "requires Linux with CUDA and NVRTC"]
+fn kernel_cache_lazy_load_reuses_artifact_across_processes() -> Result {
+    use std::{
+        fs,
+        os::unix::fs::MetadataExt,
+        time::{Duration, SystemTime},
+    };
+    let accelerator = "cuda:0";
+    let dir = support::Directory::new()?;
+    let cache = dir.0.canonicalize()?.join("cache");
+    let bundle = dir.0.join("bundle");
+    Bundle::new(true, true).save(&bundle)?;
+    let run = |first: bool| -> Result<Vec<u32>> {
+        let server = Server::with_options(
+            &[("cpu", 64 << 20), (accelerator, 512 << 20)],
+            2,
+            2,
+            Some("resident"),
+            Some(&cache),
+        )?;
+        let mut client = server.connect()?;
+        client.load("cpu", &bundle, "cpu")?;
+        if first {
+            assert!(!cache.try_exists()?);
+        }
+        client.load("native", &bundle, accelerator)?;
+        assert_eq!(model(&client.inspect()?, "native")?["device"], accelerator);
+        let session = client.open("native")?;
+        client.prefill(session, &json!({"tokens":[1,5,2,9,4]}))?;
+        let stream = client.park(session, 1, "Live")?;
+        let rows = client.release(&[stream])?;
+        let bits = rows[0].1.iter().map(|x| x.to_bits()).collect();
+        server.terminate()?;
+        Ok(bits)
+    };
+    let baseline = run(true)?;
+    let mut files = fs::read_dir(&cache)?;
+    let entry = files.next().ok_or("no native artifact")??;
+    assert!(files.next().is_none());
+    let file = fs::File::open(entry.path())?;
+    let original = file.metadata()?;
+    assert!(original.is_file() && original.len() > 0);
+    let past = SystemTime::now() - Duration::from_secs(3600);
+    file.set_modified(past)?;
+    assert_eq!(run(false)?, baseline);
+    let reused = entry.metadata()?;
+    assert_eq!(reused.ino(), original.ino());
+    assert!(reused.modified()? > past);
+    Ok(())
+}
+
 fn argmax(row: &[f32]) -> usize {
     (1..row.len()).fold(0, |best, i| if row[i] > row[best] { i } else { best })
 }

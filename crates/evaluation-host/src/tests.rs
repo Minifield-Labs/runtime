@@ -647,28 +647,66 @@ fn frozen_inputs_reject_invalid_cached_tails_and_cross_segment_questions_before_
 }
 
 #[test]
+fn kernel_cache_cpu_request_does_not_touch_storage_or_accept_policy_in_json() {
+    let fixture = Fixture::classifier();
+    let cache = minifield_engine_api::KernelCacheConfig {
+        enabled: true,
+        directory: fixture.directory.join("cache"),
+        ..minifield_engine_api::KernelCacheConfig::default()
+    };
+    let output = backend::evaluate(&fixture.request, Instant::now(), &cache).expect("CPU");
+    assert_eq!(output["backend"]["implementation"], "cpu_reference");
+    assert!(!cache.directory.exists());
+    let mut request = request_value();
+    request["kernel_cache"] = json!("cache");
+    assert!(serde_json::from_value::<Request>(request).is_err());
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+#[ignore = "requires a native Metal device"]
+fn kernel_cache_metal_request_ignores_directory_and_limit() -> HostResult<()> {
+    let mut fixture = Fixture::classifier();
+    fixture.request.backend = "native_metal".into();
+    let directory = fixture.directory.canonicalize()?.join("cache");
+    let (_, cache) = crate::cache_args::parse([
+        "--kernel-cache".into(),
+        directory.into_os_string(),
+        "--kernel-cache-max-mb".into(),
+        "1".into(),
+    ])?;
+    let output = backend::evaluate(&fixture.request, Instant::now(), &cache)?;
+    assert_eq!(output["backend"]["implementation"], "native_metal");
+    let dispatches = output["dispatch_counts"]["gpu_dispatches"].as_u64();
+    assert!(dispatches.is_some_and(|count| count > 0));
+    assert!(!cache.directory.try_exists()?);
+    Ok(())
+}
+
+#[test]
 fn unsupported_backend_selection_never_falls_back_to_cpu() {
     let mut request = request();
+    let cache = minifield_engine_api::KernelCacheConfig::default();
     request.backend = "unavailable_backend".into();
-    assert!(backend::evaluate(&request, Instant::now()).is_err());
+    assert!(backend::evaluate(&request, Instant::now(), &cache).is_err());
     #[cfg(not(all(feature = "metal", target_os = "macos")))]
     {
         request.backend = "native_metal".into();
-        let error =
-            backend::evaluate(&request, Instant::now()).expect_err("unsupported native Metal");
+        let error = backend::evaluate(&request, Instant::now(), &cache)
+            .expect_err("unsupported native Metal");
         assert!(error.to_string().contains("wasn't compiled"));
     }
     #[cfg(not(all(feature = "cuda", target_os = "linux")))]
     {
         request.backend = "native_cuda".into();
-        let error =
-            backend::evaluate(&request, Instant::now()).expect_err("unsupported native CUDA");
+        let error = backend::evaluate(&request, Instant::now(), &cache)
+            .expect_err("unsupported native CUDA");
         assert!(error.to_string().contains("wasn't compiled"));
     }
     #[cfg(not(feature = "wgpu"))]
     {
         request.backend = "wgpu_metal".into();
-        assert!(backend::evaluate(&request, Instant::now()).is_err());
+        assert!(backend::evaluate(&request, Instant::now(), &cache).is_err());
     }
 }
 

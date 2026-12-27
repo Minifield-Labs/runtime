@@ -190,6 +190,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
 dependencies = [
  "bitflags",
+ "block2",
  "objc2",
 ]
 
@@ -533,6 +534,7 @@ dependencies = [
  "minifield-backend-cpu",
  "minifield-engine-api",
  "minifield-executor-core",
+ "minifield-kernel-cache",
  "serde_json",
 ]
 
@@ -540,6 +542,7 @@ dependencies = [
 name = "minifield-backend-metal"
 version = "0.1.0"
 dependencies = [
+ "dispatch2",
  "minifield-backend-cpu",
  "minifield-engine-api",
  "objc2",
@@ -583,6 +586,7 @@ dependencies = [
  "minifield-backend-wgpu",
  "minifield-engine-api",
  "minifield-executor-core",
+ "minifield-kernel-cache",
  "minifield-text-tokenizer",
  "serde",
  "serde_json",
@@ -610,6 +614,7 @@ dependencies = [
  "minifield-backend-cuda",
  "minifield-engine-api",
  "minifield-executor-core",
+ "minifield-kernel-cache",
  "minifield-runtime-telemetry",
  "minifield-text-generation",
  "minifield-text-tokenizer",
@@ -623,6 +628,15 @@ name = "minifield-json-grammar"
 version = "0.1.0"
 dependencies = [
  "minifield-engine-api",
+]
+
+[[package]]
+name = "minifield-kernel-cache"
+version = "0.1.0"
+dependencies = [
+ "minifield-engine-api",
+ "rustix",
+ "sha2",
 ]
 
 [[package]]
@@ -652,6 +666,7 @@ dependencies = [
  "minifield-backend-wgpu",
  "minifield-engine-api",
  "minifield-executor-core",
+ "minifield-kernel-cache",
  "rustix",
  "serde",
  "serde_json",
@@ -829,6 +844,7 @@ checksum = "a0125f776a10d00af4152d74616409f0d4a2053a6f57fa5b7d6aa2854ac04794"
 dependencies = [
  "bitflags",
  "block2",
+ "dispatch2",
  "objc2",
  "objc2-foundation",
 ]

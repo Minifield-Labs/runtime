@@ -86,10 +86,14 @@ impl Process {
         total: usize,
         per_model: usize,
         sharing: Option<&str>,
+        cache: Option<&Path>,
     ) -> Result<Self> {
         let mut cmd = command(socket);
         if let Some(policy) = sharing {
             cmd.arg("--prefix-sharing").arg(policy);
+        }
+        if let Some(path) = cache {
+            cmd.arg("--kernel-cache").arg(path);
         }
         for (device, bytes) in limits {
             cmd.arg("--memory-limit").arg(format!("{device}={bytes}"));
@@ -129,17 +133,18 @@ impl Process {
 
 impl Server {
     pub fn start(limits: &[(&str, u64)], total: usize, per_model: usize) -> Result<Self> {
-        Self::with_sharing(limits, total, per_model, None)
+        Self::with_options(limits, total, per_model, None, None)
     }
 
-    fn with_sharing(
+    pub fn with_options(
         limits: &[(&str, u64)],
         total: usize,
         per_model: usize,
         sharing: Option<&str>,
+        cache: Option<&Path>,
     ) -> Result<Self> {
         let dir = Directory::new()?;
-        let process = Process::start(&dir.0.join("s"), limits, total, per_model, sharing)?;
+        let process = Process::start(&dir.0.join("s"), limits, total, per_model, sharing, cache)?;
         // First real hardware use can include shader or kernel compilation.
         let timeout = if limits.iter().any(|&(device, _)| device != "cpu") {
             Duration::from_secs(120)
@@ -742,7 +747,7 @@ fn run_branches(server: &Server, backend: &str, shared: bool) -> Result<Vec<Cont
 pub fn shared_socket(backend: &str) -> Result {
     let mut expected = None;
     for policy in [None, Some("isolated"), Some("resident")] {
-        let server = Server::with_sharing(&[(backend, 512 << 20)], SLOTS, SLOTS, policy)?;
+        let server = Server::with_options(&[(backend, 512 << 20)], SLOTS, SLOTS, policy, None)?;
         let controls = run_branches(&server, backend, policy == Some("resident"))?;
         let samples = replay_pcm(&mut server.connect()?, &server.path("speech"), backend)?;
         if let Some(reference) = &expected {

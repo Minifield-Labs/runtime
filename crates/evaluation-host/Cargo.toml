@@ -18,6 +18,7 @@ cuda = ["dep:minifield-backend-cuda"]
 
 [dependencies]
 minifield-engine-api = { path = "../engine-api" }
+minifield-kernel-cache = { path = "../kernel-cache" }
 minifield-executor-core = { path = "../executor-core" }
 minifield-text-tokenizer = { path = "../text-tokenizer" }
 minifield-backend-cpu = { path = "../backend-cpu" }

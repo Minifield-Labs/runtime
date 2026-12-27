@@ -6,8 +6,9 @@ use crate::{
 };
 use minifield_engine_api::{
     AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, Conv2dStride2Spec, DType,
+    DecodeAttentionOps, DecodeBatchOps, DecodeConvOps, DecodeDenseOps, DecodePackedOps,
     ExecutorError, FenceRetirement, GatedShortConvSpec, GqaSpec, InferenceOps, PackedHeadSpec,
-    RectCopy2d, ResourceReport, Result, RotarySpec, Shape, TokenId, TokenIds,
+    RectCopy2d, ResourceReport, Result, RotarySpec, Shape, TokenId, TokenIds, VerificationStatus,
 };
 use std::rc::Rc;
 
@@ -38,6 +39,55 @@ impl Format {
             Err(ExecutorError::InvalidShape(
                 "CUDA packed codes width does not match Ternary/NF4/INT8",
             ))
+        }
+    }
+}
+
+// Select arithmetic as for one decode row without changing launch extents or bindings.
+#[derive(Clone, Copy)]
+enum RowPolicy {
+    Ordinary,
+    Decode,
+}
+
+impl RowPolicy {
+    fn selection_rows(self, tokens: u64) -> u64 {
+        match self {
+            Self::Ordinary => tokens,
+            Self::Decode => 1,
+        }
+    }
+
+    fn dense(self, tokens: u64, width: u64) -> Kernel {
+        if self.selection_rows(tokens) >= 8 {
+            Kernel::DenseLinearGemm
+        } else if width >= 64 && width % 4 == 0 {
+            Kernel::DenseLinearGemv
+        } else {
+            Kernel::DenseLinear
+        }
+    }
+
+    fn packed(self, tokens: u64, rows: u64, width: u64, pair: bool) -> Kernel {
+        let selected = self.selection_rows(tokens);
+        let (single, paired) = if width % 128 != 0 {
+            (Kernel::PackedLinear, Kernel::PackedPair)
+        } else if selected >= 8 {
+            (Kernel::PackedLinearMma, Kernel::PackedPairMma)
+        } else if selected <= 4 && rows <= 2048 && width >= 1024 {
+            (Kernel::PackedLinearGemvK4, Kernel::PackedPairGemvK4)
+        } else {
+            (Kernel::PackedLinearGemv, Kernel::PackedPairGemv)
+        };
+        if pair { paired } else { single }
+    }
+
+    fn warp_rows(self, tokens: u64, offset: u64, window: u32) -> u64 {
+        if self.selection_rows(tokens) != 1 || (1..256).contains(&window) {
+            tokens
+        } else {
+            // Causal visibility increases monotonically up to the window cap.
+            tokens.min(255_u64.saturating_sub(offset))
         }
     }
 }
@@ -204,94 +254,33 @@ impl CudaBackend {
             .dispatch(Kernel::RmsNorm, &[output, input, weight], &words, rows)
     }
 
-    fn dispatch_packed_single(
+    fn dispatch_packed(
         &self,
+        kernel: Kernel,
         tokens: u64,
         rows: u64,
-        width: u64,
         buffers: &[&CudaBuffer],
         words: &[u32],
     ) -> Result<()> {
         if tokens == 0 || rows == 0 {
             return Ok(());
         }
-        if tokens >= 8 && width % 128 == 0 {
-            return self.device.launch(
-                Kernel::PackedLinearMma,
-                buffers,
-                words,
-                [p(rows.div_ceil(64))?, p(tokens.div_ceil(32))?, 1],
-                [128, 1, 1],
-                0,
-            );
-        }
-        if (1..=4).contains(&tokens) && rows <= 2048 && width >= 1024 && width % 128 == 0 {
-            return self.device.launch(
-                Kernel::PackedLinearGemvK4,
-                buffers,
-                words,
-                [p(rows)?, p(tokens)?, 1],
-                [128, 1, 1],
-                0,
-            );
-        }
-        if (1..=7).contains(&tokens) && width % 128 == 0 {
-            return self.device.launch(
-                Kernel::PackedLinearGemv,
-                buffers,
-                words,
-                [p(rows.div_ceil(16))?, p(tokens)?, 1],
-                [128, 1, 1],
-                0,
-            );
-        }
+        let grid = match kernel {
+            Kernel::PackedLinearMma | Kernel::PackedPairMma => {
+                [p(rows.div_ceil(64))?, p(tokens.div_ceil(32))?, 1]
+            }
+            Kernel::PackedLinearGemvK4 | Kernel::PackedPairGemvK4 => [p(rows)?, p(tokens)?, 1],
+            Kernel::PackedLinearGemv | Kernel::PackedPairGemv => {
+                [p(rows.div_ceil(16))?, p(tokens)?, 1]
+            }
+            _ => {
+                return self
+                    .device
+                    .dispatch(kernel, buffers, words, product(tokens, rows)?);
+            }
+        };
         self.device
-            .dispatch(Kernel::PackedLinear, buffers, words, product(tokens, rows)?)
-    }
-
-    fn dispatch_packed_pair(
-        &self,
-        tokens: u64,
-        rows: u64,
-        width: u64,
-        buffers: &[&CudaBuffer],
-        words: &[u32],
-    ) -> Result<()> {
-        if tokens == 0 || rows == 0 {
-            return Ok(());
-        }
-        if tokens >= 8 && width % 128 == 0 {
-            return self.device.launch(
-                Kernel::PackedPairMma,
-                buffers,
-                words,
-                [p(rows.div_ceil(64))?, p(tokens.div_ceil(32))?, 1],
-                [128, 1, 1],
-                0,
-            );
-        }
-        if (1..=4).contains(&tokens) && rows <= 2048 && width >= 1024 && width % 128 == 0 {
-            return self.device.launch(
-                Kernel::PackedPairGemvK4,
-                buffers,
-                words,
-                [p(rows)?, p(tokens)?, 1],
-                [128, 1, 1],
-                0,
-            );
-        }
-        if (1..=7).contains(&tokens) && width % 128 == 0 {
-            return self.device.launch(
-                Kernel::PackedPairGemv,
-                buffers,
-                words,
-                [p(rows.div_ceil(16))?, p(tokens)?, 1],
-                [128, 1, 1],
-                0,
-            );
-        }
-        self.device
-            .dispatch(Kernel::PackedPair, buffers, words, product(tokens, rows)?)
+            .launch(kernel, buffers, words, grid, [128, 1, 1], 0)
     }
 
     fn new_scratch(&self, shape: Shape) -> Result<CudaBuffer> {
@@ -333,47 +322,6 @@ impl CudaBackend {
         }
         let window = spec.window_size().unwrap_or(0);
         if let Some((kv_heads, group_size, head_dim)) = Self::flash_attention_admitted(spec) {
-            // Split-K FlashDecoding for T=1 long-context causal decode.
-            if !bidirectional && tokens == 1 {
-                let visible = offset
-                    .checked_add(1)
-                    .ok_or(ExecutorError::Overflow("CUDA visible length overflows"))?;
-                let start = if window > 0 && visible > u64::from(window) {
-                    visible - u64::from(window)
-                } else {
-                    0
-                };
-                let effective = visible - start;
-                if effective >= 256 {
-                    let splits = u32::try_from(effective.div_ceil(32).min(8)).unwrap_or(8);
-                    let slot_stride = u64::from(head_dim) + 2;
-                    let partials =
-                        self.new_scratch(Shape::new(&[u64::from(splits), heads, slot_stride])?)?;
-                    self.device.launch(
-                        Kernel::AttentionFlashSplitk,
-                        &[&partials, query, key, value],
-                        &[
-                            spec.query_heads().heads(),
-                            head_dim,
-                            kv_heads,
-                            p(start)?,
-                            p(visible)?,
-                            splits,
-                        ],
-                        [kv_heads, splits, 1],
-                        [group_size * 32, 1, 1],
-                        0,
-                    )?;
-                    return self.device.launch(
-                        Kernel::AttentionFlashReduce,
-                        &[output, &partials],
-                        &[spec.query_heads().heads(), head_dim, splits],
-                        [spec.query_heads().heads(), 1, 1],
-                        [32, 1, 1],
-                        0,
-                    );
-                }
-            }
             let words = [
                 p(tokens)?,
                 p(heads)?,
@@ -551,6 +499,408 @@ impl CudaBackend {
         )
     }
 }
+
+impl CudaBackend {
+    fn linear_with_policy(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        weight: &CudaBuffer,
+        policy: RowPolicy,
+    ) -> Result<()> {
+        self.check(input, DType::F32)?;
+        self.check(weight, DType::F32)?;
+        let i = Self::shape(input);
+        let w = Self::shape(weight);
+        if i.rank() != 2 || w.rank() != 2 || i.dim(1)? != w.dim(1)? {
+            return Err(ExecutorError::InvalidShape(
+                "CUDA linear input/weight geometry differs",
+            ));
+        }
+        let tokens = i.dim(0)?;
+        let rows = w.dim(0)?;
+        let width = i.dim(1)?;
+        self.output(output, Shape::new(&[tokens, rows])?)?;
+        Self::distinct(output, &[input, weight])?;
+        if tokens == 0 || rows == 0 {
+            return Ok(());
+        }
+        let words = [p(tokens)?, p(rows)?, p(width)?];
+        let kernel = policy.dense(tokens, width);
+        if kernel == Kernel::DenseLinearGemm {
+            if self
+                .device
+                .cublas_sgemm(output, input, weight, words[0], words[1], words[2])?
+            {
+                return Ok(());
+            }
+            return self.device.launch(
+                Kernel::DenseLinearGemm,
+                &[output, input, weight],
+                &words,
+                [p(rows.div_ceil(32))?, p(tokens.div_ceil(32))?, 1],
+                [16, 16, 1],
+                0,
+            );
+        }
+        if kernel == Kernel::DenseLinearGemv {
+            return self.device.launch(
+                Kernel::DenseLinearGemv,
+                &[output, input, weight],
+                &words,
+                [p(rows.div_ceil(16))?, p(tokens)?, 1],
+                [128, 1, 1],
+                0,
+            );
+        }
+        self.device.dispatch(
+            Kernel::DenseLinear,
+            &[output, input, weight],
+            &words,
+            product(tokens, rows)?,
+        )
+    }
+
+    fn packed_linear_with_policy(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        codes: &CudaBuffer,
+        scales: &CudaBuffer,
+        policy: RowPolicy,
+    ) -> Result<()> {
+        let (tokens, rows, width, format) = self.packed_input(output, input, codes, scales)?;
+        self.dispatch_packed(
+            policy.packed(tokens, rows, width, false),
+            tokens,
+            rows,
+            &[output, input, codes, scales, input],
+            &[p(tokens)?, p(rows)?, p(width)?, format.id(), 0],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn packed_linear_pair_with_policy(
+        &self,
+        out_a: &mut CudaBuffer,
+        out_b: &mut CudaBuffer,
+        input: &CudaBuffer,
+        ca: &CudaBuffer,
+        sa: &CudaBuffer,
+        cb: &CudaBuffer,
+        sb: &CudaBuffer,
+        policy: RowPolicy,
+    ) -> Result<()> {
+        let (tokens, rows, width, format_a) = self.packed_input(out_a, input, ca, sa)?;
+        let other = self.packed_input(out_b, input, cb, sb)?;
+        if (tokens, rows, width) != (other.0, other.1, other.2) {
+            return Err(ExecutorError::InvalidShape(
+                "CUDA packed pair geometry differs",
+            ));
+        }
+        Self::distinct(out_a, &[out_b, cb, sb])?;
+        Self::distinct(out_b, &[ca, sa])?;
+        self.dispatch_packed(
+            policy.packed(tokens, rows, width, true),
+            tokens,
+            rows,
+            &[out_a, out_b, input, ca, sa, cb, sb],
+            &[
+                p(tokens)?,
+                p(rows)?,
+                p(width)?,
+                format_a.id(),
+                other.3.id(),
+                0,
+            ],
+        )
+    }
+
+    fn packed_swiglu_linear_with_policy(
+        &self,
+        output: &mut CudaBuffer,
+        gate: &CudaBuffer,
+        up: &CudaBuffer,
+        codes: &CudaBuffer,
+        scales: &CudaBuffer,
+        policy: RowPolicy,
+    ) -> Result<()> {
+        let (tokens, rows, width, format) = self.packed_input(output, gate, codes, scales)?;
+        self.check(up, DType::F32)?;
+        if Self::shape(gate) != Self::shape(up) {
+            return Err(ExecutorError::InvalidShape("CUDA SwiGLU inputs differ"));
+        }
+        Self::distinct(output, &[up])?;
+        self.dispatch_packed(
+            policy.packed(tokens, rows, width, false),
+            tokens,
+            rows,
+            &[output, gate, codes, scales, up],
+            &[p(tokens)?, p(rows)?, p(width)?, format.id(), 1],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn packed_swiglu_pair_with_policy(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        ca: &CudaBuffer,
+        sa: &CudaBuffer,
+        cb: &CudaBuffer,
+        sb: &CudaBuffer,
+        policy: RowPolicy,
+    ) -> Result<()> {
+        let (tokens, rows, width, format_a) = self.packed_input(output, input, ca, sa)?;
+        let (rows_b, width_b, format_b) = self.packed(cb, sb)?;
+        if rows != rows_b || width != width_b {
+            return Err(ExecutorError::InvalidShape(
+                "CUDA packed pair geometry differs",
+            ));
+        }
+        Self::distinct(output, &[cb, sb])?;
+        self.dispatch_packed(
+            policy.packed(tokens, rows, width, true),
+            tokens,
+            rows,
+            &[output, output, input, ca, sa, cb, sb],
+            &[
+                p(tokens)?,
+                p(rows)?,
+                p(width)?,
+                format_a.id(),
+                format_b.id(),
+                1,
+            ],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn causal_gqa_with_policy(
+        &self,
+        output: &mut CudaBuffer,
+        query: &CudaBuffer,
+        key: &CudaBuffer,
+        value: &CudaBuffer,
+        key_cache: &mut CudaBuffer,
+        value_cache: &mut CudaBuffer,
+        cache_len: &mut u64,
+        spec: GqaSpec,
+        policy: RowPolicy,
+    ) -> Result<()> {
+        for buffer in [query, key, value, &*key_cache, &*value_cache] {
+            self.check(buffer, DType::F32)?;
+        }
+        let tokens = spec.query_heads().validate_packed(Self::shape(query))?;
+        let width = spec.key_value_heads().packed_width()?;
+        for buffer in [key, value] {
+            if spec
+                .key_value_heads()
+                .validate_packed(Self::shape(buffer))?
+                != tokens
+            {
+                return Err(ExecutorError::InvalidShape("CUDA GQA token counts differ"));
+            }
+        }
+        if Self::shape(key_cache) != Self::shape(value_cache) {
+            return Err(ExecutorError::InvalidShape("CUDA KV cache shapes differ"));
+        }
+        let capacity = spec
+            .key_value_heads()
+            .validate_packed(Self::shape(key_cache))?;
+        let total = cache_len
+            .checked_add(tokens)
+            .ok_or(ExecutorError::Overflow("CUDA KV length overflows"))?;
+        if total > capacity {
+            return Err(ExecutorError::OutOfBounds(
+                "CUDA KV cache capacity exceeded",
+            ));
+        }
+        self.output(output, Self::shape(query))?;
+        Self::distinct(output, &[query, key, value, key_cache, value_cache])?;
+        Self::distinct(key_cache, &[query, key, value, value_cache])?;
+        Self::distinct(value_cache, &[query, key, value])?;
+        if tokens == 0 {
+            return Ok(());
+        }
+        let short = policy.warp_rows(tokens, *cache_len, spec.window_size().unwrap_or(0));
+        let split = if short < tokens {
+            Self::flash_attention_admitted(spec)
+        } else {
+            None
+        };
+        if matches!(policy, RowPolicy::Decode) {
+            // Both the cache copy and the attention kernels use 32-bit element offsets.
+            p(product(total, width)?)?;
+            p(Self::shape(query).element_count()?)?;
+        }
+        self.copy_rect_2d(
+            key_cache,
+            key,
+            RectCopy2d::new(0, 0, *cache_len, 0, tokens, width),
+        )?;
+        self.copy_rect_2d(
+            value_cache,
+            value,
+            RectCopy2d::new(0, 0, *cache_len, 0, tokens, width),
+        )?;
+        // Causal attention never reads segments; pass `query` as a valid dummy binding.
+        self.attention(
+            output,
+            query,
+            key_cache,
+            value_cache,
+            query,
+            if split.is_some() { short } else { tokens },
+            total,
+            *cache_len,
+            spec,
+            false,
+        )?;
+        if let Some((kv_heads, group_size, head_dim)) = split {
+            // Every admitted length has ceil(length / 32) >= 8, the decode split cap.
+            let splits = 8;
+            let long = tokens - short;
+            if long > u64::from(u16::MAX) {
+                return Err(ExecutorError::ResourceLimit(
+                    "CUDA split attention grid exceeds limit",
+                ));
+            }
+            let heads = spec.query_heads().heads();
+            let shape = Shape::new(&[
+                long,
+                u64::from(splits),
+                u64::from(heads),
+                u64::from(head_dim) + 2,
+            ])?;
+            p(shape.element_count()?)?;
+            let partials = self.new_scratch(shape)?;
+            let words = [
+                heads,
+                head_dim,
+                kv_heads,
+                p(*cache_len)?,
+                spec.window_size().unwrap_or(0),
+                splits,
+                p(short)?,
+            ];
+            self.device.launch(
+                Kernel::AttentionFlashSplitk,
+                &[&partials, query, key_cache, value_cache],
+                &words,
+                [kv_heads, splits, p(long)?],
+                [group_size * 32, 1, 1],
+                0,
+            )?;
+            self.device.launch(
+                Kernel::AttentionFlashReduce,
+                &[output, &partials],
+                &words,
+                [heads, p(long)?, 1],
+                [32, 1, 1],
+                0,
+            )?;
+        }
+        *cache_len = total;
+        Ok(())
+    }
+}
+
+impl DecodeDenseOps for CudaBackend {
+    fn verify_linear(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        weight: &CudaBuffer,
+        _status: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.linear_with_policy(output, input, weight, RowPolicy::Decode)
+    }
+}
+
+impl DecodePackedOps for CudaBackend {
+    fn verify_packed_linear(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        codes: &CudaBuffer,
+        scales: &CudaBuffer,
+        _status: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.packed_linear_with_policy(output, input, codes, scales, RowPolicy::Decode)
+    }
+
+    fn verify_packed_linear_pair(
+        &self,
+        out_a: &mut CudaBuffer,
+        out_b: &mut CudaBuffer,
+        input: &CudaBuffer,
+        ca: &CudaBuffer,
+        sa: &CudaBuffer,
+        cb: &CudaBuffer,
+        sb: &CudaBuffer,
+        _status: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.packed_linear_pair_with_policy(out_a, out_b, input, ca, sa, cb, sb, RowPolicy::Decode)
+    }
+
+    fn verify_packed_swiglu_linear(
+        &self,
+        output: &mut CudaBuffer,
+        gate: &CudaBuffer,
+        up: &CudaBuffer,
+        codes: &CudaBuffer,
+        scales: &CudaBuffer,
+        _status: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.packed_swiglu_linear_with_policy(output, gate, up, codes, scales, RowPolicy::Decode)
+    }
+
+    fn verify_packed_swiglu_pair(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        ca: &CudaBuffer,
+        sa: &CudaBuffer,
+        cb: &CudaBuffer,
+        sb: &CudaBuffer,
+        _status: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.packed_swiglu_pair_with_policy(output, input, ca, sa, cb, sb, RowPolicy::Decode)
+    }
+}
+
+impl DecodeAttentionOps for CudaBackend {
+    fn verify_causal_gqa(
+        &self,
+        output: &mut CudaBuffer,
+        query: &CudaBuffer,
+        key: &CudaBuffer,
+        value: &CudaBuffer,
+        key_cache: &mut CudaBuffer,
+        value_cache: &mut CudaBuffer,
+        cache_len: &mut u64,
+        spec: GqaSpec,
+        _status: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.causal_gqa_with_policy(
+            output,
+            query,
+            key,
+            value,
+            key_cache,
+            value_cache,
+            cache_len,
+            spec,
+            RowPolicy::Decode,
+        )
+    }
+}
+
+// The convolution kernels both accumulate oldest through current tap. The remaining
+// causal operations are row-invariant, with numerical failures carried in device data.
+impl DecodeConvOps for CudaBackend {}
+impl DecodeBatchOps for CudaBackend {}
 
 impl InferenceOps for CudaBackend {
     type Buffer = CudaBuffer;
@@ -844,14 +1194,7 @@ impl InferenceOps for CudaBackend {
         codes: &CudaBuffer,
         scales: &CudaBuffer,
     ) -> Result<()> {
-        let (tokens, rows, width, format) = self.packed_input(output, input, codes, scales)?;
-        self.dispatch_packed_single(
-            tokens,
-            rows,
-            width,
-            &[output, input, codes, scales, input],
-            &[p(tokens)?, p(rows)?, p(width)?, format.id(), 0],
-        )
+        self.packed_linear_with_policy(output, input, codes, scales, RowPolicy::Ordinary)
     }
 
     fn packed_linear_pair(
@@ -864,28 +1207,15 @@ impl InferenceOps for CudaBackend {
         cb: &CudaBuffer,
         sb: &CudaBuffer,
     ) -> Result<()> {
-        let (tokens, rows, width, format_a) = self.packed_input(out_a, input, ca, sa)?;
-        let other = self.packed_input(out_b, input, cb, sb)?;
-        if (tokens, rows, width) != (other.0, other.1, other.2) {
-            return Err(ExecutorError::InvalidShape(
-                "CUDA packed pair geometry differs",
-            ));
-        }
-        Self::distinct(out_a, &[out_b, cb, sb])?;
-        Self::distinct(out_b, &[ca, sa])?;
-        self.dispatch_packed_pair(
-            tokens,
-            rows,
-            width,
-            &[out_a, out_b, input, ca, sa, cb, sb],
-            &[
-                p(tokens)?,
-                p(rows)?,
-                p(width)?,
-                format_a.id(),
-                other.3.id(),
-                0,
-            ],
+        self.packed_linear_pair_with_policy(
+            out_a,
+            out_b,
+            input,
+            ca,
+            sa,
+            cb,
+            sb,
+            RowPolicy::Ordinary,
         )
     }
 
@@ -897,19 +1227,7 @@ impl InferenceOps for CudaBackend {
         codes: &CudaBuffer,
         scales: &CudaBuffer,
     ) -> Result<()> {
-        let (tokens, rows, width, format) = self.packed_input(output, gate, codes, scales)?;
-        self.check(up, DType::F32)?;
-        if Self::shape(gate) != Self::shape(up) {
-            return Err(ExecutorError::InvalidShape("CUDA SwiGLU inputs differ"));
-        }
-        Self::distinct(output, &[up])?;
-        self.dispatch_packed_single(
-            tokens,
-            rows,
-            width,
-            &[output, gate, codes, scales, up],
-            &[p(tokens)?, p(rows)?, p(width)?, format.id(), 1],
-        )
+        self.packed_swiglu_linear_with_policy(output, gate, up, codes, scales, RowPolicy::Ordinary)
     }
 
     fn packed_swiglu_pair(
@@ -921,28 +1239,7 @@ impl InferenceOps for CudaBackend {
         cb: &CudaBuffer,
         sb: &CudaBuffer,
     ) -> Result<()> {
-        let (tokens, rows, width, format_a) = self.packed_input(output, input, ca, sa)?;
-        let (rows_b, width_b, format_b) = self.packed(cb, sb)?;
-        if rows != rows_b || width != width_b {
-            return Err(ExecutorError::InvalidShape(
-                "CUDA packed pair geometry differs",
-            ));
-        }
-        Self::distinct(output, &[cb, sb])?;
-        self.dispatch_packed_pair(
-            tokens,
-            rows,
-            width,
-            &[output, output, input, ca, sa, cb, sb],
-            &[
-                p(tokens)?,
-                p(rows)?,
-                p(width)?,
-                format_a.id(),
-                format_b.id(),
-                1,
-            ],
-        )
+        self.packed_swiglu_pair_with_policy(output, input, ca, sa, cb, sb, RowPolicy::Ordinary)
     }
 
     fn add_row_rms_norm(
@@ -1109,56 +1406,7 @@ impl InferenceOps for CudaBackend {
         input: &CudaBuffer,
         weight: &CudaBuffer,
     ) -> Result<()> {
-        self.check(input, DType::F32)?;
-        self.check(weight, DType::F32)?;
-        let i = Self::shape(input);
-        let w = Self::shape(weight);
-        if i.rank() != 2 || w.rank() != 2 || i.dim(1)? != w.dim(1)? {
-            return Err(ExecutorError::InvalidShape(
-                "CUDA linear input/weight geometry differs",
-            ));
-        }
-        let tokens = i.dim(0)?;
-        let rows = w.dim(0)?;
-        let width = i.dim(1)?;
-        self.output(output, Shape::new(&[tokens, rows])?)?;
-        Self::distinct(output, &[input, weight])?;
-        if tokens == 0 || rows == 0 {
-            return Ok(());
-        }
-        let words = [p(tokens)?, p(rows)?, p(width)?];
-        if tokens >= 8 {
-            if self
-                .device
-                .cublas_sgemm(output, input, weight, words[0], words[1], words[2])?
-            {
-                return Ok(());
-            }
-            return self.device.launch(
-                Kernel::DenseLinearGemm,
-                &[output, input, weight],
-                &words,
-                [p(rows.div_ceil(32))?, p(tokens.div_ceil(32))?, 1],
-                [16, 16, 1],
-                0,
-            );
-        }
-        if (1..=7).contains(&tokens) && width >= 64 && width % 4 == 0 {
-            return self.device.launch(
-                Kernel::DenseLinearGemv,
-                &[output, input, weight],
-                &words,
-                [p(rows.div_ceil(16))?, p(tokens)?, 1],
-                [128, 1, 1],
-                0,
-            );
-        }
-        self.device.dispatch(
-            Kernel::DenseLinear,
-            &[output, input, weight],
-            &words,
-            product(tokens, rows)?,
-        )
+        self.linear_with_policy(output, input, weight, RowPolicy::Ordinary)
     }
 
     fn row_rms_norm(
@@ -1242,66 +1490,17 @@ impl InferenceOps for CudaBackend {
         cache_len: &mut u64,
         spec: GqaSpec,
     ) -> Result<()> {
-        for buffer in [query, key, value, &*key_cache, &*value_cache] {
-            self.check(buffer, DType::F32)?;
-        }
-        let tokens = spec.query_heads().validate_packed(Self::shape(query))?;
-        let width = spec.key_value_heads().packed_width()?;
-        for buffer in [key, value] {
-            if spec
-                .key_value_heads()
-                .validate_packed(Self::shape(buffer))?
-                != tokens
-            {
-                return Err(ExecutorError::InvalidShape("CUDA GQA token counts differ"));
-            }
-        }
-        if Self::shape(key_cache) != Self::shape(value_cache) {
-            return Err(ExecutorError::InvalidShape("CUDA KV cache shapes differ"));
-        }
-        let capacity = spec
-            .key_value_heads()
-            .validate_packed(Self::shape(key_cache))?;
-        let total = cache_len
-            .checked_add(tokens)
-            .ok_or(ExecutorError::Overflow("CUDA KV length overflows"))?;
-        if total > capacity {
-            return Err(ExecutorError::OutOfBounds(
-                "CUDA KV cache capacity exceeded",
-            ));
-        }
-        self.output(output, Self::shape(query))?;
-        Self::distinct(output, &[query, key, value, key_cache, value_cache])?;
-        Self::distinct(key_cache, &[query, key, value, value_cache])?;
-        Self::distinct(value_cache, &[query, key, value])?;
-        if tokens == 0 {
-            return Ok(());
-        }
-        self.copy_rect_2d(
-            key_cache,
-            key,
-            RectCopy2d::new(0, 0, *cache_len, 0, tokens, width),
-        )?;
-        self.copy_rect_2d(
-            value_cache,
-            value,
-            RectCopy2d::new(0, 0, *cache_len, 0, tokens, width),
-        )?;
-        // Causal attention never reads segments; pass `query` as a valid dummy binding.
-        self.attention(
+        self.causal_gqa_with_policy(
             output,
             query,
+            key,
+            value,
             key_cache,
             value_cache,
-            query,
-            tokens,
-            total,
-            *cache_len,
+            cache_len,
             spec,
-            false,
-        )?;
-        *cache_len = total;
-        Ok(())
+            RowPolicy::Ordinary,
+        )
     }
 
     fn gated_short_convolution(
@@ -1635,5 +1834,173 @@ impl InferenceOps for CudaBackend {
             [8, 8, 1],
             0,
         )
+    }
+}
+
+#[cfg(test)]
+mod verification_tests {
+    use super::{Kernel, RowPolicy};
+
+    #[test]
+    fn verification_dense_preserves_decode_across_gemm_boundary() {
+        for tokens in [1, 4, 5, 7, 8, 9, 16] {
+            for (width, expected) in [
+                (60, Kernel::DenseLinear),
+                (64, Kernel::DenseLinearGemv),
+                (65, Kernel::DenseLinear),
+                (1024, Kernel::DenseLinearGemv),
+            ] {
+                assert_eq!(RowPolicy::Decode.dense(tokens, width), expected);
+                assert_eq!(
+                    RowPolicy::Ordinary.dense(tokens, width),
+                    if tokens >= 8 {
+                        Kernel::DenseLinearGemm
+                    } else {
+                        expected
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn verification_packed_keeps_single_and_pair_reduction_geometry() {
+        for tokens in [1, 4, 5, 7, 8, 9, 16] {
+            for (rows, width, k4) in [(2048, 1024, true), (2049, 1024, false), (13, 896, false)] {
+                let gemv = [Kernel::PackedLinearGemv, Kernel::PackedPairGemv];
+                let split = [Kernel::PackedLinearGemvK4, Kernel::PackedPairGemvK4];
+                let mma = [Kernel::PackedLinearMma, Kernel::PackedPairMma];
+                let kernels = |policy: RowPolicy| {
+                    [false, true].map(|pair| policy.packed(tokens, rows, width, pair))
+                };
+                assert_eq!(kernels(RowPolicy::Decode), if k4 { split } else { gemv });
+                assert_eq!(
+                    kernels(RowPolicy::Ordinary),
+                    if tokens >= 8 {
+                        mma
+                    } else if k4 && tokens <= 4 {
+                        split
+                    } else {
+                        gemv
+                    }
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires real native CUDA device"]
+    #[allow(clippy::expect_used)]
+    fn verification_split_scratch_is_bounded_by_the_long_suffix_and_retires() {
+        use super::{
+            CudaBackend, DecodeAttentionOps, ExecutorError, GqaSpec, InferenceOps, Shape,
+            VerificationStatus,
+        };
+        use minifield_engine_api::{CompletionPoll, InferenceCompletion, ResourceLimits};
+        use std::time::{Duration, Instant};
+
+        // A single split row fits, but allocating partials for the whole batch
+        // would violate the per-allocation limit (16 * 8 * 8 * 130 floats).
+        let limits = ResourceLimits {
+            max_allocation_bytes: 256 << 10,
+            max_total_bytes: 2 << 20,
+            max_pending_operations: 4,
+        };
+        let mut gpu = CudaBackend::new(82, limits).expect("native CUDA");
+        let spec = GqaSpec::new(8, 1, 128).expect("GQA");
+        let q = Shape::new(&[16, 1024]).expect("queries");
+        let kv = Shape::new(&[16, 128]).expect("keys");
+        let cache = Shape::new(&[271, 128]).expect("cache");
+        let query = gpu.allocate_f32(q).expect("queries");
+        let mut output = gpu.allocate_f32(q).expect("output");
+        let input = gpu.allocate_f32(kv).expect("KV input");
+        let mut keys = gpu.allocate_f32(cache).expect("keys");
+        let mut values = gpu.allocate_f32(cache).expect("values");
+        let mut status = VerificationStatus::default();
+        let mut previous = None;
+        for _ in 0..2 {
+            let mut length = 240;
+            gpu.reset_dispatch_counts();
+            gpu.verify_causal_gqa(
+                &mut output,
+                &query,
+                &input,
+                &input,
+                &mut keys,
+                &mut values,
+                &mut length,
+                spec,
+                &mut status,
+            )
+            .expect("only the last row needs split scratch");
+            assert_eq!(length, 256);
+            let counts = gpu.dispatch_counts();
+            for name in [
+                "attention_flash_warp",
+                "attention_flash_splitk",
+                "attention_flash_reduce",
+            ] {
+                assert_eq!(counts.get(name), Some(&1));
+            }
+            let mut fence = gpu.fence().expect("submit");
+            let start = Instant::now();
+            loop {
+                match fence.poll_step() {
+                    CompletionPoll::Ready(result) => break result.expect("complete"),
+                    CompletionPoll::Pending => {
+                        assert!(start.elapsed() < Duration::from_secs(20));
+                        std::thread::yield_now();
+                    }
+                }
+            }
+            let current = gpu.resource_report().scratch_bytes;
+            if let Some(bytes) = previous {
+                assert_eq!(current, bytes, "completed partials must be reusable");
+            }
+            previous = Some(current);
+        }
+        let mut length = 255;
+        assert!(matches!(
+            gpu.verify_causal_gqa(
+                &mut output,
+                &query,
+                &input,
+                &input,
+                &mut keys,
+                &mut values,
+                &mut length,
+                spec,
+                &mut status
+            ),
+            Err(ExecutorError::ResourceLimit(_))
+        ));
+        assert_eq!(length, 255);
+    }
+
+    #[test]
+    fn verification_flash_partitions_only_eligible_causal_rows() {
+        for tokens in 1_u64..=16 {
+            for offset in [0_u64, 240, 254, 255, 256, 4096] {
+                for window in [0, 1, 255, 256, 257, u32::MAX] {
+                    let short = (1..=tokens)
+                        .take_while(|row| {
+                            let visible = offset + row;
+                            let start = if window == 0 {
+                                0
+                            } else {
+                                visible.saturating_sub(u64::from(window))
+                            };
+                            visible - start < 256
+                        })
+                        .count() as u64;
+                    assert_eq!(RowPolicy::Decode.warp_rows(tokens, offset, window), short);
+                    assert_eq!(
+                        RowPolicy::Ordinary.warp_rows(tokens, offset, window),
+                        if tokens == 1 { short } else { tokens }
+                    );
+                }
+            }
+        }
     }
 }

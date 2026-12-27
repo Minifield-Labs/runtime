@@ -18,6 +18,9 @@ pub struct InferenceWork {
 
 #[derive(Clone, Copy)]
 pub(super) enum Pass<'a> {
+    Verification {
+        base: u64,
+    },
     Causal {
         base: u64,
         all_rows: bool,
@@ -74,6 +77,14 @@ impl InferenceWork {
         let intermediate = u128::from(config.effective_intermediate_size);
         let window = u64::from(config.sliding_window.unwrap_or_default());
         let ((full, sliding), last_rows, mut flops) = match pass {
+            Pass::Verification { base } => (
+                (
+                    causal_pairs(base, rows, u64::MAX),
+                    causal_pairs(base, rows, window),
+                ),
+                count,
+                2 * hidden * count * u128::from(config.vocab_size),
+            ),
             Pass::Causal {
                 base,
                 all_rows,

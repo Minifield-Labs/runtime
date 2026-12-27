@@ -4,6 +4,15 @@
 //! This crate has no filesystem, network, prompt-template, tool, routing, or model-loading
 //! policy. The caller supplies a `TokenExecutor`, a loaded `Tokenizer`, prompt text, and limits.
 
+mod suffix;
+mod verified;
+
+pub use suffix::{ShadowTokenizer, SuffixDraftConfig, SuffixDrafter};
+pub use verified::{
+    VerificationStats, VerifiedEvent, VerifiedRequest, VerifiedResult, generate_verified,
+    generate_verified_from_pending, generate_verified_task, generate_verified_with_state,
+};
+
 use core::fmt;
 
 use minifield_engine_api::{

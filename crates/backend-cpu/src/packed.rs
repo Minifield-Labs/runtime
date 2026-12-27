@@ -1,6 +1,6 @@
 // Packed weight decoding and projection operations.
 
-use super::{CpuBackend, CpuBuffer};
+use super::{CpuBackend, CpuBuffer, dispatch::RowErrors};
 use minifield_engine_api::{ExecutorError, OperationKind, Result, Shape, TokenIds};
 
 impl CpuBackend {
@@ -100,6 +100,17 @@ impl CpuBackend {
         codes: &CpuBuffer,
         scales: &CpuBuffer,
     ) -> Result<()> {
+        self.packed_linear_with_errors(output, input, codes, scales, &mut RowErrors::eager())
+    }
+
+    pub(super) fn packed_linear_with_errors(
+        &self,
+        output: &mut CpuBuffer,
+        input: &CpuBuffer,
+        codes: &CpuBuffer,
+        scales: &CpuBuffer,
+        errors: &mut RowErrors<'_>,
+    ) -> Result<()> {
         self.check_operation(OperationKind::PackedLinear)?;
         self.check_f32_buffer(input)?;
         let (output_width, inner, format) = self.check_packed_operands(codes, scales)?;
@@ -153,15 +164,14 @@ impl CpuBackend {
                 ))?;
                 // Packed group dots apply scales after their within-group reduction.
                 // Their F32 rounding can differ from decoded dense arithmetic.
-                let accumulator = row_dot(
+                let mut accumulator = row_dot(
                     &codes.bytes[code_start..code_start + code_width],
                     &scales.values[scale_start..scale_start + groups],
                     &input.values[input_start..input_start + inner],
                 );
                 if !accumulator.is_finite() {
-                    return Err(ExecutorError::BackendFailure(
-                        "packed linear projection produced a non-finite value",
-                    ));
+                    errors.reject(row, "packed linear projection produced a non-finite value")?;
+                    accumulator = 0.;
                 }
                 output.values[row * output_width + column] = accumulator;
             }
@@ -233,6 +243,30 @@ impl CpuBackend {
         codes_b: &CpuBuffer,
         scales_b: &CpuBuffer,
     ) -> Result<()> {
+        self.packed_linear_pair_with_errors(
+            out_a,
+            out_b,
+            input,
+            codes_a,
+            scales_a,
+            codes_b,
+            scales_b,
+            &mut RowErrors::eager(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn packed_linear_pair_with_errors(
+        &self,
+        out_a: &mut CpuBuffer,
+        out_b: &mut CpuBuffer,
+        input: &CpuBuffer,
+        codes_a: &CpuBuffer,
+        scales_a: &CpuBuffer,
+        codes_b: &CpuBuffer,
+        scales_b: &CpuBuffer,
+        errors: &mut RowErrors<'_>,
+    ) -> Result<()> {
         self.check_operation(OperationKind::PackedLinearPair)?;
         if codes_a.descriptor.layout.shape() != codes_b.descriptor.layout.shape()
             || scales_a.descriptor.layout.shape() != scales_b.descriptor.layout.shape()
@@ -267,8 +301,8 @@ impl CpuBackend {
         ])?;
         self.check_output_shape(out_a, output_shape)?;
         self.check_output_shape(out_b, output_shape)?;
-        self.packed_linear(out_a, input, codes_a, scales_a)?;
-        self.packed_linear(out_b, input, codes_b, scales_b)
+        self.packed_linear_with_errors(out_a, input, codes_a, scales_a, errors)?;
+        self.packed_linear_with_errors(out_b, input, codes_b, scales_b, errors)
     }
 
     /// Paired packed projection with a fused `SwiGLU` epilogue:
@@ -283,6 +317,28 @@ impl CpuBackend {
         scales_a: &CpuBuffer,
         codes_b: &CpuBuffer,
         scales_b: &CpuBuffer,
+    ) -> Result<()> {
+        self.packed_swiglu_pair_with_errors(
+            output,
+            input,
+            codes_a,
+            scales_a,
+            codes_b,
+            scales_b,
+            &mut RowErrors::eager(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn packed_swiglu_pair_with_errors(
+        &self,
+        output: &mut CpuBuffer,
+        input: &CpuBuffer,
+        codes_a: &CpuBuffer,
+        scales_a: &CpuBuffer,
+        codes_b: &CpuBuffer,
+        scales_b: &CpuBuffer,
+        errors: &mut RowErrors<'_>,
     ) -> Result<()> {
         self.check_operation(OperationKind::PackedSwigluPair)?;
         self.check_f32_buffer(input)?;
@@ -359,11 +415,10 @@ impl CpuBackend {
                     x,
                 );
                 let sigmoid = 1.0_f32 / (1.0_f32 + (-gate).exp());
-                let value = (gate * sigmoid) * up;
+                let mut value = (gate * sigmoid) * up;
                 if !value.is_finite() {
-                    return Err(ExecutorError::BackendFailure(
-                        "packed SwiGLU pair produced a non-finite value",
-                    ));
+                    errors.reject(row, "packed SwiGLU pair produced a non-finite value")?;
+                    value = 0.;
                 }
                 output.values[row * output_width + column] = value;
             }
@@ -381,6 +436,25 @@ impl CpuBackend {
         up: &CpuBuffer,
         codes: &CpuBuffer,
         scales: &CpuBuffer,
+    ) -> Result<()> {
+        self.packed_swiglu_linear_with_errors(
+            output,
+            gate,
+            up,
+            codes,
+            scales,
+            &mut RowErrors::eager(),
+        )
+    }
+
+    pub(super) fn packed_swiglu_linear_with_errors(
+        &self,
+        output: &mut CpuBuffer,
+        gate: &CpuBuffer,
+        up: &CpuBuffer,
+        codes: &CpuBuffer,
+        scales: &CpuBuffer,
+        errors: &mut RowErrors<'_>,
     ) -> Result<()> {
         self.check_operation(OperationKind::PackedSwigluLinear)?;
         self.check_f32_buffer(gate)?;
@@ -431,11 +505,10 @@ impl CpuBackend {
             for (index, cell) in activated.iter_mut().enumerate() {
                 let g = gate.values[base + index];
                 let sigmoid = 1.0_f32 / (1.0_f32 + (-g).exp());
-                let value = (g * sigmoid) * up.values[base + index];
+                let mut value = (g * sigmoid) * up.values[base + index];
                 if !value.is_finite() {
-                    return Err(ExecutorError::BackendFailure(
-                        "packed SwiGLU activation is non-finite",
-                    ));
+                    errors.reject(row, "packed SwiGLU activation is non-finite")?;
+                    value = 0.;
                 }
                 *cell = value;
             }
@@ -448,15 +521,14 @@ impl CpuBackend {
                 let scale_start = column.checked_mul(groups).ok_or(ExecutorError::Overflow(
                     "packed scale offset overflows usize",
                 ))?;
-                let accumulator = row_dot(
+                let mut accumulator = row_dot(
                     &codes.bytes[code_start..code_start + code_width],
                     &scales.values[scale_start..scale_start + groups],
                     &activated,
                 );
                 if !accumulator.is_finite() {
-                    return Err(ExecutorError::BackendFailure(
-                        "packed SwiGLU projection produced a non-finite value",
-                    ));
+                    errors.reject(row, "packed SwiGLU projection produced a non-finite value")?;
+                    accumulator = 0.;
                 }
                 output.values[row * output_width + column] = accumulator;
             }

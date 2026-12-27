@@ -1,6 +1,9 @@
 //! Portable inference contract forwarding.
 
-use minifield_engine_api::Conv2dStride2Spec;
+use minifield_engine_api::{
+    Conv2dStride2Spec, DecodeAttentionOps, DecodeBatchOps, DecodeConvOps, DecodeDenseOps,
+    DecodePackedOps, VerificationStatus,
+};
 
 use super::{
     AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, DType, FenceRetirement,
@@ -8,6 +11,99 @@ use super::{
     Result, RotarySpec, Shape, TokenId, TokenIds, WgpuBackend, WgpuBuffer, WgpuFence,
     WgpuFenceRetirement, WgpuReadback,
 };
+
+/// Affects only reduction selection, never the number of rows dispatched.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReductionOrder {
+    Ordinary,
+    Decode,
+}
+
+impl DecodeDenseOps for WgpuBackend {
+    fn verify_linear(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        weight: &Self::Buffer,
+        _status: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.linear_ordered(output, input, weight, ReductionOrder::Decode)
+    }
+}
+
+impl DecodePackedOps for WgpuBackend {
+    fn verify_packed_linear(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        codes: &Self::Buffer,
+        scales: &Self::Buffer,
+        _status: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.packed_linear_ordered(output, input, codes, scales, ReductionOrder::Decode)
+    }
+
+    fn verify_packed_linear_pair(
+        &self,
+        out_a: &mut Self::Buffer,
+        out_b: &mut Self::Buffer,
+        input: &Self::Buffer,
+        codes_a: &Self::Buffer,
+        scales_a: &Self::Buffer,
+        codes_b: &Self::Buffer,
+        scales_b: &Self::Buffer,
+        _status: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.packed_linear_pair_ordered(
+            out_a,
+            out_b,
+            input,
+            codes_a,
+            scales_a,
+            codes_b,
+            scales_b,
+            ReductionOrder::Decode,
+        )
+    }
+
+    fn verify_packed_swiglu_linear(
+        &self,
+        output: &mut Self::Buffer,
+        gate: &Self::Buffer,
+        up: &Self::Buffer,
+        codes: &Self::Buffer,
+        scales: &Self::Buffer,
+        _status: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.packed_swiglu_linear_ordered(output, gate, up, codes, scales, ReductionOrder::Decode)
+    }
+}
+
+impl DecodeConvOps for WgpuBackend {
+    fn verify_gated_short_convolution(
+        &self,
+        output: &mut Self::Buffer,
+        projection: &Self::Buffer,
+        kernel: &Self::Buffer,
+        history: &mut Self::Buffer,
+        spec: GatedShortConvSpec,
+        _status: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.convolution_ordered(
+            output,
+            projection,
+            kernel,
+            history,
+            spec,
+            ReductionOrder::Decode,
+        )
+    }
+}
+
+// Both GQA shaders reduce in the same window-relative lane order. Remaining
+// operations are row-local and report arithmetic failures through device output.
+impl DecodeAttentionOps for WgpuBackend {}
+impl DecodeBatchOps for WgpuBackend {}
 
 impl InferenceOps for WgpuBackend {
     type Buffer = WgpuBuffer;

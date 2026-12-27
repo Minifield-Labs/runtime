@@ -1,6 +1,6 @@
 // Dense copies, gathers, arithmetic, activations, and selectors.
 
-use super::{CpuBackend, CpuBuffer};
+use super::{CpuBackend, CpuBuffer, dispatch::RowErrors};
 use minifield_engine_api::{
     BufferAccess, ExecutorError, OperationKind, PackedHeadSpec, RectCopy2d, Result, Shape, TokenId,
     TokenIds,
@@ -152,7 +152,24 @@ impl CpuBackend {
     }
 
     pub fn add(&self, output: &mut CpuBuffer, left: &CpuBuffer, right: &CpuBuffer) -> Result<()> {
-        self.elementwise(output, left, right, OperationKind::Add, |a, b| a + b)
+        self.add_with_errors(output, left, right, &mut RowErrors::eager())
+    }
+
+    pub(super) fn add_with_errors(
+        &self,
+        output: &mut CpuBuffer,
+        left: &CpuBuffer,
+        right: &CpuBuffer,
+        errors: &mut RowErrors<'_>,
+    ) -> Result<()> {
+        self.elementwise(
+            output,
+            left,
+            right,
+            OperationKind::Add,
+            |a, b| a + b,
+            errors,
+        )
     }
 
     pub fn multiply(
@@ -161,7 +178,24 @@ impl CpuBackend {
         left: &CpuBuffer,
         right: &CpuBuffer,
     ) -> Result<()> {
-        self.elementwise(output, left, right, OperationKind::Multiply, |a, b| a * b)
+        self.multiply_with_errors(output, left, right, &mut RowErrors::eager())
+    }
+
+    pub(super) fn multiply_with_errors(
+        &self,
+        output: &mut CpuBuffer,
+        left: &CpuBuffer,
+        right: &CpuBuffer,
+        errors: &mut RowErrors<'_>,
+    ) -> Result<()> {
+        self.elementwise(
+            output,
+            left,
+            right,
+            OperationKind::Multiply,
+            |a, b| a * b,
+            errors,
+        )
     }
 
     fn elementwise(
@@ -171,6 +205,7 @@ impl CpuBackend {
         right: &CpuBuffer,
         operation: OperationKind,
         function: impl Fn(f32, f32) -> f32,
+        errors: &mut RowErrors<'_>,
     ) -> Result<()> {
         self.check_operation(operation)?;
         self.check_f32_buffer(left)?;
@@ -181,17 +216,21 @@ impl CpuBackend {
             ));
         }
         self.check_output_shape(output, left.descriptor.layout.shape())?;
-        for ((destination, lhs), rhs) in output
+        for (index, ((destination, lhs), rhs)) in output
             .values
             .iter_mut()
             .zip(left.values.iter())
             .zip(right.values.iter())
+            .enumerate()
         {
-            let value = function(*lhs, *rhs);
+            let mut value = function(*lhs, *rhs);
             if !value.is_finite() {
-                return Err(ExecutorError::BackendFailure(
+                errors.reject_element(
+                    left,
+                    index,
                     "elementwise operation produced a non-finite value",
-                ));
+                )?;
+                value = 0.;
             }
             *destination = value;
         }
@@ -205,6 +244,16 @@ impl CpuBackend {
         output: &mut CpuBuffer,
         input: &CpuBuffer,
         weight: &CpuBuffer,
+    ) -> Result<()> {
+        self.linear_with_errors(output, input, weight, &mut RowErrors::eager())
+    }
+
+    pub(super) fn linear_with_errors(
+        &self,
+        output: &mut CpuBuffer,
+        input: &CpuBuffer,
+        weight: &CpuBuffer,
+        errors: &mut RowErrors<'_>,
     ) -> Result<()> {
         self.check_operation(OperationKind::Linear)?;
         self.check_f32_buffer(input)?;
@@ -254,9 +303,8 @@ impl CpuBackend {
                     accumulator += input.values[input_offset] * weight.values[weight_offset];
                 }
                 if !accumulator.is_finite() {
-                    return Err(ExecutorError::BackendFailure(
-                        "linear projection produced a non-finite value",
-                    ));
+                    errors.reject(row, "linear projection produced a non-finite value")?;
+                    accumulator = 0.;
                 }
                 let output_offset = row
                     .checked_mul(output_width)
@@ -343,6 +391,16 @@ impl CpuBackend {
 
     /// Apply SiLU(gate) * up over matching contiguous f32 layouts.
     pub fn swiglu(&self, output: &mut CpuBuffer, gate: &CpuBuffer, up: &CpuBuffer) -> Result<()> {
+        self.swiglu_with_errors(output, gate, up, &mut RowErrors::eager())
+    }
+
+    pub(super) fn swiglu_with_errors(
+        &self,
+        output: &mut CpuBuffer,
+        gate: &CpuBuffer,
+        up: &CpuBuffer,
+        errors: &mut RowErrors<'_>,
+    ) -> Result<()> {
         self.check_operation(OperationKind::SwiGlu)?;
         self.check_f32_buffer(gate)?;
         self.check_f32_buffer(up)?;
@@ -352,15 +410,18 @@ impl CpuBackend {
             ));
         }
         self.check_output_shape(output, gate.descriptor.layout.shape())?;
-        for ((destination, gate_value), up_value) in
-            output.values.iter_mut().zip(&gate.values).zip(&up.values)
+        for (index, ((destination, gate_value), up_value)) in output
+            .values
+            .iter_mut()
+            .zip(&gate.values)
+            .zip(&up.values)
+            .enumerate()
         {
             let sigmoid = 1.0_f32 / (1.0_f32 + (-*gate_value).exp());
-            let result = (*gate_value * sigmoid) * *up_value;
+            let mut result = (*gate_value * sigmoid) * *up_value;
             if !result.is_finite() {
-                return Err(ExecutorError::BackendFailure(
-                    "SwiGLU produced a non-finite value",
-                ));
+                errors.reject_element(gate, index, "SwiGLU produced a non-finite value")?;
+                result = 0.;
             }
             *destination = result;
         }
@@ -482,6 +543,17 @@ impl CpuBackend {
         gate: &CpuBuffer,
         heads: PackedHeadSpec,
     ) -> Result<()> {
+        self.sigmoid_gate_heads_with_errors(output, input, gate, heads, &mut RowErrors::eager())
+    }
+
+    pub(super) fn sigmoid_gate_heads_with_errors(
+        &self,
+        output: &mut CpuBuffer,
+        input: &CpuBuffer,
+        gate: &CpuBuffer,
+        heads: PackedHeadSpec,
+        errors: &mut RowErrors<'_>,
+    ) -> Result<()> {
         self.check_operation(OperationKind::SigmoidGateHeads)?;
         self.check_f32_buffer(input)?;
         self.check_f32_buffer(gate)?;
@@ -507,11 +579,10 @@ impl CpuBackend {
                 let scale = 1.0_f32 / (1.0_f32 + (-g).exp());
                 let base = token * packed_width + head * head_dim;
                 for col in 0..head_dim {
-                    let value = input.values[base + col] * scale;
+                    let mut value = input.values[base + col] * scale;
                     if !value.is_finite() {
-                        return Err(ExecutorError::BackendFailure(
-                            "sigmoid_gate_heads produced a non-finite value",
-                        ));
+                        errors.reject(token, "sigmoid_gate_heads produced a non-finite value")?;
+                        value = 0.;
                     }
                     output.values[base + col] = value;
                 }

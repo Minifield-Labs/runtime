@@ -1,5 +1,5 @@
 
-struct Params { p: vec4<u32> };
+struct Params { p: vec4<u32>, q: vec4<u32> };
 @group(0) @binding(0) var<uniform> pc: Params;
 @group(0) @binding(1) var<storage, read_write> dst: array<f32>;
 @group(0) @binding(2) var<storage, read> x: array<f32>;
@@ -23,7 +23,12 @@ fn main(
     let k = pc.p.y;
     let lanes = pc.p.z;
     let rows_per_wg = 256u / lanes;
-    let row0 = flat_wg(wid, numw) * rows_per_wg;
+    let tiles = pc.p.w;
+    let flat = flat_wg(wid, numw);
+    let token = flat / tiles;
+    if token >= pc.q.x { return; }
+    let row0 = (flat - token * tiles) * rows_per_wg;
+    let xbase = token * k;
     let tid = lid.x;
     let group = tid / lanes;
     let lane = tid - group * lanes;
@@ -37,18 +42,18 @@ fn main(
             let base4 = rbase >> 2u;
             for (var g = lane; g < k4; g = g + lanes) {
                 let rv = w4[base4 + g];
-                let l = g << 2u;
+                let l = xbase + (g << 2u);
                 acc = acc + rv.x * x[l];
                 acc = acc + rv.y * x[l + 1u];
                 acc = acc + rv.z * x[l + 2u];
                 acc = acc + rv.w * x[l + 3u];
             }
             for (var l = kbulk + lane; l < k; l = l + lanes) {
-                acc = acc + x[l] * w[rbase + l];
+                acc = acc + x[xbase + l] * w[rbase + l];
             }
         } else {
             for (var l = lane; l < k; l = l + lanes) {
-                acc = acc + x[l] * w[rbase + l];
+                acc = acc + x[xbase + l] * w[rbase + l];
             }
         }
     }
@@ -62,7 +67,7 @@ fn main(
             for (var l = 0u; l < lanes; l = l + 1u) {
                 s = s + part[pbase + l];
             }
-            dst[o] = s;
+            dst[token * n + o] = s;
         }
     }
 }

@@ -17,6 +17,7 @@ mod inference;
 mod resources;
 mod tensor;
 mod tokens;
+mod verification;
 
 pub use assets::{
     AssetBytes, AssetLimits, AssetManifest, AssetProvider, MAX_TENSOR_REQUIREMENTS,
@@ -40,4 +41,8 @@ pub use tensor::{
 };
 pub use tokens::{
     CandidateScore, DecodeConstraint, TokenChoiceExecutor, TokenChunk, TokenExecutor, TokenId,
+};
+pub use verification::{
+    DecodeAttentionOps, DecodeBatchOps, DecodeConvOps, DecodeDenseOps, DecodePackedOps,
+    VerificationStatus,
 };

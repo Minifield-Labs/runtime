@@ -1,5 +1,5 @@
 // Zero-shared-memory warp-32 GQA FlashAttention (D=32/64/96/128) and Split-K
-// FlashDecoding for T=1 long-context decode.
+// FlashDecoding for single-token decode and batched verification.
 // Supports causal, sliding-window, and bidirectional segmented attention.
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -284,8 +284,8 @@ __device__ __forceinline__ void attn_splitk_run(
     }
 }
 
-// Params: [query_heads,head_dimension,kv_heads,start,visible_tokens,splits].
-// Grid: (kv_heads, splits, 1), Block: (group_size * 32, 1, 1).
+// Params: [query_heads,head_dimension,kv_heads,cache_offset,window,splits,first_query].
+// Grid: (kv_heads, splits, long_queries), Block: (group_size * 32, 1, 1).
 extern "C" __global__ void attention_flash_splitk(
     float* partials,
     const float* query,
@@ -296,8 +296,11 @@ extern "C" __global__ void attention_flash_splitk(
     unsigned int heads = p.v[0];
     unsigned int dimension = p.v[1];
     unsigned int kv_heads = p.v[2];
-    unsigned int start = p.v[3];
-    unsigned int visible_tokens = p.v[4];
+    unsigned int row = blockIdx.z;
+    unsigned int token = p.v[6] + row;
+    unsigned int visible_tokens = p.v[3] + token + 1u;
+    unsigned int window = p.v[4];
+    unsigned int start = window && visible_tokens > window ? visible_tokens - window : 0u;
     unsigned int splits = p.v[5];
 
     unsigned int kv_head = blockIdx.x;
@@ -315,8 +318,8 @@ extern "C" __global__ void attention_flash_splitk(
     if (s_end > visible_tokens) s_end = visible_tokens;
 
     unsigned int slot_stride = dimension + 2u;
-    float* partial_slot = partials + (split * heads + head) * slot_stride;
-    const float* q_ptr = query + head * dimension;
+    float* partial_slot = partials + ((row * splits + split) * heads + head) * slot_stride;
+    const float* q_ptr = query + (token * heads + head) * dimension;
 
     if (dimension == 32u) {
         attn_splitk_run<1>(partial_slot, q_ptr, key, value, kv_head, kv_heads, s_start, s_end, lane);
@@ -373,8 +376,9 @@ __device__ __forceinline__ void attn_reduce_run(
     }
 }
 
-// Params: [query_heads,head_dimension,splits].
-// Grid: (query_heads, 1, 1), Block: (32, 1, 1).
+// Same parameters as attention_flash_splitk. Partials start at local row zero;
+// the destination uses the original query row, after any short warp queries.
+// Grid: (query_heads, long_queries, 1), Block: (32, 1, 1).
 extern "C" __global__ void attention_flash_reduce(
     float* out,
     const float* partials,
@@ -382,10 +386,13 @@ extern "C" __global__ void attention_flash_reduce(
 ) {
     unsigned int heads = p.v[0];
     unsigned int dimension = p.v[1];
-    unsigned int splits = p.v[2];
+    unsigned int splits = p.v[5];
+    unsigned int row = blockIdx.y;
+    unsigned int token = p.v[6] + row;
     unsigned int head = blockIdx.x;
     unsigned int lane = threadIdx.x & 31u;
-    float* out_row = out + head * dimension;
+    partials += row * splits * heads * (dimension + 2u);
+    float* out_row = out + (token * heads + head) * dimension;
 
     if (dimension == 32u) {
         attn_reduce_run<1>(out_row, partials, head, heads, splits, lane);

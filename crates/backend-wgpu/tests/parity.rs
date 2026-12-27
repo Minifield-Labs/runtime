@@ -723,6 +723,178 @@ fn check_gqa(
     assert_close(&read(backend, &gpu_kc), cpu_kc.as_slice(), 1e-6, 1e-6);
 }
 
+// With 32 outputs per group this is 16 * 4097 groups. The flat dispatch
+// crosses the WebGPU x limit, leaving almost a full row of padded groups.
+const VERIFY_ROWS: u64 = 16;
+const VERIFY_COLUMNS: u64 = 131_073;
+
+#[test]
+fn verification_dense_padded_grid() {
+    use minifield_engine_api::{DecodeDenseOps, VerificationStatus};
+
+    let Some(mut backend) = gpu() else { return };
+    let input = backend
+        .upload_f32(
+            Shape::new(&[VERIFY_ROWS, 3]).expect("shape"),
+            &values(17, VERIFY_ROWS as usize * 3),
+        )
+        .expect("input");
+    let weights = backend
+        .upload_f32(
+            Shape::new(&[VERIFY_COLUMNS, 3]).expect("shape"),
+            &values(31, VERIFY_COLUMNS as usize * 3),
+        )
+        .expect("weights");
+    let mut output = backend
+        .allocate_f32(Shape::new(&[VERIFY_ROWS, VERIFY_COLUMNS]).expect("shape"))
+        .expect("output");
+    let mut status = VerificationStatus::default();
+    backend
+        .verify_linear(&mut output, &input, &weights, &mut status)
+        .expect("batch");
+    let counts = backend.dispatch_counts();
+    assert_eq!(counts["gemv"], 1);
+    assert_eq!(counts.get("gemm").copied().unwrap_or_default(), 0);
+    let actual = read(&backend, &output);
+    let mut single = backend
+        .allocate_f32(Shape::new(&[1, VERIFY_COLUMNS]).expect("shape"))
+        .expect("single");
+    assert!(
+        backend
+            .verify_linear(&mut single, &input, &weights, &mut status)
+            .is_err()
+    );
+    for (x, row) in read(&backend, &input)
+        .chunks_exact(3)
+        .zip(actual.chunks_exact(VERIFY_COLUMNS as usize))
+    {
+        let token = backend
+            .upload_f32(Shape::new(&[1, 3]).expect("shape"), x)
+            .expect("token");
+        backend.linear(&mut single, &token, &weights).expect("step");
+        assert_exact(row, &read(&backend, &single));
+    }
+}
+
+#[test]
+fn verification_nf4_padded_grid() {
+    use minifield_engine_api::{DecodePackedOps, VerificationStatus};
+
+    let Some(mut backend) = gpu() else { return };
+    let input_shape = Shape::new(&[VERIFY_ROWS, 128]).expect("shape");
+    let output_shape = Shape::new(&[VERIFY_ROWS, VERIFY_COLUMNS]).expect("shape");
+    let activations = values(45, VERIFY_ROWS as usize * 128);
+    let input = backend
+        .upload_f32(input_shape, &activations)
+        .expect("input");
+    let codes = backend
+        .upload_u8_classified(
+            Shape::new(&[VERIFY_COLUMNS, 64]).expect("shape"),
+            &vec![0x3e; VERIFY_COLUMNS as usize * 64],
+            AllocationClass::Weight,
+        )
+        .expect("codes");
+    let scales = backend
+        .upload_f32(
+            Shape::new(&[VERIFY_COLUMNS, 1]).expect("shape"),
+            &vec![0.5; VERIFY_COLUMNS as usize],
+        )
+        .expect("scales");
+    let mut output = backend.allocate_f32(output_shape).expect("out");
+    let mut other = backend.allocate_f32(output_shape).expect("other");
+    let mut status = VerificationStatus::default();
+    backend
+        .verify_packed_linear(&mut output, &input, &codes, &scales, &mut status)
+        .expect("linear");
+    let linear = read(&backend, &output);
+    backend
+        .verify_packed_linear_pair(
+            &mut output,
+            &mut other,
+            &input,
+            &codes,
+            &scales,
+            &codes,
+            &scales,
+            &mut status,
+        )
+        .expect("pair");
+    assert_exact(&read(&backend, &output), &linear);
+    assert_exact(&read(&backend, &other), &linear);
+    backend
+        .verify_packed_swiglu_linear(&mut output, &input, &input, &codes, &scales, &mut status)
+        .expect("down");
+    let down = read(&backend, &output);
+    let counts = backend.dispatch_counts();
+    for kernel in [
+        "packed_gemv_nf4",
+        "packed_gemv_pair_nf4",
+        "packed_swiglu_gemv_nf4",
+    ] {
+        assert_eq!(counts[kernel], 1);
+    }
+    let mut step = backend
+        .allocate_f32(Shape::new(&[1, VERIFY_COLUMNS]).expect("shape"))
+        .expect("step");
+    for (i, x) in activations.chunks_exact(128).enumerate() {
+        let token = backend
+            .upload_f32(Shape::new(&[1, 128]).expect("shape"), x)
+            .expect("token");
+        let range = i * VERIFY_COLUMNS as usize..(i + 1) * VERIFY_COLUMNS as usize;
+        backend
+            .packed_linear(&mut step, &token, &codes, &scales)
+            .expect("step");
+        assert_exact(&linear[range.clone()], &read(&backend, &step));
+        backend
+            .packed_swiglu_linear(&mut step, &token, &token, &codes, &scales)
+            .expect("down step");
+        assert_exact(&down[range], &read(&backend, &step));
+    }
+}
+
+#[test]
+fn verification_conv_cancellation_preserves_decode_order() {
+    use minifield_engine_api::{DecodeConvOps, VerificationStatus};
+
+    let Some(mut backend) = gpu() else { return };
+    let spec = GatedShortConvSpec::new(1, 3).expect("spec");
+    let projection = backend
+        .upload_f32(
+            Shape::new(&[2, 3]).expect("shape"),
+            &[1.0, 1.0, 1.0, 2.0, 3.0, 4.0],
+        )
+        .expect("projection");
+    let kernel = backend
+        .upload_f32(Shape::new(&[1, 3]).expect("shape"), &[1.0; 3])
+        .expect("kernel");
+    let mut history = backend
+        .upload_f32_classified(
+            Shape::new(&[2, 1]).expect("shape"),
+            &[1e20, -1e20],
+            AllocationClass::Cache,
+        )
+        .expect("history");
+    let mut output = backend
+        .allocate_f32(Shape::new(&[2, 1]).expect("shape"))
+        .expect("output");
+    backend
+        .verify_gated_short_convolution(
+            &mut output,
+            &projection,
+            &kernel,
+            &mut history,
+            spec,
+            &mut VerificationStatus::default(),
+        )
+        .expect("conv");
+    // First step: (1 + 1e20) - 1e20 rounds to zero, but prefill would give one.
+    assert_exact(&read(&backend, &output), &[0.0, -1e20 * 3.0]);
+    assert_exact(&read(&backend, &history), &[1.0, 8.0]);
+    let counts = backend.dispatch_counts();
+    assert_eq!(counts["conv_gate"], 1);
+    assert_eq!(counts["conv"], 1);
+}
+
 #[test]
 fn gated_short_convolution_matches_cpu() {
     let Some(mut backend) = gpu() else { return };

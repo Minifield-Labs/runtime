@@ -3,8 +3,9 @@
 use super::{CpuBackend, CpuBuffer, CpuCompletion, CpuFenceRetirement};
 use minifield_engine_api::{
     AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, Conv2dStride2Spec,
-    FenceRetirement, GatedShortConvSpec, GqaSpec, InferenceOps, PackedHeadSpec, RectCopy2d,
-    ResourceReport, Result, RotarySpec, Shape, TokenId, TokenIds,
+    DecodeAttentionOps, DecodeBatchOps, DecodeConvOps, DecodeDenseOps, DecodePackedOps,
+    ExecutorError, FenceRetirement, GatedShortConvSpec, GqaSpec, InferenceOps, PackedHeadSpec,
+    RectCopy2d, ResourceReport, Result, RotarySpec, Shape, TokenId, TokenIds, VerificationStatus,
 };
 use std::rc::Rc;
 
@@ -383,5 +384,343 @@ impl InferenceOps for CpuBackend {
         spec: Conv2dStride2Spec,
     ) -> Result<()> {
         CpuBackend::conv2d_3x3_stride2(self, output, input, weight, bias, spec)
+    }
+}
+
+// Ordinary operations fail eagerly. Only verification may continue with finite
+// scratch after an arithmetic fault, and only for its own unpublished batch.
+pub(super) struct RowErrors<'a>(Option<&'a mut VerificationStatus>);
+
+impl RowErrors<'_> {
+    pub(super) fn eager() -> Self {
+        Self(None)
+    }
+
+    #[cold]
+    pub(super) fn reject(&mut self, row: usize, reason: &'static str) -> Result<()> {
+        let error = ExecutorError::BackendFailure(reason);
+        if let Some(status) = &mut self.0 {
+            status.record(row, error);
+            Ok(())
+        } else {
+            Err(error)
+        }
+    }
+
+    #[cold]
+    pub(super) fn reject_element(
+        &mut self,
+        buffer: &CpuBuffer,
+        index: usize,
+        reason: &'static str,
+    ) -> Result<()> {
+        // Elementwise ops also accept non-matrix layouts outside verification.
+        if self.0.is_none() {
+            return Err(ExecutorError::BackendFailure(reason));
+        }
+        let tokens = usize::try_from(buffer.descriptor.layout.shape().dim(0)?)
+            .map_err(|_| ExecutorError::Overflow("elementwise row count exceeds usize"))?;
+        self.reject(index / (buffer.values.len() / tokens), reason)
+    }
+}
+
+impl DecodeDenseOps for CpuBackend {
+    fn verify_linear(
+        &self,
+        output: &mut CpuBuffer,
+        input: &CpuBuffer,
+        weight: &CpuBuffer,
+        status: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.linear_with_errors(output, input, weight, &mut RowErrors(Some(status)))
+    }
+}
+
+impl DecodePackedOps for CpuBackend {
+    fn verify_packed_linear(
+        &self,
+        output: &mut CpuBuffer,
+        input: &CpuBuffer,
+        codes: &CpuBuffer,
+        scales: &CpuBuffer,
+        status: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.packed_linear_with_errors(output, input, codes, scales, &mut RowErrors(Some(status)))
+    }
+
+    fn verify_packed_linear_pair(
+        &self,
+        out_a: &mut CpuBuffer,
+        out_b: &mut CpuBuffer,
+        input: &CpuBuffer,
+        codes_a: &CpuBuffer,
+        scales_a: &CpuBuffer,
+        codes_b: &CpuBuffer,
+        scales_b: &CpuBuffer,
+        status: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.packed_linear_pair_with_errors(
+            out_a,
+            out_b,
+            input,
+            codes_a,
+            scales_a,
+            codes_b,
+            scales_b,
+            &mut RowErrors(Some(status)),
+        )
+    }
+
+    fn verify_packed_swiglu_linear(
+        &self,
+        output: &mut CpuBuffer,
+        gate: &CpuBuffer,
+        up: &CpuBuffer,
+        codes: &CpuBuffer,
+        scales: &CpuBuffer,
+        status: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.packed_swiglu_linear_with_errors(
+            output,
+            gate,
+            up,
+            codes,
+            scales,
+            &mut RowErrors(Some(status)),
+        )
+    }
+
+    fn verify_packed_swiglu_pair(
+        &self,
+        output: &mut CpuBuffer,
+        input: &CpuBuffer,
+        codes_a: &CpuBuffer,
+        scales_a: &CpuBuffer,
+        codes_b: &CpuBuffer,
+        scales_b: &CpuBuffer,
+        status: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.packed_swiglu_pair_with_errors(
+            output,
+            input,
+            codes_a,
+            scales_a,
+            codes_b,
+            scales_b,
+            &mut RowErrors(Some(status)),
+        )
+    }
+}
+
+impl DecodeAttentionOps for CpuBackend {
+    fn verify_causal_gqa(
+        &self,
+        output: &mut CpuBuffer,
+        query: &CpuBuffer,
+        key: &CpuBuffer,
+        value: &CpuBuffer,
+        key_cache: &mut CpuBuffer,
+        value_cache: &mut CpuBuffer,
+        cache_len: &mut u64,
+        spec: GqaSpec,
+        status: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.causal_gqa_with_errors(
+            output,
+            query,
+            key,
+            value,
+            key_cache,
+            value_cache,
+            cache_len,
+            spec,
+            &mut RowErrors(Some(status)),
+        )
+    }
+}
+
+impl DecodeConvOps for CpuBackend {
+    fn verify_gated_short_convolution(
+        &self,
+        output: &mut CpuBuffer,
+        projection: &CpuBuffer,
+        kernel: &CpuBuffer,
+        history: &mut CpuBuffer,
+        spec: GatedShortConvSpec,
+        status: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.gated_short_convolution_with_errors(
+            output,
+            projection,
+            kernel,
+            history,
+            spec,
+            &mut RowErrors(Some(status)),
+        )
+    }
+}
+
+impl DecodeBatchOps for CpuBackend {
+    fn verify_add(
+        &self,
+        output: &mut CpuBuffer,
+        left: &CpuBuffer,
+        right: &CpuBuffer,
+        status: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.add_with_errors(output, left, right, &mut RowErrors(Some(status)))
+    }
+
+    fn verify_multiply(
+        &self,
+        output: &mut CpuBuffer,
+        left: &CpuBuffer,
+        right: &CpuBuffer,
+        status: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.multiply_with_errors(output, left, right, &mut RowErrors(Some(status)))
+    }
+
+    fn verify_swiglu(
+        &self,
+        output: &mut CpuBuffer,
+        gate: &CpuBuffer,
+        up: &CpuBuffer,
+        status: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.swiglu_with_errors(output, gate, up, &mut RowErrors(Some(status)))
+    }
+
+    fn verify_row_rms_norm(
+        &self,
+        output: &mut CpuBuffer,
+        input: &CpuBuffer,
+        weight: &CpuBuffer,
+        epsilon: f32,
+        status: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.row_rms_norm_with_errors(output, input, weight, epsilon, &mut RowErrors(Some(status)))
+    }
+
+    fn verify_add_row_rms_norm(
+        &self,
+        sum: &mut CpuBuffer,
+        normed: &mut CpuBuffer,
+        left: &CpuBuffer,
+        right: &CpuBuffer,
+        weight: &CpuBuffer,
+        epsilon: f32,
+        status: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.add_row_rms_norm_with_errors(
+            sum,
+            normed,
+            left,
+            right,
+            weight,
+            epsilon,
+            &mut RowErrors(Some(status)),
+        )
+    }
+
+    fn verify_qk_norm_rope(
+        &self,
+        query_out: &mut CpuBuffer,
+        key_out: &mut CpuBuffer,
+        query: &CpuBuffer,
+        key: &CpuBuffer,
+        query_weight: &CpuBuffer,
+        key_weight: &CpuBuffer,
+        positions: &[u64],
+        rope: RotarySpec,
+        key_value_heads: PackedHeadSpec,
+        epsilon: f32,
+        status: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.qk_norm_rope_with_errors(
+            query_out,
+            key_out,
+            query,
+            key,
+            query_weight,
+            key_weight,
+            positions,
+            rope,
+            key_value_heads,
+            epsilon,
+            &mut RowErrors(Some(status)),
+        )
+    }
+
+    fn verify_head_rms_norm(
+        &self,
+        output: &mut CpuBuffer,
+        input: &CpuBuffer,
+        weight: &CpuBuffer,
+        heads: PackedHeadSpec,
+        epsilon: f32,
+        status: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.head_rms_norm_with_errors(
+            output,
+            input,
+            weight,
+            heads,
+            epsilon,
+            &mut RowErrors(Some(status)),
+        )
+    }
+
+    fn verify_split_half_rotary(
+        &self,
+        output: &mut CpuBuffer,
+        input: &CpuBuffer,
+        positions: &[u64],
+        spec: RotarySpec,
+        status: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.split_half_rotary_with_errors(
+            output,
+            input,
+            positions,
+            spec,
+            &mut RowErrors(Some(status)),
+        )
+    }
+
+    fn verify_rms_norm_add(
+        &self,
+        output: &mut CpuBuffer,
+        residual: &CpuBuffer,
+        input: &CpuBuffer,
+        weight: &CpuBuffer,
+        epsilon: f32,
+        status: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.rms_norm_add_with_errors(
+            output,
+            residual,
+            input,
+            weight,
+            epsilon,
+            &mut RowErrors(Some(status)),
+        )
+    }
+
+    fn verify_sigmoid_gate_heads(
+        &self,
+        output: &mut CpuBuffer,
+        input: &CpuBuffer,
+        gate: &CpuBuffer,
+        heads: PackedHeadSpec,
+        status: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.sigmoid_gate_heads_with_errors(
+            output,
+            input,
+            gate,
+            heads,
+            &mut RowErrors(Some(status)),
+        )
     }
 }

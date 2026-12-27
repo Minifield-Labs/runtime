@@ -32,3 +32,70 @@ cargo +1.89.0 check -p minifield-text-generation --target wasm32-unknown-unknown
 ```
 
 The crate compiles for WASM but does not supply a browser executor or browser smoke harness.
+
+## Token generation with suffix verification
+
+Pass the complete prompt IDs, context and output limits, explicit stop IDs and
+`Sampling` policy in `VerifiedRequest`. Set `draft` to `None` for ordinary
+single-token decoding or `Some(SuffixDraftConfig { .. })` to propose up to
+15 draft tokens alongside one pending token. A proposal limit of zero still
+uses verification with one input row. The caller supplies the random stream;
+a seed starts a new stream and an omitted seed continues it.
+
+For short repeating patterns, the drafter can extend a partial copy using
+an older occurrence that agrees with the available tokens and fills the
+requested width. It considers at most eight matches. With consensus enabled,
+all matching continuations must agree, including older ones, and the shortest
+continuation caps the copy.
+
+`generate_verified` and `generate_verified_task` prefill the entire prompt.
+`generate_verified_with_state` also exposes committed rounds and the final
+prefix. For measurements starting **before** the first output decision,
+use `generate_verified_from_pending` for both ordinary and verified runs.
+Still pass the entire prompt. `Prefilled` then marks completion through the
+penultimate prompt token, or an empty prefix for a single-token prompt.
+The first decode pass consumes that final prompt token, without emitting it.
+Changing this boundary can change prefill arithmetic, so compare like boundaries.
+
+A positive output budget needs a nonempty prompt. Zero output does no model
+work. Each selection must fit both the caller's context and the executor's
+capacity. At the output limit the last emitted ID is pending: append it once
+to the returned prefix to continue. An explicit stop isn't emitted, and its
+prefix already includes every emitted ID.
+
+## Qualifying suffix verification
+
+Use the release example to check a real backend against its own serial decode.
+It builds synthetic weights in memory. Set `D` to `cpu`, `metal` on macOS,
+`cuda:0` on Linux, or `wgpu` with a hardware adapter. Set `MINIFIELD_REVISION`
+to the source revision when building. An unavailable device is an error.
+
+```sh
+cargo +1.89.0 build --locked --release -p minifield-text-generation --example suffix_decode
+EX="${CARGO_TARGET_DIR:-target}/release/examples/suffix_decode"
+"$EX" --backend "$D" --check
+"$EX" --backend "$D" --warmups 2 --cycles 7 --max-draft 15
+```
+
+The second command pairs whole requests with and without drafting. Compare the
+same workload's raw `pairs`, including prefill. The repeated JSON records,
+divergent prompt and seeded samples measure different acceptance rates. The
+resource peak includes earlier work and WebGPU pools; don't use it to compare
+isolated memory peaks.
+
+Measure dispatch changes separately. Choose `CASE` from `metal_dense`,
+`metal_packed`, `cuda_dense`, `cuda_packed`, `cuda_split`, `wgpu_dense`,
+`wgpu_nf4` or `wgpu_conv`, matching `D`.
+
+```sh
+MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked --release -p minifield-text-generation \
+  --test verified_devices "$CASE" -- --ignored --exact --nocapture --test-threads=1
+"$EX" --backend "$D" --operation "$CASE" --warmups 2 --cycles 7
+```
+
+Repeat the test with `metal_verified_rows`, `cuda_verified_rows` or
+`wgpu_verified_rows` for full-device parity. Save stdout outside Git. Require
+a nonzero test count, exact outputs and actual launch counts. For each changed
+shape, format and mode, compare synchronized paired latency, excluding warmups.
+A win needs lower median cost and a majority of faster pairs beyond noise.
+Remeasure inconclusive results. Single-row and unchanged dispatches are controls.

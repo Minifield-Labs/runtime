@@ -660,8 +660,15 @@ dependencies = [
 name = "minifield-text-generation"
 version = "0.1.0"
 dependencies = [
+ "minifield-backend-cpu",
+ "minifield-backend-cuda",
+ "minifield-backend-metal",
+ "minifield-backend-wgpu",
  "minifield-engine-api",
+ "minifield-executor-core",
  "minifield-text-tokenizer",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

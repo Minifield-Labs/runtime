@@ -14,7 +14,7 @@ Model weights, tokenizers, datasets, and external oracle assets aren't included 
 
 ## Native CUDA projections
 
-The group-128 activation quantizer and signed DP4A projection kernels were independently implemented from techniques described by [Strata](https://github.com/Niko1221/Strata) ([MIT license](https://github.com/Niko1221/Strata/blob/main/LICENSE), blob `6687a423dde6b7aff1b748c07f5ee93ff788089c`).
+The group-128 activation quantizer, signed DP4A projection kernels and signed `m16n8k32` Tensor Core prefill kernels were independently implemented from techniques described by [Strata](https://github.com/Niko1221/Strata) ([MIT license](https://github.com/Niko1221/Strata/blob/main/LICENSE), blob `6687a423dde6b7aff1b748c07f5ee93ff788089c`).
 
 Copyright (c) 2026 Niko1221 and the Strata contributors
 

@@ -57,11 +57,13 @@ pub(crate) enum Kernel {
     Int8Quantize = 50,
     Int8LinearDp4a = 51,
     Int8PairDp4a = 52,
+    Int8LinearMma = 53,
+    Int8PairMma = 54,
 }
 
 impl Kernel {
     #[cfg(any(target_os = "linux", test))]
-    pub(crate) const ALL: [Self; 53] = [
+    pub(crate) const ALL: [Self; 55] = [
         Self::Elementwise,
         Self::RectCopy,
         Self::Gather,
@@ -115,6 +117,8 @@ impl Kernel {
         Self::Int8Quantize,
         Self::Int8LinearDp4a,
         Self::Int8PairDp4a,
+        Self::Int8LinearMma,
+        Self::Int8PairMma,
     ];
 
     pub(crate) const fn name(self) -> &'static str {
@@ -172,6 +176,8 @@ impl Kernel {
             Self::Int8Quantize => "int8_quantize",
             Self::Int8LinearDp4a => "int8_linear_dp4a",
             Self::Int8PairDp4a => "int8_pair_dp4a",
+            Self::Int8LinearMma => "int8_linear_mma",
+            Self::Int8PairMma => "int8_pair_mma",
         }
     }
 }
@@ -185,7 +191,8 @@ pub(crate) fn library_source() -> String {
     let gemv = include_str!("shaders/packed_gemv.cu");
     let mma = include_str!("shaders/mma_gemm.cu");
     let int8 = include_str!("shaders/int8_gemv.cu");
-    [baseline, flash, argmax, fused, gemv, mma, int8].join("\n")
+    let int8_mma = include_str!("shaders/int8_mma.cu");
+    [baseline, flash, argmax, fused, gemv, mma, int8, int8_mma].join("\n")
 }
 
 #[cfg(test)]

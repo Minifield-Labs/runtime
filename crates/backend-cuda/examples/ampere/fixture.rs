@@ -6,6 +6,7 @@
     clippy::expect_used,
     clippy::similar_names
 )]
+use minifield_backend_cuda::CudaOptions;
 use minifield_engine_api::{
     AllocationClass, CompletionPoll, EncoderOps, InferenceCompletion, InferenceOps, Shape,
     TokenChunk, TokenExecutor,
@@ -178,11 +179,12 @@ impl Projection {
             for g in 0..self.k / 128 {
                 let a = t * self.k / 128 + g;
                 let w = n * self.k / 128 + g;
-                let sum: i32 = (0..128)
-                    .map(|j| {
-                        quantized[a * 128 + j]
-                            * i32::from(i8::from_ne_bytes([self.codes[s][w * 128 + j]]))
-                    })
+                let activations = &quantized[a * 128..][..128];
+                let weights = &self.codes[s][w * 128..][..128];
+                let sum: i32 = activations
+                    .iter()
+                    .zip(weights)
+                    .map(|(&value, &code)| value * i32::from(i8::from_ne_bytes([code])))
                     .sum();
                 total += sum as f32 * (scales[a] * self.scales[s][w]);
             }
@@ -203,11 +205,19 @@ impl Projection {
         }
         result
     }
-    pub fn launches(&self, op: Op, enabled: bool) -> BTreeMap<&'static str, u64> {
+    pub fn launches(&self, op: Op, options: CudaOptions) -> BTreeMap<&'static str, u64> {
         if self.t == 0 || self.n == 0 {
             return BTreeMap::new();
         }
-        if enabled && self.t <= 4 {
+        if options.int8_prefill && self.t >= 16 {
+            let name = if op.paired() {
+                "int8_pair_mma"
+            } else {
+                "int8_linear_mma"
+            };
+            return BTreeMap::from([("int8_quantize", 1), (name, 1)]);
+        }
+        if options.int8_decode && self.t <= 4 {
             return BTreeMap::from([
                 ("int8_quantize", 1),
                 (

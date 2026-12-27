@@ -7,7 +7,10 @@
 //!
 //! [`CudaOptions::int8_decode`] opts into lossy group-128 activation staging for signed
 //! packed projections (including fused projections) on `sm_86` or newer with one to four
-//! rows. Both weights in a pair must qualify. Other formats, sizes and devices retain
+//! rows. Independently, [`CudaOptions::int8_prefill`] enables signed Tensor Core
+//! projections at 16 or more rows on `sm_80` or newer. Selection uses the actual
+//! rows of each operation, including one-row outputs within a long prompt.
+//! Both weights in a pair must qualify. Other formats, sizes and devices retain
 //! the ordinary kernels. Tensor interfaces, caches and final accumulation stay F32;
 //! integer group dots are rescaled separately. Near ties can change greedy decisions.
 #![deny(unsafe_code)]
@@ -38,6 +41,8 @@ use std::{
 pub struct CudaOptions {
     /// Quantize eligible F32 inputs and evaluate signed INT8 group dots using DP4A.
     pub int8_decode: bool,
+    /// Quantize eligible F32 inputs for signed `m16n8k32` Tensor Core products.
+    pub int8_prefill: bool,
 }
 
 /// Actual native CUDA device identity.

@@ -139,7 +139,7 @@ impl CudaBackend {
         Ok(spec)
     }
 
-    pub(super) fn screen_head(
+    pub(super) fn split_argmax(
         &self,
         output: &mut CudaBuffer,
         input: &CudaBuffer,
@@ -149,13 +149,24 @@ impl CudaBackend {
         diagnostics: Option<&CudaBuffer>,
     ) -> Result<()> {
         let spec = self.check_head(head)?;
-        let plan = Screen::new(spec, tokens, mask.is_some(), diagnostics.is_some())?;
         self.check(input, DType::F32)?;
         if Self::shape(input) != Shape::new(&[tokens, spec.width()])? {
             return Err(ExecutorError::InvalidShape("CUDA bitplane input"));
         }
         self.output(output, Shape::new(&[tokens])?)?;
         Self::distinct(output, &[input, head.codes(), head.metadata()])?;
+        if !spec.layout().screens(tokens) {
+            if diagnostics.is_some() {
+                return Err(ExecutorError::Unsupported(
+                    "CUDA head batch is not screened",
+                ));
+            }
+            let staged = self.stage_mask(mask, spec.vocab())?;
+            let logits = self.new_scratch(Shape::new(&[tokens, spec.vocab()])?)?;
+            self.launch_projection(&logits, input, head, tokens)?;
+            return self.reduce_argmax(output, &logits, staged.as_ref(), tokens, spec.vocab());
+        }
+        let plan = Screen::new(spec, tokens, mask.is_some(), diagnostics.is_some())?;
         if let Some(diag) = diagnostics {
             self.output(diag, Shape::new(&[tokens, 3])?)?;
             Self::distinct(diag, &[output, input, head.codes(), head.metadata()])?;
@@ -217,7 +228,17 @@ impl CudaBackend {
         let tokens = shape.dim(0)?;
         self.output(output, Shape::new(&[tokens, spec.vocab()])?)?;
         Self::distinct(output, &[input, head.codes(), head.metadata()])?;
-        let args = geometry(spec, tokens)?;
+        self.launch_projection(output, input, head, tokens)
+    }
+
+    fn launch_projection(
+        &self,
+        output: &CudaBuffer,
+        input: &CudaBuffer,
+        head: Head<'_>,
+        tokens: u64,
+    ) -> Result<()> {
+        let args = geometry(head.spec(), tokens)?;
         if tokens == 0 {
             return Ok(());
         }
@@ -344,9 +365,9 @@ mod tests {
     #[ignore = "requires native CUDA sm_80+"]
     fn bitplane_mask_and_arena_stay_charged_until_retirement() -> Result<()> {
         let spec = BitplaneSpec::new(16_384, 256, BitplaneLayout::CudaK32, BitplaneScale::F16)?;
-        let plan = Screen::new(spec, 1, true, false)?;
+        let plan = Screen::new(spec, 4, true, false)?;
         let scratch = Bucket::Classified(AllocationClass::Scratch);
-        let working = scratch.allocation_bytes(plan.bytes)? + 2048 + 1024 + 256;
+        let working = scratch.allocation_bytes(plan.bytes)? + 2048 + 4096 + 256;
         let mut backend = CudaBackend::new_on_device(
             20,
             0,
@@ -368,13 +389,13 @@ mod tests {
             weight,
         )?;
         let x = backend.upload_f32_classified(
-            Shape::new(&[1, 256])?,
-            &[1.0; 256],
+            Shape::new(&[4, 256])?,
+            &[1.0; 4 * 256],
             AllocationClass::Scratch,
         )?;
-        let mut ids = backend.allocate_f32_uninit(Shape::new(&[1])?, AllocationClass::Scratch)?;
+        let mut ids = backend.allocate_f32_uninit(Shape::new(&[4])?, AllocationClass::Scratch)?;
         let head = BitplaneHeadRef::new(spec, &codes, &meta);
-        backend.bitplane_argmax(&mut ids, &x, head, 1, Some(&[u64::MAX; 256]), None)?;
+        backend.bitplane_argmax(&mut ids, &x, head, 4, Some(&[u64::MAX; 256]), None)?;
         drop((codes, meta, x));
         assert_eq!(
             backend.resource_report().resident_weight_bytes,
@@ -395,7 +416,7 @@ mod tests {
         }
         assert_eq!(backend.resource_report().resident_weight_bytes, 0);
         assert_eq!(backend.resource_report().scratch_bytes, working);
-        assert_eq!(read(&backend, &ids)?, [0.0]);
+        assert_eq!(read(&backend, &ids)?, [0.0; 4]);
         Ok(())
     }
 
@@ -450,12 +471,13 @@ mod tests {
         let metadata =
             backend.upload_u8_classified(Shape::new(&[spec.metadata_bytes()])?, &meta, weight)?;
         let head = BitplaneHeadRef::new(spec, &split, &metadata);
-        for tokens in [7, 8] {
+        for count in [1_u8, 3, 7, 8] {
+            let tokens = u64::from(count);
             let mut row = [0.0; 256];
             row[..3].copy_from_slice(&[1.0, -1.0, 2_f32.powi(-26)]);
             let x = backend.upload_f32_classified(
                 Shape::new(&[tokens, 256])?,
-                &row.repeat(if tokens == 7 { 7 } else { 8 }),
+                &row.repeat(usize::from(count)),
                 scratch,
             )?;
             let mut logits = backend.allocate_f32_uninit(Shape::new(&[tokens, rows])?, scratch)?;
@@ -463,10 +485,31 @@ mod tests {
             backend.packed_linear(&mut logits, &x, &codes, &scale_buffer)?;
             backend.argmax(&mut ids, &logits)?;
             let expected = read(&backend, &ids)?;
-            assert!(expected.iter().all(
-                |&id| id.to_bits() == (if tokens == 7 { 16_384_f32 } else { 0_f32 }).to_bits()
-            ));
+            assert!(
+                expected
+                    .iter()
+                    .all(|&id| id.to_bits()
+                        == (if tokens < 8 { 16_384_f32 } else { 0_f32 }).to_bits())
+            );
             let mut diag = backend.allocate_f32_uninit(Shape::new(&[tokens, 3])?, scratch)?;
+            if tokens < 4 {
+                backend.reset_dispatch_counts();
+                assert!(matches!(
+                    backend.bitplane_argmax(&mut ids, &x, head, tokens, None, Some(&mut diag)),
+                    Err(ExecutorError::Unsupported(_))
+                ));
+                backend.bitplane_argmax(&mut ids, &x, head, tokens, None, None)?;
+                assert_eq!(read(&backend, &ids)?, expected);
+                let mut mask = [0_u64; 257];
+                mask[0] = 1 << 63;
+                backend.bitplane_argmax(&mut ids, &x, head, tokens, Some(&mask), None)?;
+                assert_eq!(read(&backend, &ids)?, vec![63.0; expected.len()]);
+                let counts = backend.dispatch_counts();
+                assert_eq!(counts.get("bitplane_linear"), Some(&2));
+                assert_eq!(counts.get("argmax_final_warp"), Some(&2));
+                assert!(!counts.contains_key("bitplane_prep"));
+                continue;
+            }
             backend.bitplane_argmax(&mut ids, &x, head, tokens, None, Some(&mut diag))?;
             assert_eq!(read(&backend, &ids)?, expected);
             let scores = read(&backend, &logits)?;

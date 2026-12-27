@@ -132,9 +132,8 @@ impl MetalBackend {
         let format = Format::from_code_width(bytes, width)?;
         Ok((c.dim(0)?, width, format))
     }
-    fn packed_input(
+    fn packed_geometry(
         &self,
-        output: &MetalBuffer,
         input: &MetalBuffer,
         codes: &MetalBuffer,
         scales: &MetalBuffer,
@@ -147,10 +146,34 @@ impl MetalBackend {
                 "Metal packed input width differs",
             ));
         }
-        let tokens = shape.dim(0)?;
-        self.output(output, Shape::new(&[tokens, rows])?)?;
+        Ok((shape.dim(0)?, rows, width, format))
+    }
+    fn packed_input(
+        &self,
+        output: &MetalBuffer,
+        input: &MetalBuffer,
+        codes: &MetalBuffer,
+        scales: &MetalBuffer,
+    ) -> Result<(u64, u64, u64, Format)> {
+        let geometry = self.packed_geometry(input, codes, scales)?;
+        self.output(output, Shape::new(&[geometry.0, geometry.1])?)?;
         Self::distinct(output, &[input, codes, scales])?;
-        Ok((tokens, rows, width, format))
+        Ok(geometry)
+    }
+    fn project_packed(
+        &self,
+        output: &MetalBuffer,
+        input: &MetalBuffer,
+        codes: &MetalBuffer,
+        scales: &MetalBuffer,
+        (tokens, rows, width, format): (u64, u64, u64, Format),
+    ) -> Result<()> {
+        self.device.dispatch_packed(
+            Mode::Single,
+            [tokens, rows, width],
+            &[output, input, codes, scales, input],
+            &[p(tokens)?, p(rows)?, p(width)?, format.id(), 0],
+        )
     }
     #[allow(clippy::float_cmp)] // Integer selectors must round-trip exactly.
     pub(crate) fn ids<'a>(
@@ -601,6 +624,28 @@ impl InferenceOps for MetalBackend {
             product(s.dim(0)?, count)?,
         )
     }
+    fn packed_argmax(
+        &mut self,
+        output: &mut MetalBuffer,
+        input: &MetalBuffer,
+        codes: &MetalBuffer,
+        scales: &MetalBuffer,
+        logits_shape: [u64; 2],
+        mask: Option<&[u64]>,
+    ) -> Result<()> {
+        let geometry = self.packed_geometry(input, codes, scales)?;
+        let (tokens, vocab, ..) = geometry;
+        if logits_shape != [tokens, vocab] || vocab > 1 << 24 {
+            return Err(ExecutorError::InvalidShape("Metal packed argmax geometry"));
+        }
+        self.output(output, Shape::new(&[tokens])?)?;
+        Self::distinct(output, &[input, codes, scales])?;
+        let shape = Shape::new(&logits_shape)?;
+        let staged = self.stage_mask(mask, vocab)?;
+        let logits = self.new_scratch(shape)?;
+        self.project_packed(&logits, input, codes, scales, geometry)?;
+        self.reduce_argmax(output, &logits, staged.as_ref(), tokens, vocab)
+    }
     fn bitplane_head_layout(&self) -> Option<minifield_engine_api::BitplaneLayout> {
         self.split_layout()
     }
@@ -663,13 +708,8 @@ impl InferenceOps for MetalBackend {
         codes: &MetalBuffer,
         scales: &MetalBuffer,
     ) -> Result<()> {
-        let (tokens, rows, width, format) = self.packed_input(output, input, codes, scales)?;
-        self.device.dispatch_packed(
-            Mode::Single,
-            [tokens, rows, width],
-            &[output, input, codes, scales, input],
-            &[p(tokens)?, p(rows)?, p(width)?, format.id(), 0],
-        )
+        let geometry = self.packed_input(output, input, codes, scales)?;
+        self.project_packed(output, input, codes, scales, geometry)
     }
     fn packed_linear_pair(
         &self,
@@ -1411,11 +1451,22 @@ impl MetalBackend {
         self.output(output, Shape::new(&[rows])?)?;
         Self::distinct(output, &[input])?;
         let staged_mask = self.stage_mask(mask, width)?;
+        self.reduce_argmax(output, input, staged_mask.as_ref(), rows, width)
+    }
+
+    pub(super) fn reduce_argmax(
+        &self,
+        output: &MetalBuffer,
+        input: &MetalBuffer,
+        mask: Option<&MetalBuffer>,
+        rows: u64,
+        width: u64,
+    ) -> Result<()> {
         if rows == 0 {
             return Ok(());
         }
         // Unmasked argmax never reads the mask binding; pass `input` as a valid dummy.
-        let mask_buf = staged_mask.as_ref().unwrap_or(input);
+        let mask_buf = mask.unwrap_or(input);
         let masked_flag = u32::from(mask.is_some());
         if width >= 4096
             && self

@@ -218,6 +218,17 @@ impl MetalBackend {
         }
         self.output(output, Shape::new(&[tokens, spec.vocab()])?)?;
         Self::distinct(output, &[input, head.codes(), head.metadata()])?;
+        self.encode_projection(output, input, head, tokens)
+    }
+
+    fn encode_projection(
+        &self,
+        output: &MetalBuffer,
+        input: &MetalBuffer,
+        head: BitplaneHeadRef<'_, MetalBuffer>,
+        tokens: u64,
+    ) -> Result<()> {
+        let spec = head.spec();
         let words = params(spec, tokens)?;
         if tokens == 0 {
             return Ok(());
@@ -248,7 +259,6 @@ impl MetalBackend {
         diagnostics: Option<&mut MetalBuffer>,
     ) -> Result<()> {
         let spec = self.check_split(head)?;
-        let mut screen = Screen::new(spec, tokens)?;
         self.check(input, DType::F32)?;
         if Self::shape(input) != Shape::new(&[tokens, spec.width()])? {
             return Err(ExecutorError::InvalidShape(
@@ -257,6 +267,18 @@ impl MetalBackend {
         }
         self.output(output, Shape::new(&[tokens])?)?;
         Self::distinct(output, &[input, head.codes(), head.metadata()])?;
+        if !spec.layout().screens(tokens) {
+            if diagnostics.is_some() {
+                return Err(ExecutorError::Unsupported(
+                    "Metal head batch is not screened",
+                ));
+            }
+            let staged = self.stage_mask(mask, spec.vocab())?;
+            let logits = self.new_scratch(Shape::new(&[tokens, spec.vocab()])?)?;
+            self.encode_projection(&logits, input, head, tokens)?;
+            return self.reduce_argmax(output, &logits, staged.as_ref(), tokens, spec.vocab());
+        }
+        let mut screen = Screen::new(spec, tokens)?;
         if let Some(diag) = diagnostics.as_deref() {
             self.output(diag, Shape::new(&[tokens, 3])?)?;
             Self::distinct(diag, &[input, head.codes(), head.metadata(), output])?;
@@ -433,6 +455,24 @@ mod tests {
             let mut scores = backend.new_scratch(Shape::new(&[t, v])?)?;
             let bounds = backend.new_scratch(Shape::new(&[t, v, 2])?)?;
             backend.packed_linear(&mut scores, &x, &codes, &scale)?;
+            if t == 1 {
+                let mut ids = backend.new_scratch(Shape::new(&[t])?)?;
+                let mut diag = backend.new_scratch(Shape::new(&[t, 3])?)?;
+                assert!(matches!(
+                    backend.bitplane_argmax(&mut ids, &x, head, t, None, Some(&mut diag)),
+                    Err(ExecutorError::Unsupported(_))
+                ));
+                backend.bitplane_argmax(&mut ids, &x, head, t, None, None)?;
+                assert!(readback(&backend, &ids)?[0].is_nan());
+                let mut mask = [0_u64; 257];
+                mask[256] = 1;
+                backend.bitplane_argmax(&mut ids, &x, head, t, Some(&mask), None)?;
+                assert_eq!(readback(&backend, &ids)?, [16_384.0]);
+                let counts = backend.dispatch_counts();
+                assert_eq!(counts.get("bitplane_linear"), Some(&2));
+                assert_eq!(counts.get("argmax_final_simd"), Some(&2));
+                assert!(!counts.contains_key("bitplane_prep"));
+            }
             let screen = Screen::new(spec, t)?;
             let scratch = backend.new_scratch(Shape::new(&[screen.words])?)?;
             let mut words = screen.params;

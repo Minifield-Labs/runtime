@@ -200,16 +200,40 @@ pub trait InferenceOps {
         scales: &Self::Buffer,
     ) -> Result<()>;
 
+    /// Canonical packed projection to `[tokens, vocab]` followed by first
+    /// maximum per row. Native backends validate the destination and stage
+    /// the optional allow mask before recording the projection.
+    fn packed_argmax(
+        &mut self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        codes: &Self::Buffer,
+        scales: &Self::Buffer,
+        logits: [u64; 2],
+        mask: Option<&[u64]>,
+    ) -> Result<()> {
+        let mut scores =
+            self.allocate_f32_uninit(Shape::new(&logits)?, AllocationClass::Scratch)?;
+        self.packed_linear(&mut scores, input, codes, scales)?;
+        match mask {
+            Some(words) => self.argmax_masked(output, &scores, words),
+            None => self.argmax(output, &scores),
+        }
+    }
+
     /// Advertising a layout guarantees all three prepared-head operations,
     /// including masked selection and both host and device row selectors.
     fn bitplane_head_layout(&self) -> Option<BitplaneLayout> {
         None
     }
 
-    /// Exact native packed first maximum for F32 `[tokens,K]`, 1..=16 tokens.
+    /// Exact native packed first maximum for F32 `[tokens,K]`.
     /// Output is F32 `[tokens]`. Mask and poison follow `argmax_masked`.
-    /// Optional F32 `[tokens,3]` diagnostics receive eligible tile count,
-    /// verified tile count and the exact-fallback flag from device execution.
+    /// Only batches admitted by [`BitplaneLayout::screens`] may screen tiles.
+    /// Those calls accept optional F32 `[tokens,3]` diagnostics for eligible
+    /// tile count, verified tile count and the exact-fallback flag. Other
+    /// batches use full projection and reduction, and reject diagnostics as
+    /// unsupported.
     fn bitplane_argmax(
         &self,
         _output: &mut Self::Buffer,

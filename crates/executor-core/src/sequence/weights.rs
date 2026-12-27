@@ -269,12 +269,13 @@ impl Inventory<'_> {
 
 impl ModelWeightPlan {
     pub(crate) fn bitplane_request(&self, policy: BitplaneHeadPolicy) -> Option<HeadRequest> {
-        if policy != BitplaneHeadPolicy::Auto
-            || !BitplaneSpec::eligible(
-                u64::from(self.config.vocab_size),
-                u64::from(self.config.hidden_size),
-            )
-        {
+        let BitplaneHeadPolicy::Auto { expected_rows } = policy else {
+            return None;
+        };
+        if !BitplaneSpec::eligible(
+            u64::from(self.config.vocab_size),
+            u64::from(self.config.hidden_size),
+        ) {
             return None;
         }
         let role = ModelWeightRole::lm_head(self.config.tie_embedding).0;
@@ -283,10 +284,13 @@ impl ModelWeightPlan {
             return None;
         }
         let requirements = &self.plan.requirements;
-        Some(HeadRequest([
-            requirements[binding.first].role.clone(),
-            requirements[binding.first + 1].role.clone(),
-        ]))
+        Some(HeadRequest {
+            roles: [
+                requirements[binding.first].role.clone(),
+                requirements[binding.first + 1].role.clone(),
+            ],
+            expected_rows,
+        })
     }
 
     pub fn from_config(config: SequenceModelConfig) -> Result<Self> {
@@ -906,6 +910,8 @@ where
     }
 
     /// Opt into a checked split INT8 vocabulary head on a supporting backend.
+    /// Sequence decoding projects one row. Specify a wider batch only for
+    /// direct batched use of the executor's borrowed head.
     pub fn begin_with_bitplane_head(
         request: ModelLoadRequest,
         policy: BitplaneHeadPolicy,

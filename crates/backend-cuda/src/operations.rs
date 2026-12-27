@@ -91,9 +91,8 @@ impl CudaBackend {
         Ok((c.dim(0)?, width, format))
     }
 
-    fn packed_input(
+    fn packed_geometry(
         &self,
-        output: &CudaBuffer,
         input: &CudaBuffer,
         codes: &CudaBuffer,
         scales: &CudaBuffer,
@@ -106,10 +105,37 @@ impl CudaBackend {
                 "CUDA packed input width differs",
             ));
         }
-        let tokens = shape.dim(0)?;
-        self.output(output, Shape::new(&[tokens, rows])?)?;
+        Ok((shape.dim(0)?, rows, width, format))
+    }
+
+    fn packed_input(
+        &self,
+        output: &CudaBuffer,
+        input: &CudaBuffer,
+        codes: &CudaBuffer,
+        scales: &CudaBuffer,
+    ) -> Result<(u64, u64, u64, Format)> {
+        let geometry = self.packed_geometry(input, codes, scales)?;
+        self.output(output, Shape::new(&[geometry.0, geometry.1])?)?;
         Self::distinct(output, &[input, codes, scales])?;
-        Ok((tokens, rows, width, format))
+        Ok(geometry)
+    }
+
+    fn project_packed(
+        &self,
+        output: &CudaBuffer,
+        input: &CudaBuffer,
+        codes: &CudaBuffer,
+        scales: &CudaBuffer,
+        (tokens, rows, width, format): (u64, u64, u64, Format),
+    ) -> Result<()> {
+        self.dispatch_packed_single(
+            tokens,
+            rows,
+            width,
+            &[output, input, codes, scales, input],
+            &[p(tokens)?, p(rows)?, p(width)?, format.id(), 0],
+        )
     }
 
     #[allow(clippy::float_cmp)]
@@ -300,7 +326,7 @@ impl CudaBackend {
             .dispatch(Kernel::PackedPair, buffers, words, product(tokens, rows)?)
     }
 
-    fn new_scratch(&self, shape: Shape) -> Result<CudaBuffer> {
+    pub(super) fn new_scratch(&self, shape: Shape) -> Result<CudaBuffer> {
         self.allocate_uninit(shape, DType::F32, AllocationClass::Scratch)
     }
 
@@ -521,7 +547,7 @@ impl CudaBackend {
         }
     }
 
-    fn reduce_argmax(
+    pub(super) fn reduce_argmax(
         &self,
         output: &mut CudaBuffer,
         input: &CudaBuffer,
@@ -836,6 +862,29 @@ impl InferenceOps for CudaBackend {
         )
     }
 
+    fn packed_argmax(
+        &mut self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        codes: &CudaBuffer,
+        scales: &CudaBuffer,
+        logits_shape: [u64; 2],
+        mask: Option<&[u64]>,
+    ) -> Result<()> {
+        let geometry = self.packed_geometry(input, codes, scales)?;
+        let (tokens, vocab, ..) = geometry;
+        if logits_shape != [tokens, vocab] || vocab > 1 << 24 {
+            return Err(ExecutorError::InvalidShape("CUDA packed argmax geometry"));
+        }
+        self.output(output, Shape::new(&[tokens])?)?;
+        Self::distinct(output, &[input, codes, scales])?;
+        let shape = Shape::new(&logits_shape)?;
+        let staged = self.stage_mask(mask, vocab)?;
+        let logits = self.new_scratch(shape)?;
+        self.project_packed(&logits, input, codes, scales, geometry)?;
+        self.reduce_argmax(output, &logits, staged.as_ref(), tokens, vocab)
+    }
+
     fn bitplane_head_layout(&self) -> Option<BitplaneLayout> {
         crate::bitplane::layout(self.device_info().compute_major)
     }
@@ -849,7 +898,7 @@ impl InferenceOps for CudaBackend {
         mask: Option<&[u64]>,
         diagnostics: Option<&mut CudaBuffer>,
     ) -> Result<()> {
-        self.screen_head(output, input, head, tokens, mask, diagnostics.as_deref())
+        self.split_argmax(output, input, head, tokens, mask, diagnostics.as_deref())
     }
 
     fn bitplane_linear(
@@ -903,14 +952,8 @@ impl InferenceOps for CudaBackend {
         codes: &CudaBuffer,
         scales: &CudaBuffer,
     ) -> Result<()> {
-        let (tokens, rows, width, format) = self.packed_input(output, input, codes, scales)?;
-        self.dispatch_packed_single(
-            tokens,
-            rows,
-            width,
-            &[output, input, codes, scales, input],
-            &[p(tokens)?, p(rows)?, p(width)?, format.id(), 0],
-        )
+        let geometry = self.packed_input(output, input, codes, scales)?;
+        self.project_packed(output, input, codes, scales, geometry)
     }
 
     fn packed_linear_pair(

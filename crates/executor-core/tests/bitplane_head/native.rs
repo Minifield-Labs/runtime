@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use minifield_engine_api::{
-    AllocationClass, BitplaneScale, CompletionPoll, InferenceCompletion, InferenceOps,
-    ResourceLimits, Result, Shape, TokenIds,
+    AllocationClass, BitplaneScale, CompletionPoll, ExecutorError, InferenceCompletion,
+    InferenceOps, ResourceLimits, Result, Shape, TokenIds,
 };
 use minifield_executor_core::{BitplaneHeadPolicy as Policy, PreparedInt8Head};
 
@@ -40,7 +40,7 @@ fn same(actual: &[f32], expected: &[f32]) {
     for (index, (&a, &b)) in actual.iter().zip(expected).enumerate() {
         assert!(
             a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()),
-            "mismatch at {index}: split={a:?}, packed={b:?}"
+            "mismatch at {index}: auto={a:?}, packed={b:?}"
         );
     }
 }
@@ -98,12 +98,17 @@ impl Weights {
     }
 
     fn pair(&self, gpu: &mut Device) -> Result<Pair> {
+        self.pair_for(gpu, 8)
+    }
+
+    fn pair_for(&self, gpu: &mut Device, expected_rows: u64) -> Result<Pair> {
         let baseline = gpu.resource_report().resident_weight_bytes;
-        let head = self.prepare(gpu, Policy::Auto)?;
-        assert_eq!(
-            head.spec().is_some(),
-            self.v >= 16_384 && self.k.is_multiple_of(256)
-        );
+        let head = self.prepare(gpu, Policy::Auto { expected_rows })?;
+        let split = screens(expected_rows) && self.v >= 16_384 && self.k.is_multiple_of(256);
+        assert_eq!(head.spec().is_some(), split);
+        if !split {
+            assert_eq!(head.assigned_bytes(), self.v * self.k / 32 * 33);
+        }
         assert_eq!(
             gpu.resource_report().resident_weight_bytes - baseline,
             head.assigned_bytes()
@@ -134,6 +139,12 @@ struct Pair {
     head: Head,
     codes: Buffer,
     scales: Buffer,
+}
+
+// Independent boundary oracle for the native dispatch matrix.
+fn screens(t: u64) -> bool {
+    let first = if cfg!(target_os = "linux") { 4 } else { 8 };
+    (first..=16).contains(&t)
 }
 
 struct Outcome {
@@ -167,7 +178,7 @@ impl Pair {
         if t > 0 && self.v >= 4096 {
             launches(gpu, &before, &[packed, reduction[0], reduction[1]]);
         }
-        let screened = self.head.spec().is_some() && (1..=16).contains(&t);
+        let screened = self.head.spec().is_some() && screens(t);
         let mut diagnostics = if screened {
             Some(gpu.allocate_f32(Shape::new(&[t, 3])?)?)
         } else {
@@ -261,9 +272,27 @@ impl Pair {
     }
 }
 
+fn width_admission(gpu: &mut Device) -> Result<()> {
+    let weights = Weights::varied(16_384, 256);
+    let mut mask = [0_u64; 256];
+    mask[0] = 3;
+    mask[255] = 1 << 63;
+    for rows in [1, 3, 4, 7, 8, 16, 17] {
+        let pair = weights.pair_for(gpu, rows)?;
+        let x = vec![0.125; (rows * weights.k) as usize];
+        pair.compare(gpu, &x, None)?;
+        pair.compare(gpu, &x, Some(&mask))?;
+        if rows == 1 {
+            // A wider call cannot convert the already uploaded canonical head.
+            pair.compare(gpu, &x.repeat(8), None)?;
+        }
+    }
+    Ok(())
+}
+
 fn varied_batches(gpu: &mut Device) -> Result<()> {
     for (v, k, batches) in [
-        (32_768, 1024, vec![1, 4, 7, 8, 9, 16]),
+        (32_768, 1024, vec![1, 3, 4, 7, 8, 9, 16]),
         (16_384, 256, (1..=16).collect()),
         (42_030, 768, vec![1, 8, 17]),
         (16_383, 256, vec![1]),
@@ -314,7 +343,7 @@ fn adversarial_batches(gpu: &mut Device) -> Result<()> {
     let mut banned = sparse;
     banned[0] &= !(1 << 63);
     banned[511] = 0;
-    for t in [1, 4, 16] {
+    for t in [1, 3, 4, 7, 8, 16] {
         let mut x = vec![1.; t * 1024];
         for mask in [None, Some(sparse.as_slice())] {
             assert_eq!(pair.compare(gpu, &x, mask)?.ids, vec![63.; t]);
@@ -323,7 +352,11 @@ fn adversarial_batches(gpu: &mut Device) -> Result<()> {
         x.fill(0.);
         let ties = pair.compare(gpu, &x, None)?;
         assert_eq!(ties.ids, vec![0.; t]);
-        assert!(ties.diagnostics.chunks_exact(3).all(|d| d[1] == 4096.));
+        if screens(t as u64) {
+            assert!(ties.diagnostics.chunks_exact(3).all(|d| d[1] == 4096.));
+        } else {
+            assert!(ties.diagnostics.is_empty());
+        }
         x.fill(1.);
         for poison in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             x[t * 1024 - 1] = poison;
@@ -331,9 +364,13 @@ fn adversarial_batches(gpu: &mut Device) -> Result<()> {
                 let result = pair.compare(gpu, &x, mask)?;
                 assert!(result.ids[t - 1].is_nan());
                 assert!(result.ids[..t - 1].iter().all(|&id| id == 63.));
-                let last = &result.diagnostics[3 * (t - 1)..];
-                assert_eq!(last[1], last[0]);
-                assert_eq!(last[2], 1.);
+                if screens(t as u64) {
+                    let last = &result.diagnostics[3 * (t - 1)..];
+                    assert_eq!(last[1], last[0]);
+                    assert_eq!(last[2], 1.);
+                } else {
+                    assert!(result.diagnostics.is_empty());
+                }
             }
         }
     }
@@ -367,9 +404,11 @@ fn masks_and_ties(gpu: &mut Device) -> Result<()> {
     sparse[1] = 1;
     assert_eq!(pair.compare(gpu, &x, Some(&sparse))?.ids, [64.; 8]);
     sparse[1] = 0;
-    let empty = pair.compare(gpu, &x, Some(&sparse))?;
-    assert!(empty.ids.iter().all(|id| id.is_nan()));
-    assert!(empty.diagnostics.chunks_exact(3).all(|d| d[1] == 0.));
+    for t in [1, 3, 4, 7, 8] {
+        let empty = pair.compare(gpu, &x[..t * 256], Some(&sparse))?;
+        assert!(empty.ids.iter().all(|id| id.is_nan()));
+        assert!(empty.diagnostics.chunks_exact(3).all(|d| d[1] == 0.));
+    }
     let tie = pair.compare(gpu, &[0.; 256 * 16], None)?;
     assert_eq!(tie.ids, [0.; 16]);
     assert!(tie.diagnostics.chunks_exact(3).all(|d| d[1] == 2049.));
@@ -384,14 +423,21 @@ fn ranking(gpu: &mut Device) -> Result<()> {
     w.row(8000)[..2].fill(15);
     let mut x = [0.; 256];
     x[..2].fill(1.);
-    assert_eq!(w.pair(gpu)?.compare(gpu, &x, None)?.ids, [8000.]);
+    let batch = x.repeat(8);
+    let mut check = |weights: &Weights, winner: f32| -> Result<()> {
+        let pair = weights.pair(gpu)?;
+        assert_eq!(pair.compare(gpu, &x, None)?.ids, [winner]);
+        assert_eq!(pair.compare(gpu, &batch, None)?.ids, [winner; 8]);
+        Ok(())
+    };
+    check(&w, 8000.)?;
     w.row(0).fill((-1_i8).cast_unsigned());
     w.row(8000).fill((-1_i8).cast_unsigned());
     w.scales[0] = 1_f32.next_up();
-    assert_eq!(w.pair(gpu)?.compare(gpu, &x, None)?.ids, [8000.]);
+    check(&w, 8000.)?;
     w.scales[0] = -0.;
     w.scales[16_000] = 0.;
-    assert_eq!(w.pair(gpu)?.compare(gpu, &x, None)?.ids, [0.]);
+    check(&w, 0.)?;
     // Cancellation within one float4 leaves a positive term below the
     // smallest half residual: CUDA GEMV and dual-half MMA must disagree.
     let mut w = Weights::uniform(16_384, 256, 0);
@@ -440,7 +486,7 @@ fn unsafe_rows(gpu: &mut Device) -> Result<()> {
     let overflow = w.pair(gpu)?;
     let mut mask = [u64::MAX; 256];
     mask[1] &= !1;
-    for t in [1, 8] {
+    for t in [1, 3, 4, 7, 8, 16] {
         let input = vec![2.; 256 * t];
         assert!(
             overflow
@@ -454,6 +500,52 @@ fn unsafe_rows(gpu: &mut Device) -> Result<()> {
     Ok(())
 }
 
+fn invalid_masked_inputs(gpu: &mut Device) -> Result<()> {
+    let weights = Weights::uniform(16_384, 256, 1);
+    let head = weights.prepare(gpu, Policy::Auto { expected_rows: 1 })?;
+    assert!(head.spec().is_none());
+    let mut output = gpu.allocate_f32(Shape::new(&[1])?)?;
+    let wrong = gpu.allocate_f32(Shape::new(&[1, 128])?)?;
+    let mut other = device();
+    let foreign = other.allocate_f32(Shape::new(&[1, 256])?)?;
+    let mask = [u64::MAX; 256];
+    wait(gpu.fence()?)?;
+    let before = counts(gpu);
+    let memory = gpu.resource_report();
+    let peak = gpu.peak_accounted_bytes()?;
+    assert!(matches!(
+        head.argmax(gpu, &mut output, &wrong, 1, Some(&mask), None),
+        Err(ExecutorError::InvalidShape(_))
+    ));
+    assert!(matches!(
+        head.argmax(gpu, &mut output, &foreign, 1, Some(&mask), None),
+        Err(ExecutorError::WrongBackend)
+    ));
+    launches(gpu, &before, &[]);
+    assert_eq!(gpu.resource_report(), memory);
+    assert_eq!(gpu.peak_accounted_bytes()?, peak);
+    Ok(())
+}
+
+fn invalid_destinations(gpu: &mut Device) -> Result<()> {
+    let weights = Weights::uniform(16_384, 256, 1);
+    let mut other = device();
+    for expected_rows in [1, 8] {
+        let head = weights.prepare(gpu, Policy::Auto { expected_rows })?;
+        for rows in [1, 8, 17] {
+            let input = gpu.allocate_f32(Shape::new(&[rows, weights.k])?)?;
+            let mut wrong = gpu.allocate_f32(Shape::new(&[rows + 1])?)?;
+            let mut foreign = other.allocate_f32(Shape::new(&[rows])?)?;
+            let before = counts(gpu);
+            for invalid in [&mut wrong, &mut foreign] {
+                assert!(head.argmax(gpu, invalid, &input, rows, None, None).is_err());
+            }
+            launches(gpu, &before, &[]);
+        }
+    }
+    Ok(())
+}
+
 fn rejection_and_retirement(gpu: &mut Device) -> Result<()> {
     let weights = Weights::uniform(16_384, 256, 1);
     assert!(weights.prepare(gpu, Policy::default())?.spec().is_none());
@@ -462,6 +554,9 @@ fn rejection_and_retirement(gpu: &mut Device) -> Result<()> {
     let mut out = gpu.allocate_f32(Shape::new(&[1])?)?;
     let input = gpu.upload_f32(Shape::new(&[1, 256])?, &[1.; 256])?;
     let mut wrong = gpu.allocate_f32(Shape::new(&[2])?)?;
+    let mut diag = gpu.allocate_f32(Shape::new(&[1, 3])?)?;
+    let batch = gpu.upload_f32(Shape::new(&[8, 256])?, &[1.; 8 * 256])?;
+    let mut batch_out = gpu.allocate_f32(Shape::new(&[8])?)?;
     let bytes =
         gpu.upload_u8_classified(Shape::new(&[1, 256])?, &[0; 256], AllocationClass::Scratch)?;
     let mut other = device();
@@ -496,15 +591,39 @@ fn rejection_and_retirement(gpu: &mut Device) -> Result<()> {
             .argmax(gpu, &mut out, &input, 1, None, Some(&mut wrong))
             .is_err()
     );
+    assert!(matches!(
+        pair.head
+            .argmax(gpu, &mut out, &input, 1, None, Some(&mut diag)),
+        Err(ExecutorError::Unsupported(_))
+    ));
+    assert!(matches!(
+        gpu.bitplane_argmax(
+            &mut out,
+            &input,
+            pair.head.split().expect("split head"),
+            1,
+            None,
+            Some(&mut diag)
+        ),
+        Err(ExecutorError::Unsupported(_))
+    ));
+    assert!(
+        pair.head
+            .argmax(gpu, &mut batch_out, &batch, 8, None, Some(&mut diag))
+            .is_err()
+    );
     launches(gpu, &before, &[]);
     pair.head.argmax(gpu, &mut out, &input, 1, None, None)?;
+    pair.head
+        .argmax(gpu, &mut batch_out, &batch, 8, None, None)?;
     drop(pair);
     assert!(gpu.resource_report().resident_weight_bytes > 0);
     let fence = gpu.fence()?;
     wait(fence)?;
     assert_eq!(read(gpu, &out)?, [0.]);
+    assert_eq!(read(gpu, &batch_out)?, [0.; 8]);
     assert_eq!(gpu.resource_report().resident_weight_bytes, 0);
-    let head = weights.prepare(gpu, Policy::Auto)?;
+    let head = weights.prepare(gpu, Policy::Auto { expected_rows: 8 })?;
     head.argmax(gpu, &mut out, &input, 1, None, None)?;
     drop(gpu.read_f32_async(&out)?);
     wait(gpu.fence()?)?;
@@ -517,12 +636,20 @@ fn rejection_and_retirement(gpu: &mut Device) -> Result<()> {
         max_total_bytes: (1 << 22) + 16_384 * 36 - 1,
         max_pending_operations: 4,
     });
-    assert!(weights.prepare(&mut limited, Policy::Auto).is_err());
+    assert!(
+        weights
+            .prepare(&mut limited, Policy::Auto { expected_rows: 8 })
+            .is_err()
+    );
     assert_eq!(limited.resource_report().resident_weight_bytes, 0);
     Ok(())
 }
 
 pub(super) fn matrix(mut gpu: Device) -> Result<()> {
+    // Run before any valid selection can warm the pool or raise the scratch peak.
+    invalid_masked_inputs(&mut gpu)?;
+    width_admission(&mut gpu)?;
+    invalid_destinations(&mut gpu)?;
     varied_batches(&mut gpu)?;
     adversarial_batches(&mut gpu)?;
     masks_and_ties(&mut gpu)?;

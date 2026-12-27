@@ -1,5 +1,5 @@
-//! Exactly one representation of a published score boundary. Only an explicit
-//! score consumer materializes the projection of a deferred normalized row.
+//! A greedy prefix retains the normalized row, not the temporary scores
+//! used by single-row native selection. Score readers project it on demand.
 
 use super::{
     AllocationClass, ExecutorError, InferenceOps, ModelContext, PrefixStorage, Result,

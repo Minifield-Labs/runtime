@@ -240,6 +240,7 @@ impl<B: EncoderOps> BundleLoadTask<B> {
     }
 
     /// Choose the physical vocabulary representation before any weight upload.
+    /// Use one expected row for last-position decoding, even with long prompts.
     pub fn new_with_bitplane_head(
         backend: Rc<RefCell<B>>,
         source: BundleSource,

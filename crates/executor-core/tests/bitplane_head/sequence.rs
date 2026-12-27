@@ -4,7 +4,7 @@
 use super::{Device, counts, device, with_limits};
 use minifield_backend_cpu::CpuBackend;
 use minifield_engine_api::{
-    CompletionPoll, InferenceCompletion, InferenceOps, MemoryAssetProvider, Result,
+    CompletionPoll, InferenceCompletion, InferenceOps, MemoryAssetProvider, Result, Shape,
     TokenChoiceExecutor, TokenChunk, TokenExecutor,
 };
 use minifield_engine_api::{ExecutorError, ResourceLimits};
@@ -26,6 +26,7 @@ use std::{
 const V: usize = 16_384;
 const K: usize = 256;
 const LIMIT: u64 = 128 << 20;
+const WIDE_AUTO: Policy = Policy::Auto { expected_rows: 8 };
 const DENSE: &[(&str, &str, &[usize])] = &[
     ("model.embedding_norm", "output_norm", &[K]),
     ("model.layers.0.operator_norm", "blk.0.attn_norm", &[K]),
@@ -215,15 +216,23 @@ fn delta(before: &Counts, after: &Counts, name: &str) -> u64 {
         .sum()
 }
 
-fn greedy(before: &Counts, exec: &Exec, tied: bool, auto: bool) {
+fn greedy(before: &Counts, exec: &Exec, tied: bool, split: bool, passes: u64) {
     let after = exec.inspect_backend(counts).unwrap();
-    for name in ["bitplane_screen", "bitplane_exact"] {
-        assert_eq!(delta(before, &after, name), u64::from(auto), "{name}");
-    }
-    assert_eq!(delta(before, &after, "bitplane_linear"), 0);
+    // Greedy sequences project only the last position, even after prefill.
+    assert_eq!(delta(before, &after, "bitplane_linear"), u64::from(split));
+    assert_eq!(
+        delta(before, &after, "packed_linear_gemv"),
+        passes * u64::from(!split)
+    );
+    assert_eq!(delta(before, &after, "argmax_blocks_"), 1);
+    assert_eq!(delta(before, &after, "argmax_final_"), 1);
+    assert_eq!(
+        delta(before, &after, "bitplane_"),
+        u64::from(split) + passes * u64::from(split && tied)
+    );
     assert_eq!(
         delta(before, &after, "bitplane_gather"),
-        u64::from(auto && tied)
+        passes * u64::from(split && tied)
     );
     if !tied {
         assert!(delta(before, &after, "gather") > 0);
@@ -231,11 +240,11 @@ fn greedy(before: &Counts, exec: &Exec, tied: bool, auto: bool) {
 }
 
 #[allow(clippy::too_many_lines)]
-fn exercise(exec: &mut Exec, tied: bool, auto: bool) -> Result<Vec<u32>> {
+fn exercise(exec: &mut Exec, tied: bool, split: bool) -> Result<Vec<u32>> {
     let mut evidence = Vec::new();
     let before = exec.inspect_backend(counts)?;
     let prefix = finish(exec.prefill(TokenChunk::all(&[2, 1]))?)?;
-    greedy(&before, exec, tied, auto);
+    greedy(&before, exec, tied, split, 1);
     let winner = exec.sampled_token(&prefix)?.unwrap();
     assert_eq!(winner, if tied { 16383 } else { 0 });
     evidence.push(winner);
@@ -245,14 +254,14 @@ fn exercise(exec: &mut Exec, tied: bool, auto: bool) -> Result<Vec<u32>> {
     let mask: Rc<[u64]> = mask.into();
     let before = exec.inspect_backend(counts)?;
     let branch = finish(exec.append_argmax_masked(prefix, Rc::clone(&mask))?)?;
-    greedy(&before, exec, tied, auto);
+    greedy(&before, exec, tied, split, 1);
     assert_eq!(exec.sampled_token(&branch)?, Some(2));
     assert_eq!(branch.token_history(), [2, 1, winner]);
     let before = exec.inspect_backend(counts)?;
     let scores = finish(exec.next_logits(&branch)?)?;
     assert_eq!(
         delta(&before, &exec.inspect_backend(counts)?, "bitplane_linear"),
-        u64::from(auto)
+        u64::from(split)
     );
     let ids = [1, 0, 1, 16383];
     let selected = finish(exec.choice_logits(&branch, &ids)?)?;
@@ -261,7 +270,7 @@ fn exercise(exec: &mut Exec, tied: bool, auto: bool) -> Result<Vec<u32>> {
     let before = exec.inspect_backend(counts)?;
     let masked_known =
         finish(exec.append_known_masked(&branch, TokenChunk::all(&[1]), Rc::clone(&mask))?)?;
-    greedy(&before, exec, tied, auto);
+    greedy(&before, exec, tied, split, 1);
     assert_eq!(exec.sampled_token(&masked_known)?, Some(2));
     let restored = exec.restore_state(&snapshot)?;
     let fork = finish(exec.fork(&restored)?)?;
@@ -275,10 +284,7 @@ fn exercise(exec: &mut Exec, tied: bool, auto: bool) -> Result<Vec<u32>> {
     assert_eq!(exec.sampled_token(&masked)?, Some(2));
     let before = exec.inspect_backend(counts)?;
     let known = finish(exec.append_known(&masked, TokenChunk::all(&[1, 2, 1]))?)?;
-    assert_eq!(
-        delta(&before, &exec.inspect_backend(counts)?, "bitplane_screen"),
-        u64::from(auto)
-    );
+    greedy(&before, exec, tied, split, 3);
     evidence.push(exec.sampled_token(&known)?.unwrap());
     let candidates = finish(exec.score_candidates(&fork, &[&[1, 2], &[0], &[]])?)?;
     evidence.extend(candidates.iter().map(|s| s.log_probability.to_bits()));
@@ -356,7 +362,7 @@ fn typed<B: InferenceOps>(
     };
     assert_eq!(task.resource_report().total_loader_bytes()?, 0);
     let weights = result.map_err(|error| error.cause)?;
-    if policy == Policy::Auto && backend.bitplane_head_layout().is_some() {
+    if policy == WIDE_AUTO && backend.bitplane_head_layout().is_some() {
         assert!(retained_peak >= (V * (2 * K + 32 + 6 * K / 128)) as u64);
         assert!(waited_across_read);
     }
@@ -387,7 +393,7 @@ fn bitplane_sequence_unsupported_device_and_foreign_lease() -> Result<()> {
     };
     let mut backend = cpu();
     let (config, bytes) = safe(true, true);
-    let weights = typed(&mut backend, config, bytes, limits(), Policy::Auto)?;
+    let weights = typed(&mut backend, config, bytes, limits(), WIDE_AUTO)?;
     assert!(weights.resolve(ModelWeightRole::TiedLmHead).is_ok());
     assert!(std::ptr::eq(
         weights.inner().buffer_for_role("token_embedding.codes")?,
@@ -418,7 +424,7 @@ fn bitplane_sequence_unsupported_device_and_foreign_lease() -> Result<()> {
         lane,
         gguf(true),
         options(),
-        Policy::Auto,
+        WIDE_AUTO,
     )?)?;
     assert_eq!(model.resident_bytes(), bytes);
     Ok(())
@@ -436,7 +442,7 @@ fn bitplane_sequence_rejects_incomplete_staging() -> Result<()> {
         } else {
             bytes[end - 2..].copy_from_slice(&0x7c00_u16.to_le_bytes());
         }
-        assert!(typed(&mut backend, config, bytes, limits(), Policy::Auto).is_err());
+        assert!(typed(&mut backend, config, bytes, limits(), WIDE_AUTO).is_err());
         assert_eq!(backend.resource_report().resident_weight_bytes, 0);
     }
     let (config, bytes) = safe(true, false);
@@ -446,7 +452,7 @@ fn bitplane_sequence_rejects_incomplete_staging() -> Result<()> {
         ..limits()
     };
     assert!(matches!(
-        typed(&mut backend, config, bytes, short, Policy::Auto),
+        typed(&mut backend, config, bytes, short, WIDE_AUTO),
         Err(ExecutorError::ResourceLimit(_))
     ));
     assert_eq!(backend.resource_report().resident_weight_bytes, 0);
@@ -459,7 +465,7 @@ fn bitplane_sequence_rejects_incomplete_staging() -> Result<()> {
             max_retained_host_bytes: peak,
             ..limits()
         },
-        Policy::Auto,
+        WIDE_AUTO,
     )?;
     let resident = weights.inner().owned_uploaded_bytes();
     drop(weights);
@@ -470,7 +476,7 @@ fn bitplane_sequence_rejects_incomplete_staging() -> Result<()> {
     });
     let (config, bytes) = safe(true, true);
     assert!(matches!(
-        typed(&mut short_device, config, bytes, limits(), Policy::Auto),
+        typed(&mut short_device, config, bytes, limits(), WIDE_AUTO),
         Err(ExecutorError::ResourceLimit(_))
     ));
     assert_eq!(short_device.resource_report().resident_weight_bytes, 0);
@@ -485,8 +491,7 @@ fn bitplane_sequence_rejects_incomplete_staging() -> Result<()> {
             limits(),
             None,
         )?;
-        let mut task =
-            ModelWeightLoadTask::begin_with_bitplane_head(request, Policy::Auto).unwrap();
+        let mut task = ModelWeightLoadTask::begin_with_bitplane_head(request, WIDE_AUTO).unwrap();
         let mut provider = MemoryAssetProvider::new(bytes, LIMIT);
         let start = Instant::now();
         loop {
@@ -529,8 +534,27 @@ enum Via {
     Gguf,
 }
 
+fn wide_batch(exec: &Exec, lane: &RefCell<Device>, split: bool) -> Result<()> {
+    let head = exec.prepared_head()?;
+    assert_eq!(head.is_some(), split);
+    let Some(head) = head else {
+        return Ok(());
+    };
+    let mut gpu = lane.borrow_mut();
+    let input = gpu.upload_f32(Shape::new(&[8, K as u64])?, &[1.; 8 * K])?;
+    let mut ids = gpu.allocate_f32(Shape::new(&[8])?)?;
+    let before = counts(&gpu);
+    gpu.bitplane_argmax(&mut ids, &input, head, 8, None, None)?;
+    assert_eq!(finish(gpu.read_f32_async(&ids)?)?, [16383.; 8]);
+    let after = counts(&gpu);
+    assert_eq!(delta(&before, &after, "bitplane_screen"), 1);
+    assert_eq!(delta(&before, &after, "bitplane_final"), 1);
+    assert_eq!(delta(&before, &after, "bitplane_linear"), 0);
+    Ok(())
+}
+
 fn run(via: Via, tied: bool, policy: Policy) -> Result<(Vec<u32>, u64)> {
-    let auto = policy == Policy::Auto;
+    let split = policy == WIDE_AUTO;
     if matches!(via, Via::Standalone) {
         let mut backend = device();
         let (config, bytes) = safe(tied, tied);
@@ -540,7 +564,7 @@ fn run(via: Via, tied: bool, policy: Policy) -> Result<(Vec<u32>, u64)> {
         } else {
             ModelWeightRole::UntiedLmHead
         };
-        assert_eq!(weights.resolve(role).is_err(), auto);
+        assert_eq!(weights.resolve(role).is_err(), split);
         let bytes = weights.inner().owned_uploaded_bytes();
         assert_eq!(backend.resource_report().resident_weight_bytes, bytes);
         let mut exec = SequenceExecutor::new(
@@ -550,7 +574,8 @@ fn run(via: Via, tied: bool, policy: Policy) -> Result<(Vec<u32>, u64)> {
                 max_logical_tokens: 32,
             },
         )?;
-        return Ok((exercise(&mut exec, tied, auto)?, bytes));
+        assert_eq!(exec.prepared_head()?.is_some(), split);
+        return Ok((exercise(&mut exec, tied, split)?, bytes));
     }
     let lane = Rc::new(RefCell::new(device()));
     let source = match via {
@@ -570,7 +595,8 @@ fn run(via: Via, tied: bool, policy: Policy) -> Result<(Vec<u32>, u64)> {
     let bytes = model.resident_bytes();
     assert_eq!(lane.borrow().resource_report().resident_weight_bytes, bytes);
     let mut session = model.open(SessionLimits { max_tokens: 32 })?;
-    let evidence = exercise(session.executor_mut()?, tied, auto)?;
+    wide_batch(session.executor_mut()?, &lane, split)?;
+    let evidence = exercise(session.executor_mut()?, tied, split)?;
     drop(session);
     drop(model);
     let fence = lane.borrow().fence()?;
@@ -586,7 +612,10 @@ fn bitplane_sequence() -> Result<()> {
     for via in [Via::Standalone, Via::Bundle, Via::Gguf] {
         for tied in [false, true] {
             let (canonical, baseline) = run(via, tied, Policy::Disabled)?;
-            let (split, assigned) = run(via, tied, Policy::Auto)?;
+            let (narrow, bytes) = run(via, tied, Policy::Auto { expected_rows: 1 })?;
+            assert_eq!(canonical, narrow);
+            assert_eq!(baseline, bytes);
+            let (split, assigned) = run(via, tied, WIDE_AUTO)?;
             assert_eq!(canonical, split);
             let saving = if matches!(via, Via::Gguf) {
                 0

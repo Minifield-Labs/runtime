@@ -187,7 +187,11 @@ fn cpu_is_canonical_and_rejects_invalid_sources_before_upload() -> Result<()> {
             max_pending_operations: 32,
         },
     );
-    for policy in [BitplaneHeadPolicy::default(), BitplaneHeadPolicy::Auto] {
+    for policy in [
+        BitplaneHeadPolicy::default(),
+        BitplaneHeadPolicy::Auto { expected_rows: 1 },
+        BitplaneHeadPolicy::Auto { expected_rows: 8 },
+    ] {
         for (k, codes, scales) in [
             (128, &[128_u8; 128][..], &[1.0][..]),
             (128, &[0; 128], &[f32::NAN]),

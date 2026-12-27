@@ -9,7 +9,10 @@ use minifield_engine_api::{
 use std::rc::Rc;
 
 /// Logical roles, resolved against the complete validated inventory, including aliases.
-pub(crate) struct HeadRequest(pub(crate) [String; 2]);
+pub(crate) struct HeadRequest {
+    pub(crate) roles: [String; 2],
+    pub(crate) expected_rows: u64,
+}
 
 #[derive(Debug)]
 pub(crate) enum HeadPart {
@@ -41,11 +44,14 @@ impl HeadRequest {
         backend: &B,
         publication: &Publication<B::Fence, B::Buffer>,
     ) -> Result<Option<Pair>> {
-        let Some(layout) = backend.bitplane_head_layout() else {
+        let Some(layout) = backend
+            .bitplane_head_layout()
+            .filter(|layout| layout.screens(self.expected_rows))
+        else {
             return Ok(None);
         };
-        let codes = publication.role_index(&self.0[0])?;
-        let scales = publication.role_index(&self.0[1])?;
+        let codes = publication.role_index(&self.roles[0])?;
+        let scales = publication.role_index(&self.roles[1])?;
         let shape = publication.requirement(codes).source_shape;
         let (vocab, width) = (shape.dim(0)?, shape.dim(1)?);
         if publication.layout(codes) != WeightLayout::SignedInt8Codes
@@ -369,7 +375,7 @@ mod tests {
     #[test]
     fn only_a_resolved_int8_lm_output_is_eligible() -> Result<()> {
         let config = parse_sequence_config(br#"{"hidden_size":256,"intermediate_size":256,"block_auto_adjust_ff_dim":false,"vocab_size":16384,"num_hidden_layers":1,"layer_types":["conv"],"conv_width":3,"tie_word_embeddings":true,"dtype":"float32","norm_eps":0.00001}"#)?;
-        let auto = BitplaneHeadPolicy::Auto;
+        let auto = BitplaneHeadPolicy::Auto { expected_rows: 8 };
         for format in [
             WeightFormat::Dense,
             WeightFormat::TernaryV1,

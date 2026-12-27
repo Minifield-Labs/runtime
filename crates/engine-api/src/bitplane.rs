@@ -14,6 +14,19 @@ pub enum BitplaneLayout {
     CudaK32,
 }
 
+impl BitplaneLayout {
+    /// Whether a greedy invocation screens tiles instead of projecting every row.
+    /// Loaders check the expected rows; split kernels check the actual rows.
+    #[must_use]
+    pub const fn screens(self, tokens: u64) -> bool {
+        let minimum = match self {
+            Self::CudaK32 => 4,
+            Self::MetalK8 => 8,
+        };
+        tokens >= minimum && tokens <= BitplaneSpec::MAX_TOKENS
+    }
+}
+
 /// Exact encoding of the row-major group scales.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BitplaneScale {
@@ -169,5 +182,27 @@ impl<'a, B> BitplaneHeadRef<'a, B> {
     #[must_use]
     pub const fn metadata(self) -> &'a B {
         self.metadata
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BitplaneLayout::{CudaK32, MetalK8};
+
+    #[test]
+    fn screening_is_limited_to_native_batch_windows() {
+        for (tokens, cuda, metal) in [
+            (0, false, false),
+            (1, false, false),
+            (3, false, false),
+            (4, true, false),
+            (7, true, false),
+            (8, true, true),
+            (16, true, true),
+            (17, false, false),
+        ] {
+            assert_eq!(CudaK32.screens(tokens), cuda, "CUDA T={tokens}");
+            assert_eq!(MetalK8.screens(tokens), metal, "Metal T={tokens}");
+        }
     }
 }

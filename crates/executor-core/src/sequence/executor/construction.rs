@@ -169,6 +169,19 @@ impl<B: InferenceOps> SequenceExecutor<B> {
         Ok(self.context.borrow_backend()?.resource_report())
     }
 
+    /// Borrow the split vocabulary for batched [`InferenceOps::bitplane_argmax`]
+    /// on this model's backend. Canonical and non-LM heads return `None`.
+    pub fn prepared_head(
+        &self,
+    ) -> Result<Option<minifield_engine_api::BitplaneHeadRef<'_, B::Buffer>>> {
+        self.context.validate_backend()?;
+        let weights = &self.context.weights;
+        if !weights.has_prepared_head() {
+            return Ok(None);
+        }
+        weights.prepared_head(&*self.context.borrow_backend()?, weights.output_role())
+    }
+
     /// Inspect the current backend through a checked shared borrow.
     pub fn inspect_backend<T>(&self, inspect: impl FnOnce(&B) -> T) -> Result<T> {
         self.context.validate_backend()?;

@@ -55,12 +55,19 @@ fn statistics(samples: &[f64]) -> Option<(f64, f64)> {
     Some((center, median(&mut work)))
 }
 
+// Independent qualification boundary: a dispatch regression must not turn a
+// required performance measurement into a passing exact control.
+fn screened(o: &Options, split: bool) -> bool {
+    let first = if o.backend == "metal" { 8 } else { 4 };
+    split && (first..=16).contains(&o.t)
+}
+
 fn expected(o: &Options, split: bool) -> Counts {
     let mut counts = Counts::new();
     let mut add = |name: &str| {
         counts.insert(name.to_owned(), o.cycles as u64);
     };
-    if split {
+    if screened(o, split) {
         for name in [
             "bitplane_prep",
             "bitplane_screen",
@@ -99,7 +106,7 @@ fn io_size(o: &Options) -> u64 {
 // Independent physical accounting. Each buffer is rounded separately; no
 // pooling of live allocations and no duplicate charge for aliased phases.
 fn workspace(o: &Options, split: bool) -> [u64; 2] {
-    if !split {
+    if !screened(o, split) {
         return [
             scratch(o, 4 * o.v * o.t),
             scratch(o, 8 * o.v.div_ceil(1024) * o.t),
@@ -121,13 +128,7 @@ fn workspace(o: &Options, split: bool) -> [u64; 2] {
         o.t * (prefix + tile_storage)
     } else {
         // Four words of row upper keys plus peak, ID and lower arrays.
-        // Only the matrix path pads activations to a full token tile.
-        let rows = if o.t < 8 {
-            o.t
-        } else {
-            o.t.next_multiple_of(8)
-        };
-        o.t * (16 + 7 * tiles) + rows * o.k
+        o.t * (16 + 7 * tiles) + o.t.next_multiple_of(8) * o.k
     };
     [scratch(o, 4 * words), 0]
 }
@@ -158,6 +159,14 @@ fn resources(o: &Options, arm: &Arm) -> bool {
     let active = io + allocations.iter().sum::<u64>();
     let idle = io + retained_pool(o, allocations);
     let pending = if cuda { 8 * o.t } else { 12 * o.t };
+    // The separate diagnostic pass keeps the triples live while reading IDs,
+    // then reads three times as much after the workspace has retired.
+    let peak = resident
+        + if screened(o, arm.split) {
+            scratch(o, 12 * o.t) + (active + pending).max(idle + 3 * pending)
+        } else {
+            active + pending
+        };
     // resource_report may reap an already finished cold readback. The host
     // reservation remains charged until we consume its completion either way.
     let readback_scratch = match m.readback.pending_operations {
@@ -175,23 +184,21 @@ fn resources(o: &Options, arm: &Arm) -> bool {
         && m.readback.scratch_bytes == readback_scratch
         && m.readback.resident_weight_bytes == resident
         && m.readback.pending_operation_bytes == pending
-        && m.peak >= resident + active + pending
-        && m.readback
-            .total_owned_bytes()
-            .is_ok_and(|bytes| bytes <= m.peak)
+        && m.peak == peak
+        && m.readback.cache_bytes == 0
+        && m.readback.staged_branch_bytes == 0
         && [m.loaded, m.recorded, m.steady].iter().all(|report| {
             report.resident_weight_bytes == resident
                 && report.pending_operations == 0
                 && report.pending_operation_bytes == 0
-                && report
-                    .total_owned_bytes()
-                    .is_ok_and(|bytes| bytes <= m.peak)
+                && report.cache_bytes == 0
+                && report.staged_branch_bytes == 0
         })
 }
 
 #[allow(clippy::cast_precision_loss)]
 fn validate(o: &Options, a: &Arm, b: &Arm, separated: bool) -> Result<(), &'static str> {
-    if a.identity != b.identity || a.hash != b.hash || a.split || !b.split {
+    if a.identity != b.identity || a.hash != b.hash || a.split || b.split != screened(o, true) {
         return Err("unmatched device, inputs or head representation");
     }
     if a.ids != b.ids
@@ -224,6 +231,17 @@ fn validate(o: &Options, a: &Arm, b: &Arm, separated: bool) -> Result<(), &'stat
             return Err("assigned weights, scratch or peak disagree with accounting");
         }
     }
+    if b.memory.assigned > a.memory.assigned || b.memory.peak > a.memory.peak {
+        return Err("resident or peak regression");
+    }
+    let (base, base_mad) = statistics(&a.samples).ok_or("invalid Disabled latency")?;
+    let (candidate, candidate_mad) = statistics(&b.samples).ok_or("invalid Auto latency")?;
+    if !a.diagnostics.is_empty() || (!screened(o, b.split) && !b.diagnostics.is_empty()) {
+        return Err("unexpected tile work on a full projection");
+    }
+    if !screened(o, b.split) {
+        return Ok(());
+    }
     let tiles = o.v.div_ceil(8) as f32;
     if b.diagnostics.len() as u64 != o.t * 3
         || b.diagnostics.chunks_exact(3).any(|d| {
@@ -236,12 +254,7 @@ fn validate(o: &Options, a: &Arm, b: &Arm, separated: bool) -> Result<(), &'stat
     {
         return Err("missing diagnostics, fallback or no separated pruning");
     }
-    if b.memory.assigned > a.memory.assigned || b.memory.peak > a.memory.peak {
-        return Err("resident or peak regression");
-    }
-    let (base, base_mad) = statistics(&a.samples).ok_or("invalid Disabled latency")?;
-    let (screen, screen_mad) = statistics(&b.samples).ok_or("invalid Auto latency")?;
-    if screen + screen_mad >= base - base_mad {
+    if candidate + candidate_mad >= base - base_mad {
         return Err("no latency win beyond combined median absolute deviations");
     }
     Ok(())
@@ -376,7 +389,7 @@ mod native {
         let split = head.spec().is_some();
         let scales = o.v * o.k / 128 * head.spec().map_or(4, |s| s.scale().bytes());
         let rho = if split { o.v * 32 } else { 0 };
-        if split != (policy == Policy::Auto)
+        if split != super::screened(o, policy != Policy::Disabled)
             || head.spec().is_some_and(|s| s.scale() != BitplaneScale::F16)
         {
             return Err("required representation not admitted".into());
@@ -424,7 +437,7 @@ mod native {
         }
         let launches = measured_dispatches(&gpu, before)?;
         let steady = gpu.resource_report();
-        let diagnostics = if split {
+        let diagnostics = if super::screened(o, split) {
             let mut buffer = gpu.allocate_f32(Shape::new(&[o.t, 3])?)?;
             let start = Instant::now();
             head.argmax(&mut gpu, &mut out, &x, o.t, None, Some(&mut buffer))?;
@@ -471,7 +484,7 @@ mod native {
         )
     }
 
-    fn report(o: &Options, arm: &Arm) -> Result<Value> {
+    pub(super) fn report(o: &Options, arm: &Arm) -> Result<Value> {
         let m = &arm.memory;
         let (median, mad) = statistics(&arm.samples).ok_or("invalid sample")?;
         let (inclusive_median, inclusive_mad) =
@@ -483,6 +496,7 @@ mod native {
             .map(|(total, head)| total - head)
             .collect();
         let codes = o.v * o.k;
+        let screened = super::screened(o, arm.split);
         // Logical payload, not a claim about cache misses or physical DRAM traffic.
         let width = u32::try_from(o.k)?;
         let io_bytes = super::io_size(o);
@@ -502,9 +516,13 @@ mod native {
             "samples_us":arm.samples,"median_us":median,"mad_us":mad,"ids":arm.ids,"launches":arm.launches,
             "timing_boundary":"argmax_through_completed_fence","readback_us":readback,
             "inclusive_samples_us":arm.inclusive,"inclusive_median_us":inclusive_median,"inclusive_mad_us":inclusive_mad,
-            "diagnostics":tokens,"logical_traffic_bytes":{
-                "code_stream":if arm.split {codes/2} else {codes},"scale_stream":arm.scales,"rho_stream":arm.rho,
-                "input":4*o.t*o.k,"id_output":4*o.t,"full_logits_write_and_read":if arm.split {0} else {8*o.t*o.v}},
+            "diagnostics":tokens,"work_per_call":{
+                "screened_tiles":if screened {o.t*o.v.div_ceil(8)} else {0},
+                "seed_rows":if screened {o.t} else {0},
+                "full_projection_rows":if screened {0} else {o.t*o.v}},
+            "logical_traffic_bytes":{
+                "code_stream":if screened {codes/2} else {codes},"scale_stream":arm.scales,"rho_stream":if screened {arm.rho} else {0},
+                "input":4*o.t*o.k,"id_output":4*o.t,"full_logits_write_and_read":if screened {0} else {8*o.t*o.v}},
             "memory":{"codes":codes,"scales":arm.scales,"rho":arm.rho,"assigned":m.assigned,
                 "loaded":snapshot(m.loaded)?,"load_peak":m.load_peak,"recorded":snapshot(m.recorded)?,
                 "readback":snapshot(m.readback)?,"steady":snapshot(m.steady)?,
@@ -517,15 +535,17 @@ mod native {
 
     pub(crate) fn run(o: &Options) -> Result<()> {
         let mut workloads = Vec::new();
+        let screened = super::screened(o, true);
+        let auto = Policy::Auto { expected_rows: o.t };
         let mut passed = true;
         for separated in [false, true] {
             let input = generate(o, separated);
             // Each call drops the entire device, pool and head before the next arm.
             let (a, b) = if o.order == "ab" {
                 let a = measure(o, &input, Policy::Disabled)?;
-                (a, measure(o, &input, Policy::Auto)?)
+                (a, measure(o, &input, auto)?)
             } else {
-                let b = measure(o, &input, Policy::Auto)?;
+                let b = measure(o, &input, auto)?;
                 (measure(o, &input, Policy::Disabled)?, b)
             };
             let verdict = validate(o, &a, &b, separated);
@@ -534,13 +554,16 @@ mod native {
             let candidate = statistics(&b.samples).ok_or("invalid candidate")?.0;
             workloads.push(
                 json!({"workload":if separated {"separated-correlated"} else {"broad-signed"},
-                "disabled":report(o,&a)?,"auto":report(o,&b)?,"speedup":base/candidate,
+                "disabled":report(o,&a)?,"auto":report(o,&b)?,
+                "speedup":(screened && verdict.is_ok()).then_some(base/candidate),
+                "latency_ratio":base/candidate,
                 "pass":verdict.is_ok(),"failure":verdict.err()}),
             );
         }
         println!(
             "{}",
             json!({"backend":o.backend,"vocab":o.v,"width":o.k,"tokens":o.t,
+            "qualification":if screened {"screened-performance"} else {"exact-control"},
             "warmups":o.warmups,"cycles":o.cycles,"order":o.order,"seed":SEED,"workloads":workloads,"pass":passed})
         );
         if !passed {
@@ -557,12 +580,12 @@ pub(crate) use native::run;
 mod tests {
     use super::*;
 
-    fn records() -> (Options, Arm, Arm) {
+    fn records(backend: &str, tokens: usize) -> (Options, Arm, Arm) {
         let options = Options {
-            backend: "metal".into(),
+            backend: backend.into(),
             v: 128_000,
             k: 2048,
-            t: 1,
+            t: tokens as u64,
             warmups: 5,
             cycles: 5,
             order: "ab".into(),
@@ -571,25 +594,48 @@ mod tests {
             resident_weight_bytes: 270_336_000,
             ..ResourceReport::default()
         };
-        let memory = Memory {
-            assigned: 270_336_000,
-            loaded,
-            load_peak: 270_336_000,
-            recorded: ResourceReport {
-                scratch_bytes: 8196 + 512_000 + 1000,
+        let memory = |split| {
+            let t = options.t;
+            let cuda = backend == "cuda:0";
+            let (io, pending, work, diagnostic_peak) = if cuda {
+                let round = |bytes: u64| bytes.next_power_of_two();
+                let full = round(512_000 * t) + round(1000 * t);
+                let (work, extra) = match (split, t) {
+                    (true, 4..=7) => (round(136_256 * t), 256 + 16 * t),
+                    (true, 8..=16) => (round(392_256 * t), 256 + 16 * t),
+                    _ => (full, 0),
+                };
+                (round(8192 * t) + 256, 8 * t, work, extra)
+            } else if split && t >= 8 {
+                (
+                    8196 * t,
+                    12 * t,
+                    448_064 * t + 8192 * t.next_multiple_of(8),
+                    12 * t,
+                )
+            } else {
+                (8196 * t, 12 * t, 513_000 * t, 0)
+            };
+            let recorded = ResourceReport {
+                scratch_bytes: io + work,
                 ..loaded
-            },
-            readback: ResourceReport {
-                scratch_bytes: 8196 + 512_000 + 1000,
-                pending_operation_bytes: 12,
-                pending_operations: 1,
-                ..loaded
-            },
-            steady: ResourceReport {
-                scratch_bytes: 8196,
-                ..loaded
-            },
-            peak: 271_400_000,
+            };
+            Memory {
+                assigned: 270_336_000,
+                loaded,
+                load_peak: 270_336_000,
+                recorded,
+                readback: ResourceReport {
+                    pending_operation_bytes: pending,
+                    pending_operations: 1,
+                    ..recorded
+                },
+                steady: ResourceReport {
+                    scratch_bytes: if cuda { io + work } else { io },
+                    ..loaded
+                },
+                peak: 270_336_000 + io + work + pending + diagnostic_peak,
+            }
         };
         let a = Arm {
             identity: json!({"registry":1}),
@@ -602,20 +648,21 @@ mod tests {
             init: 100.,
             samples: vec![10., 9., 11., 10., 10.],
             inclusive: vec![20., 19., 21., 20., 20.],
-            ids: vec![vec![7.]; 5],
+            ids: vec![vec![7.; tokens]; 5],
             launches: expected(&options, false),
             diagnostics: vec![],
-            memory,
+            memory: memory(false),
         };
         let mut b = a.clone();
-        b.split = true;
-        b.scales = 4_096_000;
-        b.rho = 4_096_000;
-        b.samples = vec![4., 5., 6., 5., 5.];
-        b.launches = expected(&options, true);
-        b.diagnostics = vec![16_000., 1., 0.];
-        b.memory.recorded.scratch_bytes = 8196 + 456_256;
-        b.memory.readback.scratch_bytes = b.memory.recorded.scratch_bytes;
+        if tokens >= 8 || (backend == "cuda:0" && tokens >= 4) {
+            b.split = true;
+            b.scales = 4_096_000;
+            b.rho = 4_096_000;
+            b.samples = vec![4., 5., 6., 5., 5.];
+            b.launches = expected(&options, true);
+            b.diagnostics = [16_000., 1., 0.].repeat(tokens);
+            b.memory = memory(true);
+        }
         (options, a, b)
     }
 
@@ -628,7 +675,7 @@ mod tests {
 
     #[test]
     fn reject_invalid_pairs() {
-        let (options, a, b) = records();
+        let (options, a, b) = records("metal", 8);
         let check = |candidate: &Arm| validate(&options, &a, candidate, true);
         assert_eq!(check(&b), Ok(()));
         let changes: &[fn(&mut Arm)] = &[
@@ -662,6 +709,9 @@ mod tests {
             |r| r.memory.loaded.resident_weight_bytes += 1,
             |r| r.memory.load_peak += 1,
             |r| r.memory.peak += 1,
+            |r| r.memory.peak -= 1,
+            |r| r.memory.recorded.cache_bytes = 4,
+            |r| r.memory.readback.staged_branch_bytes = 4,
             |r| r.memory.steady.scratch_bytes = 0,
             |r| r.memory.readback.pending_operation_bytes = 0,
             |r| r.memory.recorded.scratch_bytes += 1_000_000,
@@ -677,16 +727,71 @@ mod tests {
     }
 
     #[test]
-    fn cuda_pool_remains_charged() {
-        let (mut options, mut a, mut b) = records();
-        options.backend = "cuda:0".into();
-        for (arm, work) in [(&mut a, 524_288 + 1024), (&mut b, 262_144)] {
-            arm.launches = expected(&options, arm.split);
-            arm.memory.recorded.scratch_bytes = 8448 + work;
-            arm.memory.readback.scratch_bytes = 8448 + work;
-            arm.memory.readback.pending_operation_bytes = 8;
-            arm.memory.steady = arm.memory.recorded;
+    fn exact_controls_require_complete_work_but_never_a_speedup() {
+        for backend in ["metal", "cuda:0"] {
+            for tokens in [1, 3, 4, 7, 8, 16] {
+                let (options, a, mut b) = records(backend, tokens);
+                let check = |candidate: &Arm| validate(&options, &a, candidate, true);
+                assert_eq!(check(&b), Ok(()));
+                b.samples.fill(12.);
+                if tokens >= 8 || (backend == "cuda:0" && tokens >= 4) {
+                    assert!(check(&b).is_err());
+                    continue;
+                }
+                assert_eq!(check(&b), Ok(()));
+                assert_eq!(b.launches.get("packed_linear_gemv"), Some(&5));
+                assert_eq!(b.launches, a.launches);
+                let mut split = b.clone();
+                split.split = true;
+                split.scales /= 2;
+                split.rho = split.scales;
+                assert!(check(&split).is_err());
+                for name in [
+                    "bitplane_linear",
+                    "bitplane_seed",
+                    "bitplane_screen",
+                    "bitplane_emit",
+                ] {
+                    b.launches.insert(name.into(), 5);
+                    assert!(check(&b).is_err());
+                    b.launches.remove(name);
+                }
+                b.diagnostics = [16_000., 1., 0.].repeat(tokens);
+                assert!(check(&b).is_err());
+                b.diagnostics.clear();
+                b.memory.recorded.scratch_bytes -= 512_000 * options.t;
+                assert!(check(&b).is_err());
+            }
         }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn exact_control_reports_full_traffic_without_screen_work() -> crate::Result<()> {
+        for (backend, tokens) in [("metal", 7), ("cuda:0", 3)] {
+            let (options, a, b) = records(backend, tokens);
+            let baseline = native::report(&options, &a)?;
+            let candidate = native::report(&options, &b)?;
+            assert_eq!(candidate["diagnostics"], json!([]));
+            assert_eq!(
+                candidate["work_per_call"],
+                json!({"seed_rows":0,"screened_tiles":0,"full_projection_rows":128_000*tokens})
+            );
+            let traffic = &candidate["logical_traffic_bytes"];
+            assert_eq!(traffic["code_stream"], 262_144_000);
+            assert_eq!(traffic["rho_stream"], 0);
+            assert_eq!(traffic["scale_stream"], 8_192_000);
+            assert_eq!(traffic["full_logits_write_and_read"], 1_024_000 * tokens);
+            assert_eq!(candidate["representation"], "canonical-f32");
+            assert_eq!(candidate["memory"]["rho"], 0);
+            assert_eq!(candidate["memory"], baseline["memory"]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cuda_pool_remains_charged() {
+        let (options, a, mut b) = records("cuda:0", 4);
         assert_eq!(validate(&options, &a, &b, true), Ok(()));
         let mut missing_pool = b.clone();
         missing_pool.memory.steady.scratch_bytes -= 256;
@@ -694,7 +799,7 @@ mod tests {
 
         // A queue-only estimate rounds down one entire bucket even when
         // every snapshot agrees and the reported peak covers the estimate.
-        b.memory.recorded.scratch_bytes = 8448 + 131_072;
+        b.memory.recorded.scratch_bytes = 33_024 + 524_288;
         b.memory.readback.scratch_bytes = b.memory.recorded.scratch_bytes;
         b.memory.steady = b.memory.recorded;
         assert!(validate(&options, &a, &b, true).is_err());
@@ -702,8 +807,8 @@ mod tests {
 
     #[test]
     fn full_arenas_include_activation_and_worker_storage() {
-        let (mut options, a, mut b) = records();
-        b.memory.recorded.scratch_bytes -= 4 * options.k;
+        let (mut options, a, mut b) = records("metal", 8);
+        b.memory.recorded.scratch_bytes -= 4 * options.k * options.t;
         b.memory.readback.scratch_bytes = b.memory.recorded.scratch_bytes;
         assert!(validate(&options, &a, &b, true).is_err());
         options.t = 9;

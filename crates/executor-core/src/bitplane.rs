@@ -16,8 +16,12 @@ pub enum BitplaneHeadPolicy {
     /// Store original codes and F32 group scales.
     #[default]
     Disabled,
-    /// Select split storage only for an eligible shape and native backend.
-    Auto,
+    /// Split only if the expected greedy batch can screen on this backend.
+    Auto {
+        /// Rows projected together, not prompt length or context capacity.
+        /// Use one for ordinary last-position sequence decoding.
+        expected_rows: u64,
+    },
 }
 
 /// Device-owned signed group-128 vocabulary matrix. There is no parallel
@@ -58,9 +62,10 @@ impl<B> PreparedInt8Head<B> {
             ));
         }
         let class = AllocationClass::Weight;
-        if policy == BitplaneHeadPolicy::Auto
+        if let BitplaneHeadPolicy::Auto { expected_rows } = policy
             && BitplaneSpec::eligible(vocab, width)
             && let Some(layout) = backend.bitplane_head_layout()
+            && layout.screens(expected_rows)
         {
             let spec = BitplaneSpec::new(vocab, width, layout, scale_encoding(scales)?)?;
             // For K>=256 both physical buffers are bounded by V*K bytes.
@@ -170,9 +175,7 @@ impl<B> PreparedInt8Head<B> {
                 "invalid vocabulary mask length",
             ));
         }
-        if let Some(head) = self.split()
-            && (1..=BitplaneSpec::MAX_TOKENS).contains(&tokens)
-        {
+        if let Some(head) = self.split() {
             return backend.bitplane_argmax(output, input, head, tokens, mask, diagnostics);
         }
         if diagnostics.is_some() {
@@ -180,12 +183,13 @@ impl<B> PreparedInt8Head<B> {
                 "tile diagnostics require screened selection",
             ));
         }
-        let mut scores = backend
-            .allocate_f32_uninit(Shape::new(&[tokens, self.vocab])?, AllocationClass::Scratch)?;
-        self.linear(backend, &mut scores, input)?;
-        match mask {
-            Some(words) => backend.argmax_masked(output, &scores, words),
-            None => backend.argmax(output, &scores),
-        }
+        backend.packed_argmax(
+            output,
+            input,
+            &self.codes,
+            &self.metadata,
+            [tokens, self.vocab],
+            mask,
+        )
     }
 }

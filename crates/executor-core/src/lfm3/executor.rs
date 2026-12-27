@@ -6,9 +6,9 @@ use super::{
     TurnDetectorWeights,
 };
 use minifield_engine_api::{
-    AllocationClass, CompletionPoll, Conv2dStride2Spec, ExecutorError, GatedShortConvSpec, GqaSpec,
-    InferenceCompletion, InferenceOps, PackedHeadSpec, RectCopy2d, Result, RotarySpec, Shape,
-    TokenIds,
+    AllocationClass, CompletionPoll, Conv2dStride2Spec, EncoderOps, EncoderSegments, ExecutorError,
+    GatedShortConvSpec, GqaSpec, InferenceCompletion, InferenceOps, PackedHeadSpec, RectCopy2d,
+    Result, RotarySpec, Shape, TokenIds,
 };
 
 fn wait_completion<C: InferenceCompletion>(mut c: C) -> Result<C::Output> {
@@ -32,11 +32,30 @@ struct KvCacheState<B: InferenceOps> {
     key_cache: B::Buffer,
     value_cache: B::Buffer,
     len: u64,
+    cap: u64,
 }
 
 enum LayerCacheState<B: InferenceOps> {
     Conv(B::Buffer),
     Attn(KvCacheState<B>),
+}
+
+/// Host-side snapshot of one layer's streaming state for speculative rollback.
+#[derive(Clone, Debug)]
+enum LayerCacheSnapshot {
+    Conv(Vec<f32>),
+    Attn {
+        key_rows: Vec<f32>,
+        value_rows: Vec<f32>,
+        len: u64,
+    },
+}
+
+/// Complete streaming state snapshot for [`Lfm3BackboneExecutor`].
+#[derive(Clone, Debug)]
+pub struct Lfm3BackboneSnapshot {
+    position: u64,
+    layers: Vec<LayerCacheSnapshot>,
 }
 
 /// Generic LFM3 / LFM2-audio hybrid conv + GQA backbone executor.
@@ -88,6 +107,7 @@ impl<B: InferenceOps> Lfm3BackboneExecutor<B> {
                         key_cache: kc,
                         value_cache: vc,
                         len: 0,
+                        cap,
                     }));
                 }
             }
@@ -128,6 +148,119 @@ impl<B: InferenceOps> Lfm3BackboneExecutor<B> {
             }
         }
         self.position = 0;
+        Ok(())
+    }
+
+    /// Current streaming token position.
+    #[must_use]
+    pub fn position(&self) -> u64 {
+        self.position
+    }
+
+    /// Capture a host-side snapshot of all streaming conv/KV caches and position.
+    pub fn snapshot_state(&self, backend: &B) -> Result<Lfm3BackboneSnapshot> {
+        let kv_w = u64::from(self.config.kv_heads) * u64::from(self.config.head_dim);
+        let mut layers = Vec::with_capacity(self.caches.len());
+        for cache in &self.caches {
+            match cache {
+                LayerCacheState::Conv(hist) => {
+                    layers.push(LayerCacheSnapshot::Conv(read_f32_sync(backend, hist)?));
+                }
+                LayerCacheState::Attn(kv) => {
+                    let active = usize::try_from(
+                        kv.len
+                            .checked_mul(kv_w)
+                            .ok_or(ExecutorError::Overflow("kv snapshot size overflows"))?,
+                    )
+                    .map_err(|_| ExecutorError::Overflow("kv snapshot size exceeds usize"))?;
+                    if active == 0 {
+                        layers.push(LayerCacheSnapshot::Attn {
+                            key_rows: Vec::new(),
+                            value_rows: Vec::new(),
+                            len: 0,
+                        });
+                    } else {
+                        let k_all = read_f32_sync(backend, &kv.key_cache)?;
+                        let v_all = read_f32_sync(backend, &kv.value_cache)?;
+                        layers.push(LayerCacheSnapshot::Attn {
+                            key_rows: k_all[..active].to_vec(),
+                            value_rows: v_all[..active].to_vec(),
+                            len: kv.len,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(Lfm3BackboneSnapshot {
+            position: self.position,
+            layers,
+        })
+    }
+
+    /// Restore all streaming conv/KV caches and position from a prior snapshot.
+    pub fn restore_state(&mut self, backend: &mut B, snap: &Lfm3BackboneSnapshot) -> Result<()> {
+        if snap.layers.len() != self.caches.len() {
+            return Err(ExecutorError::InvalidShape(
+                "LFM3 snapshot layer count differs from executor",
+            ));
+        }
+        let h = u64::from(self.config.hidden_size);
+        let hist_rows = u64::from(self.config.conv_width.saturating_sub(1));
+        let kv_w = u64::from(self.config.kv_heads) * u64::from(self.config.head_dim);
+        for (cache, saved) in self.caches.iter_mut().zip(&snap.layers) {
+            match (cache, saved) {
+                (LayerCacheState::Conv(hist), LayerCacheSnapshot::Conv(vals)) => {
+                    *hist = backend.upload_f32_classified(
+                        Shape::new(&[hist_rows, h])?,
+                        vals,
+                        AllocationClass::Cache,
+                    )?;
+                }
+                (
+                    LayerCacheState::Attn(kv),
+                    LayerCacheSnapshot::Attn {
+                        key_rows,
+                        value_rows,
+                        len,
+                    },
+                ) => {
+                    if *len > kv.cap {
+                        return Err(ExecutorError::OutOfBounds(
+                            "LFM3 snapshot KV length exceeds cache capacity",
+                        ));
+                    }
+                    if *len > 0 {
+                        let k_src = backend.upload_f32_classified(
+                            Shape::new(&[*len, kv_w])?,
+                            key_rows,
+                            AllocationClass::Scratch,
+                        )?;
+                        let v_src = backend.upload_f32_classified(
+                            Shape::new(&[*len, kv_w])?,
+                            value_rows,
+                            AllocationClass::Scratch,
+                        )?;
+                        backend.copy_rect_2d(
+                            &mut kv.key_cache,
+                            &k_src,
+                            RectCopy2d::new(0, 0, 0, 0, *len, kv_w),
+                        )?;
+                        backend.copy_rect_2d(
+                            &mut kv.value_cache,
+                            &v_src,
+                            RectCopy2d::new(0, 0, 0, 0, *len, kv_w),
+                        )?;
+                    }
+                    kv.len = *len;
+                }
+                _ => {
+                    return Err(ExecutorError::InvalidLayout(
+                        "LFM3 snapshot layer kind mismatch",
+                    ));
+                }
+            }
+        }
+        self.position = snap.position;
         Ok(())
     }
 
@@ -294,6 +427,41 @@ impl<B: InferenceOps> Lfm3BackboneExecutor<B> {
                         let LayerCacheState::Attn(kv) = &mut self.caches[layer_idx] else {
                             return Err(ExecutorError::BackendFailure("attn cache mismatch"));
                         };
+                        if is_swa {
+                            let prefix = u64::from(self.config.sliding_window).saturating_sub(1);
+                            if prefix > 0 && kv.len > prefix && kv.len + tokens > kv.cap {
+                                let start_row = kv.len - prefix;
+                                let mut tmp_k = backend.allocate_f32_uninit(
+                                    Shape::new(&[prefix, kv_w])?,
+                                    AllocationClass::Scratch,
+                                )?;
+                                let mut tmp_v = backend.allocate_f32_uninit(
+                                    Shape::new(&[prefix, kv_w])?,
+                                    AllocationClass::Scratch,
+                                )?;
+                                backend.copy_rect_2d(
+                                    &mut tmp_k,
+                                    &kv.key_cache,
+                                    RectCopy2d::new(start_row, 0, 0, 0, prefix, kv_w),
+                                )?;
+                                backend.copy_rect_2d(
+                                    &mut tmp_v,
+                                    &kv.value_cache,
+                                    RectCopy2d::new(start_row, 0, 0, 0, prefix, kv_w),
+                                )?;
+                                backend.copy_rect_2d(
+                                    &mut kv.key_cache,
+                                    &tmp_k,
+                                    RectCopy2d::new(0, 0, 0, 0, prefix, kv_w),
+                                )?;
+                                backend.copy_rect_2d(
+                                    &mut kv.value_cache,
+                                    &tmp_v,
+                                    RectCopy2d::new(0, 0, 0, 0, prefix, kv_w),
+                                )?;
+                                kv.len = prefix;
+                            }
+                        }
                         backend.causal_gqa(
                             &mut attn_buf,
                             &q_rot,
@@ -386,6 +554,179 @@ impl<B: InferenceOps> Lfm3BackboneExecutor<B> {
                 .position
                 .checked_add(tokens)
                 .ok_or(ExecutorError::Overflow("LFM3 position overflow"))?;
+        }
+
+        backend.row_rms_norm(
+            &mut normed,
+            &hidden,
+            &self.weights.final_norm,
+            self.config.norm_eps,
+        )?;
+        Ok(normed)
+    }
+}
+
+impl<B: EncoderOps> Lfm3BackboneExecutor<B> {
+    /// Run a stateless bidirectional forward pass over `[T, H]` embeddings, returning final-normed `[T, H]`.
+    ///
+    /// Used by the 3-layer `MaskGIT` Depthformer where all 12 codebook positions attend to each other.
+    #[allow(clippy::too_many_lines)]
+    pub fn forward_embeddings_bidirectional(
+        &self,
+        backend: &mut B,
+        input: &B::Buffer,
+        tokens: u64,
+    ) -> Result<B::Buffer> {
+        let h = u64::from(self.config.hidden_size);
+        let ffn = u64::from(self.config.ffn_size);
+        let q_w = u64::from(self.config.query_heads) * u64::from(self.config.head_dim);
+        let kv_w = u64::from(self.config.kv_heads) * u64::from(self.config.head_dim);
+        let q_heads = PackedHeadSpec::new(self.config.query_heads, self.config.head_dim)?;
+        let kv_heads = PackedHeadSpec::new(self.config.kv_heads, self.config.head_dim)?;
+
+        let full_rope = RotarySpec::new_partial(
+            q_heads,
+            self.config.full_attn_theta,
+            self.config.full_attn_rotary_dim,
+        )?;
+        let full_gqa = GqaSpec::new(
+            self.config.query_heads,
+            self.config.kv_heads,
+            self.config.head_dim,
+        )?;
+        let tokens_usize = usize::try_from(tokens)
+            .map_err(|_| ExecutorError::Overflow("bidirectional tokens exceeds usize"))?;
+        let segments = EncoderSegments::single(tokens_usize)?;
+        let positions: Vec<u64> = (0..tokens).collect();
+
+        let hidden_s = Shape::new(&[tokens, h])?;
+        let mut hidden = backend.allocate_f32_uninit(hidden_s, AllocationClass::Scratch)?;
+        backend.copy(&mut hidden, input)?;
+
+        let mut normed = backend.allocate_f32_uninit(hidden_s, AllocationClass::Scratch)?;
+        let mut next_hidden = backend.allocate_f32_uninit(hidden_s, AllocationClass::Scratch)?;
+        let mut op_out = backend.allocate_f32_uninit(hidden_s, AllocationClass::Scratch)?;
+
+        let mut q_buf =
+            backend.allocate_f32_uninit(Shape::new(&[tokens, q_w])?, AllocationClass::Scratch)?;
+        let mut k_buf =
+            backend.allocate_f32_uninit(Shape::new(&[tokens, kv_w])?, AllocationClass::Scratch)?;
+        let mut v_buf =
+            backend.allocate_f32_uninit(Shape::new(&[tokens, kv_w])?, AllocationClass::Scratch)?;
+        let mut q_rot =
+            backend.allocate_f32_uninit(Shape::new(&[tokens, q_w])?, AllocationClass::Scratch)?;
+        let mut k_rot =
+            backend.allocate_f32_uninit(Shape::new(&[tokens, kv_w])?, AllocationClass::Scratch)?;
+        let mut attn_buf =
+            backend.allocate_f32_uninit(Shape::new(&[tokens, q_w])?, AllocationClass::Scratch)?;
+        let mut gated_out =
+            backend.allocate_f32_uninit(Shape::new(&[tokens, q_w])?, AllocationClass::Scratch)?;
+        let mut head_gates = backend.allocate_f32_uninit(
+            Shape::new(&[tokens, u64::from(self.config.query_heads)])?,
+            AllocationClass::Scratch,
+        )?;
+
+        let ffn_s = Shape::new(&[tokens, ffn])?;
+        let mut ffn_act = backend.allocate_f32_uninit(ffn_s, AllocationClass::Scratch)?;
+        let mut ffn_s1 = backend.allocate_f32_uninit(ffn_s, AllocationClass::Scratch)?;
+        let mut ffn_s2 = backend.allocate_f32_uninit(ffn_s, AllocationClass::Scratch)?;
+
+        for layer in &self.weights.layers {
+            backend.row_rms_norm(
+                &mut normed,
+                &hidden,
+                &layer.operator_norm,
+                self.config.norm_eps,
+            )?;
+
+            match &layer.op {
+                Lfm3LayerOpWeights::Attention(attn) => {
+                    attn.q_proj.project(backend, &mut q_buf, &normed)?;
+                    LinearWeight::project_pair(
+                        &attn.k_proj,
+                        &attn.v_proj,
+                        backend,
+                        &mut k_buf,
+                        &mut v_buf,
+                        &normed,
+                    )?;
+                    backend.qk_norm_rope(
+                        &mut q_rot,
+                        &mut k_rot,
+                        &q_buf,
+                        &k_buf,
+                        &attn.q_norm,
+                        &attn.k_norm,
+                        &positions,
+                        full_rope,
+                        kv_heads,
+                        self.config.norm_eps,
+                    )?;
+                    backend.bidirectional_gqa(
+                        &mut attn_buf,
+                        &q_rot,
+                        &k_rot,
+                        &v_buf,
+                        &segments,
+                        full_gqa,
+                    )?;
+                    if let Some(gate_proj) = &attn.gate_proj {
+                        gate_proj.project(backend, &mut head_gates, &normed)?;
+                        backend.sigmoid_gate_heads(
+                            &mut gated_out,
+                            &attn_buf,
+                            &head_gates,
+                            q_heads,
+                        )?;
+                        attn.o_proj.project(backend, &mut op_out, &gated_out)?;
+                    } else {
+                        attn.o_proj.project(backend, &mut op_out, &attn_buf)?;
+                    }
+                }
+                Lfm3LayerOpWeights::ShortConv(_) => {
+                    return Err(ExecutorError::InvalidArgument(
+                        "bidirectional forward only supports attention layers",
+                    ));
+                }
+            }
+
+            if let Some(post_norm) = &layer.post_operator_norm {
+                backend.rms_norm_add(
+                    &mut next_hidden,
+                    &hidden,
+                    &op_out,
+                    post_norm,
+                    self.config.norm_eps,
+                )?;
+            } else {
+                backend.add(&mut next_hidden, &hidden, &op_out)?;
+            }
+            std::mem::swap(&mut hidden, &mut next_hidden);
+
+            backend.row_rms_norm(&mut normed, &hidden, &layer.ffn_norm, self.config.norm_eps)?;
+            LinearWeight::project_swiglu_pair(
+                &layer.ffn.w1,
+                &layer.ffn.w3,
+                backend,
+                &mut ffn_act,
+                &normed,
+                &mut ffn_s1,
+                &mut ffn_s2,
+            )?;
+            layer.ffn.w2.project(backend, &mut op_out, &ffn_act)?;
+
+            if let Some(post_norm) = &layer.post_ffn_norm {
+                backend.rms_norm_add(
+                    &mut next_hidden,
+                    &hidden,
+                    &op_out,
+                    post_norm,
+                    self.config.norm_eps,
+                )?;
+            } else {
+                backend.add(&mut next_hidden, &hidden, &op_out)?;
+            }
+            std::mem::swap(&mut hidden, &mut next_hidden);
         }
 
         backend.row_rms_norm(
@@ -967,6 +1308,30 @@ mod tests {
             assert!(
                 (a - b).abs() <= 1e-5,
                 "cached vs stateless mismatch at {i}: {a} vs {b}"
+            );
+        }
+
+        // Snapshot/rollback test: snapshot after [1, 5], diverge with [9, 10], restore, replay [12, 3].
+        exec.reset_cache(&mut backend).expect("reset2");
+        let e0 = exec.embed_tokens(&mut backend, &[1, 5]).expect("e0");
+        let _ = exec
+            .forward_embeddings(&mut backend, &e0, 2, true)
+            .expect("o0");
+        let snap = exec.snapshot_state(&backend).expect("snap");
+        let diverge = exec.embed_tokens(&mut backend, &[9, 10, 11]).expect("div");
+        let _ = exec
+            .forward_embeddings(&mut backend, &diverge, 3, true)
+            .expect("div_out");
+        exec.restore_state(&mut backend, &snap).expect("restore");
+        assert_eq!(exec.position(), 2);
+        let tail = exec.embed_tokens(&mut backend, &[12, 3]).expect("tail");
+        let replayed = exec
+            .forward_embeddings(&mut backend, &tail, 2, true)
+            .expect("replayed");
+        for (i, (&a, &b)) in want[32..64].iter().zip(replayed.as_slice()).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-5,
+                "snapshot rollback mismatch at {i}: {a} vs {b}"
             );
         }
     }

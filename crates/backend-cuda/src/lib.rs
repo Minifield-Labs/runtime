@@ -11,8 +11,18 @@
 //! projections at 16 or more rows on `sm_80` or newer. Selection uses the actual
 //! rows of each operation, including one-row outputs within a long prompt.
 //! Both weights in a pair must qualify. Other formats, sizes and devices retain
-//! the ordinary kernels. KV precision is independent. Final accumulation stays F32;
+//! the ordinary kernels. Cache precision is selected independently;
+//! tensor interfaces and final accumulation stay F32;
 //! integer group dots are rescaled separately. Near ties can change greedy decisions.
+//!
+//! [`CudaOptions::decode_graph`] captures an owned, unmasked single-token greedy
+//! append on its first use when storage bindings are stable. Paged attention
+//! (F32 or INT8) runs eagerly because page bindings can change between steps.
+//! A consecutive step with the same storage and attention
+//! topology updates one device control block and launches the executable once.
+//! Changing lanes evicts the previous graph; pending work retains its bindings
+//! until completion. [`CudaBackend::graph_stats`] distinguishes actual replays
+//! from first launches. Dispatch counts include the nodes of each successful launch.
 #![deny(unsafe_code)]
 #![allow(clippy::missing_errors_doc)]
 
@@ -20,12 +30,17 @@
 mod bridge;
 mod completion;
 mod encoder;
+mod graph;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../examples/ampere/assets.rs"]
+mod graph_assets;
 mod kernels;
 mod kv;
 mod operations;
 mod vmm;
 
 pub use completion::{CudaFence, CudaFenceRetirement, CudaReadback};
+pub use graph::CudaGraphStats;
 use kernels::Kernel;
 use minifield_engine_api::{
     AllocationClass, BackendCapabilities, BackendIdentity, BackendKind, BackendLease, BufferAccess,
@@ -45,6 +60,8 @@ pub struct CudaOptions {
     pub int8_decode: bool,
     /// Quantize eligible F32 inputs for signed `m16n8k32` Tensor Core products.
     pub int8_prefill: bool,
+    /// Capture and replay eligible owned greedy steps. Requires CUDA graph support.
+    pub decode_graph: bool,
 }
 
 /// Actual native CUDA device identity.
@@ -86,6 +103,15 @@ struct Accounting {
 }
 
 impl Accounting {
+    fn admit_submission(&self, limits: ResourceLimits) -> Result<()> {
+        if self.report.pending_operations >= limits.max_pending_operations {
+            return Err(ExecutorError::ResourceLimit(
+                "CUDA pending submission limit exceeded",
+            ));
+        }
+        Ok(())
+    }
+
     fn slot(&mut self, bucket: Bucket) -> &mut u64 {
         match bucket {
             Bucket::Classified(AllocationClass::Weight) => &mut self.report.resident_weight_bytes,
@@ -242,6 +268,7 @@ struct Submission {
     result: SubmissionResult,
     retained: Vec<Rc<Allocation>>,
     kv_pins: Vec<vmm::Pin>,
+    graphs: Vec<Rc<graph::Executable>>,
     readback: Option<(Rc<Allocation>, Rc<ReadbackStaging>)>,
 }
 
@@ -258,6 +285,7 @@ struct Device {
     serial: Cell<u64>,
     batch_retained: RefCell<Vec<Rc<Allocation>>>,
     batch_kv: RefCell<Vec<vmm::Pin>>,
+    graphs: graph::State,
     // Only the current stream batch may reuse private quantizer workspace.
     int8_scratch: RefCell<Option<(CudaBuffer, CudaBuffer)>>,
     pending: RefCell<Vec<Submission>>,
@@ -266,6 +294,20 @@ struct Device {
 
 impl Device {
     fn reap(&self) {
+        let poll_event = |event: &bridge::Event| {
+            #[cfg(all(test, target_os = "linux"))]
+            match self.graphs.fault.get() {
+                graph::Fault::HoldEvent => return None,
+                graph::Fault::Query => {
+                    self.graphs.fault.set(graph::Fault::None);
+                    return Some(Err(ExecutorError::BackendFailure(
+                        "injected CUDA query failure",
+                    )));
+                }
+                _ => {}
+            }
+            event.poll()
+        };
         let mut pending = self.pending.borrow_mut();
         if pending.is_empty() {
             return;
@@ -275,10 +317,12 @@ impl Device {
             // A record/query error is terminal for the caller, but does not
             // establish that the stream has stopped using this batch.
             if submission.result.get().is_none()
-                && let Some(result) = submission.event.poll()
+                && let Some(result) = poll_event(&submission.event)
             {
                 if result.is_ok() {
                     completed = submission.serial;
+                } else if !submission.graphs.is_empty() {
+                    self.invalidate_graph();
                 }
                 let _ = submission.result.set(result);
             }
@@ -296,6 +340,7 @@ impl Device {
                 // so a subsequent fence can still prove completion.
                 return !submission.retained.is_empty()
                     || !submission.kv_pins.is_empty()
+                    || !submission.graphs.is_empty()
                     || submission.readback.is_some();
             }
             active += 1;
@@ -311,6 +356,9 @@ impl Device {
         initial: Option<&[u8]>,
         zero_init: bool,
     ) -> Result<Rc<Allocation>> {
+        if initial.is_some() && !self.graphs.building_table.get() {
+            self.reject_trace()?;
+        }
         let requested = bucket.allocation_bytes(bytes)?;
         let alloc_len = usize::try_from(requested)
             .map_err(|_| ExecutorError::ResourceLimit("CUDA allocation exceeds address space"))?;
@@ -377,13 +425,9 @@ impl Device {
     }
 
     fn prepare_submission(&self) -> Result<Submission> {
+        self.reject_trace()?;
         self.reap();
-        if self.accounting.borrow().report.pending_operations >= self.limits.max_pending_operations
-        {
-            return Err(ExecutorError::ResourceLimit(
-                "CUDA pending submission limit exceeded",
-            ));
-        }
+        self.accounting.borrow().admit_submission(self.limits)?;
         let serial = self
             .serial
             .get()
@@ -399,6 +443,7 @@ impl Device {
             result: Rc::new(OnceCell::new()),
             retained: Vec::new(),
             kv_pins: Vec::new(),
+            graphs: Vec::new(),
             readback: None,
         })
     }
@@ -406,9 +451,13 @@ impl Device {
     fn submit(&self, mut submission: Submission) -> Result<SubmissionResult> {
         submission.retained = std::mem::take(&mut *self.batch_retained.borrow_mut());
         submission.kv_pins = std::mem::take(&mut *self.batch_kv.borrow_mut());
+        submission.graphs = self.graphs.batch.take();
         self.int8_scratch.take();
         self.serial.set(submission.serial);
         if let Err(err) = submission.event.record() {
+            if !submission.graphs.is_empty() {
+                self.invalidate_graph();
+            }
             let _ = submission.result.set(Err(err.clone()));
             self.pending.borrow_mut().push(submission);
             return Err(err);
@@ -452,6 +501,12 @@ impl Device {
         self.reap();
         let mut params = bridge::Params { v: [0; 16] };
         params.v[..words.len()].copy_from_slice(words);
+        if let Some(trace) = self.graphs.trace.borrow_mut().as_mut() {
+            return trace.record(kernel, buffers, params, grid, block, shared_mem);
+        }
+        if buffers.iter().any(|buffer| buffer.graph.is_some()) {
+            self.invalidate_graph();
+        }
         let mut raw_bufs = Vec::with_capacity(buffers.len());
         let mut retained = Vec::with_capacity(buffers.len());
         for buf in buffers {
@@ -461,6 +516,7 @@ impl Device {
         self.raw
             .launch(kernel, &raw_bufs, params, grid, block, shared_mem)?;
         self.retain(&retained);
+        self.graphs.direct_launch();
         let mut counts = self.counts.borrow_mut();
         *counts.entry(kernel.name()).or_insert(0) += 1;
         Ok(())
@@ -476,6 +532,7 @@ impl Device {
         width: u32,
     ) -> Result<bool> {
         self.reap();
+        self.reject_trace()?;
         let ran = self.raw.cublas_sgemm(
             out.allocation.raw()?,
             input.allocation.raw()?,
@@ -485,6 +542,7 @@ impl Device {
             width,
         )?;
         if ran {
+            self.graphs.direct_launch();
             self.retain(&[
                 Rc::clone(&out.allocation),
                 Rc::clone(&input.allocation),
@@ -499,6 +557,7 @@ impl Device {
 
 /// Owned native CUDA buffer bound to one backend instance and generation.
 pub struct CudaBuffer {
+    graph: Option<graph::Slot>,
     descriptor: BufferDescriptor,
     lease: BackendLease,
     allocation: Rc<Allocation>,
@@ -547,6 +606,9 @@ impl CudaBackend {
         options: CudaOptions,
     ) -> Result<Self> {
         let (raw, info) = bridge::Device::new(ordinal)?;
+        if options.decode_graph {
+            raw.require_graphs()?;
+        }
         let identity = BackendIdentity {
             kind: BackendKind::Cuda,
             ordinal,
@@ -566,6 +628,7 @@ impl CudaBackend {
             serial: Cell::new(0),
             batch_retained: RefCell::new(Vec::new()),
             batch_kv: RefCell::new(Vec::new()),
+            graphs: graph::State::default(),
             int8_scratch: RefCell::new(None),
             pending: RefCell::new(Vec::new()),
             counts: RefCell::new(BTreeMap::new()),
@@ -704,6 +767,7 @@ impl CudaBackend {
         self.device.allocation_id.set(id);
         let identity = self.device.identity.get();
         Ok(CudaBuffer {
+            graph: None,
             descriptor: BufferDescriptor {
                 backend: identity,
                 allocation: id,

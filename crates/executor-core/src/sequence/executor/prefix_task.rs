@@ -1,5 +1,7 @@
 //! Shared staged submission and causal prefix publication.
 
+use minifield_engine_api::GreedyDecision;
+
 use super::{
     CompletionPoll, ExecutorError, FenceRetirement, InferenceCompletion, InferenceOps, LayerCache,
     ModelContext, PrefixStorage, Rc, Result, SequencePrefix, Tensor, TokenId, TokenIds,
@@ -461,6 +463,27 @@ impl<B: InferenceOps> PrefixTask<B> {
                 }
             }
             Action::Argmax => {
+                if task.source.is_none() && self.mask.is_none() && !state.continuous {
+                    match super::greedy::try_step(
+                        &task.context,
+                        &mut *backend,
+                        state,
+                        &mut task.scratch,
+                    )? {
+                        GreedyDecision::Rejected(error) => {
+                            // Exclusive prepare didn't copy anything and the
+                            // backend never enqueued work. A retirement fence
+                            // could itself fail the same admission limit.
+                            task.phase = Phase::Staged;
+                            return Err(error);
+                        }
+                        GreedyDecision::Declined => {}
+                        GreedyDecision::Recorded | GreedyDecision::Replayed => {
+                            drop(backend);
+                            return task.submit();
+                        }
+                    }
+                }
                 let (token, sample) = if let Some(source) = &task.source {
                     (source.storage.sampled_id, source.storage.sampled.as_ref())
                 } else {

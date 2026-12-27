@@ -6,17 +6,32 @@ use minifield_backend_cuda::CudaOptions;
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 const DECODE: CudaOptions = CudaOptions {
+    decode_graph: false,
     int8_decode: true,
     int8_prefill: false,
 };
 const PREFILL: CudaOptions = CudaOptions {
+    decode_graph: false,
     int8_decode: false,
     int8_prefill: true,
 };
 const BOTH: CudaOptions = CudaOptions {
+    decode_graph: false,
     int8_decode: true,
     int8_prefill: true,
 };
+
+// Request the original options even when unsupported. Only adjust the independent
+// dispatch and arithmetic expectations, so an unintended launch still fails.
+fn expected_options(gpu: &CudaBackend, requested: CudaOptions) -> CudaOptions {
+    let info = gpu.device_info();
+    let sm = (info.compute_major, info.compute_minor);
+    CudaOptions {
+        int8_decode: requested.int8_decode && sm >= (8, 6),
+        int8_prefill: requested.int8_prefill && sm >= (8, 0),
+        ..requested
+    }
+}
 
 fn enabled(options: CudaOptions) -> CudaBackend {
     let gpu = CudaBackend::new_with_options(78, limits(), options).expect("native CUDA");
@@ -25,7 +40,7 @@ fn enabled(options: CudaOptions) -> CudaBackend {
 }
 
 #[test]
-#[ignore = "requires sm_86+"]
+#[ignore = "requires native CUDA"]
 fn int8_decode_projections() {
     projections(
         DECODE,
@@ -50,7 +65,7 @@ fn int8_decode_projections() {
 }
 
 #[test]
-#[ignore = "requires sm_80+"]
+#[ignore = "requires native CUDA"]
 fn int8_prefill_projections() {
     projections(
         PREFILL,
@@ -83,6 +98,7 @@ fn projections(options: CudaOptions, shapes: &[(usize, usize, usize)]) {
     let mut cpu = CpuBackend::new(1, limits());
     let mut off = cuda();
     let mut on = enabled(options);
+    let options = expected_options(&on, options);
     for &(t, n, k) in shapes {
         let data = Projection::new(t, n, k);
         let mut control = data.bind(&mut off, [1, 1]);
@@ -135,19 +151,20 @@ fn projections(options: CudaOptions, shapes: &[(usize, usize, usize)]) {
 }
 
 #[test]
-#[ignore = "requires sm_86+"]
+#[ignore = "requires native CUDA"]
 fn int8_decode_mixed_and_invalid() {
     mixed_and_invalid(DECODE, 2);
 }
 
 #[test]
-#[ignore = "requires sm_80+"]
+#[ignore = "requires native CUDA"]
 fn int8_prefill_mixed_and_invalid() {
     mixed_and_invalid(PREFILL, 17);
 }
 
 fn mixed_and_invalid(options: CudaOptions, tokens: usize) {
     let mut gpu = enabled(options);
+    let options = expected_options(&gpu, options);
     let mut cpu = CpuBackend::new(1, limits());
     let data = Projection::new(tokens, 7, 128);
     for a in [4, 2, 1] {
@@ -181,7 +198,9 @@ fn mixed_and_invalid(options: CudaOptions, tokens: usize) {
                 } else {
                     control.run(&cpu, op);
                 }
-                let selected = a == 1 && (!op.paired() || b == 1);
+                let selected = (options.int8_decode || options.int8_prefill)
+                    && a == 1
+                    && (!op.paired() || b == 1);
                 assert_eq!(
                     gpu.dispatch_counts(),
                     data.launches(
@@ -247,7 +266,7 @@ fn mixed_and_invalid(options: CudaOptions, tokens: usize) {
 }
 
 #[test]
-#[ignore = "requires sm_86+"]
+#[ignore = "requires native CUDA"]
 fn int8_decode_scratch_rollback() {
     let mut gpu = CudaBackend::new_with_options(
         89,
@@ -282,15 +301,35 @@ fn int8_decode_scratch_rollback() {
         )
         .expect("extra");
     wait(gpu.fence().expect("fence"));
-    assert!(gpu.packed_linear(&mut out, &x, &w, &s).is_err());
-    assert!(gpu.dispatch_counts().is_empty());
+    let decode = expected_options(&gpu, DECODE).int8_decode;
+    let attempt = gpu.packed_linear(&mut out, &x, &w, &s);
+    if decode {
+        assert!(matches!(attempt, Err(ExecutorError::ResourceLimit(_))));
+        assert!(gpu.dispatch_counts().is_empty());
+    } else {
+        attempt.expect("fallback needs no quantizer scratch");
+        wait(gpu.fence().expect("fallback fence"));
+        assert_eq!(
+            gpu.dispatch_counts(),
+            BTreeMap::from([("packed_linear_gemv", 1)])
+        );
+        gpu.reset_dispatch_counts();
+    }
     drop((pressure, extra));
     gpu.packed_linear(&mut out, &x, &w, &s).expect("recovered");
     assert_eq!(read(&gpu, &out), [128.]);
+    assert_eq!(
+        gpu.dispatch_counts(),
+        if decode {
+            BTreeMap::from([("int8_quantize", 1), ("int8_linear_dp4a", 1)])
+        } else {
+            BTreeMap::from([("packed_linear_gemv", 1)])
+        }
+    );
 }
 
 #[test]
-#[ignore = "requires sm_86+"]
+#[ignore = "requires native CUDA"]
 fn int8_decode_mask_and_ties() {
     let mut gpu = enabled(DECODE);
     let x = gpu
@@ -322,17 +361,25 @@ fn int8_decode_mask_and_ties() {
     gpu.argmax_masked(&mut sample, &logits, &[0b1011])
         .expect("masked");
     assert_eq!(read(&gpu, &sample), [0.]);
-    assert_eq!(gpu.dispatch_counts()["int8_linear_dp4a"], 1);
+    let counts = gpu.dispatch_counts();
+    let decode = u64::from(expected_options(&gpu, DECODE).int8_decode);
+    for (kernel, expected) in [
+        ("int8_linear_dp4a", decode),
+        ("int8_quantize", decode),
+        ("packed_linear_gemv", 1 - decode),
+    ] {
+        assert_eq!(counts.get(kernel).copied().unwrap_or_default(), expected);
+    }
 }
 
 #[test]
-#[ignore = "requires sm_86+"]
+#[ignore = "requires native CUDA"]
 fn int8_decode_session() {
     session(DECODE, &[7, 4, 9, 2, 6, 1, 10, 8, 3]);
 }
 
 #[test]
-#[ignore = "requires sm_86+ for combined dispatch"]
+#[ignore = "requires native CUDA"]
 fn int8_prefill_session() {
     let ids = [7, 4, 9, 2, 6, 1, 10, 8, 3, 6, 7, 5, 7, 20, 2, 8, 11];
     session(PREFILL, &ids);
@@ -340,7 +387,7 @@ fn int8_prefill_session() {
 }
 
 fn session(options: CudaOptions, ids: &[u32]) {
-    let assets = Assets::new(128, 256);
+    let assets = Assets::new(128, 256, &["conv", "full_attention"]);
     let cpu = Rc::new(RefCell::new(CpuBackend::new(1, limits())));
     let off = Rc::new(RefCell::new(cuda()));
     let on = Rc::new(RefCell::new(enabled(options)));
@@ -348,6 +395,7 @@ fn session(options: CudaOptions, ids: &[u32]) {
     let b = play(&assets.load(off, 32), ids, 6, true, || {});
     let c = play(&assets.load(on.clone(), 32), ids, 6, true, || {});
     assert_eq!(c.enqueue.len(), 6);
+    assert_eq!(c.completed.len(), 6);
     eprintln!(
         "prompt {:?} decode {:?} counts {:?}",
         c.prompt,
@@ -356,10 +404,15 @@ fn session(options: CudaOptions, ids: &[u32]) {
     );
     let counts = on.borrow().dispatch_counts();
     // Seven multirow projections; the final FFN pair/down and score prune to one row.
+    let options = expected_options(&on.borrow(), options);
     let prefill = u64::from(options.int8_prefill);
     let decode = u64::from(options.int8_decode);
-    assert_eq!(counts["int8_quantize"], 7 * prefill + 63 * decode);
     for (name, expected) in [
+        ("int8_quantize", 7 * prefill + 63 * decode),
+        ("packed_linear_mma", 5 * (1 - prefill)),
+        ("packed_pair_mma", 2 * (1 - prefill)),
+        ("packed_linear_gemv", 44 * (1 - decode)),
+        ("packed_pair_gemv", 19 * (1 - decode)),
         ("int8_linear_mma", 5 * prefill),
         ("int8_pair_mma", 2 * prefill),
         ("int8_linear_dp4a", 44 * decode),
@@ -381,7 +434,7 @@ fn session(options: CudaOptions, ids: &[u32]) {
 }
 
 #[test]
-#[ignore = "requires sm_80+"]
+#[ignore = "requires native CUDA"]
 fn int8_prefill_scratch_rollback() {
     let mut gpu = CudaBackend::new_with_options(
         91,
@@ -422,14 +475,30 @@ fn int8_prefill_scratch_rollback() {
         .allocate_f32(Shape::new(&[1]).expect("shape"))
         .expect("pressure");
     wait(gpu.fence().expect("fence"));
-    assert!(gpu.packed_linear(&mut out, &x, &codes, &scales).is_err());
-    assert!(gpu.dispatch_counts().is_empty());
+    let prefill = expected_options(&gpu, PREFILL).int8_prefill;
+    let attempt = gpu.packed_linear(&mut out, &x, &codes, &scales);
+    if prefill {
+        assert!(matches!(attempt, Err(ExecutorError::ResourceLimit(_))));
+        assert!(gpu.dispatch_counts().is_empty());
+    } else {
+        attempt.expect("fallback needs no quantizer scratch");
+        wait(gpu.fence().expect("fallback fence"));
+        assert_eq!(
+            gpu.dispatch_counts(),
+            BTreeMap::from([("packed_linear_mma", 1)])
+        );
+        gpu.reset_dispatch_counts();
+    }
     drop(pressure);
     gpu.packed_linear(&mut out, &x, &codes, &scales)
         .expect("recovered");
     assert_eq!(read(&gpu, &out), [128.; 16]);
     assert_eq!(
         gpu.dispatch_counts(),
-        BTreeMap::from([("int8_quantize", 1), ("int8_linear_mma", 1)])
+        if prefill {
+            BTreeMap::from([("int8_quantize", 1), ("int8_linear_mma", 1)])
+        } else {
+            BTreeMap::from([("packed_linear_mma", 1)])
+        }
     );
 }

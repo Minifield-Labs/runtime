@@ -206,6 +206,7 @@ impl CudaBackend {
         options: KvOptions,
         enable: bool,
     ) -> Result<KvSlot> {
+        self.device.reject_trace()?;
         options.validate_packed()?;
         let memory = self
             .device
@@ -232,6 +233,8 @@ impl CudaBackend {
     }
 
     pub(crate) fn kv_storage<'a>(&self, slot: &'a KvSlot) -> Result<&'a Rc<Storage>> {
+        // A graph can outlive a submission pin and replay after the mapping changes.
+        self.device.reject_trace()?;
         let lease = self.device.lease.with_identity(self.device.identity.get());
         let storage = slot.storage::<Rc<Storage>>(&lease)?;
         let state = storage.state.borrow();
@@ -345,6 +348,7 @@ impl CudaBackend {
             .as_ref()
             .ok_or(ExecutorError::BackendFailure("missing CUDA KV page table"))?;
         Ok(CudaBuffer {
+            graph: None,
             descriptor: table.descriptor,
             lease: table.lease.clone(),
             allocation: Rc::clone(&table.allocation),

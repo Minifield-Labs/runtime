@@ -114,6 +114,7 @@ mod tests {
         let enabled = CudaOptions {
             int8_decode: true,
             int8_prefill: false,
+            decode_graph: false,
         };
         let int = Format::Int8;
         for t in 0..=16 {
@@ -147,6 +148,7 @@ mod tests {
         let prefill = CudaOptions {
             int8_decode: false,
             int8_prefill: true,
+            decode_graph: false,
         };
         let both = CudaOptions {
             int8_decode: true,
@@ -197,13 +199,35 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "requires sm_80+"]
+    #[ignore = "requires native CUDA"]
     fn int8_prefill_basis_and_alias() -> Result<()> {
         basis_and_alias(17, "int8_linear_mma")
     }
 
     #[cfg(target_os = "linux")]
     #[allow(clippy::float_cmp)]
+    fn check_basis(actual: &[f32], values: &[f32], quantized: bool) {
+        for (a, x) in actual[..128].iter().zip(values) {
+            assert_eq!(*a, if quantized { x.round_ties_even() } else { *x });
+        }
+        assert_eq!(
+            &actual[128..131],
+            &[254., if quantized { -4. } else { -5. }, 0.]
+        );
+        assert!(actual[131..512].iter().all(|&x| x == 0.));
+        assert_eq!(actual[512], values[512]);
+        assert!((actual[640] / values[640] - 1.).abs() < 1e-6);
+        if quantized {
+            assert!(actual[768..1024].iter().all(|x| x.is_nan()));
+        } else {
+            // A nonzero basis coefficient preserves an infinity in eager GEMV.
+            assert!(!actual[768].is_finite());
+            assert!(actual[769..1024].iter().all(|x| x.is_nan()));
+        }
+        assert_eq!(actual[1024..], values[1024..]);
+    }
+
+    #[cfg(target_os = "linux")]
     fn basis_and_alias(rows: u8, kernel: &str) -> Result<()> {
         use minifield_engine_api::{CompletionPoll, InferenceCompletion, ResourceLimits};
         let mut gpu = CudaBackend::new_with_options(
@@ -216,8 +240,12 @@ mod tests {
             CudaOptions {
                 int8_decode: rows == 4,
                 int8_prefill: rows >= 16,
+                decode_graph: false,
             },
         )?;
+        let info = gpu.device_info();
+        let sm = (info.compute_major, info.compute_minor);
+        let quantized = sm >= if rows == 4 { (8, 6) } else { (8, 0) };
         let shape = Shape::new(&[u64::from(rows), 256])?;
         let mut basis = vec![0; 256 * 256];
         for i in 0..256 {
@@ -231,6 +259,7 @@ mod tests {
             descriptor: out.descriptor,
             lease: out.lease.clone(),
             allocation: out.allocation.clone(),
+            graph: None,
         };
         assert!(
             gpu.packed_linear(&mut out, &alias, &codes, &scales)
@@ -245,8 +274,14 @@ mod tests {
             values[128] = 254.;
             values[129] = -5.;
             values[130] = -0.;
-            values[512] = f32::from_bits(1);
-            values[640] = 1e30;
+            // The baseline dual-half prefill can represent neither extreme.
+            let half_fallback = !quantized && rows >= 16;
+            values[512] = if half_fallback {
+                0.125
+            } else {
+                f32::from_bits(1)
+            };
+            values[640] = if half_fallback { 1024. } else { 1e30 };
             values[768] = poison;
             for (row, spike) in values[1024..]
                 .chunks_exact_mut(256)
@@ -264,18 +299,24 @@ mod tests {
                 }
                 assert!(start.elapsed().as_secs() < 20);
             };
-            for (a, x) in actual[..128].iter().zip(&values) {
-                assert_eq!(*a, x.round_ties_even());
-            }
-            assert_eq!(&actual[128..131], &[254., -4., 0.]);
-            assert!(actual[131..512].iter().all(|&x| x == 0.));
-            assert_eq!(actual[512], values[512]);
-            assert!((actual[640] / values[640] - 1.).abs() < 1e-6);
-            assert!(actual[768..1024].iter().all(|x| x.is_nan()));
-            assert_eq!(actual[1024..], values[1024..]);
+            check_basis(&actual, &values, quantized);
         }
-        assert_eq!(gpu.dispatch_counts().get(kernel), Some(&3));
-        assert_eq!(gpu.dispatch_counts().get("int8_quantize"), Some(&3));
+        let counts = gpu.dispatch_counts();
+        let fallback = if rows == 4 {
+            "packed_linear_gemv"
+        } else {
+            "packed_linear_mma"
+        };
+        let selected = 3 * u64::from(quantized);
+        assert_eq!(counts.get(kernel).copied().unwrap_or_default(), selected);
+        assert_eq!(
+            counts.get("int8_quantize").copied().unwrap_or_default(),
+            selected
+        );
+        assert_eq!(
+            counts.get(fallback).copied().unwrap_or_default(),
+            3 - selected
+        );
         Ok(())
     }
 }

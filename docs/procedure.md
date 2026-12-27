@@ -89,6 +89,23 @@ done
 
 Record the driver, device, requested ordinal, actual reported backend, test count and exit statuses. Require eight finite scores per run, a nonconstant CPU result, equal first argmax and `abs(gpu - cpu) <= 2e-5 + 2e-5 * abs(cpu)` per score. Repeat with `--backend cuda:9999`: require failure, a diagnostic on stderr and no prediction on stdout. The telemetry opt-out applies only to the standalone binary.
 
+### Optional CUDA projections and graph replay
+
+On a Linux CUDA host, compare the default kernels with each opt-in mode:
+
+```sh
+for mode in dp4a mma graph combined; do
+  cargo +1.89.0 run --locked --release -p minifield-backend-cuda --example cuda_ampere -- \
+    --compare "$mode" --warmups 2 --cycles 7 --prompt 128 --steps 16
+done
+cargo +1.89.0 test --locked -p minifield-backend-cuda --test parity greedy:: -- \
+  --ignored --nocapture --test-threads=1
+```
+
+`CudaOptions::int8_decode` selects DP4A for one to four rows on `sm_86` or newer. `int8_prefill` selects signed MMA for at least 16 rows on `sm_80` or newer. Both quantize activations for eligible group-128 INT8 projections and can change near ties. Inspect actual dispatches, not just the requested mode. These switches and `decode_graph` default off, independently of the server's KV precision.
+
+The example uses paged attention. Its graph modes must run eagerly, with no captures or replays. Use the `greedy::` hardware tests to check actual replay on stable storage, recapture at the split-K boundary and eager fallback across page changes and snapshot restores. Don't report fallback timing as graph throughput.
+
 ## Four measurements
 
 **Encoding conformance:** known bytes, layout order, scale rounding, codebook values, reserved codes, dimensions, malformed headers. Use hand-defined fixtures and independently decoded values.

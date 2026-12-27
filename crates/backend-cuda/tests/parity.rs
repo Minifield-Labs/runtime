@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 
 #[path = "../examples/ampere/fixture.rs"]
 mod fixture;
+#[path = "parity/greedy.rs"]
+mod greedy;
 #[path = "parity/int8.rs"]
 mod int8;
 #[path = "parity/kv.rs"]

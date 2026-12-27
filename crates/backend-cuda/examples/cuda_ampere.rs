@@ -1,4 +1,9 @@
 //! Matched, synchronized CUDA qualification. Run in release mode on Linux.
+//! This model has paged attention. Both graph-requested modes check the explicit
+//! eager fallback against the corresponding direct CUDA and CPU arms. These modes
+//! report correctness and dispatch only, not graph throughput.
+//! Memory peaks are cumulative for each model backend and separately for each
+//! projection shape's fresh backend pair, including setup, readbacks and warmup.
 #![allow(
     clippy::expect_used,
     clippy::cast_precision_loss,
@@ -38,30 +43,40 @@ mod linux {
     enum Case {
         Dp4a,
         Mma,
+        Graph,
+        Combined,
     }
     impl Case {
         fn name(self) -> &'static str {
             match self {
                 Self::Dp4a => "dp4a",
                 Self::Mma => "mma",
+                Self::Graph => "graph",
+                Self::Combined => "combined",
             }
         }
         fn options(self) -> CudaOptions {
             CudaOptions {
-                int8_decode: self == Self::Dp4a,
-                int8_prefill: self == Self::Mma,
+                int8_decode: matches!(self, Self::Dp4a | Self::Combined),
+                int8_prefill: matches!(self, Self::Mma | Self::Combined),
+                decode_graph: matches!(self, Self::Graph | Self::Combined),
             }
         }
         fn projections(self) -> &'static [usize] {
             match self {
                 Self::Dp4a => &[1, 4],
                 Self::Mma => &[16, 47, 128, 345],
+                Self::Graph | Self::Combined => &[],
             }
         }
         fn math(self) -> &'static str {
             match self {
                 Self::Dp4a => "group-128 signed INT8 DP4A dots, F32 group accumulation, T=1..4",
                 Self::Mma => "group-128 signed INT8 m16n8k32 dots, F32 group accumulation, T>=16",
+                Self::Graph => "F32 activations, graph requested, paged KV eager fallback",
+                Self::Combined => {
+                    "group-128 signed INT8 DP4A and m16n8k32, graph requested, paged KV eager fallback"
+                }
             }
         }
     }
@@ -83,7 +98,9 @@ mod linux {
             let case = match flags.remove("--compare").as_deref() {
                 Some("dp4a") => Case::Dp4a,
                 Some("mma") => Case::Mma,
-                _ => panic!("expected --compare dp4a or --compare mma"),
+                Some("graph") => Case::Graph,
+                Some("combined") => Case::Combined,
+                _ => panic!("expected --compare dp4a, mma, graph or combined"),
             };
             let mut number = |key: &str, min, max| {
                 let n: usize = flags
@@ -98,8 +115,16 @@ mod linux {
                 case,
                 warmups: number("--warmups", 2, 100),
                 cycles: number("--cycles", 5, 200),
-                prompt: number("--prompt", if case == Case::Mma { 16 } else { 1 }, 4094),
-                steps: number("--steps", 2, 4095),
+                prompt: number(
+                    "--prompt",
+                    if case.options().int8_prefill { 16 } else { 1 },
+                    4094,
+                ),
+                steps: number(
+                    "--steps",
+                    if case.options().decode_graph { 7 } else { 2 },
+                    4095,
+                ),
             };
             assert!(
                 flags.is_empty() && result.prompt + result.steps <= 4096,
@@ -193,7 +218,9 @@ mod linux {
         fn new(assets: &Assets, options: CudaOptions, capacity: u64) -> Self {
             let start = Instant::now();
             let gpu = CudaBackend::new_on_device_with_options(
-                21 + u64::from(options.int8_decode) + 2 * u64::from(options.int8_prefill),
+                21 + u64::from(options.int8_decode)
+                    + 2 * u64::from(options.int8_prefill)
+                    + 4 * u64::from(options.decode_graph),
                 0,
                 LIMITS,
                 options,
@@ -210,15 +237,51 @@ mod linux {
                 init: start.elapsed().as_secs_f64(),
             }
         }
-        fn run(&self, ids: &[u32], steps: usize, inspect: bool) -> (Run, Vec<Counts>) {
+        fn run(&self, ids: &[u32], steps: usize, inspect: bool) -> (Run, Vec<Counts>, Value) {
             self.backend.borrow().reset_dispatch_counts();
+            let start = self.backend.borrow().graph_stats();
             let mut phases = Vec::with_capacity(2);
+            let mut stats = Vec::with_capacity(2);
             let run = play(&self.model, ids, steps, inspect, || {
                 let gpu = self.backend.borrow();
                 phases.push(gpu.dispatch_counts());
+                stats.push(gpu.graph_stats());
                 gpu.reset_dispatch_counts();
             });
-            (run, phases)
+            let end = self.backend.borrow().graph_stats();
+            let before = &stats[0];
+            let after = &stats[1];
+            assert_eq!(start.launches, before.launches);
+            assert_eq!(start.captures, before.captures);
+            assert_eq!(end.live_executables, 0);
+            let launches = after.launches - before.launches;
+            let captures = after.captures - before.captures;
+            let hits = after.hits - before.hits;
+            let writes = after.control_updates - before.control_updates;
+            let destroyed = end.destroyed - start.destroyed;
+            let direct = after.direct_launches - before.direct_launches;
+            let n = steps as u64;
+            // Both arms contain paged attention. Changing page bindings preclude replay.
+            require_model(&phases[0], ids.len(), 1, self.options);
+            require_model(&phases[1], 1, n, self.options);
+            assert_eq!(
+                (launches, hits, writes, captures, destroyed),
+                (0, 0, 0, 0, 0)
+            );
+            assert!(direct > 0);
+            assert_eq!(after.live_executables, 0);
+            assert!(after.inventory.is_empty());
+            assert!(!phases[1].keys().any(|k| k.starts_with("greedy_")));
+            assert_eq!(phases[1]["causal_conv_fused"], n);
+            let proof = json!({
+                "requested": self.options.decode_graph, "execution": "eager",
+                "paged_kv_fallback": self.options.decode_graph,
+                "launches": launches, "captures": captures, "hits": hits,
+                "hit_ratio": hits as f64/n as f64, "control_updates": writes,
+                "direct_launches": direct, "destroyed": destroyed,
+                "live_after_drop": end.live_executables, "last_inventory": after.inventory
+            });
+            (run, phases, proof)
         }
     }
 
@@ -277,6 +340,7 @@ mod linux {
             .iter()
             .filter(|(name, _)| {
                 name.starts_with("packed_")
+                    || **name == "greedy_packed_gather"
                     || name.starts_with("int8_")
                     || name.starts_with("argmax_")
             })
@@ -284,25 +348,59 @@ mod linux {
             .collect();
         assert_eq!(actual, expected, "wrong model launches");
     }
+    #[allow(clippy::too_many_lines)]
     fn model_bench(args: &Args, ids: &[u32], arms: &[Arm; 2], cpu: &Run, assets: &Assets) -> Value {
-        let controls = arms.each_ref().map(|arm| arm.run(ids, args.steps, true).0);
-        for run in &controls {
+        let controls = arms.each_ref().map(|arm| arm.run(ids, args.steps, true));
+        for (run, _, _) in &controls {
             assert_eq!(run.history, cpu.history);
             assert_eq!(run.logits.len(), args.steps + 1);
         }
         let scores = |run: &Run| run.logits.concat();
         let reference = scores(cpu);
-        let off = scores(&controls[0]);
-        let on = scores(&controls[1]);
+        let off = scores(&controls[0].0);
+        let on = scores(&controls[1].0);
         let mut evidence = json!({"cpu":errors(&reference,&on,128,None),"cuda":errors(&off,&on,128,None),"history":cpu.history,"first_maxima":cpu.logits.iter().map(|row|first(row)).collect::<Vec<_>>()});
+        if args.case.options().decode_graph {
+            evidence["paged_kv_fallback"] = controls[1].2.clone();
+            evidence["prompt_dispatch"] = json!(controls[1].1[0]);
+            evidence["decode_dispatch"] = json!(controls[1].1[1]);
+            let strict = |base: &[f32]| {
+                assert_eq!(base.len(), on.len());
+                assert!(
+                    base.iter()
+                        .zip(&on)
+                        .all(|(&a, &b)| (a - b).abs() <= 3e-4 + 3e-4 * a.abs())
+                );
+            };
+            if args.case == Case::Combined {
+                let eager = Arm::new(
+                    assets,
+                    CudaOptions {
+                        decode_graph: false,
+                        ..args.case.options()
+                    },
+                    (ids.len() + args.steps) as u64,
+                );
+                let (run, phases, proof) = eager.run(ids, args.steps, true);
+                assert_eq!(run.history, cpu.history);
+                let same = scores(&run);
+                strict(&same);
+                evidence["eager_int8"] = json!({"error":errors(&same,&on,128,None),"prompt_dispatch":phases[0],"decode_dispatch":phases[1],"graph":proof});
+                return json!({"correctness":evidence,"timed":false});
+            }
+            strict(&reference);
+            strict(&off);
+            return json!({"correctness":evidence,"timed":false});
+        }
         if args.case == Case::Mma {
             // Independent correctness run only. Neither timed arm enables both switches.
             let both = CudaOptions {
                 int8_decode: true,
                 int8_prefill: true,
+                decode_graph: false,
             };
             let arm = Arm::new(assets, both, (args.prompt + args.steps) as u64);
-            let (run, phases) = arm.run(ids, args.steps, true);
+            let (run, phases, _) = arm.run(ids, args.steps, true);
             assert_eq!(run.history, cpu.history);
             require_model(&phases[0], ids.len(), 1, both);
             require_model(&phases[1], 1, args.steps as u64, both);
@@ -313,19 +411,21 @@ mod linux {
             // Activate this arm's context using a separate, completed session.
             // The timed session starts fresh and collects its own dispatch deltas.
             let prime = Instant::now();
-            let (_, prime_phases) = arms[arm].run(&ids[..1], 2, false);
+            let _ = arms[arm].run(&ids[..1], 2, false);
             let prime_us = prime.elapsed().as_secs_f64() * 1e6;
-            require_model(&prime_phases[0], 1, 1, arms[arm].options);
-            require_model(&prime_phases[1], 1, 2, arms[arm].options);
-            let (run, phases) = arms[arm].run(ids, args.steps, false);
+            let (run, phases, proof) = arms[arm].run(ids, args.steps, false);
             assert_eq!(run.history, cpu.history);
-            require_model(&phases[0], ids.len(), 1, arms[arm].options);
-            require_model(&phases[1], 1, args.steps as u64, arms[arm].options);
             let host: Vec<_> = run.enqueue.iter().map(|s| s.as_secs_f64() * 1e6).collect();
             assert_eq!(host.len(), args.steps);
-            json!({"context_prime_us":prime_us,"prompt_s":run.prompt.as_secs_f64(),"decode_s":run.decode.as_secs_f64(),"wall_s":(run.prompt+run.decode).as_secs_f64(),"prompt_tok_s":ids.len() as f64/run.prompt.as_secs_f64(),"decode_tok_s":args.steps as f64/run.decode.as_secs_f64(),"encode_enqueue_us":host,"mean_encode_enqueue_us":host.iter().sum::<f64>()/args.steps as f64,"prompt_dispatch":phases[0],"decode_dispatch":phases[1],"peak_accounted_bytes":arms[arm].backend.borrow().peak_accounted_bytes().expect("accounting")})
+            let mean_host = host.iter().sum::<f64>() / args.steps as f64;
+            let steady_s = run
+                .completed
+                .iter()
+                .map(std::time::Duration::as_secs_f64)
+                .sum::<f64>();
+            json!({"context_prime_us":prime_us,"prompt_s":run.prompt.as_secs_f64(),"decode_s":run.decode.as_secs_f64(),"wall_s":(run.prompt+run.decode).as_secs_f64(),"prompt_tok_s":ids.len() as f64/run.prompt.as_secs_f64(),"decode_tok_s":args.steps as f64/run.decode.as_secs_f64(),"encode_enqueue_us":host,"mean_encode_enqueue_us":mean_host,"prompt_dispatch":phases[0],"decode_dispatch":phases[1],"graph":proof,"setup_positions":[],"steady_steps":args.steps,"steady_decode_tok_s":args.steps as f64/steady_s,"steady_mean_encode_enqueue_us":mean_host})
         });
-        json!({"correctness":evidence,"warmup":warm,"pairs":samples,"summary":summarize(args.case,&samples,&["prompt_s","decode_s","prompt_tok_s","decode_tok_s","wall_s","mean_encode_enqueue_us"])})
+        json!({"correctness":evidence,"warmup":warm,"pairs":samples,"summary":summarize(args.case,&samples,&["prompt_s","decode_s","prompt_tok_s","decode_tok_s","wall_s","mean_encode_enqueue_us","steady_decode_tok_s","steady_mean_encode_enqueue_us"])})
     }
     fn result<B: InferenceOps>(b: &B, work: &mut Bound<B>, op: Op) -> Vec<f32> {
         work.run(b, op);
@@ -335,48 +435,60 @@ mod linux {
         }
         v
     }
-    fn projections(args: &Args, arms: &[Arm; 2]) -> Vec<Value> {
+    fn projections(args: &Args) -> (Vec<Value>, Vec<Value>) {
         let mut reports = Vec::new();
+        let mut peaks = Vec::new();
+        let options = [CudaOptions::default(), args.case.options()];
         let mut cpu = CpuBackend::new(10, LIMITS);
         for (n, k) in [(7680, 2048), (512, 1024)] {
             for &t in args.case.projections() {
                 let data = Projection::new(t, n, k);
                 let mut reference = data.bind(&mut cpu, [1, 1]);
-                let mut work = arms
-                    .each_ref()
-                    .map(|a| data.bind(&mut *a.backend.borrow_mut(), [1, 1]));
+                // Peak accounting is monotonic for the lifetime of a backend.
+                // Don't inherit resident model weights or a different shape's pool.
+                let mut devices = [0, 1].map(|i| {
+                    CudaBackend::new_on_device_with_options(31 + i as u64, 0, LIMITS, options[i])
+                        .expect("projection device zero")
+                });
+                let mut work = devices.each_mut().map(|gpu| data.bind(gpu, [1, 1]));
                 for op in OPS {
                     let expected = result(&cpu, &mut reference, op);
                     let q = data.oracle(op);
-                    let off = result(&*arms[0].backend.borrow(), &mut work[0], op);
-                    let on = result(&*arms[1].backend.borrow(), &mut work[1], op);
+                    let off = result(&devices[0], &mut work[0], op);
+                    let on = result(&devices[1], &mut work[1], op);
                     let evidence = json!({"cpu":errors(&expected,&on,n,Some(&q)),"cuda":errors(&off,&on,n,Some(&q)),"quantized_oracle":errors(&q,&on,n,Some(&q))});
                     let (warm, samples) = paired(args, |arm| {
-                        let b = arms[arm].backend.borrow();
+                        let b = &devices[arm];
                         // Each backend owns a separate driver context. Pay and report
                         // the context switch before timing either steady-state arm.
                         b.reset_dispatch_counts();
                         let prime = Instant::now();
-                        work[arm].run(&b, op);
+                        work[arm].run(b, op);
                         finish(b.fence().expect("context warmup"));
                         let prime_us = prime.elapsed().as_secs_f64() * 1e6;
-                        assert_eq!(b.dispatch_counts(), data.launches(op, arms[arm].options));
+                        assert_eq!(b.dispatch_counts(), data.launches(op, options[arm]));
                         b.reset_dispatch_counts();
                         let start = Instant::now();
-                        work[arm].run(&b, op);
+                        work[arm].run(b, op);
                         let fence = b.fence().expect("fence");
                         let host = start.elapsed();
                         finish(fence);
                         let elapsed = start.elapsed();
                         let counts = b.dispatch_counts();
-                        assert_eq!(counts, data.launches(op, arms[arm].options));
-                        json!({"context_prime_us":prime_us,"wall_us":elapsed.as_secs_f64()*1e6,"encode_enqueue_us":host.as_secs_f64()*1e6,"dispatch":counts,"peak_accounted_bytes":b.peak_accounted_bytes().expect("accounting")})
+                        assert_eq!(counts, data.launches(op, options[arm]));
+                        json!({"context_prime_us":prime_us,"wall_us":elapsed.as_secs_f64()*1e6,"encode_enqueue_us":host.as_secs_f64()*1e6,"dispatch":counts})
                     });
                     reports.push(json!({"operation":format!("{op:?}"),"t":t,"n":n,"k":k,"correctness":evidence,"warmup":warm,"pairs":samples,"summary":summarize(args.case,&samples,&["wall_us","encode_enqueue_us"])}));
                 }
+                let [baseline, candidate] = devices
+                    .each_ref()
+                    .map(|gpu| gpu.peak_accounted_bytes().expect("accounting"));
+                peaks.push(
+                    json!({"t":t,"n":n,"k":k,"default":baseline,(args.case.name()):candidate}),
+                );
             }
         }
-        reports
+        (reports, peaks)
     }
 
     // Use the same partial column tile on both sides of the admission boundary.
@@ -421,21 +533,24 @@ mod linux {
             .map(|i| u32::try_from((i * 17 + 5) % 128).expect("selector"))
             .collect();
         let capacity = (args.prompt + args.steps) as u64;
-        let assets = Assets::new(1024, 3072);
+        let assets = Assets::new(1024, 3072, &["conv", "full_attention"]);
         let cpu = assets.load(Rc::new(RefCell::new(CpuBackend::new(3, LIMITS))), capacity);
         let reference = play(&cpu, &ids, args.steps, true, || {});
         drop(cpu);
         let arms = [CudaOptions::default(), args.case.options()]
             .map(|options| Arm::new(&assets, options, capacity));
         let model = model_bench(&args, &ids, &arms, &reference, &assets);
-        let cases = projections(&args, &arms);
-        let devices=arms.each_ref().map(|arm|{let b=arm.backend.borrow();let d=b.device_info();json!({"device":d.name,"ordinal":d.ordinal,"sm":[d.compute_major,d.compute_minor],"driver":d.driver_version,"initialization_s":arm.init})});
+        let devices=arms.each_ref().map(|arm|{let b=arm.backend.borrow();let d=b.device_info();json!({"device":d.name,"ordinal":d.ordinal,"sm":[d.compute_major,d.compute_minor],"driver":d.driver_version,"initialization_s":arm.init,"model_cumulative_peak_accounted_bytes":b.peak_accounted_bytes().expect("accounting")})});
+        let transition = (args.case == Case::Mma).then(|| prefill_transition(&arms));
+        drop(arms);
+        let (cases, peaks) = projections(&args);
         let mut math = json!({"default":"F32 activations, existing packed kernels"});
         math[args.case.name()] = json!(args.case.math());
         let mut report = json!({"compare":args.case.name(),"math":math,"prompt":args.prompt,"steps":args.steps,"warmups":args.warmups,"cycles":args.cycles,"limits":{"total_bytes":LIMITS.max_total_bytes,"allocation_bytes":LIMITS.max_allocation_bytes,"pending":LIMITS.max_pending_operations},"model":model,"projections":cases});
         report[format!("devices_default_then_{}", args.case.name())] = json!(devices);
-        if args.case == Case::Mma {
-            report["prefill_transition_untimed"] = json!(prefill_transition(&arms));
+        report["projection_shape_cumulative_peak_accounted_bytes"] = json!(peaks);
+        if let Some(transition) = transition {
+            report["prefill_transition_untimed"] = json!(transition);
         }
         println!("{report}");
     }

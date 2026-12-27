@@ -4,8 +4,9 @@ use std::rc::Rc;
 
 use crate::{
     AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, Conv2dStride2Spec,
-    ExecutorError, FenceRetirement, GatedShortConvSpec, GqaSpec, InferenceCompletion,
-    PackedHeadSpec, RectCopy2d, ResourceReport, Result, RotarySpec, Shape, TokenId,
+    ExecutorError, FenceRetirement, GatedShortConvSpec, GqaSpec, GreedyDecision, GreedyStep,
+    InferenceCompletion, PackedHeadSpec, RectCopy2d, ResourceReport, Result, RotarySpec, Shape,
+    TokenId,
 };
 
 /// Row selector source for gather operations.
@@ -61,6 +62,31 @@ pub trait InferenceOps {
         ))
     }
     fn advance_generation(&mut self) -> Result<()>;
+
+    /// Optionally submit one whole, exclusive, unmasked greedy append. The
+    /// caller validates the prefix, reserves history and supplies its stable
+    /// F32 `[1]` sample. The callback consumes that ID before overwriting it
+    /// with the next argmax, and advances host metadata exactly once.
+    ///
+    /// Validate the anchor, backend generation, live model and dispatch geometry
+    /// before reuse. Invoke `record` synchronously only on a miss, propagate any
+    /// error, and retain all bound storage through ordinary fence retirement.
+    /// Never keep the callback or a borrow after returning. Only `Replayed`
+    /// requires the caller to advance metadata; only `Declined` permits fallback.
+    /// Return `Rejected` only for admission errors before any callback or
+    /// enqueue. Ordinary `Err` may have queued work and requires retirement.
+    fn try_greedy_step<F>(
+        &mut self,
+        _step: GreedyStep<'_>,
+        _sampled: &mut Self::Buffer,
+        _record: F,
+    ) -> Result<GreedyDecision>
+    where
+        Self: Sized,
+        F: FnOnce(&mut Self, &mut Self::Buffer) -> Result<()>,
+    {
+        Ok(GreedyDecision::Declined)
+    }
 
     /// Allocate an f32 buffer with an explicit lifetime/accounting class.
     fn allocate_f32_classified(

@@ -333,6 +333,7 @@ mod construction;
 mod dispatch;
 pub(super) mod execution;
 mod forward;
+mod greedy;
 mod kv;
 mod paged_attention;
 mod pages;

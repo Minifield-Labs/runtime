@@ -24,6 +24,16 @@ printf '%s\n' '[[0,1],[2,3]]' | minifield-infer --model-dir ./decoder \
 
 `--input mel` takes time-major model features, not a recording. `--output logits` returns vocabulary scores, `classes` returns class scores and `pcm` writes the same signed 16-bit little-endian mono samples as the WAV data. The requested pairing must exist in the bundle. Diagnostics go to stderr. CUDA-enabled Linux binaries accept `--backend cuda` or `cuda:N` and don't substitute another backend.
 
+For example, score mel features with a sequence GGUF and a matching media companion:
+
+```sh
+minifield-infer --gguf "$PRIMARY" --companion "$MEDIA" --companion-config "$CONFIG" \
+  --max-asset-bytes "$ASSET" --max-runtime-bytes "$RUNTIME" \
+  --input mel --output logits < features.json
+```
+
+Omit `--companion-config` if the pair is self-contained. Both GGUF files and any JSON supplement count together against `--max-asset-bytes` (default 512 MiB). The supplement is also limited to 1 MiB. Set `--max-runtime-bytes` (default 2 GiB) at least as high as the asset limit. For single or paired GGUF, `--repack-int8 true` opts into lossy in-memory conversion of eligible matrices. It defaults to `false`.
+
 The CLI and browser bindings report content-free inference statistics by default. See [runtime telemetry](docs/runtime-telemetry.md) for the fields, endpoint and deployment opt-out (`MINIFIELD_TELEMETRY=0` for the CLI).
 
 ## Serve resident models on Unix
@@ -41,9 +51,19 @@ Wait for `ready` on stdout. This example allows eight open sessions across all c
 
 A source build (`cargo build --locked --release -p minifield-serve`) includes CPU by default. Native Linux packages add `wgpu`, native macOS packages add `metal` and `wgpu`, and Linux CUDA packages add `cuda`. Enable each desired device with its own `--memory-limit DEVICE=BYTES` using `cpu`, `wgpu`, `metal` or a CUDA ordinal such as `cuda:0`. Only configured devices are available. An unavailable backend fails rather than switching to CPU.
 
-Use the [version 1 socket protocol](docs/serve-protocol.md) to `Load` a server-local bundle directory or GGUF file under a client-chosen ID. `Inspect` lists admitted models and their capabilities. `Open` creates independent state over shared weights. Send numeric inputs with `Prefill` and grant one credit per output chunk from `Generate`. Request IDs belong to a connection and snapshots to a session. `Close` or disconnect releases the session and its snapshots. Models remain shared across connections until `Unload` while idle or server exit.
+Only give trusted clients access to the `0600` socket: they can supply paths readable by the server and manage the shared registry. The server doesn't authorize application users.
 
-Only give trusted clients access to the `0600` socket: they can supply paths readable by the server and manage the shared registry. The server doesn't authorize application users. It never replaces an existing entry and removes its own socket on orderly return. After a signal or crash, confirm the server has stopped and the entry is its stale socket before removing it. Remove the empty private directory with `rmdir "$dir"`.
+Use the [version 1 socket protocol](docs/serve-protocol.md) to `Load` a server-local bundle directory or GGUF file under a client-chosen ID. Model options belong in the framed request, not on the server command line. For example, the `Load` payload for a split bundle with INT8 repacking is:
+
+```json
+{"model_id":"pair","device":"cpu","path":"/data/sequence.gguf","companion":"/data/media.gguf","companion_config":"/data/media.json","repack_int8":true}
+```
+
+For a single GGUF omit both companion fields. The optional `companion_config` requires `companion`. The same 1 MiB supplement limit applies, but the server limits the combined input to twice the device budget plus 16 MiB. `repack_int8` defaults to `false` and applies to both files in a pair. For a directory omit all three GGUF options, even an explicit `false`.
+
+Wait for `Load` success before relying on `Inspect`: it lists published models and capabilities with the last reported device counters, without waiting for ongoing loads or execution. `Open` creates independent state over shared weights. Send numeric inputs with `Prefill` and grant one credit per output chunk from `Generate`. Use nonzero request IDs unique among outstanding requests on the connection. Reuse an ID only after its final success or error, not after a chunk. `Close` or disconnect releases the session and its snapshots. Models remain shared across connections until `Unload` while idle or server exit.
+
+To stop, press Ctrl-C (`SIGINT`) or send `SIGTERM` and wait for exit. The server closes connections and removes its own socket, not a replacement entry. Startup never replaces an existing path. After a crash or `SIGKILL`, confirm the server has stopped and the entry is its stale socket before removing it. Remove the empty private directory with `rmdir "$dir"`.
 
 ## Supported execution
 

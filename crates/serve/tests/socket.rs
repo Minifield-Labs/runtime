@@ -4,17 +4,20 @@
 mod assets;
 mod support;
 
-use assets::{Cpu, gguf};
+use assets::{Cpu, companion, gguf, quantized_gguf};
 use minifield_engine_api::EncoderSegments;
 use minifield_executor_core::{
     EncoderInput, PointerAnswer, PointerQuestion, PointerQuestionKind,
-    session::{InputChunk, OutputChunk, OutputKind, Sampling},
+    session::{BundleSource, InputChunk, OutputChunk, OutputKind, Sampling},
 };
 use serde_json::{Value, json};
 use std::{
     fs,
     io::{Read, Write},
-    os::unix::fs::PermissionsExt,
+    os::unix::{
+        fs::{MetadataExt, PermissionsExt},
+        net::UnixListener,
+    },
     path::Path,
     process::Stdio,
     thread,
@@ -143,6 +146,8 @@ impl Client {
         };
         target.error(GENERATE, stream.id, stream.session, "cancelled");
         control.ack(CANCEL, id, 0);
+        self.send_as(stream.id, CANCEL, 0, &json!({"request_id":stream.id}))?;
+        self.read()?.error(CANCEL, stream.id, 0, "not_found");
         self.inspect()?;
         Ok(())
     }
@@ -235,6 +240,53 @@ fn startup_requires_valid_limits_and_never_replaces_an_existing_path() -> Result
         client.inspect()?,
         json!({"models":[],"devices":[{"device":"cpu","resident_bytes":0,"peak_bytes":0}]})
     );
+    server.terminate()
+}
+
+#[test]
+fn signals_release_the_socket_for_restart_with_idle_or_blocked_clients() -> Result {
+    let dir = Directory::new()?;
+    let socket = dir.0.join("s");
+    let bundle = dir.0.join("bundle");
+    Bundle::hybrid().save(&bundle)?;
+    for signal in ["TERM", "INT"] {
+        let mut idle = Process::start(&socket, &[("cpu", CPU_BYTES)], 2, 2)?;
+        idle.stop(signal)?;
+        assert!(!socket.try_exists()?);
+
+        let mut server = Process::start(&socket, &[("cpu", CPU_BYTES)], 2, 2)?;
+        let mut client = Client::connect(&socket, WAIT)?;
+        client.load("a", &bundle, "cpu")?;
+        let session = client.start("a")?;
+        client.park(session, 2, "Live")?;
+        client.load(&"x".repeat(2 << 20), &bundle, "cpu")?;
+        let mut blocked = Client::connect(&socket, WAIT)?;
+        blocked.send(INSPECT, 0, &json!({}))?;
+        // Observe the writer starting its large reply, then stop consuming it.
+        let mut reply = [0; 28];
+        blocked.io.read_exact(&mut reply)?;
+        assert!(u32::from_le_bytes(reply[24..].try_into()?) > 2 << 20);
+        let mut partial = Client::connect(&socket, WAIT)?;
+        partial.inspect()?;
+        partial.io.write_all(b"MF")?; // Leave a reader partway through a frame.
+        server.stop(signal)?;
+        assert!(!socket.try_exists()?);
+        assert_eq!(client.io.read(&mut [0])?, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn signal_cleanup_preserves_another_listener_at_the_original_path() -> Result {
+    let dir = Directory::new()?;
+    let socket = dir.0.join("s");
+    let mut server = Process::start(&socket, &[("cpu", CPU_BYTES)], 2, 2)?;
+    fs::rename(&socket, dir.0.join("moved"))?;
+    let _replacement = UnixListener::bind(&socket)?;
+    let before = fs::symlink_metadata(&socket)?;
+    server.stop("TERM")?;
+    let after = fs::symlink_metadata(&socket)?;
+    assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
     Ok(())
 }
 
@@ -266,15 +318,65 @@ fn framing_rejections_preserve_alignment_and_fatal_errors_close_only_the_offende
         client.io.write_all(&raw)?;
         client.io.write_all(payload)?;
         client.read()?.error(INSPECT, id, 0, "invalid_request");
+        client.send_as(id, INSPECT, 0, &json!({}))?;
+        client.read()?.check(INSPECT, id, 0, OK);
     }
-    let id = client.send(INSPECT, 0, &json!({}))?;
-    client.read()?.check(INSPECT, id, 0, OK);
-    client.io.write_all(&header(INSPECT, id, 0, 2))?;
-    client.io.write_all(b"{}")?;
-    client.read()?.error(INSPECT, id, 0, "invalid_request");
-    assert_eq!(client.io.read(&mut [0])?, 0);
+    client.inspect()?;
     peer.inspect()?;
     Ok(())
+}
+
+#[test]
+fn duplicate_id_after_a_chunk_is_fatal_only_to_the_active_connection() -> Result {
+    let (server, mut peer) = loaded()?;
+    let mut client = server.connect()?;
+    let session = client.start("a")?;
+    let stream = client.park(session, 2, "Live")?;
+    let first = client.one_credit(stream)?;
+    client.send_as(stream.id, INSPECT, 0, &json!({}))?;
+    client
+        .read()?
+        .error(INSPECT, stream.id, 0, "invalid_request");
+    assert_eq!(client.io.read(&mut [0])?, 0);
+    peer.wait_active("a", 0)?;
+    let other = peer.start("a")?;
+    same_bits(&first, &peer.scores(other, 1)?[0]);
+    peer.close(other)
+}
+
+#[test]
+fn terminal_ids_can_be_reused_immediately_without_disturbing_other_sessions() -> Result {
+    let (server, mut client) = loaded()?;
+    let expected = Cpu::read(&server.path("a"))?.scores(InputChunk::Tokens(PROMPT.to_vec()), 3)?;
+    let ongoing = client.start("a")?;
+    let parked = client.park(ongoing, 3, "Warmup")?;
+    let session = client.open("a")?;
+    let id = u64::MAX;
+    client.send_as(id, PREFILL, session, &json!({"tokens":[VOCAB]}))?;
+    client
+        .read()?
+        .error(PREFILL, id, session, "invalid_request");
+    client.send_as(id, PREFILL, session, &json!({"tokens":PROMPT}))?;
+    client.read()?.ack(PREFILL, id, session);
+    for row in &expected {
+        client.send_as(id, GENERATE, session, &advance("logits", 1))?;
+        let chunk = client.read()?;
+        chunk.check(GENERATE, id, session, CHUNK);
+        same_bits(&logits(chunk.body)?, row);
+        client.read()?.ack(GENERATE, id, session);
+    }
+    client.send_as(id, CLOSE, session, &json!({}))?;
+    client.read()?.ack(CLOSE, id, session);
+    same_bits(&client.one_credit(parked)?, &expected[0]);
+    client.cancel(parked)?;
+    client.send_as(parked.id, GENERATE, ongoing, &advance("logits", 2))?;
+    for row in &expected[1..] {
+        let chunk = client.read()?;
+        chunk.check(GENERATE, parked.id, ongoing, CHUNK);
+        same_bits(&logits(chunk.body)?, row);
+    }
+    client.read()?.ack(GENERATE, parked.id, ongoing);
+    client.close(ongoing)
 }
 
 fn cpu_load<'a>(model_id: &'a str, path: &'a Path) -> Load<'a> {
@@ -334,6 +436,153 @@ fn resident_directory_and_gguf_execute_without_sources_and_unload_independently(
     assert_eq!(weights(&after)?, 0);
     assert!(number(&device(&after, "cpu")?["peak_bytes"])? >= peak);
     Ok(())
+}
+
+#[test]
+fn explicit_repacking_reduces_single_and_paired_residency_and_runs_both_assets() -> Result {
+    let (server, mut client) = cpu()?;
+    let root = server.path("root.gguf");
+    let media = server.path("media.gguf");
+    let config = server.path("media.json");
+    quantized_gguf(&root)?;
+    companion(&media, false)?;
+    fs::write(&config, br#"{"codec":{"sample_rate":8000}}"#)?;
+    let mut sizes = [0; 4];
+    for (size, (id, pair, packed)) in sizes.iter_mut().zip([
+        ("single", false, false),
+        ("single-packed", false, true),
+        ("pair", true, false),
+        ("pair-packed", true, true),
+    ]) {
+        let mut load = serde_json::to_value(cpu_load(id, &root))?;
+        let bytes = fs::read(&root)?;
+        let source = if pair {
+            load["companion"] = json!(media);
+            load["companion_config"] = json!(config);
+            BundleSource::GgufPair {
+                bytes,
+                companion: fs::read(&media)?,
+                config: Some(fs::read(&config)?),
+                repack_int8: packed,
+            }
+        } else {
+            BundleSource::Gguf {
+                bytes,
+                repack_int8: packed,
+            }
+        };
+        if pair || packed {
+            load["repack_int8"] = json!(packed);
+        }
+        let reference = Cpu::load(source)?;
+        client.ack(LOAD, 0, &load)?;
+        let report = client.inspect()?;
+        let entry = model(&report, id)?;
+        let bytes = number(&entry["resident_bytes"])?;
+        assert_eq!(bytes, reference.bytes());
+        assert_eq!(weights(&report)?, bytes);
+        *size = bytes;
+        let session = client.start(id)?;
+        same_rows(
+            &client.scores(session, 2)?,
+            &reference.scores(InputChunk::Tokens(PROMPT.to_vec()), 2)?,
+        );
+        client.close(session)?;
+        if pair {
+            assert_eq!(entry["sample_rate"], 8000);
+            let codes: Vec<Vec<u32>> = (0..3)
+                .map(|t| (0..64).map(|b| (b + t) % 4).collect())
+                .collect();
+            let session = client.open(id)?;
+            client.prefill(session, &json!({"codes":codes}))?;
+            let expected = reference_pcm(
+                reference.run(
+                    InputChunk::Codes(codes),
+                    OutputKind::Pcm,
+                    None,
+                    Sampling::default(),
+                )?,
+                3,
+                2,
+            )?;
+            let drain = json!({"output":"pcm","priority":"Live","credits":4,"finish":true});
+            assert_eq!(pcm(&mut client, session, &drain)?, expected);
+            client.close(session)?;
+        } else {
+            assert!(entry.get("sample_rate").is_none());
+        }
+        client.unload(id)?;
+        assert_eq!(weights(&client.inspect()?)?, 0);
+    }
+    let [single, packed, pair, packed_pair] = sizes;
+    assert!(packed < single && packed_pair < pair);
+    // The companion has its own eligible projection, in addition to the root's.
+    assert!(pair - packed_pair > single - packed);
+    Ok(())
+}
+
+#[test]
+fn rejected_pairs_and_directory_options_never_publish_or_interrupt_a_session() -> Result {
+    let (server, mut client) = loaded()?;
+    let session = client.start("a")?;
+    let before = client.inspect()?;
+    let directory = server.path("a");
+    let root = server.path("root");
+    let media = server.path("media");
+    let config = server.path("config");
+    let missing = server.path("absent");
+    gguf(&root)?;
+    companion(&media, false)?;
+    fs::write(&config, br#"{"codec":{"sample_rate":8000}}"#)?;
+    for (path, mut request) in [
+        (&directory, json!({"repack_int8":false})),
+        (&directory, json!({"repack_int8":true})),
+        (&directory, json!({"companion":media})),
+        (&root, json!({"companion_config":config})),
+        (&root, json!({"companion":root})),
+        (&root, json!({"companion":media})),
+        (&root, json!({"companion":directory})),
+        (
+            &root,
+            json!({"companion":media,"companion_config":directory}),
+        ),
+    ] {
+        request["model_id"] = json!("pair");
+        request["device"] = json!("cpu");
+        request["path"] = json!(path);
+        client.reject(LOAD, 0, &request, "invalid_request")?;
+    }
+    for (file, supplement) in [(&missing, &config), (&media, &missing)] {
+        client.reject(
+            LOAD,
+            0,
+            &json!({"model_id":"pair","device":"cpu","path":root,
+                    "companion":file,"companion_config":supplement}),
+            "not_found",
+        )?;
+    }
+    let mut pair = json!({"model_id":"pair","device":"cpu","path":root,
+                          "companion":media,"companion_config":config});
+    fs::write(&config, b"{")?;
+    client.reject(LOAD, 0, &pair, "invalid_request")?;
+    fs::File::create(&config)?.set_len((1 << 20) + 1)?;
+    client.reject(LOAD, 0, &pair, "resource_limit")?;
+    fs::write(&config, br#"{"codec":{"sample_rate":8000}}"#)?;
+    companion(&media, true)?;
+    client.reject(LOAD, 0, &pair, "invalid_request")?;
+    let after = client.inspect()?;
+    assert_eq!(after["models"], before["models"]);
+    assert_eq!(weights(&after)?, weights(&before)?);
+    same_rows(
+        &client.scores(session, 1)?,
+        &Cpu::read(&directory)?.scores(InputChunk::Tokens(PROMPT.to_vec()), 1)?,
+    );
+    pair.as_object_mut()
+        .ok_or("pair")?
+        .remove("companion_config");
+    client.ack(LOAD, 0, &pair)?;
+    assert_eq!(model(&client.inspect()?, "pair")?["sample_rate"], 8000);
+    client.close(session)
 }
 
 #[test]
@@ -560,27 +809,60 @@ fn permits_cancel_and_rejected_batches_commit_only_visible_steps() -> Result {
     client.close(session)
 }
 
-fn assert_rounds(chunks: &[(u64, Vec<f32>)], streams: &[Stream], rounds: usize) {
+fn assert_rounds(chunks: &[(u64, Vec<f32>)], streams: &[Stream], expected: &[Vec<f32>]) {
     let width = streams.len();
-    assert_eq!(chunks.len(), width * rounds);
-    let keys: Vec<_> = chunks.iter().map(|(id, _)| *id).collect();
-    let first = &keys[..width];
-    for stream in streams {
-        assert!(
-            first.contains(&stream.id),
-            "missing stream {} in {keys:?}",
-            stream.id
-        );
+    assert_eq!(chunks.len(), width * expected.len());
+    // One atomic grant makes the entire tier ready in grant order.
+    for (round, row) in chunks.chunks_exact(width).zip(expected) {
+        for ((id, actual), stream) in round.iter().zip(streams) {
+            assert_eq!(*id, stream.id, "not a per-stream rotation");
+            same_bits(actual, row);
+        }
     }
-    for round in keys.chunks_exact(width) {
-        assert_eq!(round, first, "not a per-stream rotation: {keys:?}");
+}
+
+#[test]
+fn continuously_ready_results_use_priority_then_fifo_across_models() -> Result {
+    let (server, mut client) = cpu()?;
+    let path = server.path("classifier");
+    Bundle::classifier(false).save(&path)?;
+    for name in ["a", "b"] {
+        client.load(name, &path, "cpu")?;
     }
+    // Classes complete in one poll. All four requests become ready in the
+    // same grant, in reverse priority order.
+    let mut streams = Vec::new();
+    for (name, tier) in [
+        ("b", "Warmup"),
+        ("a", "Speculative"),
+        ("a", "Live"),
+        ("b", "Live"),
+    ] {
+        let session = client.start(name)?;
+        let id = client.send(
+            GENERATE,
+            session,
+            &json!({"output":"classes","priority":tier,"credits":0}),
+        )?;
+        streams.push(Stream {
+            id,
+            session,
+            steps: 1,
+        });
+    }
+    let chunks = client.release_with(&streams, |mut body| {
+        Ok(serde_json::from_value(body["classes"].take())?)
+    })?;
+    let order: Vec<_> = chunks.iter().map(|(id, _)| *id).collect();
+    assert_eq!(order, [2, 3, 1, 0].map(|i| streams[i].id));
+    Ok(())
 }
 
 #[test]
 fn equal_priority_rotates_every_stream_once_per_round_across_two_models() -> Result {
     let (server, mut client) = loaded()?;
     client.load("b", &server.path("a"), "cpu")?;
+    let expected = Cpu::read(&server.path("a"))?.scores(InputChunk::Tokens(PROMPT.to_vec()), 3)?;
     let sessions = [client.start("a")?, client.start("a")?, client.start("b")?];
     let mut streams = Vec::new();
     for session in sessions {
@@ -588,7 +870,8 @@ fn equal_priority_rotates_every_stream_once_per_round_across_two_models() -> Res
     }
     client.inspect()?;
     let chunks = client.release(&streams)?;
-    assert_rounds(&chunks, &streams, 3);
+    // CPU token steps yield cooperatively but remain ready until publication.
+    assert_rounds(&chunks, &streams, &expected);
     Ok(())
 }
 
@@ -609,11 +892,9 @@ fn higher_tiers_preempt_at_a_yield_then_resume_the_lower_stream() -> Result {
     let live = [client.park(x, 2, "Live")?, client.park(y, 2, "Live")?];
     client.inspect()?;
     let chunks = client.release(&[warmup, speculative, live[0], live[1]])?;
-    assert_rounds(&chunks[..4], &live, 2);
-    assert_rounds(&chunks[4..6], &[speculative], 2);
-    assert_rounds(&chunks[6..], &[warmup], 2);
-    same_bits(&chunks[6].1, &expected[1]);
-    same_bits(&chunks[7].1, &expected[2]);
+    assert_rounds(&chunks[..4], &live, &expected[..2]);
+    assert_rounds(&chunks[4..6], &[speculative], &expected[..2]);
+    assert_rounds(&chunks[6..], &[warmup], &expected[1..]);
     Ok(())
 }
 

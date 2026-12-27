@@ -9,8 +9,8 @@ use crate::{
     api::{Action, Config, Event, Key, Outcome, Reply, Stats, WRITER_CAPACITY, Work},
     lane,
     wire::{
-        self, Device, DeviceSummary, Fault, Frame, Header, Inspection, ModelSummary, Op, Priority,
-        Request,
+        self, Device, DeviceSummary, Fault, Frame, Header, Inspection, LoadSource, ModelSummary,
+        Op, Priority, Request,
     },
 };
 use minifield_executor_core::session::{InputChunk, SessionStep};
@@ -21,9 +21,9 @@ use std::{
     io,
     net::Shutdown,
     os::unix::net::UnixStream,
-    path::PathBuf,
     rc::Rc,
     sync::mpsc::{Receiver, RecvTimeoutError, SyncSender},
+    thread::JoinHandle,
     time::Instant,
 };
 
@@ -44,6 +44,7 @@ struct Lane {
     owner: u64,
     bytes: u64,
     sender: Option<SyncSender<Work>>,
+    worker: Option<JoinHandle<()>>,
     failed: bool,
     flight: Option<Ticket>,
     urgent: VecDeque<Control>,
@@ -51,7 +52,7 @@ struct Lane {
     ready: Ready,
     last: LastTurn,
     loading: bool,
-    stats: Option<Stats>,
+    stats: Stats,
 }
 
 impl Lane {
@@ -60,6 +61,7 @@ impl Lane {
             owner,
             bytes,
             sender: None,
+            worker: None,
             failed: false,
             flight: None,
             urgent: VecDeque::new(),
@@ -67,7 +69,7 @@ impl Lane {
             ready: Ready::default(),
             last: LastTurn::Stream,
             loading: false,
-            stats: None,
+            stats: Stats::default(),
         }
     }
 
@@ -75,7 +77,9 @@ impl Lane {
         let sender = match &mut self.sender {
             Some(sender) => sender,
             slot @ None => {
-                slot.insert(lane::spawn(device, self.owner, self.bytes, events.clone())?)
+                let (sender, worker) = lane::spawn(device, self.owner, self.bytes, events.clone())?;
+                self.worker = Some(worker);
+                slot.insert(sender)
             }
         };
         // One flight, one channel slot: a full channel is a broken lane too.
@@ -103,13 +107,15 @@ enum Kind {
     Generate,
     Cancel,
     Close,
-    Report,
 }
 
 struct Model {
     device: Device,
     // Absent until the real loaded capabilities fit an entire inspection.
     info: Option<Info>,
+    // Reservations include in-progress opens. Only successful opens are active
+    // in Inspect, until the lane acknowledges their close.
+    reserved: usize,
     active: usize,
     opening: VecDeque<Open>,
     unloading: bool,
@@ -173,16 +179,11 @@ enum Mutation {
     Close,
 }
 
-struct Barrier {
-    key: Key,
-    reports: Option<usize>,
-    error: Option<Fault>,
-}
-
 struct Coordinator {
     clients: BTreeMap<u64, Client>,
     disconnected: Vec<u64>,
     lanes: BTreeMap<Device, Lane>,
+    retiring: Vec<JoinHandle<()>>,
     models: BTreeMap<Rc<str>, Model>,
     published: usize,
     inspect_bytes: usize,
@@ -192,8 +193,25 @@ struct Coordinator {
     last_session: u64,
     last_snapshot: u64,
     streams: BTreeMap<Key, Stream>,
-    barrier: Option<Barrier>,
-    deferred: VecDeque<(Key, Op)>,
+}
+
+impl Drop for Coordinator {
+    fn drop(&mut self) {
+        // Service has already closed the event receiver. Close every command
+        // source before waiting for any native backend to finish teardown.
+        for lane in self.lanes.values_mut() {
+            drop(lane.sender.take());
+        }
+        let current = self
+            .lanes
+            .values_mut()
+            .filter_map(|lane| lane.worker.take());
+        for worker in current.chain(self.retiring.drain(..)) {
+            // Worker::drop reports a panic as a lane failure. Joining must not
+            // propagate that panic to unrelated devices or interrupt cleanup.
+            let _ = worker.join();
+        }
+    }
 }
 
 fn baseline(config: &Config) -> io::Result<usize> {
@@ -253,6 +271,7 @@ impl Coordinator {
             clients: BTreeMap::new(),
             disconnected: Vec::new(),
             lanes,
+            retiring: Vec::new(),
             models: BTreeMap::new(),
             published: 0,
             inspect_bytes,
@@ -262,12 +281,11 @@ impl Coordinator {
             last_session: 0,
             last_snapshot: 0,
             streams: BTreeMap::new(),
-            barrier: None,
-            deferred: VecDeque::new(),
         })
     }
 
-    fn handle(&mut self, event: Event) -> io::Result<()> {
+    // False stops the event batch before any more work can be dispatched.
+    fn handle(&mut self, event: Event) -> io::Result<bool> {
         match event {
             Event::Connected {
                 client,
@@ -297,9 +315,15 @@ impl Coordinator {
             Event::Completed(reply) => self.complete(reply),
             Event::LaneFailed(device) => self.lane_failed(device),
             Event::ListenerFailed(error) => return Err(error),
+            Event::Shutdown => {
+                for peer in self.clients.values() {
+                    let _ = peer.stream.shutdown(Shutdown::Both);
+                }
+                return Ok(false);
+            }
         }
         self.cleanup();
-        Ok(())
+        Ok(true)
     }
 
     fn send(&mut self, client: u64, frame: Frame, reserved: bool) {
@@ -327,10 +351,14 @@ impl Coordinator {
     }
 
     fn cleanup(&mut self) {
+        // A failed worker can still be posting into the bounded event queue.
+        // Never wait for it while this thread is responsible for draining it.
+        for worker in self.retiring.extract_if(.., |worker| worker.is_finished()) {
+            let _ = worker.join();
+        }
         // Writer failure may occur in the middle of settling a reply. Finish
         // that transition before scheduling any re-entrant session teardown.
         while let Some(client) = self.disconnected.pop() {
-            self.deferred.retain(|(key, _)| key.client != client);
             let owned: Vec<_> = self
                 .sessions
                 .iter()
@@ -347,15 +375,7 @@ impl Coordinator {
                     client: 0,
                     request: session,
                 };
-                if self
-                    .barrier
-                    .as_ref()
-                    .is_some_and(|cut| cut.reports.is_some())
-                {
-                    self.deferred.push_back((key, Op::Close));
-                } else {
-                    self.close(session, key);
-                }
+                self.close(session, key);
             }
             // A queued source hasn't reached the device. Don't accumulate its
             // path and ID across connection churn. A started load (Poll), a
@@ -365,7 +385,7 @@ impl Coordinator {
                     if let Kind::Load(name) = &job.ticket.kind
                         && matches!(job.action, Action::Load { .. })
                         && !self.clients.contains_key(&job.ticket.key.client)
-                        && self.models[name].active == 0
+                        && self.models[name].reserved == 0
                     {
                         self.models.remove(name);
                         return false;
@@ -445,70 +465,31 @@ impl Coordinator {
             self.send(client, wire::error(header, Fault::ResourceLimit), false);
             return;
         }
-        // The socket reader owns lifetime uniqueness (including rejected IDs).
+        // The transport owns in-flight uniqueness through the terminal write.
+        // Inspect never leaves the coordinator, so needs no pending route.
+        if matches!(body, Op::Inspect) {
+            let frame = self
+                .inspect(header)
+                .unwrap_or_else(|fault| wire::error(header, fault));
+            self.send(client, frame, false);
+            return;
+        }
         let key = Key {
             client,
             request: header.request_id,
         };
         peer.requests.insert(key.request, (header, None));
-        // Existing streams' controls need no registry mutation. Never bypass a
-        // prerequisite request (e.g. a Generate waiting behind this same cut).
-        let immediate = matches!(body, Op::Cancel { .. } | Op::Credit { .. })
-            && !self
-                .deferred
-                .iter()
-                .any(|(queued, _)| queued.client == client);
-        if (self.barrier.is_some() || !self.deferred.is_empty()) && !immediate {
-            // Do not run another poll past an ordered stop while an earlier
-            // control/barrier still owns the right to mutate the registry.
-            let target = match &body {
-                Op::Cancel { request_id } => Some(Key {
-                    client,
-                    request: *request_id,
-                }),
-                Op::Close => self
-                    .sessions
-                    .get(&header.session_id)
-                    .filter(|session| session.client == client)
-                    .and_then(|session| session.generation),
-                _ => None,
-            };
-            if let Some(target) = target {
-                self.hold(target);
-            }
-            self.deferred.push_back((key, body));
-        } else {
-            self.submit(key, body);
-        }
-    }
-
-    fn submit(&mut self, key: Key, body: Op) {
-        if key.client == 0 {
-            self.close(key.request, key);
-            return;
-        }
-        let Some(header) = self.header(key) else {
-            return;
-        };
         let result = match body {
             Op::Load {
                 model_id,
-                path,
+                source,
                 device,
-            } => self.load(key, device, model_id, path),
+            } => self.load(key, device, model_id, source),
             Op::Unload { model_id } => self.unload(key, model_id),
             Op::Open {
                 model_id,
                 max_tokens,
             } => self.open(key, model_id, max_tokens),
-            Op::Inspect => {
-                self.barrier = Some(Barrier {
-                    key,
-                    reports: None,
-                    error: None,
-                });
-                Ok(())
-            }
             Op::Credit { grants } => {
                 let result = self.credit(key.client, &grants);
                 self.finish(key, result);
@@ -533,7 +514,7 @@ impl Coordinator {
         key: Key,
         device: Device,
         model_id: String,
-        path: PathBuf,
+        source: LoadSource,
     ) -> Result<(), Fault> {
         let lane = self.lanes.get(&device).ok_or(Fault::Unsupported)?;
         if lane.failed {
@@ -549,6 +530,7 @@ impl Coordinator {
             Model {
                 device,
                 info: None,
+                reserved: 0,
                 active: 0,
                 opening: VecDeque::new(),
                 unloading: false,
@@ -559,7 +541,7 @@ impl Coordinator {
             key,
             0,
             Kind::Load(name),
-            Action::Load { model_id, path },
+            Action::Load { model_id, source },
         );
         Ok(())
     }
@@ -569,7 +551,7 @@ impl Coordinator {
             .models
             .get_key_value(model_id.as_str())
             .ok_or(Fault::NotFound)?;
-        if model.info.is_none() || model.unloading || model.active != 0 {
+        if model.info.is_none() || model.unloading || model.reserved != 0 {
             return Err(Fault::Busy);
         }
         let device = model.device;
@@ -661,7 +643,7 @@ impl Coordinator {
         if model.unloading {
             return Err(Fault::Busy);
         }
-        if self.sessions.len() >= self.max_sessions || model.active >= self.per_model {
+        if self.sessions.len() >= self.max_sessions || model.reserved >= self.per_model {
             return Err(Fault::ResourceLimit);
         }
         let id = allocate(&mut self.last_session)?;
@@ -670,7 +652,7 @@ impl Coordinator {
         let model = self.models.get_mut(&name).ok_or(Fault::NotFound)?;
         // The routing record *is* the global reservation, from admission until
         // failed open or close acknowledgement (including disconnected opens).
-        model.active += 1;
+        model.reserved += 1;
         self.sessions.insert(
             id,
             Session {
@@ -740,9 +722,12 @@ impl Coordinator {
             self.finish(key, Err(error));
             return;
         }
-        if let Some(route) = self.sessions.get_mut(&session) {
+        if let Some(route) = self.sessions.get_mut(&session)
+            && let Some(model) = self.models.get_mut(&route.model)
+        {
             route.opened = true;
             route.current = None;
+            model.active += 1;
         }
         if self.clients.contains_key(&key.client) {
             self.terminal(key, Ok(&Empty {}), Some(session));
@@ -761,7 +746,8 @@ impl Coordinator {
         if let Some(route) = self.sessions.remove(&session)
             && let Some(model) = self.models.get_mut(&route.model)
         {
-            model.active -= 1;
+            model.reserved -= 1;
+            model.active -= usize::from(route.opened);
         }
     }
 
@@ -900,18 +886,19 @@ impl Coordinator {
             self.lane_failed(device);
             return;
         }
-        if lane.stats.is_none() || matches!(ticket.kind, Kind::Report) {
-            lane.stats = Some(stats);
-        }
+        // Each reply carries the lane's accounting at that yield, including
+        // pending work, failed operations and disconnected clients' cleanup.
+        lane.stats = stats;
+        let unfinished = matches!(result, Ok(Outcome::Yielded | Outcome::Pending));
         if matches!(ticket.kind, Kind::Load(_)) {
-            lane.loading = matches!(result, Ok(Outcome::Pending));
+            lane.loading = unfinished;
         }
         let session = ticket.session;
-        if matches!(result, Ok(Outcome::Pending))
-            && matches!(ticket.kind, Kind::Load(_) | Kind::Prefill)
-        {
+        if unfinished && matches!(ticket.kind, Kind::Load(_) | Kind::Prefill) {
             if matches!(ticket.kind, Kind::Prefill) && self.sessions[&session].closing {
                 self.enqueue(device, key, session, Kind::StopPrefill, Action::Cancel);
+            } else if matches!(result, Ok(Outcome::Yielded)) {
+                lane.queue(Control::new(ticket, Action::Poll));
             } else {
                 lane.queue(Control::retry(ticket));
             }
@@ -943,7 +930,6 @@ impl Coordinator {
                 self.remove_session(session);
                 self.finish(key, ack(result));
             }
-            Kind::Report => self.reported(ack(result)),
             Kind::Snapshot(snapshot_id) => self.snapshot(key, session, snapshot_id, result),
             Kind::Prefill | Kind::StopPrefill | Kind::Restore => {
                 let status = match ticket.kind {
@@ -992,16 +978,11 @@ impl Coordinator {
         let Some(lane) = self.lanes.get_mut(&device) else {
             return;
         };
-        let reporting = lane
-            .flight
-            .iter()
-            .chain(lane.urgent.iter().map(|job| &job.ticket))
-            .any(|t| matches!(t.kind, Kind::Report));
+        if let Some(worker) = lane.worker.take() {
+            self.retiring.push(worker);
+        }
         *lane = Lane::new(lane.owner, lane.bytes);
         lane.failed = true;
-        if reporting {
-            self.reported(Err(Fault::BackendFailure));
-        }
         self.streams.retain(|key, stream| {
             if stream.device != device {
                 return true;
@@ -1043,49 +1024,16 @@ impl Coordinator {
         }
     }
 
-    fn reports(&mut self) -> usize {
-        let mut count = 0;
-        for lane in self.lanes.values_mut().filter(|lane| lane.stats.is_some()) {
-            let key = Key {
-                client: 0,
-                request: lane.owner,
-            };
-            let ticket = Ticket {
-                key,
-                session: 0,
-                kind: Kind::Report,
-            };
-            lane.queue(Control::new(ticket, Action::Report));
-            count += 1;
-        }
-        count
-    }
-
-    fn reported(&mut self, result: Result<(), Fault>) {
-        if let Some(cut) = &mut self.barrier
-            && let Some(left) = &mut cut.reports
-        {
-            *left -= 1;
-            if let Err(error) = result {
-                cut.error = Some(error);
-            }
-        }
-    }
-
-    fn inspect(&mut self, key: Key) {
-        let Some(header) = self.header(key) else {
-            return;
-        };
-        let models: Vec<_> = self
-            .models
-            .iter()
-            .filter_map(|(name, model)| {
-                model
-                    .info
-                    .as_ref()
-                    .map(|info| info.summary(name, model.device, model.active))
-            })
-            .collect();
+    fn inspect(&self, header: Header) -> Result<Frame, Fault> {
+        // Registry publication and lane replies are serialized here. Snapshot
+        // this point in receive order without polling or pausing any device.
+        let mut models = Vec::with_capacity(self.published);
+        models.extend(self.models.iter().filter_map(|(name, model)| {
+            model
+                .info
+                .as_ref()
+                .map(|info| info.summary(name, model.device, model.active))
+        }));
         let devices: Vec<_> = self
             .lanes
             .iter()
@@ -1094,7 +1042,7 @@ impl Coordinator {
                     resident_bytes,
                     peak_bytes,
                     adapter,
-                } = lane.stats.unwrap_or_default();
+                } = lane.stats;
                 DeviceSummary {
                     device,
                     resident_bytes,
@@ -1103,72 +1051,13 @@ impl Coordinator {
                 }
             })
             .collect();
-        let frame = wire::success(
+        wire::success(
             header,
             &Inspection {
                 models: &models,
                 devices: &devices,
             },
-        );
-        if let Some(peer) = self.clients.get_mut(&key.client) {
-            peer.requests.remove(&key.request);
-        }
-        self.send(
-            key.client,
-            frame.unwrap_or_else(|fault| wire::error(header, fault)),
-            false,
-        );
-    }
-
-    fn controls_pending(&self) -> bool {
-        self.lanes.values().any(|lane| {
-            !lane.urgent.is_empty()
-                || !lane.controls.is_empty()
-                || lane.flight.as_ref().is_some_and(|ticket| {
-                    !matches!(ticket.kind, Kind::Generate) || self.streams[&ticket.key].stopping()
-                })
-        })
-    }
-
-    fn advance(&mut self) {
-        // An Inspect cut waits for earlier control mutations and a fresh report
-        // per initialized lane, never for a stream's next credit or terminal.
-        for processed in 0..=BATCH {
-            self.cleanup();
-            if let Some(cut) = &self.barrier {
-                if cut.reports.is_none() {
-                    if self.controls_pending() {
-                        return;
-                    }
-                    let count = self.reports();
-                    if let Some(cut) = &mut self.barrier {
-                        cut.reports = Some(count);
-                    }
-                }
-                if self
-                    .barrier
-                    .as_ref()
-                    .is_none_or(|cut| cut.reports != Some(0))
-                {
-                    return;
-                }
-                if let Some(cut) = self.barrier.take() {
-                    if let Some(error) = cut.error {
-                        self.finish(cut.key, Err(error));
-                    } else {
-                        self.inspect(cut.key);
-                    }
-                }
-            }
-            if processed == BATCH {
-                break;
-            }
-            let Some((key, body)) = self.deferred.pop_front() else {
-                break;
-            };
-            self.submit(key, body);
-        }
-        self.cleanup();
+        )
     }
 }
 
@@ -1188,36 +1077,52 @@ impl Channels {
     }
 }
 
+struct Service {
+    // Fields drop in declaration order, including on early errors and unwinds.
+    // Release blocked event producers before the host joins its device workers.
+    channels: Channels,
+    host: Coordinator,
+}
+
 pub(crate) fn run(
     config: Config,
     rx: Receiver<Event>,
     events: SyncSender<Event>,
 ) -> io::Result<()> {
-    let mut host = Coordinator::new(&config)?;
+    let host = Coordinator::new(&config)?;
     drop(config);
-    let channels = Channels { rx, events };
+    serve(Service {
+        channels: Channels { rx, events },
+        host,
+    })
+}
+
+fn serve(mut service: Service) -> io::Result<()> {
+    let Service { channels, host } = &mut service;
     let devices: Vec<_> = host.lanes.keys().copied().collect();
     let mut wake = None;
     loop {
-        match channels.receive(wake) {
-            Ok(event) => host.handle(event)?,
+        let first = match channels.receive(wake) {
+            Ok(event) => Some(event),
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
-            Err(RecvTimeoutError::Timeout) => {}
-        }
+            Err(RecvTimeoutError::Timeout) => None,
+        };
         // Drain controls already waiting at this yield without allowing a
         // producer to starve eligible lane work with an unbounded batch.
-        for event in channels.rx.try_iter().take(BATCH - 1) {
-            host.handle(event)?;
+        for event in first.into_iter().chain(channels.rx.try_iter()).take(BATCH) {
+            if !host.handle(event)? {
+                return Ok(());
+            }
         }
-        host.advance();
         let now = Instant::now();
-        wake = (host.barrier.is_none() && !host.deferred.is_empty()).then_some(now);
+        wake = None;
         for &device in &devices {
             if let Some(work) = host.next_work(device, now, &mut wake)
                 && let Some(lane) = host.lanes.get_mut(&device)
                 && lane.send(device, work, &channels.events).is_err()
             {
                 host.lane_failed(device);
+                host.cleanup();
                 wake = Some(now);
             }
         }

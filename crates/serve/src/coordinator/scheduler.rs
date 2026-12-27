@@ -1,6 +1,9 @@
 //! A turn ends at publication, not at a lane yield. A reserved turn owns one
 //! writer slot and still includes its credit in the checked grant balance.
 
+#[cfg(test)]
+mod tests;
+
 use super::{
     Action, Client, Coordinator, Device, Fault, Key, Kind, Lane, Outcome, Priority, SessionStep,
     Ticket, Work, wire,
@@ -18,6 +21,7 @@ enum Turn {
     Writer,
     Ready,
     Polling,
+    Yielded, // Cooperative boundary, runnable without waiting for a device.
     Pending(Instant),
     Cancelling,
 }
@@ -35,7 +39,6 @@ pub(super) struct Stream {
     balance: u32,
     start: Option<GenerateParams>,
     turn: Turn,
-    held: bool,
     stop: Option<Stop>,
 }
 
@@ -54,7 +57,6 @@ impl Stream {
             balance,
             start: Some(params),
             turn: Turn::Waiting,
-            held: false,
             stop: None,
         }
     }
@@ -64,7 +66,7 @@ impl Stream {
     }
 
     pub(super) fn reserved(&self) -> bool {
-        matches!(self.turn, Turn::Polling | Turn::Pending(_))
+        matches!(self.turn, Turn::Polling | Turn::Yielded | Turn::Pending(_))
     }
 }
 
@@ -90,11 +92,11 @@ impl Client {
             {
                 stream.turn = Turn::Ready;
                 let tier = lane.ready.tier(stream.priority);
-                let pending = tier
-                    .front()
-                    .and_then(|head| streams.get(head))
-                    .is_some_and(Stream::reserved);
-                tier.insert(usize::from(pending), key);
+                let reserved = tier
+                    .iter()
+                    .take_while(|head| streams[*head].reserved())
+                    .count();
+                tier.insert(reserved, key);
             }
         }
     }
@@ -120,29 +122,29 @@ impl Ready {
         wake: &mut Option<Instant>,
     ) -> Option<Key> {
         for tier in &mut self.0 {
-            while let Some(key) = tier.pop_front() {
-                let Some(client) = clients.get_mut(&key.client) else {
+            // Leave unfinished turns in place, including the one in flight.
+            // A later Pending reply must not jump ahead of sleeping peers.
+            let mut index = 0;
+            while let Some(&key) = tier.get(index) {
+                let (Some(client), Some(stream)) =
+                    (clients.get_mut(&key.client), streams.get_mut(&key))
+                else {
+                    tier.remove(index);
                     continue;
                 };
-                let Some(stream) = streams.get_mut(&key) else {
-                    continue;
-                };
-                if stream.held {
-                    continue;
-                }
-                if let Turn::Pending(at) = stream.turn {
-                    if at > now {
-                        tier.push_front(key);
+                match stream.turn {
+                    Turn::Pending(at) if at > now => {
                         earlier(wake, at);
-                        return None;
+                        index += 1;
                     }
-                } else if client.slots >= DATA_CAPACITY {
-                    // Another device or a control may have filled this writer
-                    // since activation. Only a slot return will wake it.
-                    client.block(stream, key);
-                    continue;
+                    Turn::Ready if client.slots >= DATA_CAPACITY => {
+                        // Another device or a control may have filled this writer
+                        // since activation. Only a slot return will wake it.
+                        tier.remove(index);
+                        client.block(stream, key);
+                    }
+                    _ => return Some(key),
                 }
-                return Some(key);
             }
         }
         None
@@ -177,7 +179,7 @@ impl Control {
     }
 
     fn urgent(&self) -> bool {
-        matches!(self.action, Action::Cancel | Action::Close | Action::Report)
+        matches!(self.action, Action::Cancel | Action::Close)
             || matches!(self.ticket.kind, Kind::Reject(..))
     }
 }
@@ -227,7 +229,7 @@ impl Lane {
         wake: &mut Option<Instant>,
     ) -> Option<Control> {
         // Alternate ordinary control polls (including loaders and prefill)
-        // with inference. Cleanup and an inspection cut run at the next yield.
+        // with inference. Cleanup runs at the next yield.
         let control_first = match self.last {
             LastTurn::Stream => true,
             LastTurn::Control => !self.urgent.is_empty(),
@@ -290,18 +292,12 @@ impl Coordinator {
         }
     }
 
-    pub(super) fn hold(&mut self, key: Key) {
-        if let Some(stream) = self.streams.get_mut(&key) {
-            stream.held = true;
-        }
-    }
-
     pub(super) fn activate(&mut self, key: Key) {
         let Some(stream) = self.streams.get_mut(&key) else {
             return;
         };
         stream.turn = Turn::Parked;
-        if stream.balance == 0 || stream.held || !self.clients.contains_key(&key.client) {
+        if stream.balance == 0 || !self.clients.contains_key(&key.client) {
             return;
         }
         // Check writer capacity only at selection, in FIFO order. Otherwise
@@ -380,7 +376,7 @@ impl Coordinator {
         {
             client.blocked.retain(|&queued| queued != key);
         }
-        if matches!(stream.turn, Turn::Ready | Turn::Pending(_))
+        if matches!(stream.turn, Turn::Ready | Turn::Yielded | Turn::Pending(_))
             && let Some(lane) = self.lanes.get_mut(&stream.device)
         {
             lane.ready
@@ -418,16 +414,26 @@ impl Coordinator {
             return;
         };
         match result {
-            Ok(Outcome::Pending) => {
-                if stream.stopping() {
-                    self.cancel_started(key);
-                } else {
-                    stream.turn = Turn::Pending(Instant::now() + RETRY);
-                    if let Some(lane) = self.lanes.get_mut(&stream.device) {
-                        lane.ready.tier(stream.priority).push_front(key);
-                    }
-                }
+            Ok(Outcome::Yielded) if !stream.stopping() => {
+                stream.turn = Turn::Yielded;
+                return;
             }
+            Ok(Outcome::Pending) if !stream.stopping() => {
+                stream.turn = Turn::Pending(Instant::now() + RETRY);
+                return;
+            }
+            _ => {}
+        }
+        // Unlink before cancellation, publication or terminal ID retirement.
+        // Selection skipped only sleeping peers, so the common case is index 0.
+        if let Some(lane) = self.lanes.get_mut(&stream.device) {
+            let tier = lane.ready.tier(stream.priority);
+            if let Some(index) = tier.iter().position(|&queued| queued == key) {
+                tier.remove(index);
+            }
+        }
+        match result {
+            Ok(Outcome::Yielded | Outcome::Pending) => self.cancel_started(key),
             Ok(Outcome::Step(SessionStep::Generated { chunk, done })) => {
                 let stopping = stream.stopping();
                 if let Some(chunk) = chunk {

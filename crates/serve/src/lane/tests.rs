@@ -1,6 +1,6 @@
 use super::*;
 use minifield_executor_core::session::{
-    GenerateParams, InputChunk, OutputChunk, OutputKind, Sampling, SessionStep,
+    BundleSource, GenerateParams, InputChunk, OutputChunk, OutputKind, Sampling, SessionStep,
 };
 use std::{
     fs,
@@ -39,8 +39,17 @@ impl Bundle {
     fn load(&self, id: &str) -> Action {
         Action::Load {
             model_id: id.into(),
-            path: self.0.clone(),
+            source: source(self.0.clone()),
         }
+    }
+}
+
+fn source(path: PathBuf) -> wire::LoadSource {
+    wire::LoadSource {
+        path,
+        companion: None,
+        companion_config: None,
+        repack_int8: None,
     }
 }
 
@@ -50,9 +59,24 @@ impl Drop for Bundle {
     }
 }
 
+struct JoinWorker(Option<thread::JoinHandle<()>>);
+
+impl Drop for JoinWorker {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            assert!(
+                handle.join().is_ok() || thread::panicking(),
+                "lane panicked"
+            );
+        }
+    }
+}
+
 struct Client {
     tx: SyncSender<Work>,
     rx: Receiver<Event>,
+    // Drop both channel endpoints before joining a worker blocked on either.
+    _worker: JoinWorker,
     key: Key,
     stats: Stats,
 }
@@ -60,9 +84,11 @@ struct Client {
 impl Client {
     fn cpu(owner: u64, budget: u64) -> io::Result<Self> {
         let (events, rx) = sync_channel(0);
+        let (tx, worker) = spawn(Device::Cpu, owner, budget, events)?;
         Ok(Self {
-            tx: spawn(Device::Cpu, owner, budget, events)?,
+            tx,
             rx,
+            _worker: JoinWorker(Some(worker)),
             key: Key {
                 client: 1,
                 request: 0,
@@ -101,7 +127,7 @@ impl Client {
     fn complete(&mut self, session: u64) -> Result<Outcome, Fault> {
         for _ in 0..4096 {
             match self.receive() {
-                Ok(Outcome::Pending) => self.send(session, Action::Poll),
+                Ok(Outcome::Yielded) => self.send(session, Action::Poll),
                 terminal => return terminal,
             }
         }
@@ -157,14 +183,15 @@ fn device_workers_progress_independently() -> io::Result<()> {
     first.send(0, Action::Poll);
     let bytes = second.admit(bundle.load("two"));
     assert_eq!(second.stats.resident_bytes, bytes);
-    assert!(matches!(first.receive(), Ok(Outcome::Pending)));
+    assert!(matches!(first.receive(), Ok(Outcome::Yielded)));
     assert!(
         matches!(first.complete(0), Ok(Outcome::Loaded { resident_bytes, .. }) if resident_bytes == bytes)
     );
     first.ack(0, Action::Unload("one".into()));
     assert_eq!(first.stats.resident_bytes, 0);
-    second.ack(0, Action::Report);
+    second.ack(1, open("two", 8));
     assert_eq!(second.stats.resident_bytes, bytes);
+    second.ack(1, Action::Close);
     Ok(())
 }
 
@@ -238,6 +265,98 @@ fn source_limits_reject_overflow_growth_and_truncation() {
 }
 
 #[test]
+fn gguf_reads_share_one_exact_budget_and_preserve_explicit_repacking() -> io::Result<()> {
+    let bundle = Bundle::new()?;
+    let mut input = source(bundle.0.join("primary"));
+    let other = bundle.0.join("companion");
+    let json = bundle.0.join("settings");
+    fs::write(&input.path, b"abc")?;
+    fs::write(&other, b"de")?;
+    fs::write(&json, b"{}")?;
+
+    input.repack_int8 = Some(true);
+    assert!(matches!(
+        assets::gguf(&input, 3),
+        Ok(BundleSource::Gguf { bytes, repack_int8: true }) if bytes == b"abc"
+    ));
+    input.companion = Some(other);
+    assert!(matches!(assets::gguf(&input, 4), Err(Fault::ResourceLimit)));
+    assert!(matches!(
+        assets::gguf(&input, 5),
+        Ok(BundleSource::GgufPair { bytes, companion, config: None, repack_int8: true })
+            if bytes == b"abc" && companion == b"de"
+    ));
+    input.companion_config = Some(json.clone());
+    assert!(matches!(assets::gguf(&input, 6), Err(Fault::ResourceLimit)));
+    assert!(matches!(
+        assets::gguf(&input, 7),
+        Ok(BundleSource::GgufPair { bytes, companion, config: Some(config), repack_int8: true })
+            if bytes == b"abc" && companion == b"de" && config == b"{}"
+    ));
+
+    let config = fs::File::create(json)?;
+    config.set_len(1 << 20)?;
+    assert!(matches!(
+        assets::gguf(&input, 2 << 20),
+        Ok(BundleSource::GgufPair { config: Some(bytes), .. }) if bytes.len() == 1 << 20
+    ));
+    config.set_len((1 << 20) + 1)?;
+    assert!(matches!(
+        assets::gguf(&input, 2 << 20),
+        Err(Fault::ResourceLimit)
+    ));
+    Ok(())
+}
+
+#[test]
+fn rejected_sources_release_the_candidate_and_leave_open_sessions_intact() -> io::Result<()> {
+    let bundle = Bundle::new()?;
+    let mut client = Client::cpu(38, 1 << 20)?;
+    let bytes = client.admit(bundle.load("saved"));
+    client.ack(1, open("saved", 8));
+    let reject = |client: &mut Client, source, fault| {
+        let action = Action::Load {
+            model_id: "retry".into(),
+            source,
+        };
+        assert!(matches!(client.run(0, action), Err(error) if error == fault));
+        assert_eq!(client.stats.resident_bytes, bytes);
+    };
+    for repack in [false, true] {
+        let mut directory = source(bundle.0.clone());
+        directory.repack_int8 = Some(repack);
+        reject(&mut client, directory, Fault::InvalidRequest);
+    }
+    let mut directory = source(bundle.0.clone());
+    directory.companion = Some(bundle.0.join("missing"));
+    reject(&mut client, directory, Fault::InvalidRequest);
+
+    let pair = || wire::LoadSource {
+        companion: Some(bundle.0.join("other")),
+        ..source(bundle.0.join("primary"))
+    };
+    fs::write(bundle.0.join("primary"), b"invalid")?;
+    reject(&mut client, pair(), Fault::NotFound);
+    fs::write(bundle.0.join("other"), b"invalid")?;
+    let mut input = pair();
+    input.companion_config = Some(bundle.0.clone());
+    reject(&mut client, input, Fault::InvalidRequest);
+    reject(&mut client, pair(), Fault::InvalidRequest);
+    assert!(matches!(
+        client.run(2, open("retry", 8)),
+        Err(Fault::NotFound)
+    ));
+    assert!(matches!(
+        client.run(1, tokens(&[1])),
+        Ok(Outcome::Step(SessionStep::Prefilled))
+    ));
+    client.ack(1, Action::Close);
+    assert_eq!(client.admit(bundle.load("retry")), bytes);
+    assert_eq!(client.stats.resident_bytes, 2 * bytes);
+    Ok(())
+}
+
+#[test]
 fn bundle_load_needs_search_but_not_directory_listing_permission() -> io::Result<()> {
     struct RestorePermissions<'a>(&'a Path, fs::Permissions);
 
@@ -274,8 +393,7 @@ fn fifo_replacement_without_a_writer_does_not_stall_the_lane() -> io::Result<()>
     };
     assert_eq!(reply.key, client.key);
     assert!(matches!(reply.result, Err(Fault::InvalidRequest)));
-    client.ack(0, Action::Report);
-    assert_eq!(client.stats, Stats::default());
+    assert_eq!(reply.stats, Stats::default());
 
     fs::remove_file(&weights)?;
     fs::write(&weights, WEIGHTS)?;
@@ -386,7 +504,7 @@ fn independent_limits_and_session_cleanup_include_snapshots_and_inflight_work() 
         Ok(Outcome::Step(SessionStep::Prefilled))
     ));
     client.send(2, generate());
-    assert!(matches!(client.receive(), Ok(Outcome::Pending)));
+    assert!(matches!(client.receive(), Ok(Outcome::Yielded)));
     client.ack(2, Action::Cancel);
     assert!(matches!(
         client.run(2, tokens(&[3, 4])),
@@ -399,14 +517,14 @@ fn independent_limits_and_session_cleanup_include_snapshots_and_inflight_work() 
     assert_eq!(client.stats.resident_bytes, bytes);
     client.ack(3, open("shared", 8));
     client.send(3, tokens(&[1, 3, 4]));
-    assert!(matches!(client.receive(), Ok(Outcome::Pending)));
+    assert!(matches!(client.receive(), Ok(Outcome::Yielded)));
     // Close with real cache storage staged, not just an admitted input.
     for _ in 0..16 {
         if client.stats.resident_bytes > bytes {
             break;
         }
         client.send(3, Action::Poll);
-        assert!(matches!(client.receive(), Ok(Outcome::Pending)));
+        assert!(matches!(client.receive(), Ok(Outcome::Yielded)));
     }
     assert!(client.stats.resident_bytes > bytes);
     client.ack(3, Action::Close);

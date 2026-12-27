@@ -89,10 +89,19 @@ pub struct Request {
 }
 
 #[derive(Debug)]
+pub struct LoadSource {
+    pub path: PathBuf,
+    pub companion: Option<PathBuf>,
+    pub companion_config: Option<PathBuf>,
+    // Only the asset reader knows whether even an explicit false is allowed.
+    pub repack_int8: Option<bool>,
+}
+
+#[derive(Debug)]
 pub enum Op {
     Load {
         model_id: String,
-        path: PathBuf,
+        source: LoadSource,
         device: Device,
     },
     Unload {
@@ -362,7 +371,15 @@ impl Frame {
         Ok(Self::new(header, flags, Cow::Owned(bytes)))
     }
 
-    pub fn write_to(&self, out: &mut impl Write) -> io::Result<()> {
+    pub(crate) fn terminal_id(&self) -> Option<u64> {
+        matches!(self.flags, 1 | 5).then_some(self.request_id)
+    }
+
+    pub(crate) fn payload(&self) -> &[u8] {
+        &self.payload
+    }
+
+    pub(crate) fn write_header(&self, out: &mut impl Write) -> io::Result<()> {
         let len = u32::try_from(self.payload.len()).map_err(|_| io::ErrorKind::InvalidData)?;
         let mut bytes = [0; HEADER_LEN];
         let mut fields = bytes.as_mut_slice();
@@ -372,8 +389,13 @@ impl Frame {
         fields.write_all(&self.request_id.to_le_bytes())?;
         fields.write_all(&self.session_id.to_le_bytes())?;
         fields.write_all(&len.to_le_bytes())?;
-        out.write_all(&bytes)?;
-        out.write_all(&self.payload)
+        out.write_all(&bytes)
+    }
+
+    #[cfg(test)]
+    pub fn write_to(&self, out: &mut impl Write) -> io::Result<()> {
+        self.write_header(out)?;
+        out.write_all(self.payload())
     }
 }
 

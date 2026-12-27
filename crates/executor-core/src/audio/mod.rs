@@ -75,6 +75,22 @@ impl<B: EncoderOps> AudioEncoder<B> {
         })
     }
 
+    pub(crate) fn limited_view(&self, max_tokens: u64) -> Result<Self> {
+        let sequence = self
+            .sequence
+            .as_ref()
+            .map(|s| s.limited_view(max_tokens.min(s.limits().max_logical_tokens)))
+            .transpose()?;
+        Ok(Self {
+            weights: Rc::clone(&self.weights),
+            sequence,
+            mel_bins: self.mel_bins,
+            downsampler: self.downsampler,
+            projector: self.projector,
+            complete: self.complete,
+        })
+    }
+
     pub(crate) fn sequence(&self) -> Option<&SequenceExecutor<B>> {
         self.sequence.as_ref()
     }

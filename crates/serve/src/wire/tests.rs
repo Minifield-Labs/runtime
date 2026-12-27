@@ -7,7 +7,10 @@ use minifield_executor_core::{
     session::{GenerateParams, InputChunk, OutputChunk, OutputKind, Sampling},
 };
 use serde_json::{Value, json};
-use std::io::{self, Read, Write};
+use std::{
+    io::{self, Read, Write},
+    path::Path,
+};
 
 const HEADER: Header = Header {
     op: 6,
@@ -110,11 +113,15 @@ fn golden_chunk_error_and_terminal_survive_short_writes() -> io::Result<()> {
     let Ok(token) = chunk(HEADER, OutputChunk::Token(99)) else {
         panic!("token")
     };
+    assert_eq!(token.terminal_id(), None);
     assert_eq!(bytes(&token)?, b"MFRT\x01\x06\x02\0\x01\x02\x03\x04\x05\x06\x07\x08\x20\x30\x40\x50\x60\x70\x80\x90\x0c\0\0\0{\"token\":99}");
-    assert_eq!(bytes(&error(HEADER, Fault::Busy))?, b"MFRT\x01\x06\x05\0\x01\x02\x03\x04\x05\x06\x07\x08\x20\x30\x40\x50\x60\x70\x80\x90\x0f\0\0\0{\"code\":\"busy\"}");
+    let busy = error(HEADER, Fault::Busy);
+    assert_eq!(busy.terminal_id(), Some(HEADER.request_id));
+    assert_eq!(bytes(&busy)?, b"MFRT\x01\x06\x05\0\x01\x02\x03\x04\x05\x06\x07\x08\x20\x30\x40\x50\x60\x70\x80\x90\x0f\0\0\0{\"code\":\"busy\"}");
     let Ok(terminal) = success(HEADER, &json!({})) else {
         panic!("terminal")
     };
+    assert_eq!(terminal.terminal_id(), Some(HEADER.request_id));
     assert_eq!(bytes(&terminal)?, b"MFRT\x01\x06\x01\0\x01\x02\x03\x04\x05\x06\x07\x08\x20\x30\x40\x50\x60\x70\x80\x90\x02\0\0\0{}");
     Ok(())
 }
@@ -240,6 +247,56 @@ fn invalid_shapes_unknown_fields_and_overflow_do_not_coerce() {
     ] {
         assert!(
             matches!(decode(op, body.as_bytes()), Err(Fault::InvalidRequest)),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn load_preserves_explicit_gguf_options_and_omissions() {
+    for (options, companion, config, repack) in [
+        ("", None, None, None),
+        (r#","repack_int8":false"#, None, None, Some(false)),
+        (r#","repack_int8":true"#, None, None, Some(true)),
+        (r#","companion":"part""#, Some("part"), None, None),
+        (
+            r#","companion":"part","companion_config":"extra.json","repack_int8":true"#,
+            Some("part"),
+            Some("extra.json"),
+            Some(true),
+        ),
+    ] {
+        let body = format!(r#"{{"model_id":"m","path":"base","device":"cpu"{options}}}"#);
+        let Ok(Op::Load { source, .. }) = decode(1, body.as_bytes()) else {
+            panic!("rejected {body}")
+        };
+        assert_eq!(source.path, Path::new("base"));
+        assert_eq!(source.companion.as_deref(), companion.map(Path::new));
+        assert_eq!(source.companion_config.as_deref(), config.map(Path::new));
+        assert_eq!(source.repack_int8, repack);
+    }
+}
+
+#[test]
+fn malformed_load_options_are_recoverable() {
+    for fields in [
+        r#""companion_config":"extra.json""#,
+        r#""companion":null"#,
+        r#""companion":"""#,
+        r#""companion":"bad\u0000path""#,
+        r#""companion":"part","companion_config":null"#,
+        r#""companion":"part","companion_config":"""#,
+        r#""companion":"part","companion_config":"bad\u0000path""#,
+        r#""repack_int8":null"#,
+        r#""repack_int8":"true""#,
+        r#""repack_int8":1"#,
+        r#""repack_int8":false,"repack_int8":true"#,
+        r#""companion":"a","companion":"b""#,
+        r#""repack":true"#,
+    ] {
+        let body = format!(r#"{{"model_id":"m","path":"base","device":"cpu",{fields}}}"#);
+        assert!(
+            matches!(decode(1, body.as_bytes()), Err(Fault::InvalidRequest)),
             "{body}"
         );
     }

@@ -6,7 +6,7 @@ use std::{
 
 use minifield_executor_core::session::{GenerateParams, InputChunk, SessionStep};
 
-use crate::wire::{Adapter, Device, Fault, Frame, Rejection, Request};
+use crate::wire::{Adapter, Device, Fault, Frame, LoadSource, Rejection, Request};
 
 pub(crate) const WRITER_CAPACITY: usize = 16;
 
@@ -33,9 +33,15 @@ pub(crate) struct Work {
 
 #[derive(Debug)]
 pub(crate) enum Action {
-    Load { model_id: String, path: PathBuf },
+    Load {
+        model_id: String,
+        source: LoadSource,
+    },
     Unload(String),
-    Open { model_id: String, max_tokens: u64 },
+    Open {
+        model_id: String,
+        max_tokens: u64,
+    },
     Prefill(InputChunk),
     Generate(GenerateParams),
     Poll,
@@ -43,7 +49,6 @@ pub(crate) enum Action {
     Restore(u64),
     Cancel,
     Close,
-    Report,
 }
 
 #[derive(Debug)]
@@ -55,6 +60,9 @@ pub(crate) enum Outcome {
         sample_rate: Option<u32>,
         resident_bytes: u64,
     },
+    // A bounded quantum ended, but its continuation can run immediately.
+    Yielded,
+    // The backend may still be waiting for an asynchronous completion.
     Pending,
     Step(SessionStep),
     Snapshot(u64),
@@ -90,6 +98,8 @@ pub(crate) enum Event {
         client: u64,
         rejection: Rejection,
     },
+    // Slot return only. The transport retires the ID on the terminal write,
+    // so it may already have been reused when the coordinator gets this.
     Written {
         client: u64,
     },
@@ -99,4 +109,5 @@ pub(crate) enum Event {
     Completed(Reply),
     LaneFailed(Device),
     ListenerFailed(io::Error),
+    Shutdown,
 }

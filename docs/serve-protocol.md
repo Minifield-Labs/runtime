@@ -13,7 +13,9 @@ minifield-serve --socket /tmp/mfrt-private/serve.sock --memory-limit cpu=2684354
   --max-sessions 16 --max-sessions-per-model 8
 ```
 
-Wait for the `ready` line on stdout before connecting. The socket has mode 0600. The server refuses to replace an existing directory entry. After an abrupt exit, make sure no server is listening and check ownership before removing a stale socket. Keep the complete path short enough for the local Unix socket implementation.
+Wait for the `ready` line on stdout before connecting. The socket has mode 0600. The server refuses to replace an existing directory entry. Keep the complete path short enough for the local Unix socket implementation.
+
+Send `SIGINT` or `SIGTERM` for orderly shutdown. The server disconnects clients, removes its socket if the path still names the original socket, and exits with status zero. Wait for exit before restarting. After a crash or `SIGKILL`, make sure no server is listening and check ownership before removing a stale socket.
 
 This is a **trusted local interface**, not an authorization boundary. Any client that can connect can name server-readable bundle paths, list loaded models and unload idle models. Don't expose the socket to untrusted users or forward it over a network. No application identity or authentication is carried in a frame. Paths are resolved by the server, not transferred by the client. Device names are `cpu`, `metal`, `wgpu`, or `cuda:N` for an unsigned decimal 32-bit ordinal. Leading zeroes on ordinals are normalized. Repeat `--memory-limit DEVICE=BYTES` once per device; the binary must support each device.
 
@@ -31,7 +33,7 @@ Use a Unix stream. Read a fixed **28-byte** header and then exactly `payload_len
 | 4 | 1 | version | `1` |
 | 5 | 1 | op | Opcode below |
 | 6 | 2 | flags | `0` request, `1` final success, `2` output chunk, `5` final error |
-| 8 | 8 | request_id | Unique nonzero u64 on this connection |
+| 8 | 8 | request_id | Nonzero u64, unique among requests in flight on this connection |
 | 16 | 8 | session_id | Zero or an allocated u64 as specified below |
 | 24 | 4 | payload_len | Number of following bytes, **not** including the header |
 
@@ -46,7 +48,9 @@ Example Inspect request, ID 7, followed by its two-byte body:
 
 The schema represents this as `{"version":1,"op":3,"flags":0,"request_id":7,"session_id":0,"payload":{}}`. Magic and byte length are framing checks, not JSON envelope fields. **Only the payload object goes on the wire after the header.** The schema describes shapes; the receiver also checks byte counts, numeric representation, matrix geometry, references, state transitions and budgets.
 
-Request IDs need not be monotonic. Never reuse one, including after cancellation or a recoverable error. Replies echo op, request ID and session ID; the only exception is a successful Open, which supplies a new nonzero session ID in the header. While connected, each accepted request receives exactly one terminal (1 or 5). Generate may first emit zero or more chunks (2); there is no stream-start ACK. Different IDs can interleave, so demultiplex by request ID and preserve order within each stream. A successful Generate terminal is always `{}`, including after the last PCM samples.
+Request IDs need not be monotonic. You may reuse an ID immediately after reading its complete terminal reply (1 or 5), including after cancellation or a recoverable error. A chunk or a reply to a separate Cancel request doesn't release the target ID. Reusing an in-flight ID is fatal. Reusing a request ID doesn't affect sessions.
+
+Replies echo op, request ID and session ID; the only exception is a successful Open, which supplies a new nonzero session ID in the header. While connected, each accepted request receives exactly one terminal. Generate may first emit zero or more chunks (2); there is no stream-start ACK. Different IDs can interleave, so demultiplex by request ID and preserve order within each stream. A successful Generate terminal is always `{}`, including after the last PCM samples.
 
 ## Requests and successful replies
 
@@ -68,9 +72,23 @@ Each row gives an example body. `S` means the session ID from a previous success
 
 ### Admission and Inspect
 
-Load names a server-local directory containing `config.json` and `model.safetensors`, or a GGUF file. A graph is published only after full validation, upload and admission. Config and SafeTensors header sizes are each bounded by 16 MiB. The source weight or GGUF file ceiling is twice the configured device budget plus 16 MiB; the GGUF header uses that asset bound, not the JSON config bound. Source tensors are individually limited by the device budget. A failed load doesn't evict a resident model. Only idle models may be unloaded.
+Load requires `model_id`, `device` and `path`. Use a directory containing `config.json` and `model.safetensors`, or a GGUF v3 file. All paths are nonempty server-local strings without NUL. For example, to load a split bundle with missing media settings:
 
-Inspect is a receive-order control barrier: it observes earlier registry mutations after they settle and collects fresh device reports, without waiting for running or zero-credit generations to finish. Later mutations cannot change that report. Example:
+```json
+{"model_id":"a","device":"cpu","path":"./primary.gguf","companion":"./media.gguf","companion_config":"./extra.json","repack_int8":true}
+```
+
+Only a GGUF file accepts these options. Supplying any of them for a directory, even `"repack_int8":false`, returns `invalid_request`.
+
+- `companion` names a second GGUF file. Both files form one model on the requested device. No companion is discovered automatically.
+- `companion_config` requires `companion`. It names a JSON file of at most **1 MiB** supplying only [missing media settings](architecture.md#split-media-metadata), not overrides. Omit it if the pair is complete.
+- `repack_int8` is a boolean, default `false`. By default Q8_0 weights decode to F32. Set it to `true` for lossy in-memory INT8 repacking of eligible matrices in a single GGUF or both files in a pair. Other weights stay dense. Source files don't change.
+
+The asset ceiling is twice the device budget plus 16 MiB. It applies to the SafeTensors weights file or to the **combined** GGUF files and any supplemental JSON. GGUF headers count against this asset bound. Directory `config.json` and the SafeTensors header are each bounded by 16 MiB. Each source tensor is limited by the device budget. The loader also bounds retained source and staging together to the asset ceiling plus one device budget.
+
+A graph is published only after full validation, upload and admission. A failed load doesn't evict a resident model. Only idle models may be unloaded.
+
+Inspect returns a snapshot of the published registry without waiting for earlier requests or polling devices. A pending Load is absent. `active_sessions` counts successful opens until close completes, not pending Open reservations. Each device reports its latest counters received by the server, including from unfinished or failed work. They can lag in-flight work. To observe a mutation, wait for its successful terminal before sending Inspect. Example:
 
 ```json
 {
@@ -161,10 +179,10 @@ For example, a single binary question over two tokens could return:
 
 `start` and `end` are flat row-major f32 score planes `[questions,tokens]`. The answer per question is one of:
 
-- `{"type":"choice","index":1,"probabilities":[0.25,0.75]}` — zero-based option index.
-- `{"type":"ordinal","value":0.75,"probabilities":[0.25,0.75]}` — unrounded ordinal value.
-- `{"type":"binary","probability":0.75,"probabilities":[0.25,0.75]}` — positive-option probability.
-- `{"type":"extract","span":[0,2],"presence":0.9}` — half-open source-relative token span, or `"span":null` for absence.
+- `{"type":"choice","index":1,"probabilities":[0.25,0.75]}`: zero-based option index.
+- `{"type":"ordinal","value":0.75,"probabilities":[0.25,0.75]}`: unrounded ordinal value.
+- `{"type":"binary","probability":0.75,"probabilities":[0.25,0.75]}`: positive-option probability.
+- `{"type":"extract","span":[0,2],"presence":0.9}`: half-open source-relative token span, or `"span":null` for absence.
 
 Answer values and probabilities are f64. Before inference, the server conservatively bounds score projections and pointer replies using both score planes, typed answer overhead and option counts. A projection that cannot be guaranteed to fit returns `resource_limit`. Serialization also checks actual size and rejects nonfinite output rather than substituting JSON null.
 
@@ -172,13 +190,15 @@ Answer values and probabilities are f64. Before inference, the server conservati
 
 A request with zero credits is registered but parked. One permit and a free writer slot are reserved before starting or polling generation. Unfinished work retains its reservation. Each published chunk consumes one permit; control replies, errors and terminals consume none. The last available credit can therefore deliver both a final chunk and the separate terminal. A generation that ends without a chunk returns its unused reservation. Credit requires a nonempty list of distinct active generation requests on the same connection. Increments are positive u32 and totals must fit u32, including reserved permits. Validation and application are all-or-none across devices, before any newly eligible stream is dispatched.
 
-At a device yield, controls take effect in receive order. Ready `Live` streams outrank `Speculative`, which outrank `Warmup`. Within a tier, rotate **individual streams across the entire device** after each published step, not clients or models. If two streams use one model and one uses another, each gets one turn in a continuously ready three-stream round. An unfinished poll does not surrender its place to an equal-tier peer. Higher-priority ready work can intervene at a yield. Zero-credit streams and blocked writers don't prevent unrelated ready work or control processing.
+At a device yield, ready `Live` streams outrank `Speculative`, which outrank `Warmup`. Within a tier, rotate **individual streams across the entire device** after each published step, not clients or models. If two streams use one model and one uses another, each gets one turn in a continuously ready three-stream round.
+
+A CPU step that makes progress and yields before publishing a chunk stays immediately eligible in its current position. A higher-priority ready stream can still preempt it at the yield. If a step is waiting for a result, it isn't ready until its retry time, so ready peers and lower tiers can run while it sleeps. In both cases the unfinished step keeps its credit and writer reservation and can be cancelled. Zero-credit streams and blocked writers don't prevent unrelated ready work or control processing.
 
 Cancel names the generation's request ID, not a session. A parked stream can be cancelled. No further work is scheduled after the cancellation cut. If a poll is already in flight, a committed chunk wins and is queued before cancellation; an unfinished step is discarded after safe retirement. Only published steps remain committed. The target receives `{"code":"cancelled"}` and Cancel gets its own `{}`; don't depend on their relative order. If natural completion won, Cancel returns `not_found` and the target has no second terminal. Wait for cancellation cleanup before reusing the session.
 
 ## Bounds and recovery
 
-The host accepts up to 64 simultaneous connections; excess connections are closed. Each connection permits 256 active requests. At 255 active requests, only Credit, Cancel or Close may use the last slot; other requests return `resource_limit`. This lets clients resume or cancel parked streams without disconnecting. Reconnect before exhausting the 1,048,576 distinct nonzero request IDs per connection; reconnecting also ends the old sessions.
+The host accepts up to 64 simultaneous connections; excess connections are closed. Each connection permits 256 active requests. At 255 active requests, only Credit, Cancel or Close may use the last slot; other requests return `resource_limit`. This lets clients resume or cancel parked streams without disconnecting. There's no lifetime quota on request IDs.
 
 The host bounds queued events to 64 and each client's writer to 16 frames, reserving four for controls and terminals. Keep reading replies even while sending requests. Data production pauses under backpressure. Exhausting control space or stalling a socket write beyond its 30-second timeout can disconnect that client.
 
@@ -196,4 +216,6 @@ A final error is an object such as `{"code":"invalid_request"}`. It never contai
 | `cancelled` | Target generation was cancelled |
 | `backend_failure` | Device or execution failure |
 
-A bad magic, unsupported version, zero payload length, payload over 16 MiB, repeated request ID, exhausted lifetime ID space or irrecoverable framing failure is fatal. With a usable header the server sends a correlated error when possible, then closes. It need not read an advertised body for a fatal header. EOF between frames is clean; a partial header or body is a transport failure. An invalid bounded body, unknown op, bad flags, zero request ID, wrong session role or ordinary operation error rejects only that request after consuming the bounded body. Continue at the next header with a fresh ID. If a committed step can no longer be delivered because encoding or transport failed, the connection is torn down and its sessions released; clients cannot reuse an invisibly advanced session.
+A bad magic, unsupported version, zero payload length, payload over 16 MiB, duplicate in-flight request ID or irrecoverable framing failure is fatal. With a usable header the server sends a correlated error when possible, then closes. It need not read an advertised body for a fatal header. EOF between frames is clean; a partial header or body is a transport failure.
+
+An invalid bounded body, unknown op, bad flags, zero request ID, wrong session role or ordinary operation error rejects only that request after consuming the bounded body. Continue at the next header with any available nonzero ID. If a committed step can no longer be delivered because encoding or transport failed, the connection is torn down and its sessions released; clients cannot reuse an invisibly advanced session.

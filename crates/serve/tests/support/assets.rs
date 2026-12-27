@@ -33,7 +33,7 @@ impl Bundle {
             bundle.config["audio"] = json!({"mel_bins":WIDTH});
             return bundle;
         }
-        let mut audio = bundle.tower("audio.sequence.", false);
+        let mut audio = bundle.tower("audio.sequence.", false, WIDTH);
         audio["use_cache"] = json!(false);
         bundle.config["model_type"] = json!("not a dispatch key");
         bundle.config["audio"] = json!({
@@ -75,7 +75,7 @@ impl Bundle {
         bundle.tensor("codec.input_proj.weight", &[WIDTH, 4]);
         bundle.tensor("codec.output_proj.weight", &[10, WIDTH]);
         if composed {
-            let mut predictor = bundle.tower("predictor.sequence.", false);
+            let mut predictor = bundle.tower("predictor.sequence.", false, WIDTH);
             predictor["use_cache"] = json!(false);
             bundle.config["predictor"] = json!({
                 "codebook_count":2,"vocab_size":5,"eos_code":4,
@@ -110,13 +110,21 @@ fn string(data: &mut Vec<u8>, value: &str) {
 
 /// Write a full-attention model under an arbitrary metadata scope, with no identity key.
 pub fn gguf(path: &Path) -> Result {
-    let bundle = Bundle::new(false, true);
+    root_gguf(path, WIDTH)
+}
+
+pub fn quantized_gguf(path: &Path) -> Result {
+    root_gguf(path, 128)
+}
+
+fn root_gguf(path: &Path, intermediate: usize) -> Result {
+    let bundle = Bundle::with_ffn(false, true, intermediate);
     let width = u32::try_from(WIDTH)?;
     let fields = [
         ("block_count", 4_u32, 1),
         ("context_length", 4, u32::try_from(CONTEXT)?),
         ("embedding_length", 4, width),
-        ("feed_forward_length", 4, width),
+        ("feed_forward_length", 4, u32::try_from(intermediate)?),
         ("vocab_size", 4, u32::try_from(VOCAB)?),
         ("attention.head_count", 4, 1),
         ("attention.head_count_kv", 4, 1),
@@ -124,6 +132,30 @@ pub fn gguf(path: &Path) -> Result {
         ("rope.freq_base", 6, 10_000_f32.to_bits()),
         ("attention.layer_norm_rms_epsilon", 6, 1e-5_f32.to_bits()),
     ];
+    write_gguf(path, bundle, &fields)
+}
+
+pub fn companion(path: &Path, inline_rate: bool) -> Result {
+    let mut bundle = Bundle {
+        config: serde_json::Value::Null,
+        tensors: std::collections::BTreeMap::new(),
+    };
+    bundle.tensor("codec.input_proj.weight", &[WIDTH, 128]);
+    bundle.tensor("codec.output_proj.weight", &[10, WIDTH]);
+    let fields = [
+        ("codec.codebook_count", 4, 64),
+        ("codec.codebook_size", 4, 4),
+        ("codec.fsq_dim", 4, 2),
+        ("codec.frame_stack", 4, 2),
+        ("codec.n_fft", 4, 8),
+        ("codec.hop_length", 4, 2),
+        ("codec.sample_rate", 4, 8000),
+    ];
+    let count = fields.len() - usize::from(!inline_rate);
+    write_gguf(path, bundle, &fields[..count])
+}
+
+fn write_gguf(path: &Path, bundle: Bundle, fields: &[(&str, u32, u32)]) -> Result {
     let mut header = b"GGUF".to_vec();
     header.extend(3_u32.to_le_bytes());
     header.extend(u64::try_from(bundle.tensors.len())?.to_le_bytes());
@@ -149,17 +181,32 @@ pub fn gguf(path: &Path) -> Result {
             "model.layers.0.self_attn.out_proj.weight" => "blk.0.attn_output",
             "model.layers.0.self_attn.q_layernorm.weight" => "blk.0.attn_q_norm",
             "model.layers.0.self_attn.k_layernorm.weight" => "blk.0.attn_k_norm",
+            "codec.input_proj.weight" => "codec.input_proj",
+            "codec.output_proj.weight" => "codec.output_proj",
             _ => panic!("unexpected inventory role {name}"),
         };
         string(&mut header, &format!("{name}.weight"));
+        // The widened FFN down projection and codec input each have one
+        // complete INT8 group per row. All other matrices remain dense.
+        let q8 = shape == [WIDTH, 128];
         header.extend(u32::try_from(shape.len())?.to_le_bytes());
         for dim in shape.into_iter().rev() {
             header.extend(u64::try_from(dim)?.to_le_bytes());
         }
-        header.extend(0_u32.to_le_bytes()); // GGML F32
+        header.extend(if q8 { 8_u32 } else { 0 }.to_le_bytes());
         data.resize(data.len().next_multiple_of(32), 0);
         header.extend(u64::try_from(data.len())?.to_le_bytes());
-        data.extend(values.into_iter().flat_map(f32::to_le_bytes));
+        if q8 {
+            let mut codes = (-127_i8..=127).cycle();
+            for block in 0..values.len() / 32 {
+                // Q8_0: an f16 scale (2^-10 or 2^-11) and 32 signed codes.
+                let scale = if block % 2 == 0 { 0x1400_u16 } else { 0x1000 };
+                data.extend(scale.to_le_bytes());
+                data.extend(codes.by_ref().take(32).flat_map(i8::to_le_bytes));
+            }
+        } else {
+            data.extend(values.into_iter().flat_map(f32::to_le_bytes));
+        }
     }
     header.resize(header.len().next_multiple_of(32), 0);
     let mut file = fs::File::create(path)?;
@@ -183,6 +230,10 @@ impl Cpu {
                 repack_int8: false,
             }
         };
+        Self::load(source)
+    }
+
+    pub fn load(source: BundleSource) -> Result<Self> {
         let backend = CpuBackend::new(
             23,
             ResourceLimits {

@@ -9,7 +9,7 @@ use minifield_executor_core::session::{
 use std::sync::mpsc::sync_channel;
 use std::time::Duration;
 
-const CPU: Device = Device::Cpu;
+pub(super) const CPU: Device = Device::Cpu;
 const OTHER: Device = Device::Cuda(1);
 
 fn coordinator(devices: &[Device]) -> Coordinator {
@@ -23,7 +23,7 @@ fn coordinator(devices: &[Device]) -> Coordinator {
 }
 
 // Exercise the coordinator's two channel boundaries, controlling each yield explicitly.
-struct Peer {
+pub(super) struct Peer {
     id: u64,
     frames: Receiver<Frame>,
     _socket: UnixStream,
@@ -46,7 +46,14 @@ impl Peer {
         }
     }
 
-    fn send(&self, host: &mut Coordinator, op: u8, request_id: u64, session_id: u64, body: Op) {
+    pub(super) fn send(
+        &self,
+        host: &mut Coordinator,
+        op: u8,
+        request_id: u64,
+        session_id: u64,
+        body: Op,
+    ) {
         let header = Header {
             op,
             request_id,
@@ -61,7 +68,7 @@ impl Peer {
         .expect("request");
     }
 
-    fn frame(&self, host: &mut Coordinator, request: u64, flags: u16) -> Vec<u8> {
+    fn receive(&self, request: u64, flags: u16) -> Vec<u8> {
         let mut bytes = Vec::new();
         self.frames
             .try_recv()
@@ -70,18 +77,29 @@ impl Peer {
             .expect("encode");
         assert_eq!(bytes[6..8], flags.to_le_bytes());
         assert_eq!(bytes[8..16], request.to_le_bytes());
+        bytes
+    }
+
+    pub(super) fn frame(&self, host: &mut Coordinator, request: u64, flags: u16) -> Vec<u8> {
+        let bytes = self.receive(request, flags);
         host.handle(Event::Written { client: self.id })
             .expect("return slot");
         bytes
     }
 
-    fn error(&self, host: &mut Coordinator, request: u64, code: &str) {
+    fn inspect(&self, host: &mut Coordinator, request: u64) -> serde_json::Value {
+        self.send(host, 3, request, 0, Op::Inspect);
+        let bytes = self.frame(host, request, 1);
+        serde_json::from_slice(&bytes[28..]).expect("inspection")
+    }
+
+    pub(super) fn error(&self, host: &mut Coordinator, request: u64, code: &str) {
         let bytes = self.frame(host, request, 5);
         let body: serde_json::Value = serde_json::from_slice(&bytes[28..]).expect("error object");
         assert_eq!(body["code"], code);
     }
 
-    fn start_load(&self, host: &mut Coordinator, request: u64, device: Device, name: &str) -> Work {
+    fn request_load(&self, host: &mut Coordinator, request: u64, device: Device, name: &str) {
         self.send(
             host,
             1,
@@ -90,9 +108,18 @@ impl Peer {
             Op::Load {
                 model_id: name.to_owned(),
                 device,
-                path: "bundle".into(),
+                source: LoadSource {
+                    path: "bundle".into(),
+                    companion: None,
+                    companion_config: None,
+                    repack_int8: None,
+                },
             },
         );
+    }
+
+    fn start_load(&self, host: &mut Coordinator, request: u64, device: Device, name: &str) -> Work {
+        self.request_load(host, request, device, name);
         let work = next(host, device);
         assert!(matches!(&work.action, Action::Load { model_id, .. } if model_id == name));
         work
@@ -134,7 +161,7 @@ impl Peer {
         work.session
     }
 
-    fn generate(
+    pub(super) fn generate(
         &self,
         host: &mut Coordinator,
         request: u64,
@@ -162,7 +189,7 @@ impl Peer {
         );
     }
 
-    fn grant(&self, host: &mut Coordinator, request: u64, grants: &[(u64, u32)]) {
+    pub(super) fn grant(&self, host: &mut Coordinator, request: u64, grants: &[(u64, u32)]) {
         self.send(
             host,
             11,
@@ -186,7 +213,6 @@ fn loaded() -> Outcome {
 }
 
 fn poll(host: &mut Coordinator, device: Device) -> Option<Work> {
-    host.advance();
     host.next_work(device, Instant::now() + Duration::from_secs(1), &mut None)
 }
 
@@ -194,12 +220,32 @@ fn next(host: &mut Coordinator, device: Device) -> Work {
     poll(host, device).expect("eligible work")
 }
 
-fn reply(host: &mut Coordinator, device: Device, key: Key, result: Result<Outcome, Fault>) {
-    let stats = Stats {
-        resident_bytes: u64::MAX,
-        peak_bytes: u64::MAX,
-        adapter: None,
-    };
+pub(super) fn reply(
+    host: &mut Coordinator,
+    device: Device,
+    key: Key,
+    result: Result<Outcome, Fault>,
+) {
+    reply_with_stats(
+        host,
+        device,
+        key,
+        result,
+        Stats {
+            resident_bytes: u64::MAX,
+            peak_bytes: u64::MAX,
+            adapter: None,
+        },
+    );
+}
+
+fn reply_with_stats(
+    host: &mut Coordinator,
+    device: Device,
+    key: Key,
+    result: Result<Outcome, Fault>,
+    stats: Stats,
+) {
     host.handle(Event::Completed(Reply {
         device,
         key,
@@ -207,17 +253,16 @@ fn reply(host: &mut Coordinator, device: Device, key: Key, result: Result<Outcom
         stats,
     }))
     .expect("lane reply");
-    host.advance();
 }
 
-fn step(done: bool) -> Outcome {
+pub(super) fn step(done: bool) -> Outcome {
     Outcome::Step(SessionStep::Generated {
         chunk: Some(OutputChunk::Token(7)),
         done,
     })
 }
 
-fn three_sessions() -> (Coordinator, Peer, [u64; 3]) {
+pub(super) fn three_sessions() -> (Coordinator, Peer, [u64; 3]) {
     let mut host = coordinator(&[CPU]);
     let peer = Peer::connect(&mut host, 1);
     peer.load(&mut host, 1, "A");
@@ -228,6 +273,87 @@ fn three_sessions() -> (Coordinator, Peer, [u64; 3]) {
         peer.open(&mut host, 5, "B"),
     ];
     (host, peer, ids)
+}
+
+#[test]
+fn shutdown_and_listener_failure_retire_all_workers_even_with_a_full_reply_queue() {
+    use std::sync::mpsc::{RecvTimeoutError, TrySendError, channel};
+    use std::thread;
+
+    for listener_failed in [false, true] {
+        let mut host = coordinator(&[CPU, OTHER]);
+        let peer = Peer::connect(&mut host, 1);
+        if listener_failed {
+            host.handle(Event::Disconnected { client: peer.id })
+                .expect("client disconnect");
+        }
+        let (events, rx) = sync_channel(1);
+        let stop = if listener_failed {
+            Event::ListenerFailed(io::ErrorKind::ConnectionAborted.into())
+        } else {
+            Event::Shutdown
+        };
+        events.send(stop).expect("fill event queue");
+        let (retired, done) = channel();
+        for device in [CPU, OTHER] {
+            let lane = host.lanes.get_mut(&device).expect("configured lane");
+            let (sender, commands) = sync_channel(1);
+            let (ready, blocked) = sync_channel(0);
+            let events = events.clone();
+            let retired = retired.clone();
+            lane.sender = Some(sender);
+            lane.worker = Some(thread::spawn(move || {
+                let event = Event::Completed(Reply {
+                    device,
+                    key: Key {
+                        client: 1,
+                        request: 1,
+                    },
+                    result: Ok(Outcome::Ack),
+                    stats: Stats::default(),
+                });
+                let Err(TrySendError::Full(event)) = events.try_send(event) else {
+                    panic!("the shutdown event should own the only slot");
+                };
+                ready.send(()).expect("report backpressure");
+                let disconnected = events.send(event).is_err();
+                let stopped = matches!(
+                    commands.recv_timeout(Duration::from_secs(2)),
+                    Err(RecvTimeoutError::Disconnected)
+                );
+                retired
+                    .send((device, disconnected, stopped))
+                    .expect("retired");
+            }));
+            blocked.recv().expect("worker reached full queue");
+        }
+        drop(retired);
+        // The lane record can disappear while its worker is still posting.
+        host.handle(Event::LaneFailed(OTHER)).expect("lane failure");
+        let result = serve(Service {
+            channels: Channels { rx, events },
+            host,
+        });
+        if listener_failed {
+            assert_eq!(
+                result.expect_err("listener failure").kind(),
+                io::ErrorKind::ConnectionAborted
+            );
+        } else {
+            result.expect("signal shutdown");
+        }
+        let mut stopped = BTreeMap::new();
+        let mut saw_disconnect = false;
+        for (device, disconnected, closed) in done.try_iter() {
+            stopped.insert(device, closed);
+            saw_disconnect |= disconnected;
+        }
+        // Reading the stop event can free one slot, never both. The other
+        // writer must be released by receiver teardown before serve returns.
+        assert!(saw_disconnect);
+        assert_eq!(stopped, BTreeMap::from([(CPU, true), (OTHER, true)]));
+        assert!(peer.frames.try_recv().is_err());
+    }
 }
 
 #[test]
@@ -362,6 +488,49 @@ fn cancel_parked_pending_and_in_flight_settles_once_and_returns_reservations() {
     }
     peer.send(&mut host, 9, 20, 0, Op::Cancel { request_id: 16 });
     peer.error(&mut host, 20, "not_found");
+}
+
+#[test]
+fn cancelled_queued_id_can_move_sessions_before_written_notifications() {
+    let (mut host, peer, [a, b, _]) = three_sessions();
+    peer.send(&mut host, 5, 9, a, Op::Prefill(InputChunk::Tokens(vec![1])));
+    let prefill = next(&mut host, CPU);
+    peer.generate(&mut host, 10, a, Priority::Live, 1);
+    peer.send(&mut host, 9, 11, 0, Op::Cancel { request_id: 10 });
+    let error = peer.receive(10, 5);
+    let body: serde_json::Value = serde_json::from_slice(&error[28..]).expect("cancelled");
+    assert_eq!(body["code"], "cancelled");
+    peer.receive(11, 1);
+
+    // The writer has delivered both terminals, but its slot returns can race
+    // with the reader accepting another request with the same ID.
+    peer.generate(&mut host, 10, b, Priority::Live, 0);
+    for _ in 0..2 {
+        host.handle(Event::Written { client: peer.id })
+            .expect("late slot return");
+    }
+    reply(
+        &mut host,
+        CPU,
+        prefill.key,
+        Ok(Outcome::Step(SessionStep::Prefilled)),
+    );
+    peer.frame(&mut host, 9, 1);
+    peer.send(&mut host, 7, 12, a, Op::Snapshot);
+    let snapshot = next(&mut host, CPU);
+    assert_eq!(snapshot.session, a);
+    assert!(matches!(snapshot.action, Action::Snapshot));
+    reply(&mut host, CPU, snapshot.key, Ok(Outcome::Snapshot(1)));
+    peer.frame(&mut host, 12, 1);
+    peer.grant(&mut host, 11, &[(10, 1)]);
+    peer.frame(&mut host, 11, 1);
+    let generation = next(&mut host, CPU);
+    assert_eq!(generation.session, b);
+    reply(&mut host, CPU, generation.key, Ok(step(true)));
+    peer.frame(&mut host, 10, 2);
+    peer.frame(&mut host, 10, 1);
+    assert!(poll(&mut host, CPU).is_none());
+    assert_eq!(host.clients[&peer.id].slots, 0);
 }
 
 #[test]
@@ -584,6 +753,9 @@ fn pending_open_failure_disconnect_and_lane_loss_release_exact_capacity() {
     other.error(&mut host, 4, "backend_failure");
     assert!(host.sessions.is_empty());
     assert_eq!(host.clients[&2].slots, 0);
+    let inspection = other.inspect(&mut host, 5);
+    assert!(inspection["models"].as_array().expect("models").is_empty());
+    assert_eq!(inspection["devices"][0]["resident_bytes"], 0);
 }
 
 #[test]
@@ -615,7 +787,77 @@ fn disconnect_rolls_back_queued_open_but_settles_started_load_and_pending_turn()
 }
 
 #[test]
-fn pipelined_controls_and_inspect_wait_for_mutations_not_stream_terminal() {
+fn yielded_load_keeps_the_staging_slot_without_arming_a_retry() {
+    let mut host = coordinator(&[CPU]);
+    let peer = Peer::connect(&mut host, 1);
+    let first = peer.start_load(&mut host, 1, CPU, "A");
+    peer.request_load(&mut host, 2, CPU, "B");
+
+    // Eligibility must not depend on how much wall time the test consumes.
+    let now = Instant::now();
+    reply(&mut host, CPU, first.key, Ok(Outcome::Yielded));
+    let mut wake = None;
+    let continuation = host.next_work(CPU, now, &mut wake).expect("runnable load");
+    assert_eq!(continuation.key, first.key);
+    assert!(matches!(continuation.action, Action::Poll));
+    assert_eq!(wake, None);
+    assert!(peer.frames.try_recv().is_err());
+
+    reply(&mut host, CPU, first.key, Ok(loaded()));
+    peer.frame(&mut host, 1, 1);
+    let second = next(&mut host, CPU);
+    assert!(matches!(second.action, Action::Load { model_id, .. } if model_id == "B"));
+    reply(&mut host, CPU, second.key, Ok(loaded()));
+    peer.frame(&mut host, 2, 1);
+}
+
+#[test]
+fn yielded_prefill_runs_immediately_but_close_still_retires_the_started_operation() {
+    for close_in_flight in [false, true] {
+        let mut host = coordinator(&[CPU]);
+        let peer = Peer::connect(&mut host, 1);
+        peer.load(&mut host, 1, "A");
+        let session = peer.open(&mut host, 2, "A");
+        peer.send(
+            &mut host,
+            5,
+            3,
+            session,
+            Op::Prefill(InputChunk::Tokens(vec![1])),
+        );
+        let first = next(&mut host, CPU);
+        let now = Instant::now();
+        reply(&mut host, CPU, first.key, Ok(Outcome::Yielded));
+        let mut wake = None;
+        let continuation = host
+            .next_work(CPU, now, &mut wake)
+            .expect("runnable prefill");
+        assert_eq!(continuation.key, first.key);
+        assert!(matches!(continuation.action, Action::Poll));
+        assert_eq!(wake, None);
+        if close_in_flight {
+            peer.send(&mut host, 10, 4, session, Op::Close);
+        }
+        reply(&mut host, CPU, first.key, Ok(Outcome::Yielded));
+        if !close_in_flight {
+            peer.send(&mut host, 10, 4, session, Op::Close);
+        }
+        let cancel = next(&mut host, CPU);
+        assert!(matches!(cancel.action, Action::Cancel));
+        assert_eq!(cancel.session, session);
+        reply(&mut host, CPU, cancel.key, Ok(Outcome::Ack));
+        peer.error(&mut host, 3, "cancelled");
+        let close = next(&mut host, CPU);
+        assert!(matches!(close.action, Action::Close));
+        reply(&mut host, CPU, close.key, Ok(Outcome::Ack));
+        peer.frame(&mut host, 4, 1);
+        assert!(poll(&mut host, CPU).is_none());
+        assert!(peer.frames.try_recv().is_err());
+    }
+}
+
+#[test]
+fn inspect_does_not_wait_for_or_reorder_session_mutations() {
     let mut host = coordinator(&[CPU]);
     let peer = Peer::connect(&mut host, 1);
     let load = peer.start_load(&mut host, 1, CPU, "A");
@@ -623,6 +865,8 @@ fn pipelined_controls_and_inspect_wait_for_mutations_not_stream_terminal() {
     reply(&mut host, CPU, load.key, Ok(loaded()));
     peer.frame(&mut host, 1, 1);
     let open = next(&mut host, CPU);
+    let opening = peer.inspect(&mut host, 8);
+    assert_eq!(opening["models"][0]["active_sessions"], 0);
     reply(&mut host, CPU, open.key, Ok(Outcome::Ack));
     peer.frame(&mut host, 2, 1);
     peer.send(
@@ -634,11 +878,16 @@ fn pipelined_controls_and_inspect_wait_for_mutations_not_stream_terminal() {
     );
     peer.send(&mut host, 7, 4, open.session, Op::Snapshot);
     peer.generate(&mut host, 5, open.session, Priority::Live, 0);
-    peer.send(&mut host, 3, 6, 0, Op::Inspect);
-    peer.request_open(&mut host, 7, "A");
     let prefill = next(&mut host, CPU);
     assert!(matches!(prefill.action, Action::Prefill(_)));
+    let body = peer.inspect(&mut host, 6);
+    assert_eq!(body["models"][0]["active_sessions"], 1);
+    peer.request_open(&mut host, 7, "A");
     reply(&mut host, CPU, prefill.key, Ok(Outcome::Pending));
+    let second = next(&mut host, CPU);
+    assert!(matches!(second.action, Action::Open { .. }));
+    reply(&mut host, CPU, second.key, Ok(Outcome::Ack));
+    peer.frame(&mut host, 7, 1);
     assert!(matches!(next(&mut host, CPU).action, Action::Poll));
     reply(
         &mut host,
@@ -651,13 +900,102 @@ fn pipelined_controls_and_inspect_wait_for_mutations_not_stream_terminal() {
     assert!(matches!(snapshot.action, Action::Snapshot));
     reply(&mut host, CPU, snapshot.key, Ok(Outcome::Snapshot(5)));
     peer.frame(&mut host, 4, 1);
-    let report = next(&mut host, CPU);
-    assert!(matches!(report.action, Action::Report));
-    reply(&mut host, CPU, report.key, Ok(Outcome::Ack));
-    let bytes = peer.frame(&mut host, 6, 1);
-    let body: serde_json::Value = serde_json::from_slice(&bytes[28..]).expect("inspection");
+    assert!(poll(&mut host, CPU).is_none());
+    peer.send(&mut host, 10, 9, second.session, Op::Close);
+    let close = next(&mut host, CPU);
+    assert!(matches!(close.action, Action::Close));
+    assert_eq!(
+        peer.inspect(&mut host, 10)["models"][0]["active_sessions"],
+        2
+    );
+    reply(&mut host, CPU, close.key, Ok(Outcome::Ack));
+    peer.frame(&mut host, 9, 1);
+    assert_eq!(
+        peer.inspect(&mut host, 11)["models"][0]["active_sessions"],
+        1
+    );
+}
+
+#[test]
+fn stalled_load_does_not_block_inspection_prefill_or_generation_on_another_lane() {
+    let mut host = coordinator(&[CPU, OTHER]);
+    let loader = Peer::connect(&mut host, 1);
+    let runner = Peer::connect(&mut host, 2);
+    runner.load(&mut host, 1, "A");
+    let session = runner.open(&mut host, 2, "A");
+    let load = loader.start_load(&mut host, 1, OTHER, "B");
+    loader.request_open(&mut host, 2, "B");
+
+    // Hold the first load reply indefinitely. No telemetry or control may
+    // require a yield from that device in order to serve a different one.
+    let body = loader.inspect(&mut host, 3);
+    assert_eq!(body["models"].as_array().expect("models").len(), 1);
+    assert_eq!(body["models"][0]["model_id"], "A");
     assert_eq!(body["models"][0]["active_sessions"], 1);
-    assert!(matches!(next(&mut host, CPU).action, Action::Open { .. }));
+    assert_eq!(body["devices"][1]["resident_bytes"], 0);
+    runner.send(
+        &mut host,
+        5,
+        3,
+        session,
+        Op::Prefill(InputChunk::Tokens(vec![7])),
+    );
+    runner.generate(&mut host, 4, session, Priority::Live, 1);
+    let prefill = next(&mut host, CPU);
+    assert!(matches!(prefill.action, Action::Prefill(_)));
+    reply_with_stats(
+        &mut host,
+        CPU,
+        prefill.key,
+        Ok(Outcome::Pending),
+        Stats {
+            resident_bytes: 400,
+            peak_bytes: 456,
+            adapter: None,
+        },
+    );
+    let retry = next(&mut host, CPU);
+    assert!(matches!(retry.action, Action::Poll));
+    let body = runner.inspect(&mut host, 5);
+    assert_eq!(body["devices"][0]["resident_bytes"], 400);
+    assert_eq!(body["devices"][0]["peak_bytes"], 456);
+    reply(
+        &mut host,
+        CPU,
+        retry.key,
+        Ok(Outcome::Step(SessionStep::Prefilled)),
+    );
+    runner.frame(&mut host, 3, 1);
+    let generation = next(&mut host, CPU);
+    assert!(matches!(generation.action, Action::Generate(_)));
+    reply(&mut host, CPU, generation.key, Ok(step(true)));
+    runner.frame(&mut host, 4, 2);
+    runner.frame(&mut host, 4, 1);
+    assert!(poll(&mut host, CPU).is_none());
+
+    reply(&mut host, OTHER, load.key, Ok(Outcome::Pending));
+    let retry = next(&mut host, OTHER);
+    assert!(matches!(retry.action, Action::Poll));
+    let body = runner.inspect(&mut host, 6);
+    assert_eq!(body["models"].as_array().expect("models").len(), 1);
+    assert_eq!(body["devices"][1]["resident_bytes"], u64::MAX);
+    reply_with_stats(
+        &mut host,
+        OTHER,
+        retry.key,
+        Err(Fault::InvalidRequest),
+        Stats {
+            resident_bytes: 0,
+            peak_bytes: u64::MAX,
+            adapter: None,
+        },
+    );
+    loader.error(&mut host, 1, "invalid_request");
+    loader.error(&mut host, 2, "not_found");
+    let body = runner.inspect(&mut host, 7);
+    assert_eq!(body["models"].as_array().expect("models").len(), 1);
+    assert_eq!(body["devices"][1]["resident_bytes"], 0);
+    assert_eq!(body["devices"][1]["peak_bytes"], u64::MAX);
 }
 
 #[test]
@@ -666,16 +1004,12 @@ fn inspect_reserves_adapter_details_before_device_initialization() {
     let mut host = coordinator(&[device]);
     let peer = Peer::connect(&mut host, 1);
     let load = peer.start_load(&mut host, 1, device, "A");
-    reply(&mut host, device, load.key, Ok(loaded()));
-    peer.frame(&mut host, 1, 1);
-    peer.send(&mut host, 3, 2, 0, Op::Inspect);
-    let report = next(&mut host, device);
-    assert!(matches!(report.action, Action::Report));
-    host.handle(Event::Completed(Reply {
+    reply_with_stats(
+        &mut host,
         device,
-        key: report.key,
-        result: Ok(Outcome::Ack),
-        stats: Stats {
+        load.key,
+        Ok(loaded()),
+        Stats {
             resident_bytes: u64::MAX,
             peak_bytes: u64::MAX,
             adapter: Some(wire::Adapter {
@@ -684,9 +1018,9 @@ fn inspect_reserves_adapter_details_before_device_initialization() {
                 device: u32::MAX,
             }),
         },
-    }))
-    .expect("report");
-    host.advance();
+    );
+    peer.frame(&mut host, 1, 1);
+    peer.send(&mut host, 3, 2, 0, Op::Inspect);
     let bytes = peer.frame(&mut host, 2, 1);
     let body: serde_json::Value = serde_json::from_slice(&bytes[28..]).expect("inspection");
     let adapter = &body["devices"][0]["adapter"];
@@ -722,7 +1056,8 @@ fn concurrent_admission_reserves_worst_case_inspect_and_reclaims_exact_charge() 
     let mut large = "a".repeat(remaining + 1);
     let a = peer.start_load(&mut host, 1, CPU, first);
     let b = peer.start_load(&mut host, 2, OTHER, &large);
-    peer.send(&mut host, 3, 3, 0, Op::Inspect);
+    let empty = peer.inspect(&mut host, 3);
+    assert!(empty["models"].as_array().expect("models").is_empty());
     reply(&mut host, CPU, a.key, Ok(loaded()));
     reply(&mut host, OTHER, b.key, Ok(loaded()));
     peer.frame(&mut host, 1, 1);
@@ -730,15 +1065,14 @@ fn concurrent_admission_reserves_worst_case_inspect_and_reclaims_exact_charge() 
     assert!(poll(&mut host, CPU).is_none());
     let cleanup = next(&mut host, OTHER);
     assert!(matches!(cleanup.action, Action::Unload(id) if id == large));
+    peer.send(&mut host, 3, 8, 0, Op::Inspect);
+    let bytes = peer.frame(&mut host, 8, 1);
+    assert!(bytes.len() - 28 <= host.inspect_bytes);
+    let body: serde_json::Value = serde_json::from_slice(&bytes[28..]).expect("inspection");
+    assert_eq!(body["models"].as_array().expect("models").len(), 1);
+    assert_eq!(body["models"][0]["model_id"], first);
     reply(&mut host, OTHER, cleanup.key, Ok(Outcome::Ack));
     peer.error(&mut host, 2, "resource_limit");
-    for device in [CPU, OTHER] {
-        let report = next(&mut host, device);
-        assert!(matches!(report.action, Action::Report));
-        reply(&mut host, device, report.key, Ok(Outcome::Ack));
-    }
-    let bytes = peer.frame(&mut host, 3, 1);
-    assert!(bytes.len() - 28 <= host.inspect_bytes);
     assert_eq!(host.inspect_bytes, baseline + entry(first, CPU));
     large.truncate(remaining);
     let retry = peer.start_load(&mut host, 4, OTHER, &large);
@@ -747,10 +1081,6 @@ fn concurrent_admission_reserves_worst_case_inspect_and_reclaims_exact_charge() 
     assert_eq!(host.inspect_bytes, wire::MAX_PAYLOAD);
     peer.open(&mut host, 5, first);
     peer.send(&mut host, 3, 6, 0, Op::Inspect);
-    for device in [CPU, OTHER] {
-        let report = next(&mut host, device);
-        reply(&mut host, device, report.key, Ok(Outcome::Ack));
-    }
     let bytes = peer.frame(&mut host, 6, 1);
     assert_eq!(
         bytes.len() - 28,

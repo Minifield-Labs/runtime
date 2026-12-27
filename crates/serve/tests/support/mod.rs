@@ -14,7 +14,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -71,15 +71,19 @@ pub fn command(socket: &Path) -> Command {
 }
 
 pub struct Server {
-    _process: Process,
+    process: Process,
     dir: Directory,
     timeout: Duration,
 }
 
-impl Server {
-    pub fn start(limits: &[(&str, u64)], total: usize, per_model: usize) -> Result<Self> {
-        let dir = Directory::new()?;
-        let mut cmd = command(&dir.0.join("s"));
+impl Process {
+    pub fn start(
+        socket: &Path,
+        limits: &[(&str, u64)],
+        total: usize,
+        per_model: usize,
+    ) -> Result<Self> {
+        let mut cmd = command(socket);
         for (device, bytes) in limits {
             cmd.arg("--memory-limit").arg(format!("{device}={bytes}"));
         }
@@ -95,6 +99,31 @@ impl Server {
             let _ = tx.send(pipe.read_exact(&mut ready).map(|()| ready));
         });
         assert_eq!(&rx.recv_timeout(WAIT)??, b"ready\n");
+        Ok(process)
+    }
+
+    pub fn stop(&mut self, signal: &str) -> Result {
+        let sent = Command::new("kill")
+            .args(["-s", signal])
+            .arg(self.0.id().to_string())
+            .status()?;
+        assert!(sent.success());
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(status) = self.0.try_wait()? {
+                assert_eq!(status.code(), Some(0), "{signal}: {status}");
+                return Ok(());
+            }
+            assert!(Instant::now() < deadline, "no exit on {signal}");
+            thread::yield_now();
+        }
+    }
+}
+
+impl Server {
+    pub fn start(limits: &[(&str, u64)], total: usize, per_model: usize) -> Result<Self> {
+        let dir = Directory::new()?;
+        let process = Process::start(&dir.0.join("s"), limits, total, per_model)?;
         // First real hardware use can include shader or kernel compilation.
         let timeout = if limits.iter().any(|&(device, _)| device != "cpu") {
             Duration::from_secs(120)
@@ -102,7 +131,7 @@ impl Server {
             WAIT
         };
         Ok(Self {
-            _process: process,
+            process,
             dir,
             timeout,
         })
@@ -113,13 +142,13 @@ impl Server {
     }
 
     pub fn connect(&self) -> Result<Client> {
-        let io = UnixStream::connect(self.path("s"))?;
-        io.set_read_timeout(Some(self.timeout))?;
-        io.set_write_timeout(Some(self.timeout))?;
-        Ok(Client {
-            io,
-            next: 0x0102_0304_0506_0708,
-        })
+        Client::connect(&self.path("s"), self.timeout)
+    }
+
+    pub fn terminate(mut self) -> Result {
+        self.process.stop("TERM")?;
+        assert!(!self.path("s").try_exists()?, "socket survived SIGTERM");
+        Ok(())
     }
 }
 
@@ -186,15 +215,30 @@ pub struct Client {
 }
 
 impl Client {
+    pub fn connect(socket: &Path, timeout: Duration) -> Result<Self> {
+        let io = UnixStream::connect(socket)?;
+        io.set_read_timeout(Some(timeout))?;
+        io.set_write_timeout(Some(timeout))?;
+        Ok(Self {
+            io,
+            next: 0x0102_0304_0506_0708,
+        })
+    }
+
     pub fn send(&mut self, op: u8, session: u64, body: &impl Serialize) -> Result<u64> {
         let id = self.next;
         self.next += 1;
+        self.send_as(id, op, session, body)?;
+        Ok(id)
+    }
+
+    pub fn send_as(&mut self, id: u64, op: u8, session: u64, body: &impl Serialize) -> Result {
         let data = serde_json::to_vec(body)?;
         let len = u32::try_from(data.len())?;
         assert!((2..=LIMIT).contains(&len));
         self.io.write_all(&header(op, id, session, len))?;
         self.io.write_all(&data)?;
-        Ok(id)
+        Ok(())
     }
 
     pub fn read(&mut self) -> Result<Frame> {
@@ -294,6 +338,14 @@ impl Client {
 
     /// One simultaneous readiness event. Count terminals separately from actual publications.
     pub fn release(&mut self, streams: &[Stream]) -> Result<Vec<(u64, Vec<f32>)>> {
+        self.release_with(streams, logits)
+    }
+
+    pub fn release_with(
+        &mut self,
+        streams: &[Stream],
+        scores: impl Fn(Value) -> Result<Vec<f32>>,
+    ) -> Result<Vec<(u64, Vec<f32>)>> {
         let grants: Vec<_> = streams
             .iter()
             .map(|s| json!({"request_id":s.id,"credits":s.steps}))
@@ -322,7 +374,7 @@ impl Client {
                 frame.check(GENERATE, stream.id, stream.session, CHUNK);
                 counts[i] += 1;
                 assert!(counts[i] <= stream.steps);
-                chunks.push((stream.id, logits(frame.body)?));
+                chunks.push((stream.id, scores(frame.body)?));
             } else {
                 frame.ack(GENERATE, stream.id, stream.session);
                 assert_eq!(counts[i], stream.steps);
@@ -374,11 +426,15 @@ pub struct Bundle {
 
 impl Bundle {
     pub fn new(hybrid: bool, tokens: bool) -> Self {
+        Self::with_ffn(hybrid, tokens, WIDTH)
+    }
+
+    pub fn with_ffn(hybrid: bool, tokens: bool, intermediate: usize) -> Self {
         let mut bundle = Self {
             config: Value::Null,
             tensors: BTreeMap::new(),
         };
-        bundle.config = bundle.tower("", hybrid);
+        bundle.config = bundle.tower("", hybrid, intermediate);
         if tokens {
             bundle.config["vocab_size"] = json!(VOCAB);
             bundle.config["tie_word_embeddings"] = json!(true);
@@ -410,9 +466,9 @@ impl Bundle {
         );
     }
 
-    pub fn tower(&mut self, prefix: &str, hybrid: bool) -> Value {
+    pub fn tower(&mut self, prefix: &str, hybrid: bool, intermediate: usize) -> Value {
         let mut config = json!({
-            "hidden_size":WIDTH,"intermediate_size":WIDTH,"block_auto_adjust_ff_dim":false,
+            "hidden_size":WIDTH,"intermediate_size":intermediate,"block_auto_adjust_ff_dim":false,
             "layer_types":["full_attention"],"num_hidden_layers":1,
             "num_attention_heads":1,"num_key_value_heads":1,"head_dim":WIDTH,
             "norm_eps":1e-5,"rope_theta":10000.0,"max_position_embeddings":CONTEXT,
@@ -435,11 +491,12 @@ impl Bundle {
             for role in ["operator_norm", "ffn_norm"] {
                 self.tensor(&format!("{stem}.{role}.weight"), &[WIDTH]);
             }
-            for role in ["w1", "w2", "w3"] {
-                self.tensor(
-                    &format!("{stem}.feed_forward.{role}.weight"),
-                    &[WIDTH, WIDTH],
-                );
+            for (role, shape) in [
+                ("w1", [intermediate, WIDTH]),
+                ("w2", [WIDTH, intermediate]),
+                ("w3", [intermediate, WIDTH]),
+            ] {
+                self.tensor(&format!("{stem}.feed_forward.{role}.weight"), &shape);
             }
         }
         let stem = format!("{prefix}model.layers.{last}.self_attn");

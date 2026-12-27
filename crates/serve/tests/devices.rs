@@ -118,7 +118,9 @@ fn parity(accelerator: &str) -> Result {
     client.release(&[solo])?;
     client.close(sessions[1])?;
     client.unload(accelerator)?;
-    Ok(())
+    // Unload releases weights, not the backend. Exercise device-lane teardown
+    // and require a clean process exit before the test directory disappears.
+    server.terminate()
 }
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -142,7 +144,7 @@ fn cuda_zero_and_unavailable_ordinal_do_not_fall_back() -> Result {
         "invalid_request",
     )?;
     assert_eq!(client.inspect()?["models"], json!([]));
-    Ok(())
+    server.terminate()
 }
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]

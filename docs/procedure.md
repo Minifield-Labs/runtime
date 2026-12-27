@@ -37,7 +37,7 @@ Hosted CI covers portable checks and WASM compilation. Hardware release evidence
 
 ## Unix server gate
 
-Review the [socket protocol](serve-protocol.md) against the [version 1 schema](serve-v1.schema.json), including header offsets, lengths, flags, operation tags and payloads. The schema bytes are immutable. Independently compare their SHA-256 with the reviewed literal in `crates/serve/tests/protocol.rs`; don't refresh the pin to clear a failure. An incompatible change needs a new version and a separate pin. The server schema is outside `contracts/`; don't change the existing contract lock for it.
+Review the [socket protocol](serve-protocol.md) against the [version 1 schema](serve-v1.schema.json), including header offsets, lengths, flags, operation tags and payloads. Independently compare the exact schema bytes' SHA-256 with the reviewed literal in `crates/serve/tests/protocol.rs`; don't refresh the pin to clear a failure. Check that optional GGUF fields leave existing v1 requests valid without changing framing. An incompatible change needs a new version and a separate pin. The server schema is outside `contracts/`; don't change the existing contract lock for it.
 
 On Unix, run the server tests and feature checks in addition to `ci` and `wasm`:
 
@@ -51,7 +51,12 @@ cargo +1.89.0 check --locked -p minifield-serve --features wgpu
 cargo +1.89.0 check --locked -p minifield-serve --features metal
 ```
 
-Require the protocol pin, golden frames and real CPU socket cases to run. Check concurrent residency, budget recovery, isolation across clients, exact snapshot replay, cancellation with no credit, atomic grants, priority and equal-tier rotation across models. Run the same public operations against the newly built binary before release, in a fresh private directory with a short socket path. Check that disabled devices fail explicitly.
+Require the protocol pin, golden frames and real CPU socket cases to run. Repeat the public operations against the newly built binary before release:
+
+1. Follow the [Unix startup example](../README.md#serve-resident-models-on-unix) with a fresh mode-0700 directory and a short socket path. Specify both session caps and a positive byte budget per device. Wait for `ready` on stdout and verify socket mode `0600`. A disabled device or occupied path must fail startup without disturbing an existing listener.
+2. Check concurrent residency, budget recovery, isolation across clients and exact snapshot replay. During a slow load, require `Inspect` to return published models, session counts and last completed device reports without waiting or exposing the candidate. Check `Prefill` and `Generate` on another device before the load finishes. Wait for the load terminal before checking admission.
+3. Check cancellation with no credit, atomic grants, priority and equal-tier rotation across models. A stream waiting for its next poll must let ready peers and lower tiers run without consuming another credit. Reuse a request ID after success, recoverable error and cancellation, keeping the session open. For cancellation, wait for the target's terminal, not just the `Cancel` reply. Duplicating an outstanding ID must disconnect that client.
+4. Test `SIGINT` and `SIGTERM` while idle and with blocked clients. Require successful exit, closed connections and removal of the owned socket. Restart on the same path. If the entry was replaced, the replacement must survive shutdown. After an unhandled termination, verify the process is gone and the entry is its stale socket before unlinking it. Never clear the path unconditionally on startup.
 
 Run each applicable server gate on real hardware, alongside `scripts/check.sh gpu`, `gpu-metal` or `gpu-cuda` respectively:
 
@@ -131,6 +136,20 @@ predict codes wav || exit 1
 Require one finite score per vocabulary row and compare scores and argmax with the matching references. Direct codes test the decoder, not prediction: check mono 16-bit WAV headers, sample rate, exactly `frames * frame_stack * hop_length` samples and reference PCM. For conditioned synthesis use an input known to produce a non-EOS frame; an empty WAV doesn't demonstrate synthesis. Record unsupported paths separately. Repeat on each claimed device; compare `--repack-int8 true` against a reference for that lossy conversion, not byte equality with the default decode.
 
 With synthetic pairs, compare scalar KV counts with equivalent block arrays containing zeros for convolution. Compare raw frequencies and padded rotary masks with their explicit active widths. Use different input and output matrices so an accidental tie changes logits. Require inconsistent attention counts, a conflicting supplement, a missing required field, duplicate or unused weights and an aggregate asset limit one byte short to fail with a diagnostic and empty stdout.
+
+### Resident GGUF prediction checks
+
+Use the same inputs and references over [MFRT v1](serve-protocol.md). Send `Load` with `model_id`, `device`, primary `path`, `companion` and, only if needed, `companion_config`. Use server-local paths. Check the combined file sizes, including the supplement, against `2 × device budget + 16 MiB` and the supplement alone against 1 MiB. Repeat with `repack_int8` omitted and `true`, checking scores against the matching reference and comparing `Inspect` model `resident_bytes` on eligible weights. Also check a single GGUF without companion fields. Reject a supplement alone or any GGUF option on a directory, including `repack_int8:false`. Failed loads must leave existing sessions usable.
+
+After `Load` succeeds, verify the device and declared inputs and outputs with `Inspect`. For each supported path, `Open` a fresh session with room for the input and advancing steps. Send one `Prefill` field containing the corresponding JSON array. Use `priority:"Live"` and positive `credits` on `Generate`; replenish with `Credit` as needed. Read through the separate final reply, then `Close`.
+
+| Prefill | Generate fields | Comparison |
+| --- | --- | --- |
+| `tokens` or `mel` | `{"output":"logits","max_steps":1}` | First raw score vector against CLI logits. Unlike the CLI score query, this also advances the session. |
+| `tokens` | `{"output":"pcm","max_steps":1,"finish":true}` | One predicted frame plus tail against conditioned synthesis. |
+| `codes` | `{"output":"pcm","finish":true}` | All submitted frames plus tail, without prediction. |
+
+For both audio paths, check the reported sample rate and concatenate signed 16-bit samples in chunk order. Compare with the WAV data, not its header. A terminal is not a PCM chunk.
 
 ## Browser gate
 

@@ -1,3 +1,13 @@
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    io::Errno,
+    net::{SendFlags, send},
+};
+use signal_hook::{
+    SigId,
+    consts::signal::{SIGINT, SIGTERM},
+    low_level::{pipe, unregister},
+};
 use std::{
     collections::{BTreeMap, HashSet},
     ffi::OsString,
@@ -10,12 +20,12 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, SyncSender, sync_channel},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -28,7 +38,6 @@ use crate::{
 mod tests;
 
 const MAX_CONNECTIONS: usize = 64;
-const MAX_IDS: usize = 1_048_576;
 const EVENT_CAPACITY: usize = 64;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -162,50 +171,114 @@ fn bind(path: &Path) -> io::Result<(UnixListener, SocketFile)> {
     Ok((listener, file))
 }
 
+struct Signal(SigId);
+
+impl Drop for Signal {
+    fn drop(&mut self) {
+        unregister(self.0);
+    }
+}
+
 pub(crate) fn run() -> io::Result<()> {
     let config = parse_args(std::env::args_os().skip(1))?;
     coordinator::check_config(&config)?;
+    // Register before binding. Both handlers wake the same blocking accept
+    // poll; unregistering them also closes its write end on any other exit.
+    let (watch, wake) = UnixStream::pair()?;
+    wake.set_nonblocking(true)?;
+    let signals = [
+        Signal(pipe::register(SIGINT, wake.try_clone()?)?),
+        Signal(pipe::register(SIGTERM, wake)?),
+    ];
     let (listener, _socket) = bind(&config.socket)?;
+    listener.set_nonblocking(true)?;
     let (events, rx) = sync_channel(EVENT_CAPACITY);
     let mut clients = Clients::new(events.clone());
-    thread::Builder::new()
-        .name("accept".into())
-        .spawn(move || {
-            if let Err(error) = clients.listen(&listener) {
-                let _ = clients.events.send(Event::ListenerFailed(error));
-            }
-        })?;
-    {
-        let mut stdout = io::stdout().lock();
-        writeln!(stdout, "ready")?;
-        stdout.flush()?;
-    }
-    coordinator::run(config, rx, events)
+    thread::scope(|scope| {
+        let _signals = signals;
+        let _accept = thread::Builder::new()
+            .name("accept".into())
+            .spawn_scoped(scope, || clients.serve(&listener, &watch))?;
+        // Even if announcing readiness fails, release blocked event producers
+        // before waking and joining the acceptor, then dropping Clients.
+        let inbox = rx;
+        {
+            let mut stdout = io::stdout().lock();
+            writeln!(stdout, "ready")?;
+            stdout.flush()?;
+        }
+        coordinator::run(config, inbox, events)
+    })
 }
 
 struct Clients {
     events: SyncSender<Event>,
-    active: Arc<AtomicUsize>,
+    workers: Vec<Workers>,
     last_id: u64,
+}
+
+impl Drop for Clients {
+    fn drop(&mut self) {
+        // Includes both registrations still queued and fatal replies already
+        // removed from the coordinator. Wake every socket before any join.
+        for workers in &self.workers {
+            if let Some(link) = workers.link.upgrade() {
+                link.shutdown();
+            }
+        }
+    }
+}
+
+struct Workers {
+    link: Weak<Connection>,
+    threads: [Option<thread::JoinHandle<()>>; 2],
+}
+
+impl Drop for Workers {
+    fn drop(&mut self) {
+        for worker in self.threads.iter_mut().filter_map(Option::take) {
+            let _ = worker.join();
+        }
+    }
 }
 
 impl Clients {
     fn new(events: SyncSender<Event>) -> Self {
         Self {
             events,
-            active: Arc::new(AtomicUsize::new(0)),
+            workers: Vec::new(),
             last_id: 0,
         }
     }
 
-    fn listen(&mut self, listener: &UnixListener) -> io::Result<()> {
+    fn serve(&mut self, listener: &UnixListener, watch: &UnixStream) {
+        let event = match self.listen(listener, watch) {
+            Ok(()) => Event::Shutdown,
+            Err(error) => Event::ListenerFailed(error),
+        };
+        let _ = self.events.send(event);
+    }
+
+    fn listen(&mut self, listener: &UnixListener, watch: &UnixStream) -> io::Result<()> {
+        let mut fds = [
+            PollFd::new(listener, PollFlags::IN),
+            PollFd::new(watch, PollFlags::IN),
+        ];
         loop {
+            match poll(&mut fds, None) {
+                Err(Errno::INTR) => continue,
+                Err(error) => return Err(error.into()),
+                Ok(_) if !fds[1].revents().is_empty() => return Ok(()),
+                Ok(_) => {}
+            }
             let stream = match listener.accept() {
                 Ok((stream, _)) => stream,
                 Err(error)
                     if matches!(
                         error.kind(),
-                        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+                        io::ErrorKind::Interrupted
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::WouldBlock
                     ) =>
                 {
                     continue;
@@ -223,9 +296,15 @@ impl Clients {
     }
 
     fn attach(&mut self, stream: UnixStream) -> io::Result<()> {
-        // Only the acceptor increments this count. Excess connections close here,
-        // before allocating a queue, starting workers or registering a client.
-        if self.active.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
+        // Bound both live links and retained handles, including during churn.
+        self.workers.retain(|workers| {
+            workers
+                .threads
+                .iter()
+                .flatten()
+                .any(|worker| !worker.is_finished())
+        });
+        if self.workers.len() >= MAX_CONNECTIONS {
             return Ok(());
         }
         let client = self
@@ -233,7 +312,9 @@ impl Clients {
             .checked_add(1)
             .ok_or_else(|| io::Error::other("client IDs exhausted"))?;
         self.last_id = client;
-        stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
+        // Darwin's send buffer wait checks O_NONBLOCK, not MSG_DONTWAIT.
+        // Set it once for both halves and wait for readiness outside locks.
+        stream.set_nonblocking(true)?;
         let (writer, frames) = sync_channel(WRITER_CAPACITY);
         self.events
             .send(Event::Connected {
@@ -242,20 +323,25 @@ impl Clients {
                 stream: stream.try_clone()?,
             })
             .map_err(|_| io::Error::other("coordinator stopped"))?;
-        self.active.fetch_add(1, Ordering::Relaxed);
         let connection = Arc::new(Connection {
             client,
             stream,
             events: self.events.clone(),
-            active: Arc::clone(&self.active),
+            ids: Mutex::new(HashSet::new()),
             fatal_framing: AtomicBool::new(false),
             disconnected: AtomicBool::new(false),
         });
-        if let Err(error) = connection.spawn(frames) {
+        let mut workers = Workers {
+            link: Arc::downgrade(&connection),
+            threads: [None, None],
+        };
+        let result = connection.spawn(frames, &mut workers);
+        // A writer may have started even if spawning the reader failed.
+        self.workers.push(workers);
+        if result.is_err() {
             connection.disconnect();
-            return Err(error);
         }
-        Ok(())
+        result
     }
 }
 
@@ -263,34 +349,39 @@ struct Connection {
     client: u64,
     stream: UnixStream,
     events: SyncSender<Event>,
-    active: Arc<AtomicUsize>,
+    // Only requests in the bounded event queue, coordinator and writer pipeline.
+    ids: Mutex<HashSet<u64>>,
     fatal_framing: AtomicBool,
     disconnected: AtomicBool,
 }
 
-impl Drop for Connection {
-    fn drop(&mut self) {
-        // One slot per connection, held until *both* worker references are gone.
-        self.active.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
 impl Connection {
-    fn spawn(self: &Arc<Self>, frames: Receiver<Frame>) -> io::Result<()> {
+    fn spawn(self: &Arc<Self>, frames: Receiver<Frame>, workers: &mut Workers) -> io::Result<()> {
         let writer = Arc::clone(self);
-        thread::Builder::new()
-            .name("writer".into())
-            .spawn(move || writer.write(frames))?;
+        workers.threads[0] = Some(
+            thread::Builder::new()
+                .name("writer".into())
+                .spawn(move || writer.write(frames))?,
+        );
         let reader = Arc::clone(self);
-        thread::Builder::new()
-            .name("reader".into())
-            .spawn(move || reader.read())?;
+        workers.threads[1] = Some(
+            thread::Builder::new()
+                .name("reader".into())
+                .spawn(move || reader.read())?,
+        );
         Ok(())
+    }
+
+    fn shutdown(&self) {
+        // On Darwin SHUT_RDWR stops at an already closed read half without
+        // sending EOF. In particular, fatal framing shuts down reads first.
+        let _ = self.stream.shutdown(Shutdown::Write);
+        let _ = self.stream.shutdown(Shutdown::Read);
     }
 
     fn disconnect(&self) {
         if !self.disconnected.swap(true, Ordering::Relaxed) {
-            let _ = self.stream.shutdown(Shutdown::Both);
+            self.shutdown();
             let _ = self.events.send(Event::Disconnected {
                 client: self.client,
             });
@@ -298,17 +389,21 @@ impl Connection {
     }
 
     fn read(&self) {
-        let mut ids = HashSet::new();
-        let mut stream = &self.stream;
+        let mut stream = self;
         let client = self.client;
         while let Ok(Some(item)) = wire::read(&mut stream) {
-            if matches!(&item, Err(rejection) if rejection.fatal) {
-                self.fatal_framing.store(true, Ordering::Release);
-            }
-            let (event, fatal) = match track_id(&mut ids, item) {
+            let Ok(mut ids) = self.ids.lock() else {
+                break;
+            };
+            let item = track_id(&mut ids, item);
+            drop(ids);
+            let (event, fatal) = match item {
                 Ok(request) => (Event::Request { client, request }, false),
                 Err(rejection) => (Event::Rejected { client, rejection }, rejection.fatal),
             };
+            if fatal {
+                self.fatal_framing.store(true, Ordering::Release);
+            }
             if self.events.send(event).is_err() {
                 break;
             }
@@ -321,10 +416,20 @@ impl Connection {
         self.disconnect();
     }
 
+    fn write_frame(&self, frame: &Frame) -> io::Result<()> {
+        let mut writer = FrameWriter {
+            link: self,
+            terminal: None,
+        };
+        frame.write_header(&mut writer)?;
+        writer.terminal = frame.terminal_id();
+        writer.write_all(frame.payload())
+    }
+
     fn write(&self, frames: Receiver<Frame>) {
-        let mut stream = &self.stream;
+        let stream = &self.stream;
         for frame in frames {
-            if frame.write_to(&mut stream).is_err()
+            if self.write_frame(&frame).is_err()
                 || self
                     .events
                     .send(Event::Written {
@@ -339,10 +444,79 @@ impl Connection {
         // A fatal header leaves its body unread. On Linux, closing with queued
         // input can reset the peer instead of delivering EOF after our error.
         // Only after the final write, discard buffered bytes without waiting.
-        if self.fatal_framing.load(Ordering::Acquire) && stream.set_nonblocking(true).is_ok() {
+        if self.fatal_framing.load(Ordering::Acquire) {
             let _ = io::copy(&mut stream.take(wire::MAX_PAYLOAD as u64), &mut io::sink());
         }
         self.disconnect();
+    }
+}
+
+impl Read for &Connection {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match (&self.stream).read(bytes) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    poll(&mut [PollFd::new(&self.stream, PollFlags::IN)], None)?;
+                }
+                result => return result,
+            }
+        }
+    }
+}
+
+struct FrameWriter<'a> {
+    link: &'a Connection,
+    terminal: Option<u64>,
+}
+
+impl Write for FrameWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        // rustix does not expose the named NOSIGNAL flag on Darwin.
+        let flags = SendFlags::from_bits_retain(libc::MSG_NOSIGNAL.cast_unsigned());
+        let transmit = || send(&self.link.stream, bytes, flags);
+        let mut blocked = None;
+        loop {
+            let result = if let Some(id) = self.terminal {
+                // The peer can reuse the ID before Written reaches the host.
+                // Serialize registration with only the nonblocking send that
+                // publishes the terminal, never the readiness wait.
+                let mut ids = self
+                    .link
+                    .ids
+                    .lock()
+                    .map_err(|_| io::Error::other("request tracking failed"))?;
+                let result = transmit();
+                if result == Ok(bytes.len()) {
+                    ids.remove(&id);
+                }
+                result
+            } else {
+                transmit()
+            };
+            match result {
+                Err(Errno::AGAIN) => {
+                    wait_writable(&self.link.stream, *blocked.get_or_insert_with(Instant::now))?;
+                }
+                Err(Errno::INTR) => {}
+                other => return other.map_err(Into::into),
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        (&self.link.stream).flush()
+    }
+}
+
+fn wait_writable(stream: &UnixStream, since: Instant) -> io::Result<()> {
+    let remaining = WRITE_TIMEOUT
+        .checked_sub(since.elapsed())
+        .ok_or(io::ErrorKind::TimedOut)?;
+    let timeout = Timespec::try_from(remaining).map_err(|_| io::ErrorKind::InvalidInput)?;
+    match poll(&mut [PollFd::new(stream, PollFlags::OUT)], Some(&timeout)) {
+        Ok(0) => Err(io::ErrorKind::TimedOut.into()),
+        Ok(_) | Err(Errno::INTR) => Ok(()),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -356,18 +530,12 @@ fn track_id(
         Err(rejection) => rejection.header,
     };
     // Recoverable errors also occupy their IDs. Zero is already rejected by the codec.
-    let code = if header.request_id == 0 {
+    if header.request_id == 0 || ids.insert(header.request_id) {
         return item;
-    } else if ids.len() == MAX_IDS {
-        Fault::ResourceLimit
-    } else if ids.insert(header.request_id) {
-        return item;
-    } else {
-        Fault::InvalidRequest
-    };
+    }
     Err(Rejection {
         header,
-        code,
+        code: Fault::InvalidRequest,
         fatal: true,
     })
 }

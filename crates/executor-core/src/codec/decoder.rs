@@ -74,7 +74,6 @@ impl<B: EncoderOps> DecoderState<B> {
 
 struct Decoder<B: EncoderOps> {
     config: CodecConfig,
-    sequence: SequenceExecutor<B>,
     weights: Rc<MediaWeights<B>>,
     // Each scheduler turn borrows this for at most one transform, never across a poll.
     transform: RefCell<IstftPlan>,
@@ -83,6 +82,7 @@ struct Decoder<B: EncoderOps> {
 
 pub(crate) struct FsqWaveformDecoder<B: EncoderOps> {
     shared: Rc<Decoder<B>>,
+    sequence: SequenceExecutor<B>,
 }
 
 impl<B: EncoderOps> FsqWaveformDecoder<B> {
@@ -102,9 +102,9 @@ impl<B: EncoderOps> FsqWaveformDecoder<B> {
         let transform = RefCell::new(IstftPlan::new(config.n_fft, config.hop_length)?);
         let spectral_width = 2 * (config.n_fft as usize / 2 + 1);
         Ok(Self {
+            sequence,
             shared: Rc::new(Decoder {
                 config,
-                sequence,
                 weights,
                 transform,
                 spectral_width,
@@ -112,8 +112,17 @@ impl<B: EncoderOps> FsqWaveformDecoder<B> {
         })
     }
 
+    /// Only the causal cache domain changes; projections and the transform stay shared.
+    pub(crate) fn limited_view(&self, max_rows: u64) -> Result<Self> {
+        let rows = max_rows.min(self.sequence.limits().max_logical_tokens);
+        Ok(Self {
+            shared: Rc::clone(&self.shared),
+            sequence: self.sequence.limited_view(rows)?,
+        })
+    }
+
     pub(crate) fn executor(&self) -> &SequenceExecutor<B> {
-        &self.shared.sequence
+        &self.sequence
     }
 
     pub(crate) fn config(&self) -> &CodecConfig {
@@ -158,6 +167,7 @@ impl<B: EncoderOps> FsqWaveformDecoder<B> {
         Ok(DecodeTask {
             active: Some(Staged {
                 decoder: Rc::clone(&self.shared),
+                sequence: self.sequence.fork_view(),
                 state: state.clone(),
                 stage: Stage::Input(input),
             }),
@@ -252,6 +262,7 @@ enum Stage<B: EncoderOps> {
 
 struct Staged<B: EncoderOps> {
     decoder: Rc<Decoder<B>>,
+    sequence: SequenceExecutor<B>,
     state: DecoderState<B>,
     stage: Stage<B>,
 }
@@ -273,7 +284,7 @@ impl<B: EncoderOps> Staged<B> {
                 for _ in 1..config.frame_stack {
                     rows.extend_from_within(..width);
                 }
-                let forward = decoder.sequence.forward_embeddings(
+                let forward = self.sequence.forward_embeddings(
                     self.state.prefix.as_ref(),
                     rows,
                     SequenceOutput::Hidden,
@@ -323,7 +334,7 @@ impl<B: EncoderOps> Staged<B> {
                 if end != spectra.len() {
                     return Ok(None);
                 }
-                decoder.sequence.validate_live()?;
+                self.sequence.validate_live()?;
                 decoder.weights.validate_live()?;
                 #[cfg(test)]
                 {

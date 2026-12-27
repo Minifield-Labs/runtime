@@ -153,7 +153,7 @@ pub struct Session<B: EncoderOps> {
 impl<B: EncoderOps> Session<B> {
     pub(super) fn new(graph: Rc<Graph<B>>, limits: SessionLimits) -> Result<Self> {
         Ok(Self {
-            views: Views::new(&graph)?,
+            views: Views::new(&graph, limits)?,
             graph,
             limits,
             state: State::empty(),

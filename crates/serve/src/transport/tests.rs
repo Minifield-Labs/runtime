@@ -1,6 +1,10 @@
 use super::*;
 use crate::wire::Header;
-use std::{error::Error, os::unix::fs::DirBuilderExt, sync::mpsc::RecvTimeoutError};
+use std::{
+    error::Error,
+    os::unix::fs::DirBuilderExt,
+    sync::{atomic::AtomicUsize, mpsc::RecvTimeoutError},
+};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -202,6 +206,64 @@ fn inspect(link: &mut Link, events: &Receiver<Event>) -> TestResult<Header> {
 }
 
 #[test]
+fn closing_the_wakeup_pipe_stops_an_idle_acceptor_without_connecting() -> TestResult {
+    let dir = PrivateDir::new()?;
+    let (listener, _file) = bind(&dir.0.join("s"))?;
+    let (watch, wake) = UnixStream::pair()?;
+    let (tx, rx) = sync_channel(1);
+    let mut clients = Clients::new(tx);
+    thread::scope(|scope| -> TestResult {
+        let accept = scope.spawn(|| clients.serve(&listener, &watch));
+        drop(wake);
+        assert!(matches!(rx.recv_timeout(DEADLINE)?, Event::Shutdown));
+        accept.join().map_err(|_| "acceptor panicked")?;
+        Ok(())
+    })
+}
+
+#[test]
+fn shutdown_joins_partial_reads_unregistered_peers_and_stalled_fatal_replies() -> TestResult {
+    let (tx, rx) = sync_channel(1);
+    let mut clients = Clients::new(tx);
+    let mut active = connect(&mut clients, &rx, false)?;
+    active.client.write_all(b"MF")?;
+
+    // A fatal rejection removes this link from the coordinator before its
+    // writer can send the final error. Keep its peer's receive buffer full.
+    let mut fatal = connect(&mut clients, &rx, true)?;
+    let mut invalid = INSPECT.to_vec();
+    invalid[4] = 2;
+    fatal.client.write_all(&invalid)?;
+    let Event::Rejected { rejection, .. } = rx.recv_timeout(DEADLINE)? else {
+        return Err("expected fatal rejection".into());
+    };
+    assert!(rejection.fatal);
+    fatal
+        .writer
+        .try_send(wire::error(rejection.header, rejection.code))?;
+    fatal.control.shutdown(Shutdown::Read)?;
+    drop(fatal.writer);
+
+    // The last Connected is still queued when the coordinator shuts down.
+    let (server, mut waiting) = UnixStream::pair()?;
+    waiting.set_read_timeout(Some(DEADLINE))?;
+    clients.attach(server)?;
+    drop(rx);
+    drop(active.writer);
+    let (done, finished) = sync_channel(1);
+    let cleanup = thread::spawn(move || {
+        drop(clients);
+        let _ = done.send(());
+    });
+    finished.recv_timeout(DEADLINE)?;
+    cleanup.join().map_err(|_| "transport cleanup panicked")?;
+    assert_eq!(active.client.read(&mut [0])?, 0);
+    assert_eq!(waiting.read(&mut [0])?, 0);
+    assert!(io::copy(&mut fatal.client, &mut io::sink())? > 0);
+    Ok(())
+}
+
+#[test]
 fn short_socket_reads_preserve_frame_boundaries_and_isolate_truncation() -> TestResult {
     let (tx, rx) = sync_channel(EVENT_CAPACITY);
     let mut clients = Clients::new(tx);
@@ -220,6 +282,76 @@ fn short_socket_reads_preserve_frame_boundaries_and_isolate_truncation() -> Test
     assert!(
         matches!(rx.recv_timeout(DEADLINE)?, Event::Rejected { client, rejection } if client == healthy.id && rejection.fatal && rejection.code == Fault::InvalidRequest)
     );
+    Ok(())
+}
+
+#[test]
+fn recoverable_error_frees_its_id_before_writer_credit_is_processed() -> TestResult {
+    let (tx, rx) = sync_channel(1);
+    let mut clients = Clients::new(tx);
+    let mut link = connect(&mut clients, &rx, false)?;
+    let mut invalid = INSPECT.to_vec();
+    invalid[6] = 1;
+    link.client.write_all(&invalid)?;
+    let Event::Rejected { rejection, .. } = rx.recv_timeout(DEADLINE)? else {
+        return Err("invalid request was not rejected".into());
+    };
+    assert!(!rejection.fatal);
+    assert_eq!(rejection.code, Fault::InvalidRequest);
+    let frame = wire::error(rejection.header, rejection.code);
+    let length = 28 + u64::try_from(frame.payload().len())?;
+    link.writer.try_send(frame)?;
+    let read = io::copy(&mut (&link.client).take(length), &mut io::sink())?;
+    assert_eq!(read, length);
+
+    // Reuse the ID as soon as the last byte arrives. The two workers may
+    // post their events in either order; neither depends on consuming Written.
+    link.client.write_all(INSPECT)?;
+    let mut written = false;
+    let mut accepted = false;
+    for _ in 0..2 {
+        match rx.recv_timeout(DEADLINE)? {
+            Event::Written { client } if client == link.id => written = true,
+            Event::Request { client, request } if client == link.id => {
+                assert_eq!(request.header.request_id, rejection.header.request_id);
+                accepted = true;
+            }
+            _ => return Err("reuse after a complete terminal was rejected".into()),
+        }
+    }
+    assert!(written && accepted);
+    Ok(())
+}
+
+#[test]
+fn partial_terminal_keeps_id_active_without_blocking_other_requests() -> TestResult {
+    let (tx, rx) = sync_channel(EVENT_CAPACITY);
+    let mut clients = Clients::new(tx);
+    let mut link = connect(&mut clients, &rx, false)?;
+    rustix::net::sockopt::set_socket_send_buffer_size(&link.control, 4096)?;
+    let header = inspect(&mut link, &rx)?;
+    let body = serde_json::json!({"model_id": "x".repeat(1 << 20)});
+    let frame = wire::success(header, &body).map_err(|_| "could not encode large reply")?;
+    link.writer.try_send(frame)?;
+    // Leave the large body stalled after the header and first payload byte.
+    let mut prefix = [0; 29];
+    link.client.read_exact(&mut prefix)?;
+    assert_eq!(prefix[28], b'{');
+
+    let mut other = INSPECT.to_vec();
+    other[8] = 2;
+    link.client.write_all(&other)?;
+    assert!(matches!(
+        rx.recv_timeout(DEADLINE)?,
+        Event::Request { request, .. } if request.header.request_id == 2
+    ));
+    link.client.write_all(INSPECT)?;
+    assert!(matches!(
+        rx.recv_timeout(DEADLINE)?,
+        Event::Rejected { rejection, .. } if rejection.fatal
+            && rejection.code == Fault::InvalidRequest && rejection.header == header
+    ));
+    link.control.shutdown(Shutdown::Both)?;
     Ok(())
 }
 

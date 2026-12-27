@@ -73,15 +73,15 @@ pub(crate) fn spawn(
     owner: u64,
     bytes: u64,
     events: SyncSender<Event>,
-) -> io::Result<SyncSender<Work>> {
+) -> io::Result<(SyncSender<Work>, thread::JoinHandle<()>)> {
     let (tx, commands) = sync_channel(1);
     let worker = Worker {
         device,
         commands,
         events,
     };
-    thread::Builder::new().spawn(move || worker.run(owner, bytes))?;
-    Ok(tx)
+    let handle = thread::Builder::new().spawn(move || worker.run(owner, bytes))?;
+    Ok((tx, handle))
 }
 
 struct Worker {
@@ -133,7 +133,7 @@ impl Worker {
             });
         }
         for work in &self.commands {
-            if !self.uninitialized(&work, Fault::Unsupported) {
+            if !self.reply(work.key, Err(Fault::Unsupported), Stats::default()) {
                 break;
             }
         }
@@ -150,15 +150,6 @@ impl Worker {
             .is_ok()
     }
 
-    fn uninitialized(&self, work: &Work, fault: Fault) -> bool {
-        let result = if matches!(work.action, Action::Report) {
-            Ok(Outcome::Ack)
-        } else {
-            Err(fault)
-        };
-        self.reply(work.key, result, Stats::default())
-    }
-
     fn serve<B: EncoderOps + 'static>(
         &self,
         initialize: impl Fn() -> Result<Lane<B>, ExecutorError>,
@@ -167,16 +158,11 @@ impl Worker {
         for work in &self.commands {
             let lane = if let Some(lane) = &mut lane {
                 lane
-            } else if matches!(work.action, Action::Report) {
-                if !self.reply(work.key, Ok(Outcome::Ack), Stats::default()) {
-                    break;
-                }
-                continue;
             } else {
                 match initialize() {
                     Ok(initialized) => lane.insert(initialized),
                     Err(error) => {
-                        if !self.uninitialized(&work, error.into()) {
+                        if !self.reply(work.key, Err(error.into()), Stats::default()) {
                             break;
                         }
                         continue;
@@ -184,7 +170,12 @@ impl Worker {
                 }
             };
             let key = work.key;
-            let result = lane.execute(work);
+            // CPU fences and readbacks are immediately ready. An unfinished
+            // quantum there yields to the scheduler without a device wait.
+            let result = match lane.execute(work) {
+                Ok(Outcome::Pending) if self.device == Device::Cpu => Ok(Outcome::Yielded),
+                other => other,
+            };
             // Never acknowledge an operation with fabricated device counters. A
             // lost accounting arena invalidates the lane, not just one request.
             let Ok(stats) = lane.stats() else {
@@ -246,8 +237,7 @@ impl<B: EncoderOps + 'static> Lane<B> {
             action,
         } = work;
         match action {
-            Action::Report => {}
-            Action::Load { model_id, path } => {
+            Action::Load { model_id, source } => {
                 if self.models.contains_key(&model_id)
                     || self.loading.values().any(|load| load.id == model_id)
                 {
@@ -257,7 +247,7 @@ impl<B: EncoderOps + 'static> Lane<B> {
                 self.loading
                     .try_reserve(1)
                     .map_err(|_| Fault::ResourceLimit)?;
-                let (source, options) = assets::read(&path, self.bytes)?;
+                let (source, options) = assets::read(&source, self.bytes)?;
                 let task = BundleLoadTask::new(Rc::clone(&self.backend), source, options)?;
                 self.loading.insert(key, Loading { id: model_id, task });
                 return self.poll_load(key);

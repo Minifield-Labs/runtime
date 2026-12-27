@@ -1,6 +1,6 @@
 //! Closed JSON object shapes and the lossless conversion to and from session types.
 
-use super::{Fault, MAX_PAYLOAD, MAX_TOKENS, Op, Priority, SCORE_BYTES};
+use super::{Fault, LoadSource, MAX_PAYLOAD, MAX_TOKENS, Op, Priority, SCORE_BYTES};
 use minifield_engine_api::EncoderSegments;
 use minifield_executor_core::{
     EncoderInput, PointerAnswer, PointerOutput, PointerQuestion, PointerQuestionKind,
@@ -17,6 +17,7 @@ use std::{
     fmt,
     marker::PhantomData,
     num::{NonZeroU32, NonZeroU64},
+    path::PathBuf,
 };
 
 // Derived struct deserializers also accept positional arrays. Require a map
@@ -62,6 +63,20 @@ struct Load {
     model_id: String,
     path: String,
     device: String,
+    #[serde(default, deserialize_with = "present")]
+    companion: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    companion_config: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    repack_int8: Option<bool>,
+}
+
+fn source_path(path: String) -> Result<PathBuf, Fault> {
+    if path.is_empty() || path.contains('\0') {
+        Err(Fault::InvalidRequest)
+    } else {
+        Ok(path.into())
+    }
 }
 
 #[derive(Deserialize)]
@@ -121,12 +136,17 @@ pub(super) fn decode(op: u8, body: &[u8]) -> Result<Op, Fault> {
     match op {
         1 => {
             let load: Load = object(body)?;
-            if load.path.is_empty() || load.path.contains('\0') {
+            if load.companion_config.is_some() && load.companion.is_none() {
                 return Err(Fault::InvalidRequest);
             }
             Ok(Op::Load {
                 model_id: identifier(load.model_id)?,
-                path: load.path.into(),
+                source: LoadSource {
+                    path: source_path(load.path)?,
+                    companion: load.companion.map(source_path).transpose()?,
+                    companion_config: load.companion_config.map(source_path).transpose()?,
+                    repack_int8: load.repack_int8,
+                },
                 device: load.device.parse()?,
             })
         }

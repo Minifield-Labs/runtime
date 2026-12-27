@@ -1,5 +1,7 @@
 //! Portable inference contract forwarding.
 
+use minifield_engine_api::Conv2dStride2Spec;
+
 use super::{
     AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, DType, FenceRetirement,
     GatedShortConvSpec, GqaSpec, InferenceOps, PackedHeadSpec, Rc, RectCopy2d, ResourceReport,
@@ -334,6 +336,66 @@ impl InferenceOps for WgpuBackend {
         epsilon: f32,
     ) -> Result<()> {
         WgpuBackend::add_row_rms_norm(self, sum, normed, left, right, weight, epsilon)
+    }
+
+    fn rms_norm_add(
+        &self,
+        output: &mut Self::Buffer,
+        residual: &Self::Buffer,
+        input: &Self::Buffer,
+        weight: &Self::Buffer,
+        epsilon: f32,
+    ) -> Result<()> {
+        WgpuBackend::rms_norm_add(self, output, residual, input, weight, epsilon)
+    }
+
+    fn sigmoid_gate_heads(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        gate: &Self::Buffer,
+        heads: PackedHeadSpec,
+    ) -> Result<()> {
+        WgpuBackend::sigmoid_gate_heads(self, output, input, gate, heads)
+    }
+
+    fn layer_norm(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        weight: &Self::Buffer,
+        bias: &Self::Buffer,
+        epsilon: f32,
+    ) -> Result<()> {
+        WgpuBackend::layer_norm(self, output, input, weight, bias, epsilon)
+    }
+
+    fn add_bias(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        bias: &Self::Buffer,
+    ) -> Result<()> {
+        WgpuBackend::add_bias(self, output, input, bias)
+    }
+
+    fn gelu(&self, output: &mut Self::Buffer, input: &Self::Buffer) -> Result<()> {
+        WgpuBackend::gelu(self, output, input)
+    }
+
+    fn silu(&self, output: &mut Self::Buffer, input: &Self::Buffer) -> Result<()> {
+        WgpuBackend::silu(self, output, input)
+    }
+
+    fn conv2d_3x3_stride2(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        weight: &Self::Buffer,
+        bias: &Self::Buffer,
+        spec: Conv2dStride2Spec,
+    ) -> Result<()> {
+        WgpuBackend::conv2d_3x3_stride2(self, output, input, weight, bias, spec)
     }
 
     fn qk_norm_rope(

@@ -15,7 +15,11 @@
 //! submission because `Queue::write_buffer` ordering is defined only across
 //! submission boundaries.
 //!
-//! Dense F32, packed ternary, and packed NF4 kernels share the same checked API.
+//! Dense F32 and packed ternary, NF4 and signed INT8 kernels share the same
+//! checked API. Post-norm residuals, head gates, affine layer normalization,
+//! bias, GELU, `SiLU` and stride-two convolution use the same queued dispatch
+//! path. Complete-sequence attention intersects its symmetric window with
+//! each active segment; causal attention keeps its independent cache path.
 
 #![forbid(unsafe_code)]
 // The shared ExecutorError taxonomy documents operation failures.
@@ -26,6 +30,7 @@ mod completion;
 mod dense;
 mod dispatch;
 mod encoder;
+mod media;
 mod normalization;
 mod packed;
 mod sampling;
@@ -287,6 +292,13 @@ impl WgpuBackend {
             .with(OperationKind::PackedSwigluPair)
             .with(OperationKind::AddRowRmsNorm)
             .with(OperationKind::QkNormRope)
+            .with(OperationKind::RmsNormAdd)
+            .with(OperationKind::SigmoidGateHeads)
+            .with(OperationKind::LayerNorm)
+            .with(OperationKind::AddBias)
+            .with(OperationKind::Gelu)
+            .with(OperationKind::Silu)
+            .with(OperationKind::Conv2dStride2)
             .with(OperationKind::Argmax);
         let capabilities = BackendCapabilities {
             dtypes: DTypeSet::only(DType::F32).with(DType::U8),

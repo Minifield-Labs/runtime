@@ -3,16 +3,16 @@
 use js_sys::{Function, Reflect};
 use minifield_backend_wgpu::WgpuBackend;
 use minifield_engine_api::{DecodeConstraint, TokenChoiceExecutor, TokenChunk};
-use minifield_executor_core::{Lfm2Executor, Lfm2Prefix};
+use minifield_executor_core::{SequenceExecutor, SequencePrefix};
 use minifield_runtime_telemetry::{Measurement, Mode};
 use minifield_text_generation::{
-    ChoiceCriterion, ChoiceRequest, GenerationEvent, GenerationInput, GenerationRequest,
-    GenerationResult, NeverCancel, StopReason, finish_choice, generate_task, prepare_choice,
+    ChoiceCriterion, ChoiceRequest, GenerationEvent, GenerationInput, GenerationPolicy,
+    GenerationRequest, NeverCancel, StopReason, finish_choice, generate_task, prepare_choice,
 };
 use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
 
 use super::{
-    MAX_LOGICAL_TOKENS, WebDemo,
+    WebDemo,
     interop::{js_error, pump, pump_future, stats, to_string_vec},
 };
 
@@ -26,35 +26,20 @@ impl WebDemo {
         max_tokens: u32,
         on_token: Function,
     ) -> Result<JsValue, JsValue> {
-        let mut measurement =
-            Measurement::new(Mode::Autoregressive, self.executor.inference_work());
+        let mut measurement = Measurement::new(Mode::Autoregressive, self.session.inference_work());
         measurement.max_output_tokens = max_tokens as usize;
-        let result = async {
-            let mut request = GenerationRequest::with_eos(
+        let result = self
+            .run_generation(
                 &prompt,
-                max_tokens as usize,
-                usize::try_from(MAX_LOGICAL_TOKENS).unwrap_or(usize::MAX),
-            );
-            request.add_bos = true;
-            request.skip_special_tokens = false;
-            let generated = self
-                .run_generation(
-                    &request,
-                    GenerationInput::Prompt,
-                    None,
-                    &on_token,
-                    &mut measurement,
-                )
-                .await?;
-            stats(
-                &generated.text,
-                generated.generated_ids.len(),
-                generated.stop_reason != StopReason::MaxOutputTokens,
+                max_tokens,
+                GenerationInput::Prompt,
+                None,
+                &on_token,
+                &mut measurement,
             )
-        }
-        .await;
+            .await;
         self.telemetry
-            .finish(measurement, self.executor.inference_work(), result.is_ok());
+            .finish(measurement, self.session.inference_work(), result.is_ok());
         result
     }
 
@@ -70,7 +55,7 @@ impl WebDemo {
         names: js_sys::Array,
         tails: js_sys::Array,
     ) -> Result<JsValue, JsValue> {
-        let mut measurement = Measurement::new(Mode::SingleStep, self.executor.inference_work());
+        let mut measurement = Measurement::new(Mode::SingleStep, self.session.inference_work());
         let result = async {
             if names.length() != tails.length() {
                 return Err(JsValue::from_str("names and tails must have equal lengths"));
@@ -85,6 +70,7 @@ impl WebDemo {
                     tail: tail.as_str(),
                 })
                 .collect();
+            let executor = self.session.executor_mut().map_err(js_error)?;
             let prepared = prepare_choice(
                 &self.tokenizer,
                 &ChoiceRequest {
@@ -93,7 +79,7 @@ impl WebDemo {
                     true_selector: "true",
                     false_selector: "false",
                     add_bos: true,
-                    max_context_tokens: usize::try_from(MAX_LOGICAL_TOKENS).unwrap_or(usize::MAX),
+                    max_context_tokens: context_tokens(executor),
                 },
             )
             .map_err(js_error)?;
@@ -106,16 +92,14 @@ impl WebDemo {
                         .sum::<usize>(),
             );
             measurement.alternatives = Some(prepared.criteria().len());
-            let mut base_task = self
-                .executor
+            let mut base_task = executor
                 .prefill_choice_base(TokenChunk::all(prepared.base_input_ids()))
                 .map_err(js_error)?;
-            let base: Lfm2Prefix<WgpuBackend> = pump(&mut base_task).await?;
+            let base = pump(&mut base_task).await?;
             let mut logit_pairs = Vec::with_capacity(prepared.criteria().len());
             for criterion in prepared.criteria() {
                 measurement.cache_reused += base.logical_length();
-                let mut task = self
-                    .executor
+                let mut task = executor
                     .append_choice_logits(
                         &base,
                         TokenChunk::all(criterion.tail_ids()),
@@ -156,22 +140,38 @@ impl WebDemo {
         }
         .await;
         self.telemetry
-            .finish(measurement, self.executor.inference_work(), result.is_ok());
+            .finish(measurement, self.session.inference_work(), result.is_ok());
         result
     }
+}
+
+fn context_tokens(executor: &SequenceExecutor<WgpuBackend>) -> usize {
+    usize::try_from(executor.limits().max_logical_tokens).unwrap_or(usize::MAX)
 }
 
 impl WebDemo {
     pub(super) async fn run_generation(
         &mut self,
-        request: &GenerationRequest<'_>,
-        input: GenerationInput<Lfm2Prefix<WgpuBackend>>,
+        prompt: &str,
+        max_tokens: u32,
+        input: GenerationInput<SequencePrefix<WgpuBackend>>,
         constraint: Option<&mut dyn DecodeConstraint>,
         on_token: &Function,
         measurement: &mut Measurement,
-    ) -> Result<GenerationResult, JsValue> {
+    ) -> Result<JsValue, JsValue> {
+        let executor = self.session.executor_mut().map_err(js_error)?;
+        let eos = executor.config().eos_token_id;
+        let request = GenerationRequest {
+            prompt,
+            add_bos: true,
+            max_output_tokens: max_tokens as usize,
+            max_context_tokens: context_tokens(executor),
+            stop_token_ids: eos.as_slice(),
+            skip_special_tokens: false,
+            policy: GenerationPolicy::Greedy,
+        };
         let mut observe =
-            |event: GenerationEvent<'_>, executor: &Lfm2Executor<WgpuBackend>| match event {
+            |event: GenerationEvent<'_>, executor: &SequenceExecutor<WgpuBackend>| match event {
                 GenerationEvent::Tokenized(count) => {
                     if measurement.tokenization_ms.is_none() {
                         measurement.tokenized(count);
@@ -188,9 +188,9 @@ impl WebDemo {
                 }
             };
         let result = pump_future(generate_task(
-            &mut self.executor,
+            executor,
             &self.tokenizer,
-            request,
+            &request,
             input,
             constraint,
             &mut NeverCancel,
@@ -202,6 +202,10 @@ impl WebDemo {
             StopReason::StopToken(_) => "end_token",
             StopReason::ConstraintComplete => "constraint_complete",
         };
-        Ok(result)
+        stats(
+            &result.text,
+            result.generated_ids.len(),
+            result.stop_reason != StopReason::MaxOutputTokens,
+        )
     }
 }

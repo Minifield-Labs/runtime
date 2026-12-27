@@ -150,7 +150,7 @@ impl From<ExecutorError> for GenerationError {
     }
 }
 
-/// Runs bounded greedy generation over the complete 65,536-token model head.
+/// Runs bounded greedy generation over the executor's admitted vocabulary.
 ///
 /// The executor resolves the greedy next token inside its append/prefill
 /// completion (`sampled_token`), so no full logits row crosses to the host.

@@ -21,13 +21,13 @@ from .preparation import (
 
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(
-        description="Offline canonical LFM2 asset converter"
+        description="Offline canonical sequence asset converter"
     )
     result.add_argument("--version", action="version", version=__version__)
     commands = result.add_subparsers(dest="command", required=True)
     for name, help_text in (
-        ("convert", "losslessly package dense canonical LFM2 assets"),
-        ("quantize", "explicitly quantize LFM2 backbone matmul roles"),
+        ("convert", "losslessly package dense canonical sequence assets"),
+        ("quantize", "explicitly quantize backbone matmul roles"),
     ):
         command = commands.add_parser(name, help=help_text)
         command.add_argument("source", type=Path)
@@ -45,7 +45,7 @@ def parser() -> argparse.ArgumentParser:
     )
     command.add_argument("bundle", type=Path)
     command = commands.add_parser(
-        "fixture", help="generate a tiny synthetic LFM2 source"
+        "fixture", help="generate a tiny synthetic hybrid sequence source"
     )
     command.add_argument("output", type=Path)
     command.add_argument("--overwrite", action="store_true")
@@ -66,7 +66,9 @@ def parser() -> argparse.ArgumentParser:
         "--mode", choices=("classifier", "pointer-encoder"), required=True
     )
     command.add_argument("--classes", type=int)
-    command.add_argument("--pointer-width", type=int)
+    command.add_argument(
+        "--pointer-width", type=int, help="pointer-encoder projection width (1..4096)"
+    )
     command.add_argument("--source-model", required=True)
     command.add_argument("--source-revision", required=True)
     command.add_argument("--expected-tokenizer-sha256")

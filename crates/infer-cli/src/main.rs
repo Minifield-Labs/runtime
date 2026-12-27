@@ -30,6 +30,5 @@ fn run() -> Result<(), minifield_infer::CliError> {
     if let Some(record) = record {
         telemetry::report(record);
     }
-    result?;
-    Ok(())
+    result.map(|_| ())
 }

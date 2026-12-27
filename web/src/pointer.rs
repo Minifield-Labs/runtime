@@ -3,28 +3,28 @@
 use std::{cell::RefCell, rc::Rc};
 
 use minifield_backend_wgpu::WgpuBackend;
-use minifield_engine_api::{EncoderSegments, MemoryAssetProvider, ResourceLimits};
+use minifield_engine_api::{EncoderSegments, MemoryAssetProvider};
 use minifield_executor_core::{
-    EncoderInput, EncoderLimits, EncoderLoadRequest, EncoderWeightLoadTask, Lfm2PointerEncoder,
-    LoaderLimits, LoaderPoll, PointerAnswer, PointerQuestion, PointerQuestionKind,
-    detect_lfm2_weight_format, parse_lfm2_tensor_quantization,
+    EncoderInput, EncoderLimits, EncoderLoadRequest, EncoderWeightLoadTask, LoaderPoll,
+    PointerAnswer, PointerQuestion, PointerQuestionKind, SequencePointerEncoder,
+    session::{ResidentModel, Session},
 };
 use minifield_text_tokenizer::{EncodeOptions, Tokenizer, TokenizerLimits};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use wasm_bindgen::{JsValue, prelude::wasm_bindgen};
 
-use super::interop::{browser_yield, js_debug, js_error, pump};
-
-const LIMITS: EncoderLimits = EncoderLimits {
-    max_tokens: 512,
-    max_questions: 32,
+use super::{
+    MAX_LOGICAL_TOKENS as MAX_TOKENS,
+    interop::{browser_yield, js_debug, js_error, pump},
+    loading::{DEVICE_LIMITS, context_limit, loader_limits, open_session},
 };
-const MAX_TOKENS: usize = 512;
+
+const MAX_QUESTIONS: u32 = 32;
 
 #[wasm_bindgen]
 pub struct WebPointerEncoder {
-    encoder: Lfm2PointerEncoder<WgpuBackend>,
+    session: Session<WgpuBackend>,
     tokenizer: Tokenizer,
 }
 
@@ -37,35 +37,17 @@ pub async fn load_pointer_encoder(
 ) -> Result<WebPointerEncoder, JsValue> {
     let tokenizer =
         Tokenizer::from_json_bytes(&tokenizer, TokenizerLimits::default()).map_err(js_error)?;
-    let mut backend = WgpuBackend::new_async(
-        0xE0_3D,
-        ResourceLimits {
-            max_allocation_bytes: 1 << 30,
-            max_total_bytes: 2 << 30,
-            max_pending_operations: 512,
-        },
-    )
-    .await
-    .map_err(js_error)?;
+    let mut backend = WgpuBackend::new_async(0xE0_3D, DEVICE_LIMITS)
+        .await
+        .map_err(js_error)?;
     let len = weights.len() as u64;
-    let format = detect_lfm2_weight_format(&weights).map_err(js_debug)?;
-    let overrides = parse_lfm2_tensor_quantization(&weights).map_err(js_debug)?;
-    let request = EncoderLoadRequest::new_with_quantization(
-        config.clone(),
-        Sha256::digest(&config).into(),
-        len,
+    let config_hash = Sha256::digest(&config).into();
+    let request = EncoderLoadRequest::discover(
+        config,
+        config_hash,
+        &weights,
         Sha256::digest(&weights).into(),
-        LoaderLimits {
-            max_asset_bytes: len,
-            max_header_bytes: 1 << 20,
-            max_source_tensor_bytes: len,
-            max_retained_host_bytes: len * 6,
-            max_tensor_name_bytes: 1024,
-            max_tensors: 4096,
-            max_rank: 4,
-        },
-        format,
-        &overrides,
+        loader_limits(len),
     )
     .map_err(js_error)?;
     let mut provider = MemoryAssetProvider::new(weights, len);
@@ -76,9 +58,18 @@ pub async fn load_pointer_encoder(
             LoaderPoll::Ready(result) => break result.map_err(js_debug)?,
         }
     };
-    let encoder = Lfm2PointerEncoder::new(Rc::new(RefCell::new(backend)), Rc::new(typed), LIMITS)
-        .map_err(js_error)?;
-    Ok(WebPointerEncoder { encoder, tokenizer })
+    let limits = EncoderLimits {
+        max_tokens: context_limit(&typed.config().backbone),
+        max_questions: MAX_QUESTIONS,
+    };
+    let encoder =
+        SequencePointerEncoder::new(Rc::new(RefCell::new(backend)), Rc::new(typed), limits)
+            .map_err(js_error)?;
+    let resident = ResidentModel::from_pointer(encoder).map_err(js_error)?;
+    Ok(WebPointerEncoder {
+        session: open_session(&resident)?,
+        tokenizer,
+    })
 }
 
 #[wasm_bindgen]
@@ -118,7 +109,12 @@ impl WebPointerEncoder {
     /// Predict an explicit joint layout. Spans are half-open source-relative token offsets.
     pub async fn predict(&mut self, input: &str) -> Result<JsValue, JsValue> {
         let input = parse_input(input).map_err(js_error)?;
-        let mut task = self.encoder.begin_predict(input).map_err(js_error)?;
+        let mut task = self
+            .session
+            .pointer_mut()
+            .map_err(js_error)?
+            .begin_predict(input)
+            .map_err(js_error)?;
         let output = pump(&mut task).await?;
         let answers: Vec<Value> = output.answers.into_iter().map(|answer| match answer {
             PointerAnswer::Choice { index, probabilities } =>
@@ -164,9 +160,7 @@ fn parse_input(input: &str) -> Result<EncoderInput, &'static str> {
     let segments = EncoderSegments::new(segment_ids).map_err(|_| "invalid encoder segments")?;
     let questions = value["questions"]
         .as_array()
-        .filter(|questions| {
-            !questions.is_empty() && questions.len() <= LIMITS.max_questions as usize
-        })
+        .filter(|questions| !questions.is_empty() && questions.len() <= MAX_QUESTIONS as usize)
         .ok_or("expected 1..=32 pointer questions")?;
     let questions = questions
         .iter()

@@ -1,0 +1,476 @@
+//! Staged prediction: validate endpoints, run the admitted session, then publish once.
+
+use std::{
+    cell::Cell,
+    io::{self, Write},
+};
+
+use minifield_engine_api::{CompletionPoll, EncoderOps};
+use minifield_executor_core::{
+    codec::write_wav_i16,
+    session::{
+        GenerateParams, InputChunk, OutputChunk, OutputKind, ResidentModel, Sampling, Session,
+        SessionStep,
+    },
+};
+use minifield_runtime_telemetry::{Measurement, Mode};
+use minifield_text_generation::{
+    GenerationError, GenerationPolicy, GenerationProgress, GenerationRequest, GenerationResult,
+    StopReason, generate_observed,
+};
+use minifield_text_tokenizer::{EncodeOptions, Tokenizer};
+
+use crate::{CliError, CliOptions, InputKind, MAX_PENDING_POLLS, OutputFormat};
+
+/// Model output before wire serialization. Both audio formats carry the same samples.
+#[derive(Debug, PartialEq)]
+pub enum Prediction {
+    Text(GenerationResult),
+    Logits(Vec<f32>),
+    Classes(Vec<f32>),
+    Pcm { samples: Vec<i16>, sample_rate: u32 },
+}
+
+impl CliOptions {
+    pub(super) fn mode(&self) -> Mode {
+        match self.output {
+            OutputFormat::Text => Mode::Autoregressive,
+            OutputFormat::Pcm | OutputFormat::Wav if self.input != InputKind::Codes => {
+                Mode::Autoregressive
+            }
+            _ => Mode::SingleStep,
+        }
+    }
+
+    fn params(&self) -> Result<GenerateParams, CliError> {
+        let output = match self.output {
+            OutputFormat::Text => OutputKind::Tokens,
+            OutputFormat::Logits => OutputKind::Logits,
+            OutputFormat::Classes => OutputKind::Classes,
+            OutputFormat::Pcm | OutputFormat::Wav => OutputKind::Pcm,
+        };
+        let advance = self.mode() == Mode::Autoregressive;
+        let max_steps = if advance {
+            Some(
+                u64::try_from(self.max_output_tokens)
+                    .map_err(|_| CliError::Limit("step limit exceeds u64".into()))?,
+            )
+        } else if self.output == OutputFormat::Logits {
+            Some(1)
+        } else {
+            None
+        };
+        Ok(GenerateParams {
+            output,
+            max_steps,
+            sampling: Sampling::default(),
+            advance,
+            finish: matches!(self.output, OutputFormat::Pcm | OutputFormat::Wav),
+        })
+    }
+
+    fn check_endpoints<B: EncoderOps>(&self, model: &ResidentModel<B>) -> Result<(), CliError> {
+        let capabilities = model.capabilities();
+        let input = match self.input {
+            InputKind::Text | InputKind::Tokens => "tokens",
+            InputKind::Mel => "mel",
+            InputKind::Codes => "codes",
+        };
+        let output = match self.output {
+            OutputFormat::Text => "tokens",
+            OutputFormat::Logits => "logits",
+            OutputFormat::Classes => "classes",
+            OutputFormat::Pcm | OutputFormat::Wav => "pcm",
+        };
+        if !capabilities.inputs.contains(&input) || !capabilities.outputs.contains(&output) {
+            return Err(CliError::Prediction(
+                "model does not declare the requested input and output",
+            ));
+        }
+        if output == "pcm"
+            && self.input != InputKind::Codes
+            && !capabilities.outputs.contains(&"codes")
+        {
+            return Err(CliError::Prediction(
+                "audio synthesis from conditioning requires a code predictor",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn tokenizer(value: Option<&Tokenizer>) -> Result<&Tokenizer, CliError> {
+    value.ok_or(CliError::Prediction("text requires a tokenizer"))
+}
+
+fn prompt(input: &[u8]) -> Result<&str, CliError> {
+    std::str::from_utf8(input).map_err(|_| CliError::InvalidUtf8Prompt)
+}
+
+fn parse_input(
+    options: &CliOptions,
+    text: Option<&Tokenizer>,
+    input: &[u8],
+    measurement: &mut Measurement,
+) -> Result<InputChunk, CliError> {
+    Ok(match options.input {
+        InputKind::Text => {
+            let ids = tokenizer(text)?.encode(
+                prompt(input)?,
+                EncodeOptions {
+                    add_special_tokens: options.add_bos,
+                },
+            )?;
+            measurement.tokenized(ids.len());
+            InputChunk::Tokens(ids)
+        }
+        InputKind::Tokens => {
+            let ids: Vec<u32> = serde_json::from_slice(input)?;
+            measurement.input_tokens = Some(ids.len());
+            InputChunk::Tokens(ids)
+        }
+        InputKind::Mel => InputChunk::Mel(serde_json::from_slice(input)?),
+        InputKind::Codes => InputChunk::Codes(serde_json::from_slice(input)?),
+    })
+}
+
+pub(super) fn predict<B: EncoderOps>(
+    session: &mut Session<B>,
+    model: &ResidentModel<B>,
+    options: &CliOptions,
+    text: Option<&Tokenizer>,
+    input: &[u8],
+    measurement: &mut Measurement,
+    text_poll_limit: usize,
+) -> Result<Prediction, CliError> {
+    measurement.max_output_tokens = options.max_output_tokens;
+    options.check_endpoints(model)?;
+    let eos = model.config().eos_token_id;
+    let result = if options.input == InputKind::Text && options.output == OutputFormat::Text {
+        let request = GenerationRequest {
+            prompt: prompt(input)?,
+            add_bos: options.add_bos,
+            max_output_tokens: options.max_output_tokens,
+            max_context_tokens: usize::try_from(model.capabilities().max_tokens)
+                .map_err(|_| CliError::Limit("context exceeds platform capacity".into()))?,
+            stop_token_ids: eos.as_slice(),
+            skip_special_tokens: true,
+            policy: GenerationPolicy::Greedy,
+        };
+        // The driver probes before each poll and before emitting a token. Reset on
+        // progress so long generations get a fresh budget for each completion.
+        let remaining = Cell::new(text_poll_limit);
+        let generation = generate_observed(
+            session.executor_mut()?,
+            tokenizer(text)?,
+            &request,
+            &mut || {
+                let left = remaining.get();
+                remaining.set(left.saturating_sub(1));
+                left == 0
+            },
+            &mut |progress, executor| {
+                remaining.set(text_poll_limit);
+                match progress {
+                    GenerationProgress::Tokenized(count) => measurement.tokenized(count),
+                    GenerationProgress::Prefilled => {
+                        measurement.prefilled(executor.inference_work());
+                    }
+                    GenerationProgress::TokenEmitted => measurement.emitted(),
+                }
+            },
+        )
+        .map_err(|error| match error {
+            GenerationError::Cancelled => {
+                CliError::Limit("text generation exceeded bounded completion steps".into())
+            }
+            other => CliError::Generation(other),
+        })?;
+        Prediction::Text(generation)
+    } else {
+        let chunk = parse_input(options, text, input, measurement)?;
+        let input_ids = match &chunk {
+            // The session takes ownership of the input; only a text result also returns it.
+            InputChunk::Tokens(ids) if options.output == OutputFormat::Text => ids.clone(),
+            _ => Vec::new(),
+        };
+        start_generation(session, chunk, options.params()?, measurement)?;
+        match options.output {
+            OutputFormat::Text => decode_text(
+                session,
+                options,
+                tokenizer(text)?,
+                eos,
+                input_ids,
+                measurement,
+            )?,
+            OutputFormat::Logits | OutputFormat::Classes => {
+                read_scores(session, options, measurement)?
+            }
+            OutputFormat::Pcm | OutputFormat::Wav => {
+                let rate = model
+                    .capabilities()
+                    .sample_rate
+                    .ok_or(CliError::Prediction("missing audio sample rate"))?;
+                read_audio(session, options, rate, measurement)?
+            }
+        }
+    };
+    if let Prediction::Text(generation) = &result {
+        check_size(Some(generation.text.len()), options.max_runtime_bytes)?;
+        measurement.stop_reason = match generation.stop_reason {
+            StopReason::MaxOutputTokens => "output_limit",
+            StopReason::StopToken(_) => "end_token",
+            StopReason::ConstraintComplete => "constraint_complete",
+        };
+    }
+    Ok(result)
+}
+
+fn start_generation<B: EncoderOps>(
+    session: &mut Session<B>,
+    input: InputChunk,
+    params: GenerateParams,
+    measurement: &mut Measurement,
+) -> Result<(), CliError> {
+    session.prefill(input)?;
+    measurement.error_code = "execution_failed";
+    if params.max_steps == Some(0) {
+        // Prefill validates synchronously. Do not record a forward pass for a zero budget.
+        session.cancel()?;
+        return Ok(());
+    }
+    if !matches!(poll(session)?, SessionStep::Prefilled) {
+        return Err(CliError::Prediction("expected a completed prefill"));
+    }
+    if params.advance {
+        measurement.prefilled(session.inference_work());
+    }
+    session.generate(params)?;
+    Ok(())
+}
+
+fn poll<B: EncoderOps>(session: &mut Session<B>) -> Result<SessionStep, CliError> {
+    for _ in 0..MAX_PENDING_POLLS {
+        match session.poll() {
+            CompletionPoll::Pending => std::thread::yield_now(),
+            CompletionPoll::Ready(result) => return result.map_err(CliError::from),
+        }
+    }
+    Err(CliError::Limit(
+        "session exceeded bounded completion steps".into(),
+    ))
+}
+
+fn drain<B: EncoderOps>(
+    session: &mut Session<B>,
+    mut consume: impl FnMut(OutputChunk) -> Result<(), CliError>,
+) -> Result<(), CliError> {
+    loop {
+        let SessionStep::Generated { chunk, done } = poll(session)? else {
+            return Err(CliError::Prediction("expected generation output"));
+        };
+        if let Some(chunk) = chunk {
+            consume(chunk)?;
+        }
+        if done {
+            return Ok(());
+        }
+    }
+}
+
+fn decode_text<B: EncoderOps>(
+    session: &mut Session<B>,
+    options: &CliOptions,
+    tokenizer: &Tokenizer,
+    eos: Option<u32>,
+    input_ids: Vec<u32>,
+    measurement: &mut Measurement,
+) -> Result<Prediction, CliError> {
+    let mut stop_reason = StopReason::MaxOutputTokens;
+    let mut generated_ids = Vec::new();
+    let mut text = String::new();
+    let mut decoder = tokenizer.streaming_decoder(true);
+    if options.max_output_tokens != 0 {
+        drain(session, |chunk| {
+            let OutputChunk::Token(id) = chunk else {
+                return Err(CliError::Prediction("expected a generated token"));
+            };
+            if Some(id) == eos {
+                stop_reason = StopReason::StopToken(id);
+            } else {
+                append_text(&mut text, &decoder.push(&[id])?, options.max_runtime_bytes)?;
+                let id_bytes = generated_ids
+                    .len()
+                    .checked_add(1)
+                    .and_then(|n| n.checked_mul(size_of::<u32>()));
+                check_size(id_bytes, options.max_runtime_bytes)?;
+                generated_ids.try_reserve(1).map_err(|_| output_limit())?;
+                generated_ids.push(id);
+                measurement.emitted();
+            }
+            Ok(())
+        })?;
+    }
+    append_text(&mut text, &decoder.finish()?, options.max_runtime_bytes)?;
+    Ok(Prediction::Text(GenerationResult {
+        input_ids,
+        generated_ids,
+        text,
+        stop_reason,
+    }))
+}
+
+fn append_text(text: &mut String, fragment: &str, limit: u64) -> Result<(), CliError> {
+    check_size(text.len().checked_add(fragment.len()), limit)?;
+    text.try_reserve(fragment.len())
+        .map_err(|_| output_limit())?;
+    text.push_str(fragment);
+    Ok(())
+}
+
+fn read_scores<B: EncoderOps>(
+    session: &mut Session<B>,
+    options: &CliOptions,
+    measurement: &mut Measurement,
+) -> Result<Prediction, CliError> {
+    let SessionStep::Generated {
+        chunk: Some(chunk),
+        done: true,
+    } = poll(session)?
+    else {
+        return Err(CliError::Prediction("expected one complete score vector"));
+    };
+    let ((OutputFormat::Logits, OutputChunk::Logits(scores))
+    | (OutputFormat::Classes, OutputChunk::Classes(scores))) = (options.output, chunk)
+    else {
+        return Err(CliError::Prediction("unexpected score head"));
+    };
+    if scores.is_empty() || !scores.iter().all(|score| score.is_finite()) {
+        return Err(CliError::Prediction("expected nonempty finite scores"));
+    }
+    // A compact JSON f32, including sign, exponent and separator, fits in 32 bytes.
+    check_size(
+        scores.len().checked_mul(32).and_then(|n| n.checked_add(1)),
+        options.max_runtime_bytes,
+    )?;
+    measurement.alternatives = Some(scores.len());
+    Ok(if options.output == OutputFormat::Logits {
+        Prediction::Logits(scores)
+    } else {
+        Prediction::Classes(scores)
+    })
+}
+
+fn read_audio<B: EncoderOps>(
+    session: &mut Session<B>,
+    options: &CliOptions,
+    sample_rate: u32,
+    measurement: &mut Measurement,
+) -> Result<Prediction, CliError> {
+    let mut samples = Vec::new();
+    let header = if options.output == OutputFormat::Wav {
+        44
+    } else {
+        0
+    };
+    let limit = if header == 0 {
+        options.max_runtime_bytes
+    } else {
+        options.max_runtime_bytes.min(u64::from(u32::MAX) + 8)
+    };
+    check_size(Some(header), limit)?;
+    if options.input == InputKind::Codes || options.max_output_tokens != 0 {
+        let start = session.position();
+        drain(session, |chunk| {
+            let OutputChunk::Pcm {
+                pcm,
+                sample_rate: rate,
+            } = chunk
+            else {
+                return Err(CliError::Prediction("expected PCM samples"));
+            };
+            if rate != sample_rate {
+                return Err(CliError::Prediction("inconsistent audio sample rate"));
+            }
+            let bytes = samples
+                .len()
+                .checked_add(pcm.len())
+                .and_then(|n| n.checked_mul(2))
+                .and_then(|n| n.checked_add(header));
+            check_size(bytes, limit)?;
+            if samples.is_empty() {
+                samples = pcm;
+            } else {
+                samples.try_reserve(pcm.len()).map_err(|_| output_limit())?;
+                samples.extend_from_slice(&pcm);
+            }
+            Ok(())
+        })?;
+        // Only non-EOS predictions advance conditioning, regardless of decoder overlap.
+        if options.input != InputKind::Codes
+            && session.position() - start < options.max_output_tokens as u64
+        {
+            measurement.stop_reason = "end_token";
+        }
+    }
+    Ok(Prediction::Pcm {
+        samples,
+        sample_rate,
+    })
+}
+
+fn output_limit() -> CliError {
+    CliError::Limit("prediction exceeds output capacity".into())
+}
+
+fn check_size(size: Option<usize>, limit: u64) -> Result<(), CliError> {
+    if size
+        .and_then(|n| u64::try_from(n).ok())
+        .is_none_or(|n| n > limit)
+    {
+        return Err(output_limit());
+    }
+    Ok(())
+}
+
+impl Prediction {
+    pub(super) fn write_to(
+        &self,
+        format: OutputFormat,
+        output: &mut impl Write,
+    ) -> Result<(), CliError> {
+        let write_error = |source| CliError::Io {
+            context: "writing prediction to stdout".into(),
+            source,
+        };
+        match self {
+            Self::Text(generation) => output
+                .write_all(generation.text.as_bytes())
+                .map_err(write_error)?,
+            Self::Logits(scores) | Self::Classes(scores) => {
+                let mut buffered = io::BufWriter::new(output);
+                serde_json::to_writer(&mut buffered, scores)?;
+                return buffered.flush().map_err(write_error);
+            }
+            Self::Pcm {
+                samples,
+                sample_rate,
+            } if format == OutputFormat::Wav => {
+                output
+                    .write_all(&write_wav_i16(samples, *sample_rate)?)
+                    .map_err(write_error)?;
+            }
+            Self::Pcm { samples, .. } => {
+                let mut buffered = io::BufWriter::new(output);
+                for sample in samples {
+                    buffered
+                        .write_all(&sample.to_le_bytes())
+                        .map_err(write_error)?;
+                }
+                return buffered.flush().map_err(write_error);
+            }
+        }
+        output.flush().map_err(write_error)
+    }
+}

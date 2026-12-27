@@ -5,9 +5,9 @@ use minifield_engine_api::{
     AssetProvider, ByteRange, ExecutorError, MemoryAssetProvider, MemoryAssetRead, ResourceLimits,
 };
 use minifield_executor_core::{
-    Lfm2WeightFormat, LoadRequest, LoaderLimits, LoaderPoll, LoaderStage, ParsedAsset,
-    TypedWeights, WeightLayout, WeightLoadTask, WeightPlan, WeightRequirement,
-    detect_lfm2_weight_format, parse_safetensors_header,
+    LoadRequest, LoaderLimits, LoaderPoll, LoaderStage, ParsedAsset, TypedWeights, WeightFormat,
+    WeightLayout, WeightLoadTask, WeightPlan, WeightRequirement, detect_weight_format,
+    parse_safetensors_header,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -192,18 +192,19 @@ fn format_asset(format: &Value) -> Vec<u8> {
 fn known_weight_formats_and_absent_dense_marker_remain_supported() {
     for header in ["{}", r#"{"__metadata__":{}}"#] {
         assert_eq!(
-            detect_lfm2_weight_format(&asset(header, &[])),
-            Ok(Lfm2WeightFormat::Dense)
+            detect_weight_format(&asset(header, &[])),
+            Ok(WeightFormat::Dense)
         );
     }
     for (marker, format) in [
-        ("pt", Lfm2WeightFormat::Dense),
-        ("minifield.ternary.v1", Lfm2WeightFormat::TernaryV1),
-        ("minifield.nf4.v1", Lfm2WeightFormat::Nf4V1),
-        ("minifield.mixed.v1", Lfm2WeightFormat::MixedV1),
+        ("pt", WeightFormat::Dense),
+        ("minifield.ternary.v1", WeightFormat::TernaryV1),
+        ("minifield.nf4.v1", WeightFormat::Nf4V1),
+        ("minifield.int8.v1", WeightFormat::Int8V1),
+        ("minifield.mixed.v1", WeightFormat::MixedV1),
     ] {
         assert_eq!(
-            detect_lfm2_weight_format(&format_asset(&json!(marker))),
+            detect_weight_format(&format_asset(&json!(marker))),
             Ok(format)
         );
     }
@@ -218,7 +219,7 @@ fn explicit_unknown_weight_encodings_and_versions_reject() {
         "minifield.mixed.v2",
     ] {
         assert!(matches!(
-            detect_lfm2_weight_format(&format_asset(&json!(marker))),
+            detect_weight_format(&format_asset(&json!(marker))),
             Err(ExecutorError::Unsupported(_))
         ));
     }
@@ -230,15 +231,92 @@ fn explicit_unknown_weight_encodings_and_versions_reject() {
         json!({"encoding":"ternary","version":2}),
     ] {
         assert!(matches!(
-            detect_lfm2_weight_format(&format_asset(&marker)),
+            detect_weight_format(&format_asset(&marker)),
             Err(ExecutorError::InvalidArgument(_))
         ));
     }
     for metadata in [Value::Null, json!("minifield.ternary.v2"), json!([])] {
         let header = required(serde_json::to_string(&json!({"__metadata__": metadata})));
         assert!(matches!(
-            detect_lfm2_weight_format(&asset(&header, &[])),
+            detect_weight_format(&asset(&header, &[])),
             Err(ExecutorError::InvalidArgument(_))
         ));
+    }
+}
+
+#[test]
+fn mixed_storage_requires_unique_known_string_declarations() {
+    for malformed in [
+        json!({"weight":"nf4-v1"}),
+        json!(r#"{"weight":"nf4-v1","weight":"ternary-v1"}"#),
+        json!(r#"{"weight":1}"#),
+        json!(r#"{"weight":"unknown"}"#),
+        json!("not an object"),
+    ] {
+        let metadata =
+            json!({"__metadata__":{"format":"minifield.mixed.v1","tensor_quantization":malformed}});
+        assert!(
+            minifield_executor_core::parse_tensor_quantization(&asset(&metadata.to_string(), &[]))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn reserved_ternary_lanes_are_not_reserved_nf4_values() {
+    for (layout, width, value) in [
+        (WeightLayout::TernaryCodes, 32_usize, 3_u8),
+        (WeightLayout::TernaryCodes, 32, 12),
+        (WeightLayout::TernaryCodes, 32, 48),
+        (WeightLayout::TernaryCodes, 32, 192),
+        (WeightLayout::Nf4Codes, 64, 255),
+        (WeightLayout::Nf4Codes, 64, 128),
+    ] {
+        let header =
+            json!({"codes":{"dtype":"U8","shape":[1,width],"data_offsets":[0,width]}}).to_string();
+        let bytes = asset(&header, &vec![value; width]);
+        let parsed = required(parse(&header, &vec![value; width]));
+        let tensor = &parsed.tensors[0];
+        let mut task = required(WeightLoadTask::begin(LoadRequest {
+            config_name: "format".to_owned(),
+            config_bytes: vec![],
+            expected_config_sha256: Sha256::digest([]).into(),
+            declared_asset_bytes: parsed.asset_bytes,
+            expected_asset_sha256: Sha256::digest(&bytes).into(),
+            plan: WeightPlan {
+                config_name: "format".to_owned(),
+                requirements: vec![WeightRequirement {
+                    role: "codes".to_owned(),
+                    tensor_name: "codes".to_owned(),
+                    storage_dtype: tensor.storage_dtype,
+                    source_shape: tensor.source_shape,
+                    layout,
+                    tied_to_role: None,
+                }],
+            },
+            limits: limits(4096),
+        }));
+        let mut provider = TrackingProvider {
+            inner: MemoryAssetProvider::new(bytes, 4096),
+            calls: 0,
+        };
+        let mut backend = CpuBackend::new(
+            7,
+            ResourceLimits {
+                max_allocation_bytes: 4096,
+                max_total_bytes: 4096,
+                max_pending_operations: 4,
+            },
+        );
+        let result = drive(&mut task, &mut provider, &mut backend);
+        if layout == WeightLayout::Nf4Codes {
+            assert_eq!(
+                required(required(result).buffer_for_role("codes")).as_bytes(),
+                vec![value; width]
+            );
+        } else {
+            assert!(matches!(result, Err(error) if error.stage == LoaderStage::TensorDecode));
+        }
+        assert_eq!(backend.resource_report().resident_weight_bytes, 0);
     }
 }

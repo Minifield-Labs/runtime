@@ -6,8 +6,8 @@ use crate::{
 };
 use minifield_engine_api::{InferenceOps, MemoryAssetProvider};
 use minifield_executor_core::{
-    EncoderLoadRequest, EncoderTypedWeights, EncoderWeightLoadTask, Lfm2LoadRequest,
-    Lfm2TypedWeights, Lfm2WeightLoadTask, LoaderLimits,
+    EncoderLoadRequest, EncoderTypedWeights, EncoderWeightLoadTask, LoaderLimits, ModelLoadRequest,
+    ModelTypedWeights, ModelWeightLoadTask,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -34,19 +34,23 @@ pub(crate) fn assets(request: &Request, limit: Instant) -> HostResult<Assets> {
     let tokenizer = fs::read(&request.tokenizer)?;
     let inputs_bytes = fs::read(&request.inputs)?;
     check(limit)?;
-    let config_hash = Sha256::digest(&config).into();
-    let weights_hash = Sha256::digest(&bytes).into();
-    let identity = json!({"config_sha256":format!("{:x}",Sha256::digest(&config)),"weights_sha256":format!("{:x}",Sha256::digest(&bytes)),
-        "tokenizer_sha256":format!("{:x}",Sha256::digest(&tokenizer)),"inputs_sha256":format!("{:x}",Sha256::digest(&inputs_bytes))});
+    let config_hash = Sha256::digest(&config);
+    let weights_hash = Sha256::digest(&bytes);
+    let identity = json!({
+        "config_sha256": format!("{config_hash:x}"),
+        "weights_sha256": format!("{weights_hash:x}"),
+        "tokenizer_sha256": format!("{:x}", Sha256::digest(&tokenizer)),
+        "inputs_sha256": format!("{:x}", Sha256::digest(&inputs_bytes)),
+    });
     let inputs: Inputs = serde_json::from_slice(&inputs_bytes)?;
     inputs.validate(request)?;
     check(limit)?;
     Ok(Assets {
         model: ModelAsset {
             config,
-            config_hash,
+            config_hash: config_hash.into(),
             bytes,
-            weights_hash,
+            weights_hash: weights_hash.into(),
         },
         tokenizer,
         inputs,
@@ -71,9 +75,9 @@ pub(crate) fn classifier<B: InferenceOps>(
     backend: &mut B,
     classes: u32,
     limit: Instant,
-) -> HostResult<Lfm2TypedWeights<B::Buffer>> {
+) -> HostResult<ModelTypedWeights<B::Buffer>> {
     let size = u64::try_from(asset.bytes.len())?;
-    let request = Lfm2LoadRequest::discover(
+    let request = ModelLoadRequest::discover(
         asset.config,
         asset.config_hash,
         &asset.bytes,
@@ -81,7 +85,7 @@ pub(crate) fn classifier<B: InferenceOps>(
         limits(size)?,
         Some(classes),
     )?;
-    let mut task = Lfm2WeightLoadTask::begin(request)?;
+    let mut task = ModelWeightLoadTask::begin(request)?;
     let mut provider = MemoryAssetProvider::new(asset.bytes, size);
     let result = wait_loader(limit, || task.poll_step(&mut provider, backend));
     if result.is_err() {

@@ -23,20 +23,8 @@ records are validated before return, and each selected probe exposes its global
 operation index. The trace remains teacher-driven and requires an injected
 segment tokenizer.
 
-## Default checks
+## Checks
 
-cargo test -p minifield-decoding-protocol --locked uses compact source and
-fixture checks for SafeJSON, numeric boundaries, schema assertions, trace
-ownership, finite domains, and representative ECMAScript semantics.
-
-## Opt-in full oracle qualification
-
-Large independently generated JCS, V8-pattern, and exact trace oracles stay
-outside Git. Preserve their original bundle directories under an absolute root,
-set MINIFIELD_DECODING_PROTOCOL_BULK_FIXTURE_ROOT to that root, then run:
-
-cargo test -p minifield-decoding-protocol --locked -- --ignored
-
-Each ignored test requires the root, rejects relative or missing paths, pins the
-bundle manifest.json SHA-256, and verifies every manifest-listed payload hash
-before reading expected values. A bad root or modified oracle fails the test.
+`cargo test -p minifield-decoding-protocol --locked` uses only inline examples
+and compact checked-in fixtures for SafeJSON, numeric boundaries, schema
+assertions, trace ownership, finite domains, and ECMAScript semantics.

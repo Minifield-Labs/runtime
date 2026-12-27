@@ -22,7 +22,7 @@ use minifield_engine_api::{
     ResourceLimits, ResourceReport, Result, Shape, TensorLayout,
 };
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::BTreeMap,
     rc::Rc,
 };
@@ -194,23 +194,35 @@ impl Drop for Allocation {
     }
 }
 
-struct Submission {
-    event: bridge::Event,
-    retained: RefCell<Vec<Rc<Allocation>>>,
-    _serial: u64,
+// The submission owns the destination until the stream completes. A live
+// reader independently owns it until it copies out the result or is dropped.
+struct ReadbackStaging {
+    pinned: bridge::PinnedHost,
+    bytes: usize,
+    reserved: u64,
+    accounting: Rc<RefCell<Accounting>>,
 }
 
-impl Submission {
-    fn poll(&self) -> Option<Result<()>> {
-        let result = self.event.poll();
-        if result.is_some() {
-            self.retained.borrow_mut().clear();
-        }
-        result
+impl Drop for ReadbackStaging {
+    fn drop(&mut self) {
+        self.accounting
+            .borrow_mut()
+            .subtract(Bucket::Pending, self.reserved);
     }
 }
 
+type SubmissionResult = Rc<OnceCell<Result<()>>>;
+
+struct Submission {
+    serial: u64,
+    event: bridge::Event,
+    result: SubmissionResult,
+    retained: Vec<Rc<Allocation>>,
+    readback: Option<(Rc<Allocation>, Rc<ReadbackStaging>)>,
+}
+
 struct Device {
+    // Drop first: the bridge drains the stream before unconfirmed batches go away.
     raw: bridge::Device,
     info: CudaDeviceInfo,
     identity: Cell<BackendIdentity>,
@@ -221,16 +233,46 @@ struct Device {
     allocation_id: Cell<u64>,
     serial: Cell<u64>,
     batch_retained: RefCell<Vec<Rc<Allocation>>>,
-    pending: RefCell<Vec<Rc<Submission>>>,
+    pending: RefCell<Vec<Submission>>,
     counts: RefCell<BTreeMap<&'static str, u64>>,
 }
 
 impl Device {
     fn reap(&self) {
         let mut pending = self.pending.borrow_mut();
-        pending.retain(|submission| submission.poll().is_none());
-        self.accounting.borrow_mut().report.pending_operations =
-            u32::try_from(pending.len()).unwrap_or(u32::MAX);
+        if pending.is_empty() {
+            return;
+        }
+        let mut completed = 0;
+        for submission in pending.iter() {
+            // A record/query error is terminal for the caller, but does not
+            // establish that the stream has stopped using this batch.
+            if submission.result.get().is_none()
+                && let Some(result) = submission.event.poll()
+            {
+                if result.is_ok() {
+                    completed = submission.serial;
+                }
+                let _ = submission.result.set(result);
+            }
+        }
+        let mut active = 0;
+        pending.retain(|submission| {
+            if submission.serial <= completed {
+                // One stream per device: a later successful event covers every
+                // earlier batch, including an event that was pending above.
+                let _ = submission.result.get_or_init(|| Ok(()));
+                return false;
+            }
+            if submission.result.get().is_some() {
+                // Quarantine failed batches without consuming a polling slot,
+                // so a subsequent fence can still prove completion.
+                return !submission.retained.is_empty() || submission.readback.is_some();
+            }
+            active += 1;
+            true
+        });
+        self.accounting.borrow_mut().report.pending_operations = active;
     }
 
     fn alloc(
@@ -310,7 +352,7 @@ impl Device {
             .extend(allocations.iter().cloned());
     }
 
-    fn submit(&self) -> Result<Rc<Submission>> {
+    fn prepare_submission(&self) -> Result<Submission> {
         self.reap();
         if self.accounting.borrow().report.pending_operations >= self.limits.max_pending_operations
         {
@@ -323,19 +365,31 @@ impl Device {
             .get()
             .checked_add(1)
             .ok_or(ExecutorError::Overflow("CUDA submission serial exhausted"))?;
-        let event = self.raw.record_event()?;
-        let retained = std::mem::take(&mut *self.batch_retained.borrow_mut());
-        let submission = Rc::new(Submission {
-            event,
-            retained: RefCell::new(retained),
-            _serial: serial,
-        });
-        self.serial.set(serial);
-        let mut pending = self.pending.borrow_mut();
-        pending.push(Rc::clone(&submission));
-        self.accounting.borrow_mut().report.pending_operations = u32::try_from(pending.len())
-            .map_err(|_| ExecutorError::Overflow("CUDA pending count overflows"))?;
-        Ok(submission)
+        self.pending
+            .borrow_mut()
+            .try_reserve(1)
+            .map_err(|_| ExecutorError::ResourceLimit("CUDA submission queue allocation failed"))?;
+        Ok(Submission {
+            serial,
+            event: self.raw.create_event()?,
+            result: Rc::new(OnceCell::new()),
+            retained: Vec::new(),
+            readback: None,
+        })
+    }
+
+    fn submit(&self, mut submission: Submission) -> Result<SubmissionResult> {
+        submission.retained = std::mem::take(&mut *self.batch_retained.borrow_mut());
+        self.serial.set(submission.serial);
+        if let Err(err) = submission.event.record() {
+            let _ = submission.result.set(Err(err.clone()));
+            self.pending.borrow_mut().push(submission);
+            return Err(err);
+        }
+        let result = Rc::clone(&submission.result);
+        self.pending.borrow_mut().push(submission);
+        self.accounting.borrow_mut().report.pending_operations += 1;
+        Ok(result)
     }
 
     fn dispatch(
@@ -676,6 +730,93 @@ pub(crate) fn p(value: u64) -> Result<u32> {
 pub(crate) fn product(a: u64, b: u64) -> Result<u64> {
     a.checked_mul(b)
         .ok_or(ExecutorError::Overflow("CUDA extent product overflows u64"))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod readback_tests {
+    use super::CudaBackend;
+    use minifield_engine_api::{
+        AllocationClass, CompletionPoll, ExecutorError, InferenceCompletion, InferenceOps,
+        ResourceLimits, ResourceReport, Result, Shape,
+    };
+
+    fn reap_all(backend: &CudaBackend) -> ResourceReport {
+        for _ in 0..1_000_000 {
+            backend.device.reap();
+            let report = backend.device.accounting.borrow().report;
+            if report.pending_operations == 0 {
+                return report;
+            }
+            std::thread::yield_now();
+        }
+        panic!("CUDA submissions did not retire");
+    }
+
+    #[test]
+    #[ignore = "requires real native CUDA device"]
+    fn readback_retains_source_and_reservation_until_both_owners_finish() -> Result<()> {
+        let limits = ResourceLimits {
+            max_allocation_bytes: 4096,
+            max_total_bytes: 4096,
+            max_pending_operations: 2,
+        };
+        let mut backend = CudaBackend::new(1, limits)?;
+        let baseline = backend.resource_report();
+        let shape = Shape::new(&[4])?;
+        let source = backend.upload_f32_classified(shape, &[3.0; 4], AllocationClass::Weight)?;
+        let reader = backend.read_f32_async(&source)?;
+        let charged = backend.device.accounting.borrow().report;
+        assert_eq!(charged.pending_operations, 1);
+        assert_eq!(charged.resident_weight_bytes, 16);
+        assert_eq!(charged.pending_operation_bytes, 32);
+        drop(reader);
+        drop(source);
+        // Do not use resource_report here: it polls and could retire a fast copy.
+        assert_eq!(backend.device.accounting.borrow().report, charged);
+        assert_eq!(reap_all(&backend), baseline);
+        assert_eq!(backend.resource_report(), baseline);
+
+        let values = [5.0, -7.0, 3.25, 9.0];
+        let source = backend.upload_f32_classified(shape, &values, AllocationClass::Weight)?;
+        let mut reader = backend.read_f32_async(&source)?;
+        drop(source);
+        let completed = reap_all(&backend);
+        assert_eq!(
+            completed.resident_weight_bytes,
+            baseline.resident_weight_bytes
+        );
+        assert_eq!(
+            completed.pending_operation_bytes,
+            charged.pending_operation_bytes
+        );
+        assert_eq!(
+            reader.poll_step(),
+            CompletionPoll::Ready(Ok(values.to_vec()))
+        );
+        assert_eq!(backend.resource_report(), baseline);
+        assert_eq!(
+            reader.poll_step(),
+            CompletionPoll::Ready(Err(ExecutorError::CompletionConsumed))
+        );
+        drop(reader);
+        assert_eq!(backend.resource_report(), baseline);
+
+        // The source alone fits, but staging plus the result exceeds the budget.
+        let large = backend.upload_f32_classified(
+            Shape::new(&[512])?,
+            &[1.0; 512],
+            AllocationClass::Weight,
+        )?;
+        let before_rejection = backend.resource_report();
+        assert!(matches!(
+            backend.read_f32_async(&large),
+            Err(ExecutorError::ResourceLimit(_))
+        ));
+        assert_eq!(backend.device.accounting.borrow().report, before_rejection);
+        drop(large);
+        assert_eq!(backend.resource_report(), baseline);
+        Ok(())
+    }
 }
 
 #[cfg(all(test, not(target_os = "linux")))]

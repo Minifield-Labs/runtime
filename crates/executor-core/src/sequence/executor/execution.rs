@@ -1,0 +1,834 @@
+//! The shared layer recorder. Only sequence mixing differs between causal and
+//! complete passes. Activations are indices into the current submission's arena.
+
+use super::{
+    ExecutorError, InferenceOps, LayerCache, LayerKind, LayerWeightRole as Role, ModelContext,
+    ModelTypedWeights, ModelWeightRole, NormStyle, PrefixStorage, RectCopy2d, ResolvedWeight,
+    Result, SequenceLut2Mode, Shape, TokenId, TokenIds, layer_role,
+    scratch::{Scratch, compute, compute_pair},
+    shape,
+    storage::overwrite_cache,
+};
+use crate::sequence::work::Pass;
+use minifield_engine_api::{EncoderOps, EncoderSegments, GatedShortConvSpec, GqaSpec, RotarySpec};
+
+pub(crate) const LAYERS_PER_STEP: usize = 4;
+pub(super) const PACKED_PREFILL_ROWS: u64 = 96;
+
+type CenteredConvolution<B, Buffer> =
+    fn(&B, &mut Buffer, &Buffer, &Buffer, &EncoderSegments, GatedShortConvSpec) -> Result<()>;
+type BidirectionalAttention<B, Buffer> =
+    fn(&B, &mut Buffer, &Buffer, &Buffer, &Buffer, &EncoderSegments, GqaSpec) -> Result<()>;
+
+/// Only these two operations require an encoder-capable backend. Capture them
+/// when constructing a complete task; causal-only adapters need no dummy ops.
+pub(super) struct CompleteOps<B: InferenceOps> {
+    convolution: CenteredConvolution<B, B::Buffer>,
+    attention: BidirectionalAttention<B, B::Buffer>,
+}
+
+impl<B: EncoderOps> CompleteOps<B> {
+    pub(super) fn new() -> Self {
+        Self {
+            convolution: B::centered_gated_convolution,
+            attention: B::bidirectional_gqa,
+        }
+    }
+}
+
+enum Mode<'a, B: InferenceOps> {
+    Causal {
+        layers: &'a mut [LayerCache<B>],
+        positions: &'a [u64],
+    },
+    Complete {
+        segments: &'a EncoderSegments,
+        ops: &'a CompleteOps<B>,
+    },
+}
+
+pub(super) enum Input<'a, B: InferenceOps> {
+    Tokens(TokenIds<'a, B>),
+    Embeddings(&'a [f32]),
+}
+
+pub(crate) struct LayerCursor {
+    next_layer: usize,
+    residual: usize,
+    normalized: usize,
+}
+
+pub(super) struct Recorder<'a, B: InferenceOps> {
+    backend: &'a mut B,
+    weights: &'a ModelTypedWeights<B::Buffer>,
+    context: Option<&'a ModelContext<B>>,
+    scratch: &'a mut Scratch<B::Buffer>,
+    mode: Mode<'a, B>,
+    rows: u64,
+}
+
+pub(super) fn positions(
+    config: &super::SequenceModelConfig,
+    base: u64,
+    rows: u64,
+) -> Result<Vec<u64>> {
+    if config
+        .layers
+        .iter()
+        .all(|kind| *kind == LayerKind::ShortConv)
+    {
+        return Ok(Vec::new());
+    }
+    let end = base
+        .checked_add(rows)
+        .ok_or(ExecutorError::Overflow("rotary position overflows u64"))?;
+    let mut positions = Vec::new();
+    positions
+        .try_reserve_exact(
+            usize::try_from(rows)
+                .map_err(|_| ExecutorError::Overflow("row count exceeds usize"))?,
+        )
+        .map_err(|_| ExecutorError::ResourceLimit("rotary positions allocation failed"))?;
+    positions.extend(base..end);
+    Ok(positions)
+}
+
+pub(crate) fn encode_tokens<B: EncoderOps>(
+    backend: &mut B,
+    weights: &ModelTypedWeights<B::Buffer>,
+    tokens: &[TokenId],
+    segments: &EncoderSegments,
+    scratch: &mut Scratch<B::Buffer>,
+    cursor: &mut Option<LayerCursor>,
+) -> Result<Option<usize>> {
+    Recorder {
+        backend,
+        weights,
+        context: None,
+        scratch,
+        mode: Mode::Complete {
+            segments,
+            ops: &CompleteOps::new(),
+        },
+        rows: tokens.len() as u64,
+    }
+    .advance(
+        cursor,
+        Input::Tokens(TokenIds::Host(tokens)),
+        true,
+        LAYERS_PER_STEP,
+    )
+}
+
+impl<'a, B: InferenceOps> Recorder<'a, B> {
+    pub(super) fn causal(
+        context: &'a ModelContext<B>,
+        backend: &'a mut B,
+        scratch: &'a mut Scratch<B::Buffer>,
+        state: &'a mut PrefixStorage<B>,
+        positions: &'a [u64],
+        rows: u64,
+    ) -> Self {
+        Self {
+            backend,
+            weights: &context.weights,
+            context: Some(context),
+            scratch,
+            mode: Mode::Causal {
+                layers: &mut state.layers,
+                positions,
+            },
+            rows,
+        }
+    }
+
+    pub(super) fn complete(
+        context: &'a ModelContext<B>,
+        backend: &'a mut B,
+        scratch: &'a mut Scratch<B::Buffer>,
+        segments: &'a EncoderSegments,
+        ops: &'a CompleteOps<B>,
+    ) -> Self {
+        Self {
+            backend,
+            weights: &context.weights,
+            context: Some(context),
+            scratch,
+            mode: Mode::Complete { segments, ops },
+            rows: segments.ids().len() as u64,
+        }
+    }
+
+    fn normalize(
+        &mut self,
+        x: usize,
+        extent: Shape,
+        role: ModelWeightRole,
+        epsilon: f32,
+    ) -> Result<usize> {
+        let weight = self.weights.buffer_for(role)?;
+        compute(self.backend, self.scratch, extent, |b, out, s| {
+            b.row_rms_norm(out, s.buffer(x)?, weight, epsilon)
+        })
+    }
+
+    fn start(&mut self, input: Input<'_, B>) -> Result<LayerCursor> {
+        let config = self.weights.config();
+        let extent = shape(self.rows, u64::from(config.hidden_size))?;
+        let residual = match input {
+            Input::Embeddings(values) => self.scratch.upload(self.backend, extent, values)?,
+            Input::Tokens(ids) => {
+                let table = self.weights.resolve(ModelWeightRole::TokenEmbedding)?;
+                compute(
+                    self.backend,
+                    self.scratch,
+                    extent,
+                    |b, out, _| match table {
+                        ResolvedWeight::Dense(table) => b.gather_rows(out, table, ids),
+                        ResolvedWeight::Packed { codes, scales } => {
+                            b.packed_gather_rows(out, codes, scales, ids)
+                        }
+                    },
+                )?
+            }
+        };
+        let normalized = self.normalize(
+            residual,
+            extent,
+            layer_role(0, Role::OperatorNorm),
+            config.block_norm_epsilon,
+        )?;
+        Ok(LayerCursor {
+            next_layer: 0,
+            residual,
+            normalized,
+        })
+    }
+
+    /// Carry both residual and already-normalized input across slice boundaries.
+    /// Only score-only or cache-only causal passes may shrink the final FFN.
+    pub(super) fn advance(
+        &mut self,
+        cursor: &mut Option<LayerCursor>,
+        input: Input<'_, B>,
+        all_rows: bool,
+        budget: usize,
+    ) -> Result<Option<usize>> {
+        let mut current = match cursor.take() {
+            Some(current) => current,
+            None => self.start(input)?,
+        };
+        let config = self.weights.config();
+        let hidden = u64::from(config.hidden_size);
+        let end = config
+            .layers
+            .len()
+            .min(current.next_layer.saturating_add(budget));
+        while current.next_layer < end {
+            let index = current.next_layer;
+            let op = match config.layers[index] {
+                LayerKind::ShortConv => self.convolution(index, current.normalized)?,
+                kind => self.attention(index, current.normalized, kind)?,
+            };
+            self.scratch.release(current.normalized)?;
+            let (mut residual, mut operand) = self.residual_norm(
+                [current.residual, op],
+                shape(self.rows, hidden)?,
+                layer_role(index, Role::PostOperatorNorm),
+                layer_role(index, Role::FfnNorm),
+                config.block_norm_epsilon,
+            )?;
+            current.next_layer += 1;
+            let last = current.next_layer == config.layers.len();
+            let rows = if last && !all_rows { 1 } else { self.rows };
+            if rows < self.rows {
+                residual = last_row(self.backend, self.scratch, residual, self.rows, hidden)?;
+                operand = last_row(self.backend, self.scratch, operand, self.rows, hidden)?;
+            }
+            let down = self.feed_forward(index, operand, rows)?;
+            self.scratch.release(operand)?;
+            let (next, epsilon) = if last {
+                (ModelWeightRole::EmbeddingNorm, config.norm_epsilon)
+            } else {
+                (
+                    layer_role(current.next_layer, Role::OperatorNorm),
+                    config.block_norm_epsilon,
+                )
+            };
+            (current.residual, current.normalized) = self.residual_norm(
+                [residual, down],
+                shape(rows, hidden)?,
+                layer_role(index, Role::PostFfnNorm),
+                next,
+                epsilon,
+            )?;
+        }
+        if current.next_layer < config.layers.len() {
+            *cursor = Some(current);
+            return Ok(None);
+        }
+        self.scratch.release(current.residual)?;
+        Ok(Some(current.normalized))
+    }
+
+    fn residual_norm(
+        &mut self,
+        [residual, branch]: [usize; 2],
+        extent: Shape,
+        post: ModelWeightRole,
+        next: ModelWeightRole,
+        epsilon: f32,
+    ) -> Result<(usize, usize)> {
+        let config = self.weights.config();
+        let outputs = match config.norm_style {
+            NormStyle::PreNorm => {
+                let norm = self.weights.buffer_for(next)?;
+                compute_pair(
+                    self.backend,
+                    self.scratch,
+                    [extent; 2],
+                    |b, sum, normalized, s| {
+                        b.add_row_rms_norm(
+                            sum,
+                            normalized,
+                            s.buffer(residual)?,
+                            s.buffer(branch)?,
+                            norm,
+                            epsilon,
+                        )
+                    },
+                )?
+            }
+            NormStyle::SandwichNorm => {
+                let weight = self.weights.buffer_for(post)?;
+                let sum = compute(self.backend, self.scratch, extent, |b, out, s| {
+                    b.rms_norm_add(
+                        out,
+                        s.buffer(residual)?,
+                        s.buffer(branch)?,
+                        weight,
+                        config.block_norm_epsilon,
+                    )
+                })?;
+                (sum, self.normalize(sum, extent, next, epsilon)?)
+            }
+        };
+        self.scratch.release(residual)?;
+        self.scratch.release(branch)?;
+        Ok(outputs)
+    }
+
+    fn project(&mut self, input: usize, extent: Shape, role: ModelWeightRole) -> Result<usize> {
+        let weight = self.weights.resolve(role)?;
+        compute(self.backend, self.scratch, extent, |b, out, s| {
+            linear(b, out, s.buffer(input)?, &weight)
+        })
+    }
+
+    fn project_pair(
+        &mut self,
+        input: usize,
+        extent: Shape,
+        roles: [ModelWeightRole; 2],
+    ) -> Result<(usize, usize)> {
+        let [first, second] = roles;
+        let a = self.weights.resolve(first)?;
+        let b = self.weights.resolve(second)?;
+        compute_pair(
+            self.backend,
+            self.scratch,
+            [extent; 2],
+            |backend, left, right, s| {
+                let input = s.buffer(input)?;
+                match (a, b) {
+                    (
+                        ResolvedWeight::Packed { codes, scales },
+                        ResolvedWeight::Packed {
+                            codes: other,
+                            scales: other_scales,
+                        },
+                    ) if self.weights.role_quant(first) == self.weights.role_quant(second) => {
+                        backend.packed_linear_pair(
+                            left,
+                            right,
+                            input,
+                            codes,
+                            scales,
+                            other,
+                            other_scales,
+                        )
+                    }
+                    (a, b) => {
+                        linear(backend, left, input, &a)?;
+                        linear(backend, right, input, &b)
+                    }
+                }
+            },
+        )
+    }
+
+    fn convolution(&mut self, index: usize, operand: usize) -> Result<usize> {
+        let config = self.weights.config();
+        let hidden = u64::from(config.hidden_size);
+        let extent = shape(self.rows, hidden)?;
+        let spec = GatedShortConvSpec::new(
+            config.hidden_size,
+            config
+                .conv_width
+                .ok_or(ExecutorError::InvalidShape("missing convolution width"))?,
+        )?;
+        let projection = self.project(
+            operand,
+            shape(self.rows, hidden * 3)?,
+            layer_role(index, Role::ConvInProjection),
+        )?;
+        let kernel = self
+            .weights
+            .buffer_for(layer_role(index, Role::ConvKernel))?;
+        let mixed = compute(self.backend, self.scratch, extent, |b, out, s| {
+            let input = s.buffer(projection)?;
+            match &mut self.mode {
+                Mode::Causal { layers, .. } => {
+                    let LayerCache::Conv { history } = &mut layers[index] else {
+                        return Err(ExecutorError::InvalidArgument(
+                            "expected convolution history",
+                        ));
+                    };
+                    b.gated_short_convolution(out, input, kernel, &mut history.buffer, spec)
+                }
+                Mode::Complete { segments, ops } => {
+                    (ops.convolution)(b, out, input, kernel, segments, spec)
+                }
+            }
+        })?;
+        self.scratch.release(projection)?;
+        let output = self.project(mixed, extent, layer_role(index, Role::ConvOutProjection))?;
+        self.scratch.release(mixed)?;
+        Ok(output)
+    }
+
+    fn attention(&mut self, index: usize, operand: usize, kind: LayerKind) -> Result<usize> {
+        let config = self.weights.config();
+        let mut spec = GqaSpec::new(
+            config.attention_heads,
+            config.key_value_heads,
+            config.head_dim,
+        )?;
+        let (theta, dim) = if kind == LayerKind::SlidingAttention {
+            spec = spec.with_window(
+                config
+                    .sliding_window
+                    .ok_or(ExecutorError::InvalidShape("missing attention window"))?,
+            )?;
+            (config.sliding_rope_theta, config.sliding_rope_dim)
+        } else {
+            (config.rope_theta, config.rope_dim)
+        };
+        let query_shape = shape(self.rows, spec.query_heads().packed_width()?)?;
+        let kv_shape = shape(self.rows, spec.key_value_heads().packed_width()?)?;
+        let query = self.project(
+            operand,
+            query_shape,
+            layer_role(index, Role::QueryProjection),
+        )?;
+        let (key, value) = self.project_pair(
+            operand,
+            kv_shape,
+            [
+                layer_role(index, Role::KeyProjection),
+                layer_role(index, Role::ValueProjection),
+            ],
+        )?;
+        let (rotated_query, rotated_key) = self.rotate(index, [query, key], spec, theta, dim)?;
+        let projected = [rotated_query, rotated_key, value];
+        let mut attended = match &mut self.mode {
+            Mode::Causal { layers, .. } => causal_attention(
+                self.backend,
+                self.scratch,
+                &mut layers[index],
+                projected,
+                query_shape,
+                spec,
+            )?,
+            Mode::Complete { segments, ops } => {
+                compute(self.backend, self.scratch, query_shape, |b, out, s| {
+                    (ops.attention)(
+                        b,
+                        out,
+                        s.buffer(rotated_query)?,
+                        s.buffer(rotated_key)?,
+                        s.buffer(value)?,
+                        segments,
+                        spec,
+                    )
+                })?
+            }
+        };
+        for slot in projected {
+            self.scratch.release(slot)?;
+        }
+        if config.attention_gate {
+            let head_logits = self.project(
+                operand,
+                shape(self.rows, u64::from(config.attention_heads))?,
+                layer_role(index, Role::AttentionGate),
+            )?;
+            let gated = compute(self.backend, self.scratch, query_shape, |b, out, s| {
+                b.sigmoid_gate_heads(
+                    out,
+                    s.buffer(attended)?,
+                    s.buffer(head_logits)?,
+                    spec.query_heads(),
+                )
+            })?;
+            self.scratch.release(head_logits)?;
+            self.scratch.release(attended)?;
+            attended = gated;
+        }
+        let output = self.project(
+            attended,
+            shape(self.rows, u64::from(config.hidden_size))?,
+            layer_role(index, Role::OutputProjection),
+        )?;
+        self.scratch.release(attended)?;
+        Ok(output)
+    }
+
+    fn rotate(
+        &mut self,
+        index: usize,
+        [query, key]: [usize; 2],
+        spec: GqaSpec,
+        theta: f32,
+        dim: u32,
+    ) -> Result<(usize, usize)> {
+        let config = self.weights.config();
+        let positions = match &self.mode {
+            Mode::Causal { positions, .. } => *positions,
+            Mode::Complete { segments, .. } => segments.positions(),
+        };
+        let rope = RotarySpec::new_partial(spec.query_heads(), theta, dim)?;
+        let query_shape = shape(self.rows, spec.query_heads().packed_width()?)?;
+        let kv_shape = shape(self.rows, spec.key_value_heads().packed_width()?)?;
+        let rotated = compute_pair(
+            self.backend,
+            self.scratch,
+            [query_shape, kv_shape],
+            |backend, query_out, key_out, s| {
+                if config.qk_norm {
+                    backend.qk_norm_rope(
+                        query_out,
+                        key_out,
+                        s.buffer(query)?,
+                        s.buffer(key)?,
+                        self.weights
+                            .buffer_for(layer_role(index, Role::QueryNorm))?,
+                        self.weights.buffer_for(layer_role(index, Role::KeyNorm))?,
+                        positions,
+                        rope,
+                        spec.key_value_heads(),
+                        config.block_norm_epsilon,
+                    )
+                } else {
+                    backend.split_half_rotary(query_out, s.buffer(query)?, positions, rope)?;
+                    backend.split_half_rotary(
+                        key_out,
+                        s.buffer(key)?,
+                        positions,
+                        RotarySpec::new_partial(spec.key_value_heads(), theta, dim)?,
+                    )
+                }
+            },
+        )?;
+        self.scratch.release(query)?;
+        self.scratch.release(key)?;
+        Ok(rotated)
+    }
+    fn feed_forward(&mut self, index: usize, operand: usize, rows: u64) -> Result<usize> {
+        let config = self.weights.config();
+        let extent = shape(rows, u64::from(config.effective_intermediate_size))?;
+        let hidden = shape(rows, u64::from(config.hidden_size))?;
+        let gate = layer_role(index, Role::FfnW1);
+        let up = layer_role(index, Role::FfnW3);
+        let down = layer_role(index, Role::FfnW2);
+        // Packed tiled fusion avoids computing the activation in every down tile.
+        // Short-row kernels instead consume the two projection outputs directly.
+        if rows >= PACKED_PREFILL_ROWS
+            && self.weights.role_quant(gate) == self.weights.role_quant(up)
+            && let (
+                ResolvedWeight::Packed {
+                    codes: gc,
+                    scales: gs,
+                },
+                ResolvedWeight::Packed {
+                    codes: uc,
+                    scales: us,
+                },
+                ResolvedWeight::Packed {
+                    codes: dc,
+                    scales: ds,
+                },
+            ) = (
+                self.weights.resolve(gate)?,
+                self.weights.resolve(up)?,
+                self.weights.resolve(down)?,
+            )
+        {
+            let lut = self
+                .context
+                .filter(|ctx| ctx.lut2_mode.get() != SequenceLut2Mode::Off);
+            let pair = lut
+                .filter(|ctx| ctx.lut2_mode.get() == SequenceLut2Mode::Auto)
+                .and_then(|ctx| ctx.lut2_codes.get(&gate).zip(ctx.lut2_codes.get(&up)));
+            let activated = compute(self.backend, self.scratch, extent, |b, out, s| match pair {
+                Some((g, u)) => b.packed_swiglu_pair_lut2(out, s.buffer(operand)?, g, gs, u, us),
+                None => b.packed_swiglu_pair(out, s.buffer(operand)?, gc, gs, uc, us),
+            })?;
+            let output = compute(self.backend, self.scratch, hidden, |b, out, s| {
+                match lut.and_then(|ctx| ctx.lut2_codes.get(&down)) {
+                    Some(codes) => b.packed_linear_lut2(out, s.buffer(activated)?, codes, ds),
+                    None => b.packed_linear(out, s.buffer(activated)?, dc, ds),
+                }
+            })?;
+            self.scratch.release(activated)?;
+            return Ok(output);
+        }
+        let (gate, up) = self.project_pair(operand, extent, [gate, up])?;
+        let output = match self.weights.resolve(down)? {
+            ResolvedWeight::Packed { codes, scales } => {
+                compute(self.backend, self.scratch, hidden, |b, out, s| {
+                    b.packed_swiglu_linear(out, s.buffer(gate)?, s.buffer(up)?, codes, scales)
+                })?
+            }
+            ResolvedWeight::Dense(weight) => {
+                let activated = compute(self.backend, self.scratch, extent, |b, out, s| {
+                    b.swiglu(out, s.buffer(gate)?, s.buffer(up)?)
+                })?;
+                let output = compute(self.backend, self.scratch, hidden, |b, out, s| {
+                    b.linear(out, s.buffer(activated)?, weight)
+                })?;
+                self.scratch.release(activated)?;
+                output
+            }
+        };
+        self.scratch.release(gate)?;
+        self.scratch.release(up)?;
+        Ok(output)
+    }
+}
+
+fn linear<B: InferenceOps>(
+    backend: &B,
+    output: &mut B::Buffer,
+    input: &B::Buffer,
+    weight: &ResolvedWeight<'_, B::Buffer>,
+) -> Result<()> {
+    match weight {
+        ResolvedWeight::Dense(weight) => backend.linear(output, input, weight),
+        ResolvedWeight::Packed { codes, scales } => {
+            backend.packed_linear(output, input, codes, scales)
+        }
+    }
+}
+
+/// A sliding layer has a bounded persistent tail and a separate working cache
+/// exactly large enough for that tail plus this chunk. `RoPE` already used absolute
+/// positions; only the attention kernel sees a compacted local offset.
+fn causal_attention<B: InferenceOps>(
+    backend: &mut B,
+    scratch: &mut Scratch<B::Buffer>,
+    layer: &mut LayerCache<B>,
+    [query, key, value]: [usize; 3],
+    extent: Shape,
+    spec: GqaSpec,
+) -> Result<usize> {
+    let LayerCache::Attention {
+        key: keys,
+        value: values,
+        length,
+    } = layer
+    else {
+        return Err(ExecutorError::InvalidArgument("expected attention cache"));
+    };
+    let total = length
+        .checked_add(extent.dim(0)?)
+        .ok_or(ExecutorError::Overflow(
+            "attention working extent overflows u64",
+        ))?;
+    // No compaction is needed while every appended row will survive. In a
+    // multi-step append, this also avoids parking a differently sized working
+    // pair for each successive length before the first wrap.
+    let retained = spec
+        .window_size()
+        .map_or(total, |window| total.min(u64::from(window - 1)));
+    if retained == total {
+        return compute(backend, scratch, extent, |b, out, s| {
+            b.causal_gqa(
+                out,
+                s.buffer(query)?,
+                s.buffer(key)?,
+                s.buffer(value)?,
+                &mut keys.buffer,
+                &mut values.buffer,
+                length,
+                spec,
+            )
+        });
+    }
+    let width = spec.key_value_heads().packed_width()?;
+    let cache_shape = shape(total, width)?;
+    let (output, (work_key, work_value)) =
+        scratch.record(backend, extent, |backend, out, scratch| {
+            compute_pair(backend, scratch, [cache_shape; 2], |b, k, v, s| {
+                if *length > 0 {
+                    let active = RectCopy2d::new(0, 0, 0, 0, *length, width);
+                    b.copy_rect_2d(k, &keys.buffer, active)?;
+                    b.copy_rect_2d(v, &values.buffer, active)?;
+                }
+                let mut local = *length;
+                b.causal_gqa(
+                    out,
+                    s.buffer(query)?,
+                    s.buffer(key)?,
+                    s.buffer(value)?,
+                    k,
+                    v,
+                    &mut local,
+                    spec,
+                )?;
+                if retained > 0 {
+                    let tail = RectCopy2d::new(total - retained, 0, 0, 0, retained, width);
+                    b.copy_rect_2d(&mut keys.buffer, k, tail)?;
+                    b.copy_rect_2d(&mut values.buffer, v, tail)?;
+                }
+                *length = retained;
+                Ok(())
+            })
+        })?;
+    scratch.release(work_key)?;
+    scratch.release(work_value)?;
+    Ok(output)
+}
+
+fn last_row<B: InferenceOps>(
+    backend: &mut B,
+    scratch: &mut Scratch<B::Buffer>,
+    input: usize,
+    rows: u64,
+    width: u64,
+) -> Result<usize> {
+    let last = compute(backend, scratch, shape(1, width)?, |b, out, s| {
+        b.copy_rect_2d(
+            out,
+            s.buffer(input)?,
+            RectCopy2d::new(rows - 1, 0, 0, 0, 1, width),
+        )
+    })?;
+    scratch.release(input)?;
+    Ok(last)
+}
+
+pub(super) fn score<B: InferenceOps>(
+    context: &ModelContext<B>,
+    backend: &mut B,
+    state: &mut PrefixStorage<B>,
+    scratch: &mut Scratch<B::Buffer>,
+    normalized: usize,
+    rows: u64,
+) -> Result<()> {
+    let last = if rows > 1 {
+        // The full normalized slot remains live for its own requested readback.
+        let hidden = u64::from(context.config().hidden_size);
+        compute(backend, scratch, shape(1, hidden)?, |b, out, s| {
+            b.copy_rect_2d(
+                out,
+                s.buffer(normalized)?,
+                RectCopy2d::new(rows - 1, 0, 0, 0, 1, hidden),
+            )
+        })?
+    } else {
+        normalized
+    };
+    if state.next_logits.is_none() {
+        state.next_logits = Some(overwrite_cache(
+            backend,
+            shape(1, u64::from(context.weights.output_width()))?,
+        )?);
+    }
+    let logits = state
+        .next_logits
+        .as_mut()
+        .ok_or(ExecutorError::BackendFailure("missing score destination"))?;
+    linear(
+        backend,
+        &mut logits.buffer,
+        scratch.buffer(last)?,
+        &context.weights.resolve(context.weights.output_role())?,
+    )?;
+    if rows > 1 {
+        scratch.release(last)?;
+    }
+    Ok(())
+}
+
+pub(super) fn append_tokens<B: InferenceOps>(
+    context: &ModelContext<B>,
+    backend: &mut B,
+    state: &mut PrefixStorage<B>,
+    tokens: &[TokenId],
+    ids: TokenIds<'_, B>,
+    produce_logits: bool,
+    scratch: &mut Scratch<B::Buffer>,
+) -> Result<()> {
+    let rows = tokens.len() as u64;
+    let base = state.length;
+    let length = context.checked_length(base, rows)?;
+    state
+        .history
+        .try_reserve(tokens.len())
+        .map_err(|_| ExecutorError::ResourceLimit("token history allocation failed"))?;
+    let positions = positions(context.config(), base, rows)?;
+    let normalized = Recorder::causal(context, backend, scratch, state, &positions, rows)
+        .advance(&mut None, Input::Tokens(ids), false, usize::MAX)?
+        .ok_or(ExecutorError::BackendFailure("incomplete token pass"))?;
+    if produce_logits {
+        score(context, backend, state, scratch, normalized, 1)?;
+    }
+    scratch.release(normalized)?;
+    state.history.extend_from_slice(tokens);
+    state.length = length;
+    let mut work = context.work.get();
+    work.record(
+        context.config(),
+        rows,
+        Pass::Causal {
+            base,
+            all_rows: false,
+            scores: produce_logits.then(|| context.weights.output_width()),
+        },
+    );
+    context.work.set(work);
+    Ok(())
+}
+
+/// The single sampled f32 is both the finiteness check and a device gather ID.
+pub(super) fn sample_epilogue<B: InferenceOps>(
+    backend: &mut B,
+    state: &mut PrefixStorage<B>,
+    mask: Option<&[u64]>,
+) -> Result<()> {
+    if state.sampled.is_none() {
+        state.sampled = Some(overwrite_cache(backend, Shape::new(&[1])?)?);
+    }
+    let (Some(logits), Some(sampled)) = (state.next_logits.as_ref(), state.sampled.as_mut()) else {
+        return Err(ExecutorError::BackendFailure(
+            "token pass produced no logits boundary",
+        ));
+    };
+    match mask {
+        Some(mask) => backend.argmax_masked(&mut sampled.buffer, &logits.buffer, mask)?,
+        None => backend.argmax(&mut sampled.buffer, &logits.buffer)?,
+    }
+    state.sampled_id = None;
+    Ok(())
+}

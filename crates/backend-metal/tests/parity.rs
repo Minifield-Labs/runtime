@@ -4,9 +4,9 @@
 use minifield_backend_cpu::CpuBackend;
 use minifield_backend_metal::MetalBackend;
 use minifield_engine_api::{
-    AllocationClass, CompletionPoll, EncoderOps, EncoderSegments, ExecutorError, FenceRetirement,
-    GatedShortConvSpec, GqaSpec, InferenceCompletion, InferenceOps, PackedHeadSpec, RectCopy2d,
-    ResourceLimits, RotarySpec, Shape, TokenIds,
+    AllocationClass, CompletionPoll, Conv2dStride2Spec, EncoderOps, EncoderSegments, ExecutorError,
+    FenceRetirement, GatedShortConvSpec, GqaSpec, InferenceCompletion, InferenceOps, OperationKind,
+    PackedHeadSpec, RectCopy2d, ResourceLimits, RotarySpec, Shape, TokenIds,
 };
 use std::time::{Duration, Instant};
 fn limits() -> ResourceLimits {
@@ -140,6 +140,184 @@ fn dense_norm_copy_selectors_and_fused_operations_match_cpu() {
     );
     assert_eq!(gpu.device_info().api, "metal");
 }
+
+fn post_norm_and_gate<B: InferenceOps>(b: &mut B, width: usize) -> Vec<f32> {
+    let shape = Shape::new(&[3, width as u64]).expect("shape");
+    let vector = Shape::new(&[width as u64]).expect("vector");
+    let mut rows = flash_synth(3 * width, 13);
+    rows[width..2 * width].fill(1.25);
+    let input = b.upload_f32(shape, &rows).expect("input");
+    let residual = b
+        .upload_f32(shape, &flash_synth(3 * width, 1))
+        .expect("residual");
+    let gain = b.upload_f32(vector, &flash_synth(width, 2)).expect("gain");
+    let bias = b.upload_f32(vector, &flash_synth(width, 3)).expect("bias");
+    let mut out = b.allocate_f32(shape).expect("output");
+    b.rms_norm_add(&mut out, &residual, &input, &gain, 0.125)
+        .expect("normalize before residual");
+    let mut values = read(b, &out);
+    b.layer_norm(&mut out, &input, &gain, &bias, 0.03125)
+        .expect("layer norm");
+    values.extend(read(b, &out));
+    b.add_bias(&mut out, &input, &bias).expect("column bias");
+    values.extend(read(b, &out));
+    let gate = b
+        .upload_f32(
+            Shape::new(&[3, 2]).expect("gates"),
+            &[0., 1., -2., 4., 100., -100.],
+        )
+        .expect("gate");
+    let heads = PackedHeadSpec::new(2, u32::try_from(width / 2).expect("head dim")).expect("heads");
+    b.sigmoid_gate_heads(&mut out, &input, &gate, heads)
+        .expect("head gate");
+    values.extend(read(b, &out));
+    values
+}
+
+fn activations<B: InferenceOps>(b: &mut B) -> Vec<f32> {
+    let shape = Shape::new(&[13]).expect("shape");
+    let input = b
+        .upload_f32(
+            shape,
+            &[
+                -10., -5., -3., -2.7, -1., -0.25, 0., 0.125, 0.5, 1., 2.7, 3., 9.,
+            ],
+        )
+        .expect("input");
+    let mut out = b.allocate_f32(shape).expect("output");
+    b.gelu(&mut out, &input).expect("erf GELU");
+    let mut values = read(b, &out);
+    b.silu(&mut out, &input).expect("SiLU");
+    values.extend(read(b, &out));
+    values
+}
+
+#[test]
+#[ignore = "requires real native Metal"]
+fn post_norm_gate_affine_and_activations_match_cpu() {
+    let mut cpu = CpuBackend::new(1, limits());
+    let mut gpu = metal();
+    for op in [
+        OperationKind::RmsNormAdd,
+        OperationKind::SigmoidGateHeads,
+        OperationKind::LayerNorm,
+        OperationKind::AddBias,
+        OperationKind::Gelu,
+        OperationKind::Silu,
+    ] {
+        assert!(gpu.capabilities().operations.contains(op), "{op:?}");
+    }
+    for width in [6, 34, 1024] {
+        close(
+            &post_norm_and_gate(&mut cpu, width),
+            &post_norm_and_gate(&mut gpu, width),
+        );
+    }
+    let counts = gpu.dispatch_counts();
+    for kernel in ["rms_norm_add", "layer_norm"] {
+        assert_eq!(counts.get(kernel), Some(&1), "{kernel} narrow fallback");
+    }
+    for kernel in ["rms_norm_add_simd32", "layer_norm_simd32"] {
+        assert_eq!(counts.get(kernel), Some(&2), "{kernel} cooperative rows");
+    }
+    let expected = activations(&mut cpu);
+    let actual = activations(&mut gpu);
+    assert_eq!(actual.len(), expected.len());
+    for (reference, value) in expected.into_iter().zip(actual) {
+        // The tanh GELU approximation differs by more than 4e-4 near ±2.7.
+        assert!(
+            (reference - value).abs() < 1e-6,
+            "CPU={reference}, Metal={value}"
+        );
+    }
+}
+
+fn stride_two<B: InferenceOps>(b: &mut B, spec: Conv2dStride2Spec) -> Vec<f32> {
+    let input_shape = spec.input_shape().expect("input shape");
+    let weight_shape = spec.weight_shape().expect("weight shape");
+    let data = |shape: Shape, seed| {
+        flash_synth(
+            usize::try_from(shape.element_count().expect("size")).expect("count"),
+            seed,
+        )
+    };
+    let input = b
+        .upload_f32(input_shape, &data(input_shape, 5))
+        .expect("input");
+    let weight = b
+        .upload_f32(weight_shape, &data(weight_shape, 11))
+        .expect("weight");
+    let channels = Shape::new(&[u64::from(spec.out_channels())]).expect("channels");
+    let bias = b.upload_f32(channels, &data(channels, 7)).expect("bias");
+    let mut out = b
+        .allocate_f32(spec.output_shape().expect("shape"))
+        .expect("output");
+    b.conv2d_3x3_stride2(&mut out, &input, &weight, &bias, spec)
+        .expect("convolve");
+    read(b, &out)
+}
+
+#[test]
+#[ignore = "requires real native Metal"]
+fn stride_two_regular_and_depthwise_match_cpu_at_padded_edges() {
+    let mut cpu = CpuBackend::new(1, limits());
+    let mut gpu = metal();
+    assert!(
+        gpu.capabilities()
+            .operations
+            .contains(OperationKind::Conv2dStride2)
+    );
+    for (height, width) in [(1, 1), (5, 4), (6, 7)] {
+        for depthwise in [false, true] {
+            for silu in [false, true] {
+                let channels = if depthwise { 2 } else { 3 };
+                let spec = Conv2dStride2Spec::new(2, channels, height, width, depthwise, silu)
+                    .expect("convolution geometry");
+                close(&stride_two(&mut cpu, spec), &stride_two(&mut gpu, spec));
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires real native Metal"]
+fn invalid_affine_gate_and_convolution_inputs_preserve_outputs_and_dispatches() {
+    let mut gpu = metal();
+    let shape = Shape::new(&[2, 4]).expect("shape");
+    let input = gpu.allocate_f32(shape).expect("input");
+    let mut out = gpu.upload_f32(shape, &[7.; 8]).expect("output");
+    let vector = gpu
+        .allocate_f32(Shape::new(&[4]).expect("vector"))
+        .expect("weight");
+    let wrong = gpu
+        .allocate_f32(Shape::new(&[1, 4]).expect("wrong rank"))
+        .expect("bad bias");
+    let heads = PackedHeadSpec::new(2, 2).expect("heads");
+    let spec = Conv2dStride2Spec::new(1, 1, 2, 4, false, true).expect("spec");
+    let before = gpu.dispatch_counts();
+    for epsilon in [0., -1., f32::NAN, f32::INFINITY] {
+        assert!(
+            gpu.rms_norm_add(&mut out, &input, &input, &vector, epsilon)
+                .is_err()
+        );
+        assert!(
+            gpu.layer_norm(&mut out, &input, &vector, &vector, epsilon)
+                .is_err()
+        );
+    }
+    assert!(gpu.add_bias(&mut out, &input, &wrong).is_err());
+    assert!(
+        gpu.sigmoid_gate_heads(&mut out, &input, &wrong, heads)
+            .is_err()
+    );
+    assert!(
+        gpu.conv2d_3x3_stride2(&mut out, &input, &wrong, &vector, spec)
+            .is_err()
+    );
+    assert_eq!(gpu.dispatch_counts(), before);
+    assert_eq!(read(&gpu, &out), [7.; 8]);
+}
+
 fn packed<B: InferenceOps>(b: &mut B, format: u32) -> Vec<f32> {
     let width = 256_usize;
     let rows = 3_usize;
@@ -940,11 +1118,11 @@ fn flash_attention_causal_and_bidirectional_match_cpu_across_dims_groups_and_len
         }
     }
 
-    // Long causal length (257) at LFM2-like geometry (D=64, G=2).
-    let lfm2_spec = GqaSpec::new(4, 2, 64).expect("lfm2 spec");
+    // Long causal length (257) at D=64, G=2.
+    let grouped = GqaSpec::new(4, 2, 64).expect("grouped spec");
     close(
-        &run_causal_prefill_and_decode(&mut cpu, lfm2_spec, 255, 2),
-        &run_causal_prefill_and_decode(&mut gpu, lfm2_spec, 255, 2),
+        &run_causal_prefill_and_decode(&mut cpu, grouped, 255, 2),
+        &run_causal_prefill_and_decode(&mut gpu, grouped, 255, 2),
     );
 
     // Bidirectional across awkward lengths {1, 3, 4, 5, 17, 65} with multi-segment + padding 0.
@@ -961,8 +1139,8 @@ fn flash_attention_causal_and_bidirectional_match_cpu_across_dims_groups_and_len
             })
             .collect();
         close(
-            &run_bidirectional_flash(&mut cpu, lfm2_spec, tokens, seg_ids.clone()),
-            &run_bidirectional_flash(&mut gpu, lfm2_spec, tokens, seg_ids),
+            &run_bidirectional_flash(&mut cpu, grouped, tokens, seg_ids.clone()),
+            &run_bidirectional_flash(&mut gpu, grouped, tokens, seg_ids),
         );
     }
 
@@ -1015,6 +1193,61 @@ fn flash_attention_causal_and_bidirectional_match_cpu_across_dims_groups_and_len
         0,
         "admitted shapes must not fall back to scalar attention"
     );
+}
+
+#[test]
+#[ignore = "requires real native Metal"]
+fn complete_attention_clamps_both_window_edges_in_scalar_and_flash_kernels() {
+    let mut gpu = metal();
+    let mut cpu = CpuBackend::new(1, limits());
+    let segments = EncoderSegments::new(vec![1, 1, 1, 1, 2, 2, 0]).expect("segments");
+    let entire = [8.5, 8.5, 8.5, 8.5, 36., 36., 0.];
+    for (dim, kernel) in [(3_u32, "attention"), (64, "attention_flash_simd")] {
+        let spec = GqaSpec::new(2, 1, dim).expect("geometry");
+        let queries = Shape::new(&[7, 2 * u64::from(dim)]).expect("queries");
+        let keys = Shape::new(&[7, u64::from(dim)]).expect("keys");
+        let q = gpu.allocate_f32(queries).expect("zero queries");
+        let k = gpu.allocate_f32(keys).expect("zero keys");
+        let width = usize::try_from(dim).expect("width");
+        let values: Vec<_> = [2., 4., 12., 16., 30., 42., f32::INFINITY]
+            .into_iter()
+            .flat_map(|v| std::iter::repeat_n(v, width))
+            .collect();
+        let v = gpu.upload_f32(keys, &values).expect("values");
+        let mut out = gpu.allocate_f32(queries).expect("output");
+        for (window, means) in [
+            (None, entire),
+            (Some(u32::MAX), entire),
+            (Some(1), [2., 4., 12., 16., 30., 42., 0.]),
+            (Some(2), [3., 6., 32. / 3., 14., 36., 36., 0.]),
+            (Some(3), [6., 8.5, 8.5, 32. / 3., 36., 36., 0.]),
+        ] {
+            let local = window.map_or(spec, |w| spec.with_window(w).expect("window"));
+            gpu.bidirectional_gqa(&mut out, &q, &k, &v, &segments, local)
+                .expect("attention");
+            let actual = read(&gpu, &out);
+            for (row, expected) in actual.chunks_exact(2 * width).zip(means) {
+                assert!(
+                    row.iter().all(|&x| (x - expected).abs() < 1e-5),
+                    "{kernel} {window:?}"
+                );
+            }
+        }
+        let local = spec.with_window(3).expect("window");
+        close(
+            &run_bidirectional_flash(&mut cpu, local, 7, segments.ids().to_vec()),
+            &run_bidirectional_flash(&mut gpu, local, 7, segments.ids().to_vec()),
+        );
+
+        // Nonfinite K/V in the same segment must not affect an out-of-window query.
+        let mut poisoned = values;
+        poisoned[3 * width..4 * width].fill(f32::INFINITY);
+        let poison = gpu.upload_f32(keys, &poisoned).expect("poison");
+        gpu.bidirectional_gqa(&mut out, &q, &poison, &poison, &segments, local)
+            .expect("masked nonfinite");
+        assert!(read(&gpu, &out)[..2 * width].iter().all(|&x| x == 6.));
+        assert_eq!(gpu.dispatch_counts().get(kernel), Some(&7));
+    }
 }
 
 fn run_argmax_case<B: InferenceOps>(

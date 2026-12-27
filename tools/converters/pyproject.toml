@@ -1,7 +1,7 @@
 [project]
 name = "minifield-converters"
 version = "0.1.0"
-description = "Offline LFM2 asset packaging and explicit packed-weight quantization"
+description = "Offline sequence asset packaging and explicit packed-weight quantization"
 requires-python = ">=3.11"
 dependencies = ["numpy>=2.2,<3", "safetensors>=0.6,<1"]
 

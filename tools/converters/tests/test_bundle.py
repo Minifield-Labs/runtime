@@ -1,3 +1,4 @@
+import hashlib
 import json
 
 import numpy as np
@@ -11,16 +12,36 @@ from minifield_converters.container import (
     write_tensors,
 )
 from minifield_converters.errors import ConversionError
-from minifield_converters.jsonio import digest, json_bytes, read_json
+from minifield_converters.fixture import write_fixture
+from minifield_converters.jsonio import digest, file_record, json_bytes, read_json
 from minifield_converters.paths import ASSETS, MANIFEST
 from minifield_converters.quantization import dequantize
 
 
-def test_structural_conversion_is_byte_lossless_and_deterministic(source, tmp_path):
+@pytest.mark.parametrize(
+    "identity",
+    [
+        {},
+        {"model_type": "opaque-name"},
+        {"architectures": ["Unrelated"]},
+        {"model_type": "custom", "architectures": ["Other"], "source": {"id": 17}},
+    ],
+)
+def test_structural_conversion_is_byte_lossless_and_deterministic(
+    source, tmp_path, identity
+):
+    config = read_json(source / "config.json")
+    del config["model_type"]
+    config.update(identity)
+    (source / "config.json").write_text(json.dumps(config, indent=3))
+    originals = [file_record(source / name, name) for name in ASSETS]
     first, second = tmp_path / "first", tmp_path / "second"
     manifest = convert_bundle(source, first)
     assert manifest == convert_bundle(source, second)
     assert manifest["operation"]["lossless"] is True
+    assert manifest["operation"]["algorithm"] == "canonical-sequence-copy/1"
+    assert manifest["source_tensors"] == manifest["tensors"]
+    assert manifest["source_files"] == manifest["files"] == originals
     assert manifest["weight_format"] == "dense"
     assert (first / MANIFEST).read_bytes() == (second / MANIFEST).read_bytes()
     for relative in ASSETS:
@@ -29,12 +50,42 @@ def test_structural_conversion_is_byte_lossless_and_deterministic(source, tmp_pa
     assert TensorFile(first / "model.safetensors").metadata == {"format": "pt"}
 
 
+@pytest.mark.parametrize("classes", [None, 8])
+def test_num_labels_requires_a_matching_classifier_on_convert_and_validate(
+    tmp_path, classes
+):
+    source, output = tmp_path / "source", tmp_path / "output"
+    write_fixture(source, classes=classes)
+    path = source / "config.json"
+    config = read_json(path)
+    if classes is not None:
+        config["num_labels"] = classes
+        path.write_bytes(json_bytes(config))
+    manifest = convert_bundle(source, output, classes=classes)
+    assert (output / "config.json").read_bytes() == path.read_bytes()
+
+    config["num_labels"] = 7
+    path.write_bytes(json_bytes(config))
+    with pytest.raises(ConversionError, match="num_labels"):
+        convert_bundle(source, tmp_path / "invalid", classes=classes)
+
+    # A consistent digest must not hide a missing or mismatched classifier.
+    (output / "config.json").write_bytes(path.read_bytes())
+    manifest["files"] = [file_record(output / name, name) for name in ASSETS]
+    manifest["source_files"] = manifest["files"]
+    del manifest["bundle_digest"]
+    manifest["bundle_digest"] = hashlib.sha256(json_bytes(manifest)).hexdigest()
+    (output / MANIFEST).write_bytes(json_bytes(manifest))
+    with pytest.raises(ConversionError, match="num_labels"):
+        validate_bundle(output)
+
+
 @pytest.mark.parametrize("scheme", ["ternary", "nf4"])
 def test_explicit_quantization_packs_only_matmul_roles(source, tmp_path, scheme):
     first, second = tmp_path / "first", tmp_path / "second"
     options = {
         "scheme": scheme,
-        "source_model": "synthetic/lfm2",
+        "source_model": "synthetic/hybrid",
         "source_revision": "fixture-v1",
     }
     manifest = convert_bundle(source, first, **options)

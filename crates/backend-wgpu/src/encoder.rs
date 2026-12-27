@@ -87,7 +87,7 @@ impl EncoderOps for WgpuBackend {
                 0,
                 scale.to_bits(),
                 param32(groups)?,
-                0,
+                spec.window_size().unwrap_or(0),
             ]),
             flat_grid(groups)?,
         )

@@ -11,18 +11,18 @@ use minifield_engine_api::{
     TokenId, TokenIds,
 };
 use minifield_executor_core::{
-    Lfm2LoadRequest, Lfm2TypedWeights, Lfm2WeightLoadTask, Lfm2WeightPlan, Lfm2WeightRole,
-    LoadRequest, LoaderLimits, LoaderPoll, LoaderStage, StorageDType, WeightLayout, WeightLoadTask,
-    WeightPlan, WeightRequirement, parse_lfm2_config, parse_safetensors_header,
+    LayerWeightRole, LoadRequest, LoaderLimits, LoaderPoll, LoaderStage, ModelLoadRequest,
+    ModelTypedWeights, ModelWeightLoadTask, ModelWeightPlan, ModelWeightRole, StorageDType,
+    WeightFormat, WeightLayout, WeightLoadTask, WeightPlan, WeightRequirement,
+    parse_safetensors_header, parse_sequence_config,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const CASES: &str = include_str!("fixtures/asset-format-001/cases.json");
 const MANIFEST: &str = include_str!("fixtures/asset-format-001/manifest.json");
-const TINY_WEIGHTS: &[u8] = include_bytes!("fixtures/numerical-lfm-001-weights.safetensors");
-const TINY_CONFIG: &[u8] = include_bytes!("fixtures/numerical-lfm-001-config.json");
-const PINNED_CONFIG: &[u8] = include_bytes!("fixtures/pinned-lfm2.5-350m/config.json");
+const TINY_WEIGHTS: &[u8] = include_bytes!("fixtures/synthetic-hybrid-001-weights.safetensors");
+const TINY_CONFIG: &[u8] = include_bytes!("fixtures/synthetic-hybrid-001-config.json");
 
 fn limits() -> LoaderLimits {
     LoaderLimits {
@@ -123,18 +123,18 @@ fn drive_immediate(
     panic!("immediate loader exceeded bounded step count")
 }
 
-fn drive_lfm_immediate(
-    mut task: Lfm2WeightLoadTask<MemoryAssetRead, CpuCompletion<()>, CpuBuffer>,
+fn drive_model_immediate(
+    mut task: ModelWeightLoadTask<MemoryAssetRead, CpuCompletion<()>, CpuBuffer>,
     provider: &mut MemoryAssetProvider,
     runtime: &mut CpuBackend,
-) -> core::result::Result<Lfm2TypedWeights<CpuBuffer>, minifield_executor_core::LoaderError> {
+) -> core::result::Result<ModelTypedWeights<CpuBuffer>, minifield_executor_core::LoaderError> {
     for _ in 0..256 {
         match task.poll_step(provider, runtime) {
             LoaderPoll::Pending => {}
             LoaderPoll::Ready(result) => return result,
         }
     }
-    panic!("immediate LFM loader exceeded bounded step count")
+    panic!("immediate model loader exceeded bounded step count")
 }
 
 #[test]
@@ -283,24 +283,24 @@ fn tiny_requirement(
     }
 }
 
-fn tiny_lfm_plan() -> Lfm2WeightPlan {
-    Lfm2WeightPlan::from_config(parse_lfm2_config(TINY_CONFIG).expect("tiny checked config"))
+fn tiny_model_plan() -> ModelWeightPlan {
+    ModelWeightPlan::from_config(parse_sequence_config(TINY_CONFIG).expect("tiny checked config"))
         .expect("tiny config-derived plan")
 }
 
 fn tiny_plan() -> WeightPlan {
-    tiny_lfm_plan().generic_plan().clone()
+    tiny_model_plan().generic_plan().clone()
 }
 
-fn tiny_lfm_request(loader_limits: LoaderLimits) -> Lfm2LoadRequest {
-    Lfm2LoadRequest::new(
+fn tiny_model_request(loader_limits: LoaderLimits) -> ModelLoadRequest {
+    ModelLoadRequest::new(
         TINY_CONFIG.to_vec(),
         hash(TINY_CONFIG),
         TINY_WEIGHTS.len() as u64,
         hash(TINY_WEIGHTS),
         loader_limits,
     )
-    .expect("checked tiny LFM request")
+    .expect("checked tiny model request")
 }
 
 #[test]
@@ -315,31 +315,31 @@ fn sealed_tiny_weights_load_as_owned_f32_with_one_tied_embedding_head() {
     );
     let mut runtime = backend(64 * 1024);
     let mut provider = MemoryAssetProvider::new(TINY_WEIGHTS.to_vec(), 64 * 1024);
-    let plan = tiny_lfm_plan();
+    let plan = tiny_model_plan();
     assert_eq!(plan.physical_tensor_count(), 21);
     assert_eq!(plan.physical_parameter_count(), Ok(5_512));
-    let task = Lfm2WeightLoadTask::<MemoryAssetRead, CpuCompletion<()>, CpuBuffer>::begin(
-        tiny_lfm_request(limits()),
+    let task = ModelWeightLoadTask::<MemoryAssetRead, CpuCompletion<()>, CpuBuffer>::begin(
+        tiny_model_request(limits()),
     )
     .expect("task");
     let weights =
-        drive_lfm_immediate(task, &mut provider, &mut runtime).expect("published LFM weights");
+        drive_model_immediate(task, &mut provider, &mut runtime).expect("published model weights");
     assert_eq!(weights.inner().tensors().len(), 21);
     assert_eq!(weights.inner().owned_uploaded_bytes(), 22_048);
     assert_eq!(runtime.resource_report().resident_weight_bytes, 22_048);
     assert_eq!(runtime.resource_report().total_owned_bytes(), Ok(22_048));
     assert!(core::ptr::eq(
         weights
-            .buffer_for(Lfm2WeightRole::TokenEmbedding)
+            .buffer_for(ModelWeightRole::TokenEmbedding)
             .expect("embedding"),
         weights
-            .buffer_for(Lfm2WeightRole::TiedLmHead)
+            .buffer_for(ModelWeightRole::TiedLmHead)
             .expect("tied head"),
     ));
     let kernel = weights
-        .buffer_for(Lfm2WeightRole::Layer {
+        .buffer_for(ModelWeightRole::Layer {
             index: 0,
-            role: minifield_executor_core::Lfm2LayerWeightRole::ConvKernel,
+            role: LayerWeightRole::ConvKernel,
         })
         .expect("kernel");
     let kernel_tensor = weights
@@ -552,7 +552,7 @@ fn deferred_reading_stays_pollable_and_read_failures_or_cancellation_never_publi
     let mut runtime = backend(64 * 1024);
     let mut provider = ScriptedProvider::new(TINY_WEIGHTS, 2);
     let mut task = WeightLoadTask::<ScriptedRead, CpuCompletion<()>, CpuBuffer>::begin(request(
-        "lfm2",
+        "sequence",
         config,
         TINY_WEIGHTS,
         tiny_plan(),
@@ -585,7 +585,7 @@ fn deferred_reading_stays_pollable_and_read_failures_or_cancellation_never_publi
     let mut provider = ScriptedProvider::new(TINY_WEIGHTS, 0);
     provider.fail_call = Some(4); // after prefix/header and one tensor range; staged weight must drop.
     let task = WeightLoadTask::<ScriptedRead, CpuCompletion<()>, CpuBuffer>::begin(request(
-        "lfm2",
+        "sequence",
         config,
         TINY_WEIGHTS,
         tiny_plan(),
@@ -600,7 +600,7 @@ fn deferred_reading_stays_pollable_and_read_failures_or_cancellation_never_publi
     let mut provider = ScriptedProvider::new(TINY_WEIGHTS, 0);
     provider.short_call = Some(1);
     let task = WeightLoadTask::<ScriptedRead, CpuCompletion<()>, CpuBuffer>::begin(request(
-        "lfm2",
+        "sequence",
         config,
         TINY_WEIGHTS,
         tiny_plan(),
@@ -620,7 +620,7 @@ fn identity_upload_and_final_fence_failures_drop_staged_weights_and_preserve_exi
     let mut provider = MemoryAssetProvider::new(TINY_WEIGHTS.to_vec(), 64 * 1024);
     let existing = drive_immediate(
         WeightLoadTask::<MemoryAssetRead, CpuCompletion<()>, CpuBuffer>::begin(request(
-            "lfm2",
+            "sequence",
             TINY_CONFIG,
             TINY_WEIGHTS,
             tiny_plan(),
@@ -646,7 +646,7 @@ fn identity_upload_and_final_fence_failures_drop_staged_weights_and_preserve_exi
         .map(|value| value.to_bits())
         .collect::<Vec<_>>();
 
-    let mut wrong_identity = request("lfm2", TINY_CONFIG, TINY_WEIGHTS, tiny_plan(), limits());
+    let mut wrong_identity = request("sequence", TINY_CONFIG, TINY_WEIGHTS, tiny_plan(), limits());
     wrong_identity.expected_asset_sha256 = [0_u8; 32];
     let mut provider = MemoryAssetProvider::new(TINY_WEIGHTS.to_vec(), 64 * 1024);
     let error = drive_immediate(
@@ -679,7 +679,7 @@ fn identity_upload_and_final_fence_failures_drop_staged_weights_and_preserve_exi
     let mut provider = MemoryAssetProvider::new(TINY_WEIGHTS.to_vec(), 64 * 1024);
     let error = drive_immediate(
         WeightLoadTask::<MemoryAssetRead, CpuCompletion<()>, CpuBuffer>::begin(request(
-            "lfm2",
+            "sequence",
             TINY_CONFIG,
             TINY_WEIGHTS,
             tiny_plan(),
@@ -696,7 +696,7 @@ fn identity_upload_and_final_fence_failures_drop_staged_weights_and_preserve_exi
     let mut runtime = backend(64 * 1024);
     let mut provider = MemoryAssetProvider::new(TINY_WEIGHTS.to_vec(), 64 * 1024);
     let mut task = WeightLoadTask::<MemoryAssetRead, CpuCompletion<()>, CpuBuffer>::begin(request(
-        "lfm2",
+        "sequence",
         TINY_CONFIG,
         TINY_WEIGHTS,
         tiny_plan(),
@@ -728,9 +728,15 @@ fn loader_limits_and_invalid_inventory_fail_before_their_next_read_or_upload() {
         max_asset_bytes: 8,
         ..limits()
     };
-    let Err(error) = WeightLoadTask::<MemoryAssetRead, CpuCompletion<()>, CpuBuffer>::begin(
-        request("lfm2", TINY_CONFIG, TINY_WEIGHTS, tiny_plan(), tiny_limit),
-    ) else {
+    let Err(error) =
+        WeightLoadTask::<MemoryAssetRead, CpuCompletion<()>, CpuBuffer>::begin(request(
+            "sequence",
+            TINY_CONFIG,
+            TINY_WEIGHTS,
+            tiny_plan(),
+            tiny_limit,
+        ))
+    else {
         panic!("declared asset limit unexpectedly accepted");
     };
     assert_eq!(error.stage, LoaderStage::Begin);
@@ -744,7 +750,7 @@ fn loader_limits_and_invalid_inventory_fail_before_their_next_read_or_upload() {
     let mut runtime = backend(64 * 1024);
     let mut provider = ScriptedProvider::new(TINY_WEIGHTS, 0);
     let task = WeightLoadTask::<ScriptedRead, CpuCompletion<()>, CpuBuffer>::begin(request(
-        "lfm2",
+        "sequence",
         config,
         TINY_WEIGHTS,
         tiny_plan(),
@@ -793,7 +799,7 @@ fn loader_limits_and_invalid_inventory_fail_before_their_next_read_or_upload() {
     let mut runtime = backend(64 * 1024);
     let mut provider = MemoryAssetProvider::new(TINY_WEIGHTS.to_vec(), 64 * 1024);
     let task = WeightLoadTask::<MemoryAssetRead, CpuCompletion<()>, CpuBuffer>::begin(request(
-        "lfm2",
+        "sequence",
         TINY_CONFIG,
         TINY_WEIGHTS,
         tiny_plan(),
@@ -805,124 +811,418 @@ fn loader_limits_and_invalid_inventory_fail_before_their_next_read_or_upload() {
     assert_eq!(runtime.resource_report().total_owned_bytes(), Ok(0));
 }
 
-#[test]
-#[ignore = "requires MINIFIELD_PINNED_LFM_SAFETENSORS; validates a local, non-vendored 350M asset"]
-fn pinned_350m_header_is_structurally_validated_with_exact_content_identity() {
-    use std::{fs::File, io::Read as _, path::PathBuf};
+fn gated_config() -> Value {
+    json!({
+        "hidden_size":12, "intermediate_size":16, "block_auto_adjust_ff_dim":false,
+        "num_attention_heads":2, "head_dim":4, "num_key_value_heads":1,
+        "num_hidden_layers":1, "layer_types":["full_attention"], "rope_theta":10000.0,
+        "norm_style":"sandwich_norm", "attention_gate":true, "qk_norm":false,
+        "vocab_size":5, "tie_word_embeddings":true, "norm_eps":1e-5, "dtype":"float32"
+    })
+}
 
-    const EXPECTED_ASSET_BYTES: u64 = 708_984_464;
-    const EXPECTED_ASSET_SHA256: &str =
-        "1c9c77a4471a7f590f85240f74ed1fc26df7fbde88c3006724e2f93ca993ea4e";
-    const EXPECTED_HEADER_BYTES: u64 = 16_520;
-    const EXPECTED_HEADER_SHA256: &str =
-        "f33a14b62b30d6015ca90705fd317186d62507a3a80d30f4fec4038886b580e9";
-    const EXPECTED_TENSORS: usize = 148;
-    const EXPECTED_ELEMENTS: u64 = 354_483_968;
+/// Independent stored shapes, including all supported alternate spellings.
+fn gated_inventory() -> Vec<(&'static str, Vec<u64>)> {
+    vec![
+        ("model.embed_tokens.weight", vec![5, 12]),
+        ("model.norm.weight", vec![12]),
+        ("model.layers.0.operator_norm.weight", vec![12]),
+        ("model.layers.0.ffn_norm.weight", vec![12]),
+        ("model.layers.0.post_attention_norm.weight", vec![12]),
+        ("model.layers.0.post_ffw_norm.weight", vec![12]),
+        ("model.layers.0.self_attn.gate_proj.weight", vec![2, 12]),
+        ("model.layers.0.self_attn.q_proj.weight", vec![8, 12]),
+        ("model.layers.0.self_attn.k_proj.weight", vec![4, 12]),
+        ("model.layers.0.self_attn.v_proj.weight", vec![4, 12]),
+        ("model.layers.0.self_attn.o_proj.weight", vec![12, 8]),
+        ("model.layers.0.feed_forward.w1.weight", vec![16, 12]),
+        ("model.layers.0.feed_forward.w2.weight", vec![12, 16]),
+        ("model.layers.0.feed_forward.w3.weight", vec![16, 12]),
+    ]
+}
 
-    let path = PathBuf::from(
-        std::env::var("MINIFIELD_PINNED_LFM_SAFETENSORS")
-            .expect("set path to the pinned local model.safetensors"),
-    );
-    let metadata = std::fs::metadata(&path).expect("asset metadata");
-    assert_eq!(metadata.len(), EXPECTED_ASSET_BYTES);
-
-    let mut file = File::open(&path).expect("asset");
-    let mut prefix = [0_u8; 8];
-    file.read_exact(&mut prefix).expect("header prefix");
-    let header_bytes = u64::from_le_bytes(prefix);
-    assert_eq!(header_bytes, EXPECTED_HEADER_BYTES);
-    let mut header = vec![0_u8; usize::try_from(header_bytes).expect("header usize")];
-    file.read_exact(&mut header).expect("header");
-    assert_eq!(
-        format!("{:x}", Sha256::digest(&header)),
-        EXPECTED_HEADER_SHA256
-    );
-
-    let parsed = parse_safetensors_header(
-        &header,
-        header_bytes,
-        metadata.len(),
-        LoaderLimits {
-            max_asset_bytes: 800 * 1024 * 1024,
-            max_header_bytes: 32 * 1024,
-            max_source_tensor_bytes: 128 * 1024 * 1024,
-            max_retained_host_bytes: 128 * 1024 * 1024,
-            max_tensor_name_bytes: 256,
-            max_tensors: 256,
-            max_rank: 4,
-        },
-    )
-    .expect("pinned asset header is structurally valid");
-    assert_eq!(parsed.tensors.len(), EXPECTED_TENSORS);
-    assert!(
-        parsed
-            .tensors
-            .iter()
-            .all(|tensor| tensor.storage_dtype == StorageDType::BF16)
-    );
-    assert_eq!(
-        parsed
-            .tensors
-            .iter()
-            .map(|tensor| tensor.source_shape.element_count().expect("element count"))
-            .sum::<u64>(),
-        EXPECTED_ELEMENTS
-    );
-    assert!(
-        parsed
-            .tensors
-            .iter()
-            .any(|tensor| tensor.name == "model.embed_tokens.weight")
-    );
-    assert!(
-        parsed
-            .tensors
-            .iter()
-            .any(|tensor| tensor.name == "model.layers.0.conv.conv.weight")
-    );
-
-    let plan = Lfm2WeightPlan::from_config(
-        parse_lfm2_config(PINNED_CONFIG).expect("checked pinned config"),
-    )
-    .expect("pinned config plan");
-    assert_eq!(plan.physical_tensor_count(), EXPECTED_TENSORS);
-    assert_eq!(plan.physical_parameter_count(), Ok(EXPECTED_ELEMENTS));
-    let bindings = plan
-        .validate_parsed_asset(
-            &parsed,
-            LoaderLimits {
-                max_asset_bytes: 800 * 1024 * 1024,
-                max_header_bytes: 32 * 1024,
-                max_source_tensor_bytes: 128 * 1024 * 1024,
-                max_retained_host_bytes: 128 * 1024 * 1024,
-                max_tensor_name_bytes: 256,
-                max_tensors: 256,
-                max_rank: 4,
-            },
-        )
-        .expect("config-derived exact pinned inventory");
-    assert_eq!(bindings.len(), EXPECTED_TENSORS + 1);
-
-    let mut hash_file = File::open(path).expect("asset for hash");
-    let mut digest = Sha256::new();
-    let mut chunk = [0_u8; 16 * 1024];
-    loop {
-        let count = hash_file.read(&mut chunk).expect("asset hash read");
-        if count == 0 {
-            break;
-        }
-        digest.update(&chunk[..count]);
+fn dense_asset(inventory: &[(&str, Vec<u64>)]) -> Vec<u8> {
+    let mut header = serde_json::Map::new();
+    let mut start = 0_u64;
+    for (name, shape) in inventory {
+        let end = start + shape.iter().product::<u64>() * 4;
+        header.insert(
+            (*name).to_owned(),
+            json!({"dtype":"F32","shape":shape,"data_offsets":[start,end]}),
+        );
+        start = end;
     }
-    assert_eq!(format!("{:x}", digest.finalize()), EXPECTED_ASSET_SHA256);
+    zero_asset(&header, start)
+}
+
+fn zero_asset(header: &serde_json::Map<String, Value>, payload_bytes: u64) -> Vec<u8> {
+    let header = serde_json::to_vec(header).expect("header");
+    let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+    bytes.extend_from_slice(&header);
+    bytes.resize(
+        bytes.len() + usize::try_from(payload_bytes).expect("payload length"),
+        0,
+    );
+    bytes
+}
+
+fn load_gated(
+    config: &Value,
+    asset: &[u8],
+    classes: Option<u32>,
+    cpu: &mut CpuBackend,
+) -> Result<ModelTypedWeights<CpuBuffer>> {
+    let config = serde_json::to_vec(config).expect("config");
+    let request = ModelLoadRequest::discover(
+        config.clone(),
+        hash(&config),
+        asset,
+        hash(asset),
+        limits(),
+        classes,
+    )?;
+    let task = ModelWeightLoadTask::begin(request).map_err(|error| error.cause)?;
+    let mut provider = MemoryAssetProvider::new(asset.to_vec(), 64 * 1024);
+    drive_model_immediate(task, &mut provider, cpu).map_err(|error| error.cause)
 }
 
 #[test]
-fn config_derived_lfm_inventory_rejects_name_shape_effective_ff_and_separate_head_before_upload() {
+fn non_square_gated_attention_and_sandwich_roles_bind_original_bytes() {
+    let mut cpu = backend(64 * 1024);
+    let mut inventory = gated_inventory();
+    let bytes = dense_asset(&inventory);
+    let weights = load_gated(&gated_config(), &bytes, None, &mut cpu).expect("alternate inventory");
+    assert_eq!(weights.inner().asset_sha256(), hash(&bytes));
+    let lookup = |role| weights.buffer_for(ModelWeightRole::Layer { index: 0, role });
+    assert_eq!(
+        lookup(LayerWeightRole::AttentionGate).expect("gate").len(),
+        24
+    );
+    assert_eq!(
+        lookup(LayerWeightRole::PostOperatorNorm)
+            .expect("post attention")
+            .len(),
+        12
+    );
+    assert_eq!(
+        lookup(LayerWeightRole::PostFfnNorm)
+            .expect("post FFN")
+            .len(),
+        12
+    );
+    assert!(lookup(LayerWeightRole::QueryNorm).is_err());
+    assert!(lookup(LayerWeightRole::KeyNorm).is_err());
+    assert!(core::ptr::eq(
+        weights
+            .buffer_for(ModelWeightRole::TokenEmbedding)
+            .expect("embedding"),
+        weights
+            .buffer_for(ModelWeightRole::TiedLmHead)
+            .expect("head")
+    ));
+    let mut config = gated_config();
+    config["qk_norm"] = json!(true);
+    inventory.push(("model.layers.0.self_attn.q_norm.weight", vec![4]));
+    assert!(load_gated(&config, &dense_asset(&inventory), None, &mut cpu).is_err());
+    inventory.push(("model.layers.0.self_attn.k_norm.weight", vec![4]));
+    let normalized =
+        load_gated(&config, &dense_asset(&inventory), None, &mut cpu).expect("QK pair");
+    assert_eq!(
+        normalized
+            .buffer_for(ModelWeightRole::Layer {
+                index: 0,
+                role: LayerWeightRole::KeyNorm
+            })
+            .expect("key norm")
+            .len(),
+        4
+    );
+}
+
+#[test]
+fn exact_gated_inventory_rejects_transpose_alias_collision_and_partial_norms() {
+    let mut cpu = backend(64 * 1024);
+    for (name, shape) in [
+        ("model.layers.0.self_attn.q_proj.weight", vec![12, 8]),
+        ("model.layers.0.self_attn.out_proj.weight", vec![12, 8]),
+        ("model.layers.0.post_attention_norm.weight", vec![]),
+        ("model.layers.0.post_ffw_norm.weight", vec![]),
+        ("model.layers.0.unknown.weight", vec![1]),
+    ] {
+        let mut inventory = gated_inventory();
+        inventory.retain(|(key, _)| *key != name);
+        if !shape.is_empty() {
+            inventory.push((name, shape));
+        }
+        assert!(
+            load_gated(&gated_config(), &dense_asset(&inventory), None, &mut cpu).is_err(),
+            "{name}"
+        );
+        assert_eq!(cpu.resource_report().resident_weight_bytes, 0);
+    }
+}
+
+fn packed_projection_asset(codes: &str, scales: &str, marked: bool) -> Vec<u8> {
+    let mut header = serde_json::Map::new();
+    if marked {
+        header.insert(
+            "__metadata__".into(),
+            json!({"format":"minifield.ternary.v1"}),
+        );
+    }
+    let mut start = 0_u64;
+    let mut add = |name: String, dtype: StorageDType, shape: &[u64]| {
+        let end = start + shape.iter().product::<u64>() * dtype.byte_width();
+        header.insert(
+            name,
+            json!({"dtype":format!("{dtype:?}"),"shape":shape,"data_offsets":[start,end]}),
+        );
+        start = end;
+    };
+    for norm in [
+        "model.norm",
+        "model.layers.0.operator_norm",
+        "model.layers.0.ffn_norm",
+        "model.layers.0.post_attention_norm",
+        "model.layers.0.post_ffw_norm",
+    ] {
+        add(format!("{norm}.weight"), StorageDType::F32, &[128]);
+    }
+    for (name, rows) in [
+        ("model.embed_tokens", 5),
+        ("model.layers.0.self_attn.gate_proj", 2),
+        ("model.layers.0.self_attn.q_proj", 128),
+        ("model.layers.0.self_attn.k_proj", 64),
+        ("model.layers.0.self_attn.v_proj", 64),
+        ("model.layers.0.feed_forward.w1", 128),
+        ("model.layers.0.feed_forward.w2", 128),
+        ("model.layers.0.feed_forward.w3", 128),
+    ] {
+        add(
+            format!("{name}.weight.codes"),
+            StorageDType::U8,
+            &[rows, 32],
+        );
+        add(
+            format!("{name}.weight.scales"),
+            StorageDType::F16,
+            &[rows, 1],
+        );
+    }
+    add(
+        format!("model.layers.0.self_attn.{codes}.weight.codes"),
+        StorageDType::U8,
+        &[128, 32],
+    );
+    add(
+        format!("model.layers.0.self_attn.{scales}.weight.scales"),
+        StorageDType::F16,
+        &[128, 1],
+    );
+    zero_asset(&header, start)
+}
+
+#[test]
+fn packed_projection_requires_one_spelling_for_discovered_and_explicit_formats() {
+    let mut config = gated_config();
+    config["hidden_size"] = json!(128);
+    config["head_dim"] = json!(64);
+    config["intermediate_size"] = json!(128);
+    let mut cpu = backend(64 * 1024);
+    for (codes, scales) in [
+        ("o_proj", "out_proj"),
+        ("out_proj", "o_proj"),
+        ("o_proj", "o_proj"),
+        ("out_proj", "out_proj"),
+    ] {
+        for discover in [false, true] {
+            let bytes = packed_projection_asset(codes, scales, discover);
+            let result = if discover {
+                load_gated(&config, &bytes, None, &mut cpu)
+            } else {
+                let config = serde_json::to_vec(&config).expect("config");
+                let request = ModelLoadRequest::new_with_format(
+                    config.clone(),
+                    hash(&config),
+                    bytes.len() as u64,
+                    hash(&bytes),
+                    limits(),
+                    WeightFormat::TernaryV1,
+                )
+                .expect("explicit packed request");
+                let task = ModelWeightLoadTask::begin(request).expect("task");
+                let mut provider = MemoryAssetProvider::new(bytes, 64 * 1024);
+                drive_model_immediate(task, &mut provider, &mut cpu).map_err(|error| {
+                    assert_eq!(error.stage, LoaderStage::Inventory);
+                    error.cause
+                })
+            };
+            if codes == scales {
+                let weights = result.expect("consistent split pair");
+                assert_eq!(
+                    weights.role_quant(ModelWeightRole::Layer {
+                        index: 0,
+                        role: LayerWeightRole::OutputProjection,
+                    }),
+                    WeightFormat::TernaryV1
+                );
+            } else {
+                assert_eq!(
+                    result.expect_err("mixed aliases"),
+                    ExecutorError::DuplicateName
+                );
+                assert_eq!(cpu.resource_report().resident_weight_bytes, 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn independent_lm_head_requires_exact_inventory_and_cannot_replace_another_output() {
+    let mut cpu = backend(64 * 1024);
+    let mut config = gated_config();
+    config["tie_word_embeddings"] = json!(false);
+    let mut inventory = gated_inventory();
+    assert!(load_gated(&config, &dense_asset(&inventory), None, &mut cpu).is_err());
+    for shape in [vec![12, 5], vec![5, 11], vec![6, 12], vec![60]] {
+        inventory.push(("lm_head.weight", shape));
+        assert!(load_gated(&config, &dense_asset(&inventory), None, &mut cpu).is_err());
+        inventory.pop();
+    }
+    inventory.push(("lm_head.weight", vec![5, 12]));
+    let bytes = dense_asset(&inventory);
+    assert!(load_gated(&gated_config(), &bytes, None, &mut cpu).is_err());
+    inventory.push(("classification_head.weight", vec![3, 12]));
+    assert!(load_gated(&config, &dense_asset(&inventory), None, &mut cpu).is_err());
+    inventory.retain(|(name, _)| *name != "model.embed_tokens.weight");
+    config["vocab_size"] = json!(0);
+    assert!(load_gated(&config, &dense_asset(&inventory), None, &mut cpu).is_err());
+    assert_eq!(cpu.resource_report().resident_weight_bytes, 0);
+}
+
+#[test]
+fn classifier_width_must_agree_even_when_embeddings_are_tied() {
+    let mut cpu = backend(64 * 1024);
+    let mut inventory = gated_inventory();
+    inventory.push(("classification_head.weight", vec![3, 12]));
+    let bytes = dense_asset(&inventory);
+    let mut config = gated_config();
+    for classes in [None, Some(3)] {
+        let weights = load_gated(&config, &bytes, classes, &mut cpu).expect("classifier");
+        assert_eq!(weights.classes(), Some(3));
+        assert_eq!(weights.config().num_labels, Some(3));
+        assert!(weights.buffer_for(ModelWeightRole::TiedLmHead).is_err());
+        assert_eq!(
+            weights
+                .buffer_for(ModelWeightRole::ClassificationHead)
+                .expect("classifier")
+                .len(),
+            36
+        );
+    }
+    assert!(load_gated(&config, &bytes, Some(2), &mut cpu).is_err());
+    let mut untied = config.clone();
+    untied["tie_word_embeddings"] = json!(false);
+    assert_eq!(
+        load_gated(&untied, &bytes, None, &mut cpu)
+            .expect("classifier replaces independent projection")
+            .classes(),
+        Some(3)
+    );
+    config["num_labels"] = json!(4);
+    assert!(load_gated(&config, &bytes, None, &mut cpu).is_err());
+    assert!(load_gated(&config, &bytes, Some(3), &mut cpu).is_err());
+    assert_eq!(cpu.resource_report().resident_weight_bytes, 0);
+}
+
+#[test]
+fn nested_hidden_tower_omits_token_roles_and_uses_prefixed_physical_names() {
+    let mut value = gated_config();
+    value["vocab_size"] = json!(0);
+    value["tie_word_embeddings"] = json!(false);
+    let config =
+        parse_sequence_config(&serde_json::to_vec(&value).expect("config")).expect("tower");
+    let plan = ModelWeightPlan::for_component(
+        config,
+        "audio.sequence.",
+        WeightFormat::Dense,
+        &std::collections::HashMap::new(),
+    )
+    .expect("tower plan");
+    let requirements = &plan.generic_plan().requirements;
+    assert_eq!(requirements.len(), 13);
+    assert!(
+        requirements
+            .iter()
+            .all(|item| item.role.starts_with("audio.sequence.")
+                && item.tensor_name.starts_with("audio.sequence.model.")
+                && item.tied_to_role.is_none())
+    );
+    assert!(
+        requirements
+            .iter()
+            .all(|item| item.tensor_name != "audio.sequence.model.embed_tokens.weight")
+    );
+    let query = requirements
+        .iter()
+        .find(|item| item.role == "audio.sequence.layer.0.attention.q_projection")
+        .expect("scoped query");
+    assert_eq!(query.source_shape, Shape::new(&[8, 12]).expect("Q shape"));
+}
+
+#[test]
+fn scoped_split_tie_uses_the_scoped_override_not_a_sibling() {
+    let mut config = gated_config();
+    config["hidden_size"] = json!(128);
+    let config =
+        parse_sequence_config(&serde_json::to_vec(&config).expect("config")).expect("geometry");
+    let overrides = std::collections::HashMap::from([
+        ("model.embed_tokens.weight".to_owned(), WeightFormat::Dense),
+        (
+            "aux.sequence.model.embed_tokens.weight".to_owned(),
+            WeightFormat::Nf4V1,
+        ),
+    ]);
+    let plan =
+        ModelWeightPlan::for_component(config, "aux.sequence.", WeightFormat::MixedV1, &overrides)
+            .expect("nested plan");
+    assert_eq!(
+        plan.role_quant(ModelWeightRole::TokenEmbedding),
+        WeightFormat::Nf4V1
+    );
+    assert_eq!(
+        plan.role_quant(ModelWeightRole::TiedLmHead),
+        WeightFormat::Nf4V1
+    );
+    for (suffix, width) in [("codes", 64), ("scales", 1)] {
+        let alias = plan
+            .generic_plan()
+            .requirements
+            .iter()
+            .find(|item| item.role == format!("aux.sequence.tied_lm_head.{suffix}"))
+            .expect("alias");
+        assert_eq!(
+            alias.tied_to_role,
+            Some(format!("aux.sequence.token_embedding.{suffix}"))
+        );
+        assert_eq!(
+            alias.tensor_name,
+            format!("aux.sequence.model.embed_tokens.weight.{suffix}")
+        );
+        assert_eq!(
+            alias.source_shape,
+            Shape::new(&[5, width]).expect("split matrix")
+        );
+    }
+}
+
+#[test]
+fn config_derived_inventory_rejects_name_shape_effective_ff_and_separate_head_before_upload() {
     let (header_bytes, header) = prefix_and_header(TINY_WEIGHTS).expect("tiny header");
     let parsed =
         parse_safetensors_header(header, header_bytes, TINY_WEIGHTS.len() as u64, limits())
             .expect("tiny parsed");
-    let plan = tiny_lfm_plan();
+    let plan = tiny_model_plan();
     assert_eq!(
         plan.validate_parsed_asset(&parsed, limits())
             .expect("original exact inventory")
@@ -954,8 +1254,8 @@ fn config_derived_lfm_inventory_rejects_name_shape_effective_ff_and_separate_hea
     let mut changed_config: Value = serde_json::from_slice(TINY_CONFIG).expect("tiny config JSON");
     changed_config["intermediate_size"] = Value::from(31_u64);
     let changed_config = serde_json::to_vec(&changed_config).expect("changed config bytes");
-    let changed_plan = Lfm2WeightPlan::from_config(
-        parse_lfm2_config(&changed_config).expect("checked changed config"),
+    let changed_plan = ModelWeightPlan::from_config(
+        parse_sequence_config(&changed_config).expect("checked changed config"),
     )
     .expect("changed plan");
     assert_eq!(
@@ -1034,7 +1334,7 @@ fn loader_preflights_declared_prefix_and_tensor_host_bytes_before_provider_reads
     let mut tensor_provider = ScriptedProvider::new(TINY_WEIGHTS, 0);
     let mut runtime = backend(64 * 1024);
     let task = WeightLoadTask::<ScriptedRead, CpuCompletion<()>, CpuBuffer>::begin(request(
-        "lfm2",
+        "sequence",
         TINY_CONFIG,
         TINY_WEIGHTS,
         tiny_plan(),
@@ -1062,7 +1362,7 @@ fn loader_rejects_colliding_backend_identity_after_first_upload_without_mixing_w
     );
     let mut provider = MemoryAssetProvider::new(TINY_WEIGHTS.to_vec(), 64 * 1024);
     let mut task = WeightLoadTask::<MemoryAssetRead, CpuCompletion<()>, CpuBuffer>::begin(request(
-        "lfm2",
+        "sequence",
         TINY_CONFIG,
         TINY_WEIGHTS,
         tiny_plan(),
@@ -1480,11 +1780,11 @@ impl InferenceOps for DeferredFenceBackend {
 }
 
 #[test]
-fn deferred_fence_withholds_lfm_publication_and_unconfirmed_cancel_drains_staged_weights() {
+fn deferred_fence_withholds_publication_and_unconfirmed_cancel_drains_staged_weights() {
     let mut success_backend = DeferredFenceBackend::new(64 * 1024, 1, false);
     let mut provider = MemoryAssetProvider::new(TINY_WEIGHTS.to_vec(), 64 * 1024);
     let mut success = WeightLoadTask::<MemoryAssetRead, DeferredFence, CpuBuffer>::begin(request(
-        "lfm2",
+        "sequence",
         TINY_CONFIG,
         TINY_WEIGHTS,
         tiny_plan(),
@@ -1517,7 +1817,7 @@ fn deferred_fence_withholds_lfm_publication_and_unconfirmed_cancel_drains_staged
     let mut uncertain_backend = DeferredFenceBackend::new(64 * 1024, 1, true);
     let mut provider = MemoryAssetProvider::new(TINY_WEIGHTS.to_vec(), 64 * 1024);
     let mut cancelled = WeightLoadTask::<MemoryAssetRead, DeferredFence, CpuBuffer>::begin(
-        request("lfm2", TINY_CONFIG, TINY_WEIGHTS, tiny_plan(), limits()),
+        request("sequence", TINY_CONFIG, TINY_WEIGHTS, tiny_plan(), limits()),
     )
     .expect("cancel task");
     for _ in 0..47 {
@@ -1560,7 +1860,7 @@ fn late_backend_and_generation_rejection_drain_original_fence_before_releasing_s
     let mut foreign = DeferredFenceBackend::new(64 * 1024, 2, true);
     let mut provider = MemoryAssetProvider::new(TINY_WEIGHTS.to_vec(), 64 * 1024);
     let mut task = WeightLoadTask::<MemoryAssetRead, DeferredFence, CpuBuffer>::begin(request(
-        "lfm2",
+        "sequence",
         TINY_CONFIG,
         TINY_WEIGHTS,
         tiny_plan(),
@@ -1613,7 +1913,7 @@ fn late_backend_and_generation_rejection_drain_original_fence_before_releasing_s
     let mut generation_owner = DeferredFenceBackend::new(64 * 1024, 2, true);
     let mut generation_provider = MemoryAssetProvider::new(TINY_WEIGHTS.to_vec(), 64 * 1024);
     let mut generation_task = WeightLoadTask::<MemoryAssetRead, DeferredFence, CpuBuffer>::begin(
-        request("lfm2", TINY_CONFIG, TINY_WEIGHTS, tiny_plan(), limits()),
+        request("sequence", TINY_CONFIG, TINY_WEIGHTS, tiny_plan(), limits()),
     )
     .expect("generation task");
     for _ in 0..47 {
@@ -1670,7 +1970,7 @@ fn dropping_after_unconfirmed_cancel_transfers_fence_and_staged_weights_to_backe
     let state = Rc::clone(&runtime.state);
     let mut provider = MemoryAssetProvider::new(TINY_WEIGHTS.to_vec(), 64 * 1024);
     let mut task = WeightLoadTask::<MemoryAssetRead, DeferredFence, CpuBuffer>::begin(request(
-        "lfm2",
+        "sequence",
         TINY_CONFIG,
         TINY_WEIGHTS,
         tiny_plan(),
@@ -1724,7 +2024,7 @@ fn dropping_after_unconfirmed_cancel_transfers_fence_and_staged_weights_to_backe
 }
 
 #[test]
-fn present_nonstring_lfm_dtype_rejects_before_asset_read_or_weight_publication() {
+fn present_nonstring_dtype_rejects_before_asset_read_or_weight_publication() {
     let malformed = [
         Value::Null,
         Value::Bool(false),
@@ -1736,8 +2036,8 @@ fn present_nonstring_lfm_dtype_rejects_before_asset_read_or_weight_publication()
         let mut config: Value = serde_json::from_slice(TINY_CONFIG).expect("tiny config");
         config["dtype"] = dtype;
         let config_bytes = serde_json::to_vec(&config).expect("malformed config bytes");
-        assert_eq!(
-            Lfm2LoadRequest::new(
+        assert!(matches!(
+            ModelLoadRequest::new(
                 config_bytes.clone(),
                 hash(&config_bytes),
                 TINY_WEIGHTS.len() as u64,
@@ -1745,9 +2045,9 @@ fn present_nonstring_lfm_dtype_rejects_before_asset_read_or_weight_publication()
                 limits(),
             ),
             Err(ExecutorError::InvalidArgument(
-                "LFM2 config dtype must be a supported string"
+                "dtype must be a supported string"
             ))
-        );
+        ));
         let runtime = backend(64 * 1024);
         assert_eq!(
             runtime.resource_report().total_owned_bytes(),
@@ -1758,8 +2058,8 @@ fn present_nonstring_lfm_dtype_rejects_before_asset_read_or_weight_publication()
 }
 
 #[test]
-fn lfm_load_request_rejects_config_digest_before_provider_reads_or_uploads() {
-    let request = Lfm2LoadRequest::new(
+fn model_load_request_rejects_config_digest_before_provider_reads_or_uploads() {
+    let request = ModelLoadRequest::new(
         TINY_CONFIG.to_vec(),
         [0_u8; 32],
         TINY_WEIGHTS.len() as u64,
@@ -1768,7 +2068,7 @@ fn lfm_load_request_rejects_config_digest_before_provider_reads_or_uploads() {
     )
     .expect("config parses before identity check");
     let Err(error) =
-        Lfm2WeightLoadTask::<MemoryAssetRead, CpuCompletion<()>, CpuBuffer>::begin(request)
+        ModelWeightLoadTask::<MemoryAssetRead, CpuCompletion<()>, CpuBuffer>::begin(request)
     else {
         panic!("wrong config digest unexpectedly accepted");
     };

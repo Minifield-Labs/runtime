@@ -415,6 +415,25 @@ extern "C" __global__ void qk_norm_rope(
 }
 
 // Params: [query_tokens,query_heads,head_dimension,kv_heads,key_tokens,cache_offset,bidirectional,window_size].
+struct AttentionBounds {
+    unsigned int start;
+    unsigned int end;
+};
+
+__device__ __forceinline__ AttentionBounds attention_bounds(unsigned int token, const Params& p) {
+    // The validated cache offset plus query length fits in key_tokens.
+    unsigned int causal_end = p.v[5] + token + 1u;
+    unsigned int window = p.v[7];
+    unsigned int start = window && causal_end > window ? causal_end - window : 0u;
+    unsigned int end = causal_end;
+    if (p.v[6] != 0u) {
+        end = p.v[4];
+        // Clamp before adding, even for a window of UINT_MAX.
+        if (window && window < end - token) end = token + window;
+    }
+    return {start, end};
+}
+
 extern "C" __global__ void attention(
     float* out,
     const float* query,
@@ -435,11 +454,7 @@ extern "C" __global__ void attention(
     unsigned int head = row % heads;
     unsigned int kv_head = head / (heads / kv_heads);
     bool bidirectional = p.v[6] != 0u;
-    unsigned int visible_tokens = bidirectional ? key_tokens : (p.v[5] + token + 1u);
-    unsigned int window = p.v[7];
-    unsigned int start = (!bidirectional && window > 0u && visible_tokens > window)
-        ? (visible_tokens - window)
-        : 0u;
+    AttentionBounds bounds = attention_bounds(token, p);
     if (bidirectional && segments[token] == 0u) {
         for (unsigned int column = 0u; column < dimension; column++) {
             out[row * dimension + column] = 0.0f;
@@ -448,29 +463,28 @@ extern "C" __global__ void attention(
     }
     float scale = rsqrtf(static_cast<float>(dimension));
     float maximum = cuda_neg_inf();
-    for (unsigned int source = start; source < visible_tokens; source++) {
-        float score = cuda_neg_inf();
-        if (!bidirectional || segments[source] == segments[token]) {
-            score = 0.0f;
-            const float* q_ptr = query + row * dimension;
-            const float* k_ptr = key + (source * kv_heads + kv_head) * dimension;
-            for (unsigned int column = 0u; column < dimension; column++) {
-                score += q_ptr[column] * k_ptr[column];
-            }
-            score *= scale;
+    for (unsigned int source = bounds.start; source < bounds.end; source++) {
+        if (bidirectional && segments[source] != segments[token]) continue;
+        float score = 0.0f;
+        const float* q_ptr = query + row * dimension;
+        const float* k_ptr = key + (source * kv_heads + kv_head) * dimension;
+        for (unsigned int column = 0u; column < dimension; column++) {
+            score += q_ptr[column] * k_ptr[column];
         }
+        score *= scale;
         scores[row * key_tokens + source] = score;
         maximum = fmaxf(maximum, score);
     }
     float denominator = 0.0f;
-    for (unsigned int source = start; source < visible_tokens; source++) {
+    for (unsigned int source = bounds.start; source < bounds.end; source++) {
+        if (bidirectional && segments[source] != segments[token]) continue;
         float probability = expf(scores[row * key_tokens + source] - maximum);
         scores[row * key_tokens + source] = probability;
         denominator += probability;
     }
     for (unsigned int column = 0u; column < dimension; column++) {
         float sum = 0.0f;
-        for (unsigned int source = start; source < visible_tokens; source++) {
+        for (unsigned int source = bounds.start; source < bounds.end; source++) {
             if (bidirectional && segments[source] != segments[token]) continue;
             sum += scores[row * key_tokens + source]
                 * value[(source * kv_heads + kv_head) * dimension + column];

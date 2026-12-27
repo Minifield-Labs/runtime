@@ -32,9 +32,13 @@ fn bidirectional_gqa_matches_scalar_across_head_groups_and_segment_boundaries() 
         return;
     };
     let mut cpu = CpuBackend::new(13, limits());
-    for (tokens, qheads, kvheads, dim) in
-        [(1, 4, 2, 2), (7, 4, 2, 4), (65, 16, 8, 64), (257, 2, 1, 2)]
-    {
+    for (tokens, qheads, kvheads, dim) in [
+        (1, 4, 2, 2),
+        (7, 4, 2, 4),
+        (65, 16, 8, 64),
+        (13, 4, 2, 96),
+        (257, 2, 1, 2),
+    ] {
         let spec = GqaSpec::new(qheads, kvheads, dim).expect("GQA");
         let qshape = Shape::new(&[tokens, u64::from(qheads) * u64::from(dim)]).expect("qshape");
         let kvshape = Shape::new(&[tokens, u64::from(kvheads) * u64::from(dim)]).expect("kvshape");
@@ -67,6 +71,53 @@ fn bidirectional_gqa_matches_scalar_across_head_groups_and_segment_boundaries() 
         gpu.bidirectional_gqa(&mut go, &gq, &gk, &gv, &segments, spec)
             .expect("GPU attention");
         compare(&gpu.read_f32(&go).expect("readback"), co.as_slice());
+    }
+}
+
+#[test]
+fn complete_window_intersects_segments_on_unrolled_tail_and_wide_heads() {
+    let Some(mut gpu) = common::gpu(limits()) else {
+        return;
+    };
+    let segments = EncoderSegments::new(vec![1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 0]).expect("segments");
+    let source = [1.0, 2.0, 4.0, 8.0, 16.0];
+    for dim in [64, 65] {
+        let shape = Shape::new(&[11, u64::from(dim)]).expect("shape");
+        let width = usize::try_from(dim).expect("width");
+        let expand = |row: [f32; 5], padding: f32| -> Vec<f32> {
+            row.into_iter()
+                .chain(row.map(|x| x * 20.0))
+                .chain([padding])
+                .flat_map(|v| std::iter::repeat_n(v, width))
+                .collect()
+        };
+        let zeros = vec![0.0; 11 * width];
+        let query = gpu.upload_f32(shape, &zeros).expect("q");
+        let key = gpu.upload_f32(shape, &zeros).expect("k");
+        let value = gpu.upload_f32(shape, &expand(source, 999.0)).expect("v");
+        let mut out = gpu.allocate_f32(shape).expect("output");
+        let spec = GqaSpec::new(1, 1, dim).expect("GQA");
+        // Zero Q/K makes each output the exact mean over the visible keys.
+        for (window, expected) in [
+            (1, source),
+            (2, [1.5, 7.0 / 3.0, 14.0 / 3.0, 28.0 / 3.0, 12.0]),
+            (3, [7.0 / 3.0, 3.75, 6.2, 7.5, 28.0 / 3.0]),
+            (u32::MAX, [6.2; 5]),
+        ] {
+            gpu.bidirectional_gqa(
+                &mut out,
+                &query,
+                &key,
+                &value,
+                &segments,
+                spec.with_window(window).expect("window"),
+            )
+            .expect("attention");
+            compare(
+                &gpu.read_f32(&out).expect("readback"),
+                &expand(expected, 0.0),
+            );
+        }
     }
 }
 
@@ -141,6 +192,21 @@ fn attention_ignores_overflowed_masked_values_and_handles_extreme_active_scores(
         &gpu.read_f32(&output).expect("readback"),
         &[6.0, 8.0, 6.0, 8.0, 0.0, 0.0],
     );
+    // Now only distance excludes the overflowed value from the first row.
+    // Applying a zero weight to an excluded load would still yield NaN.
+    gpu.bidirectional_gqa(
+        &mut output,
+        &query,
+        &key,
+        &value,
+        &EncoderSegments::single(3).expect("one segment"),
+        GqaSpec::new(1, 1, 2)
+            .expect("GQA")
+            .with_window(2)
+            .expect("window"),
+    )
+    .expect("windowed attention");
+    compare(&gpu.read_f32(&output).expect("readback")[..2], &[6.0, 8.0]);
 }
 
 #[test]

@@ -1,18 +1,18 @@
 # Kernel Optimization Principles
 
-Don't optimize by brute-forcing random kernel variants. Most high-impact speedups across Metal, WebGPU, CUDA, and CPU/NEON fall out of five first principles applied in leverage order. Read [architecture](docs/architecture.md) and [the development procedure](docs/procedure.md) alongside this guide.
+Start with an operation, shape and device, then measure one change at a time. Apply the principles below as hypotheses, not as universal dispatch rules. Read [architecture](docs/architecture.md) and [the development procedure](docs/procedure.md) alongside this guide.
 
 ## 1. Five first principles
 
 ### Classify the physical bottleneck first (Roofline)
-Every op lives in one of three regimes. Optimizing the wrong regime wastes time:
+Check for three common limits. A shape can move between them as the backend, precision or number of rows changes.
 
-- **Memory-bandwidth bound** (`T=1..7` decode GEMV, wide LM heads, RMSNorm, argmax, elementwise): arithmetic intensity is ~1-2 FLOPs/byte. Only **total bytes moved** and **memory-level parallelism (MLP)** matter.
+- **Memory-bandwidth bound** (for example `T=1..7` decode GEMV, wide LM heads, RMSNorm, argmax, elementwise): estimate actual bytes moved, including scale streams and intermediate results. Check memory-level parallelism.
   - Reuse activations across multiple output rows per SIMD/warp (4 rows/SIMD cuts activation traffic 4x).
   - Issue packed weight loads first (`pw[4]`) before FMAs so DRAM fetches overlap in flight.
   - Fuse adjacent low-intensity ops (`add + rms_norm`, `qk_norm + rope`, `causal_conv_step`) to remove global write-then-read round-trips.
   - Stream attention with online softmax so `[T*H, K_len]` score matrices never touch global memory.
-- **Compute or dequant-ALU bound** (`T >= 8` prefill GEMM): reusing weights across tokens pushes the bottleneck to matrix FLOPs/cycle and weight-unpack instructions.
+- **Compute or dequant-ALU bound** (for example `T >= 8` prefill GEMM): reusing weights across tokens can shift the bottleneck to matrix FLOPs/cycle and weight-unpack instructions.
   - Use hardware matrix units (`simdgroup_float8x8` on Metal 3, Tensor Cores on CUDA) instead of scalar inner loops.
   - Amortize weight decoding with byte lookup tables or shift-free bit-casts, and reuse group-128 scales across consecutive K sub-tiles.
 - **Host, launch, or encoder-bubble bound** (many small dispatches, scratch allocations, encoder breaks):
@@ -21,7 +21,7 @@ Every op lives in one of three regimes. Optimizing the wrong regime wastes time:
   - Avoid staging redundant host tables (such as duplicate cos/sin tables or dummy `[1]` segment buffers on causal attention).
 
 ### Match data geometry to the hardware's native width
-GPUs execute in 32-lane SIMD groups (Metal) or 32-thread warps (CUDA). The biggest first-order gains come from eliminating idle lanes and awkward boundaries:
+The examples assume 32-lane SIMD groups on the measured Apple hardware or 32-thread warps on CUDA. Don't assume a 32-lane subgroup in portable WGSL.
 
 - **Never put 1 thread on a wide reduction**: spread reductions over `K=1024..4608` or `V=42030` across 32 or 256 lanes.
 - **Match workgroup size to the active dimension**: launching 256 threads for `head_dim=64` leaves 75% of lanes idle during V-accumulation. Sizing to 64 threads lifts lane utilization from 25% to 100%.
@@ -30,7 +30,7 @@ GPUs execute in 32-lane SIMD groups (Metal) or 32-thread warps (CUDA). The bigge
 - **Saturate all GPU cores on narrow outer dimensions**: at `T=1`, 1 workgroup per argmax row puts 42k logits on 1 core while the rest sit idle. Two-pass chunking (for example 1024 elements/workgroup) lights up the entire GPU.
 
 ### Push communication down the memory hierarchy
-Each step down is ~5-20x cheaper and removes synchronization:
+Look for opportunities to share data closer to the consumer, accounting for register pressure and synchronization:
 `Global DRAM -> L1/L2 (via co-scheduling) -> Threadgroup/Shared SRAM -> Registers -> Cross-lane shuffles`
 
 - **Co-schedule consumers of the same data**: placing all `G` GQA query heads of a KV head in one threadgroup lets them share the same K/V rows while hot in L1.
@@ -43,7 +43,7 @@ Inspect the innermost loop for the heaviest instruction and either run it less o
 - **Coarsen rescaling**: unrolling 4 K/V steps in online-softmax attention cuts `exp` and accumulator rescaling by 4x.
 - **Use IEEE-754 bit representations for branchless reductions and dequant**:
   - Mapping floats to monotonic `uint` keys turns `NaN`/`±Inf` poisoning, `-0.0`/`+0.0` canonicalization, and lowest-index tie-breaking into branchless `simd_max` + `simd_min`.
-  - `0x6400` FP16 bit-casting decodes signed INT8 on the 2x-throughput FP16 pipe with zero int-to-float casts (exact for all integers up to 2048).
+  - `0x6400` FP16 bit-casting can decode signed INT8 without int-to-float casts (FP16 represents every integer up to 2048 exactly).
 - **Guard the register file**: aggressive outer-loop unrolling causes silent register spills to device memory that destroy bandwidth-bound kernels. Use `#pragma clang loop unroll(disable)` (or `#pragma unroll 1`) on outer K-loops when registers are tight.
 
 ### Schedule for the wave tail, not the average
@@ -53,26 +53,26 @@ GPU wall time is dictated by the slowest finishing wave, not average work per bl
 
 1. **Measure dispatch counts and time breakdown first**: don't spend effort on a 1% op.
 2. **Compute the physical ceiling**: compare measured time against `bytes / peak_bandwidth` (decode/norms/attention) or `FLOPs / peak_TFLOPS` (prefill GEMM). The gap tells you which bottleneck you're actually hitting.
-3. **Attack bottlenecks in leverage order**:
-   1. Occupancy, parallelism, and lane utilization (typically 3x-10x).
-   2. Memory traffic, op fusion, and eliminating scratch round-trips (typically 1.5x-3x).
-   3. Hardware MMA, dequant representation, and scale reuse (typically 1.3x-2.5x).
-   4. Barrier/shuffle count, unrolling, and tail scheduling (typically 1.05x-1.3x).
+3. **Choose a hypothesis from the measurements**: occupancy and lane utilization; traffic, fusion and scratch round-trips; matrix instructions, decoding and scale reuse; or synchronization, unrolling and tail scheduling. Don't multiply gains from independent experiments.
 4. **Freeze a baseline release binary before editing**: copy the baseline `minifield-eval` executable to a scratch path outside Git so A/B runs compare identical inputs and thermal state without rebuilding `main`.
 5. **One hypothesis per commit, strict keep-or-revert**: land one cohesive conventional commit per kernel, verify hardware parity + `clippy` + `fmt`, and drop or gate behind an opt-in option anything that doesn't improve latency or peak memory.
 
 ## 3. Cross-backend transfer guide
 
-### Transfers nearly 1:1 (Metal, WebGPU, CUDA)
+### Ideas to remeasure on each backend
+
+Sharing an `InferenceOps` operation doesn't imply a common kernel. Qualify native MSL, WGSL through WGPU, browser WebGPU and native CUDA separately.
 - Online-softmax attention without global score buffers, GQA head-group co-scheduling, 4x K/V unrolling, and reversed causal scheduling.
 - Butterfly-halving multi-row SIMD/warp reductions, single-barrier dual-SIMD reductions, and sortable-uint parallel argmax.
 - Fused `add + rms_norm`, register-paired `qk_norm + rope`, blit-free short-conv steps, reads-first weight loads, and group-128 aligned lane strides.
 
 ### Hardware-specific trade-offs
-- **256-entry shared-memory byte LUTs**: fast on Apple Silicon threadgroup SRAM, but random byte-indexed `__shared__` lookups suffer heavy 32-way bank conflicts on CUDA. On CUDA (verified on RTX A4000 SM 86), 16-lane warp-shuffle register LUTs (`__shfl_sync(0xffffffffu, nf4_lut, nibble)`, keeping all 32 lanes convergent) eliminate shared memory and bank conflicts completely, while ternary decodes branchlessly with bit-ops and INT8 loads 16 bytes per lane via `uint4` (reaching ~470 GB/s effective bandwidth on `2048x7680` SwiGLU pairs, 16x over scalar).
-- **Matrix hardware precision and Dual-Half FP22**: Apple Silicon `simdgroup_float8x8` gives exact FP32 inputs and accumulation. CUDA SM 86 FP16 Tensor Cores (`mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`) run 4x-8x faster than FP32 SIMT, and splitting activations into Dual-Half FP22 (`hi = cvt.rn.f16.f32(x)`, `lo = cvt.rn.f16.f32(x - float(hi))`) with per-group-128 FP32 scaling delivers ~22-bit mantissa accuracy at 23+ TFLOP/s (521x over scalar on `T=128` `2048x7680` INT8 SwiGLU pairs: 363.3 ms to 0.697 ms). Unscaled INT8 (`[-127..127]`) and ternary (`{-1, 0, 1}`) are exact in FP16 so they need only 2 MMA passes (`A_hi*B + A_lo*B`); NF4 levels are not FP16-exact, so adding `B_lo` (`A_hi*B_lo`) for `format == 1` preserves <1e-5 parity with zero cost to INT8 or ternary.
-- **48-SM saturation on narrow decode shapes**: on discrete GPUs like RTX A4000 (48 SMs), `T=1` decode with small `N <= 2048` or `kv_heads = 4` underutilizes the chip. Split-K FlashDecoding (`attention_flash_splitk` + `attention_flash_reduce` for `T=1, effective_len >= 256`) and 4-warp-per-row Split-K GEMV (`packed_linear_gemv_k4` / `packed_pair_gemv_k4`) keep all 48 SMs active (cutting `T=1` `W=256` `D=128` GQA from 2.695 ms to 0.033 ms, 81.7x faster).
-- **Zero-SMEM FlashAttention for `D=32/64/96/128`**: strided-32 lane ownership (`lane + i * 32` for `i in 0..D/32`) keeps 100% warp coalescing and 100% lane utilization across all four voice head dimensions (`D=32` Depthformer, `D=64` Liquid-Codec, `D=96` Audio Encoder, `D=128` LFM3 backbone) with zero shared memory and zero barriers. For `qk_norm_rope` at `D=96`, 3 elements/lane plus 2 `__shfl_sync(..., lane ^ 16)` shuffles pairs `(c, c + 48)` with zero shared memory.
+The following CUDA measurements are historical kernel comparisons on an RTX A4000 (48 SMs, `sm_86`), not end-to-end estimates or results for other devices. For a separate native WGPU study see [FFN prefill experiments](docs/ffn-prefill-experiments.md).
+
+- **Byte lookup tables**: a 256-entry threadgroup table on Apple hardware doesn't transfer directly to CUDA. Random `__shared__` indices can cause bank conflicts. A 16-entry register table (`__shfl_sync(0xffffffffu, nf4_lut, nibble)` with all lanes convergent) avoids shared memory for NF4. Ternary uses bit operations and INT8 loads 16 bytes per lane via `uint4`. The `2048x7680` SwiGLU pair measurement reached ~470 GB/s effective bandwidth (16x the scalar path).
+- **Matrix precision**: Metal's `simdgroup_float8x8` and CUDA's `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` have different input precision. For the latter, split activations into `hi = f16(x)` and `lo = f16(x - f32(hi))` with FP32 scaling per group of 128. Unscaled INT8 (`[-127,127]`) and ternary levels are FP16-exact (`A_hi*B + A_lo*B`); NF4 also needs the weight correction `A_hi*B_lo`. Check error against FP32, not just winning indices. At `T=128`, `2048x7680` INT8 SwiGLU pairs went from 363.3 ms scalar to 0.697 ms (~521x, 23+ TFLOP/s).
+- **Narrow decode**: at `T=1`, small `N <= 2048` or `kv_heads=4` can leave SMs idle. Split-K attention (`effective_len >= 256`) and 4-warp-per-row split-K GEMV expose more parallel work. The `T=1, W=256, D=128` GQA measurement fell from 2.695 ms to 0.033 ms (~81.7x).
+- **CUDA flash attention for `D=32/64/96/128`**: strided-32 ownership (`lane + i * 32` for `i in 0..D/32`) lets each warp cover a head with no shared memory or barriers. For `qk_norm_rope` at `D=96`, three elements per lane and two `__shfl_sync(..., lane ^ 16)` shuffles pair `(c, c + 48)`. A specialized dispatch set isn't a model schema.
 - **WebGPU portability**: WGSL lacks portable matrix MMA, device-scope workgroup memory fences (needed for single-launch Split-K arrive-last), and host-visible coherent spin-gates. Keep Dawn binding read-only masks and strict control-flow uniformity in mind.
 - **CPU / NEON**: prefer wide coalesced loads (`vld4q_f32`) and multiple independent accumulators to hide FMA latency, keeping a scalar reference fallback for every target.
 
@@ -95,6 +95,6 @@ GPU wall time is dictated by the slowest finishing wave, not average work per bl
 
 When auditing external repositories for kernel ideas:
 1. Check license and provenance first (require permissive licenses compatible with MIT).
-2. Filter out hardware-tier or architecture mismatches upfront (for example Metal 4 / M5-only MPP kernels or MoE-only routing when targeting Metal 3 / LFM2).
-3. Test candidate ideas against this repository's real shapes (LFM2 `H=1024`, `D=64`, `Q=16`, `KV=8`, `conv_w=3`, group-128 ternary/NF4/INT8, dense F32).
+2. Filter out hardware-tier or operation mismatches upfront (for example Metal 4-only matrix operations when targeting Metal 3, or expert routing for a dense FFN).
+3. Test representative shapes, not a preset: `H=1024`, `D=64`, 16 query heads, 8 KV heads, `conv_width=3`, group-128 ternary/NF4/INT8 and dense F32. Also exercise `heads * D != H`, partial rotary dimensions, and sliding windows shorter than the input chunk.
 4. Record what was skipped and why in the pull request, and add attribution in [THIRD_PARTY.md](THIRD_PARTY.md) on the same branch.

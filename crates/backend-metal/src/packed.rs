@@ -222,7 +222,13 @@ impl Geometry {
                 Kernel::PackedLinearMma | Kernel::PackedPairMma | Kernel::DenseLinearMma
             ),
             Self::RmsNorm(_) => matches!(kernel, Kernel::RmsNormSimd | Kernel::AddRmsNormSimd),
-            Self::Simd32(_) => matches!(kernel, Kernel::RmsNormSimd32 | Kernel::QkNormRopeSimd),
+            Self::Simd32(_) => matches!(
+                kernel,
+                Kernel::RmsNormSimd32
+                    | Kernel::RmsNormAddSimd32
+                    | Kernel::LayerNormSimd32
+                    | Kernel::QkNormRopeSimd
+            ),
             Self::AttentionFlash { .. } => matches!(kernel, Kernel::AttentionFlashSimd),
             Self::Argmax(_) => matches!(
                 kernel,
@@ -241,6 +247,8 @@ impl Geometry {
                             | Kernel::RmsNormSimd
                             | Kernel::AddRmsNormSimd
                             | Kernel::RmsNormSimd32
+                            | Kernel::RmsNormAddSimd32
+                            | Kernel::LayerNormSimd32
                             | Kernel::QkNormRopeSimd
                             | Kernel::AttentionFlashSimd
                             | Kernel::ArgmaxRowsSimd
@@ -579,6 +587,15 @@ mod tests {
         assert!(Geometry::RmsNorm(3).matches_kernel(Kernel::AddRmsNormSimd));
         assert!(Geometry::Simd32([4, 2, 1]).matches_kernel(Kernel::RmsNormSimd32));
         assert!(Geometry::Simd32([4, 2, 1]).matches_kernel(Kernel::QkNormRopeSimd));
+        for (scalar, cooperative) in [
+            (Kernel::RmsNormAdd, Kernel::RmsNormAddSimd32),
+            (Kernel::LayerNorm, Kernel::LayerNormSimd32),
+        ] {
+            assert!(Geometry::Linear(4).matches_kernel(scalar));
+            assert!(!Geometry::Linear(4).matches_kernel(cooperative));
+            assert!(Geometry::Simd32([4, 1, 1]).matches_kernel(cooperative));
+            assert!(!Geometry::Simd32([4, 1, 1]).matches_kernel(scalar));
+        }
         assert!(!Geometry::Simd32([4, 2, 1]).matches_kernel(Kernel::RmsNorm));
         assert!(caps().admits_simd32());
     }

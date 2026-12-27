@@ -1,15 +1,22 @@
 # Runtime inference telemetry
 
-The browser bindings and native CLI report one record when a high-level inference returns.
-`classify`, `classify_cached`, and `choose` use `single_step`. `generate` and `generate_json`
-use `autoregressive`. Model loading and `warm_tools` don't emit inference records. Rejected
-input after model load emits a failed inference with zero predictions.
+The browser bindings and native CLI report one terminal record per started inference,
+not one per token, frame or chunk. Browser `classify`, `classify_cached` and `choose` and
+native last-position logits and classes use `single_step`. Text generation, including
+browser `generate` and `generate_json`, uses `autoregressive`. The CLI also reports one
+record for a PCM or WAV prediction. Model loading, browser pointer calls and `warm_tools`
+don't emit inference records. Rejected input after model load emits a failed inference
+with zero predictions.
 
 The default receiver is `https://telemetry.minifieldlabs.com/insert/jsonline`, the deployed
 VictoriaLogs JSON-line endpoint. VictoriaLogs assigns receipt time; records contain elapsed
 durations and no start/end timestamps. This schema is `minifield.runtime-inference/1`.
 
 ## Deployment configuration
+
+Delivery is enabled by default in the CLI binary and browser bindings. The record builder
+does not send requests. To keep a run local, disable delivery or select a loopback receiver
+before inference.
 
 Browser configuration applies to the WASM module instance. Set it in the same Worker that
 loads the runtime, before calling inference:
@@ -77,90 +84,132 @@ zero. IDs use `inf_` plus a UUIDv7 encoded according to the
 | `model.name` | Human-readable model name, currently unavailable from the raw-assets load API |
 | `model.revision` | Bundle fingerprint |
 | `model.bundle_sha256` | Domain-separated SHA256 of config, weights, and tokenizer SHA256 digests, in that order |
-| `model.architecture` | `lfm2` |
-| `model.parameter_count` | Logical dense-equivalent parameters, tied weights counted once |
-| `model.weight_formats` | Sorted inventory, including dense formats, packed formats, and scale formats |
+| `model.architecture` | Optional validated label from the model metadata, otherwise null |
+| `model.parameter_count` | Logical dense-equivalent parameters across the whole admitted bundle |
+| `model.weight_formats` | Sorted, distinct floating, packed and scale formats across that bundle |
 | `origin.integration_id` | SDK/deployment integration label |
 | `origin.product_id` | Optional product label |
 | `origin.website_origin` | Scheme, host, and port only; nullable for native |
 | `origin.application_id` | Optional native/browser application label |
 | `origin.application_version` | Optional application release |
 | `origin.environment` | `production`, `preview`, `development`, or `test` |
-| `hardware.kind` | `cpu` for the CLI or a software adapter, `gpu` for a GPU adapter |
-| `hardware.vendor` | Coarse vendor from the actual adapter when exposed, otherwise null |
-| `hardware.architecture` | Native CPU architecture (`arm`, `x64`, etc.); null when unavailable |
+| `hardware.kind` | `cpu` for native CPU or a software adapter, `gpu` for CUDA or a GPU adapter |
+| `hardware.vendor` | Coarse vendor from the actual device when known, otherwise null |
+| `hardware.architecture` | Device architecture when known (e.g. `arm` or `x64` on CPU), otherwise null |
 | `platform.host` | `native` or `browser` |
 | `platform.os` | `{family, major_version}` or null; version currently null |
 | `platform.browser` | `{family, major_version}` or null; full user-agent string excluded |
-| `execution.backend` | `cpu` or `webgpu` for the current hosts |
+| `execution.backend` | Actual executing backend: `cpu`, `cuda` or `webgpu` |
 | `execution.compute_precisions` | `["fp32"]` for current production kernels |
-| `execution.elapsed_ms` | Tokenization through terminal inference result; excludes loading and delivery |
+| `execution.elapsed_ms` | Input preparation through terminal inference result; excludes loading and delivery |
 | `execution.tokenization_ms` | Elapsed through tokenization, when available |
 | `execution.time_to_first_token_ms` | Time to first emitted token; null for single-step or no token |
-| `execution.tokens` | `{input, output}` logical token counts; classifier/choice output is zero |
+| `execution.tokens` | `{input, output}` logical tokens only; non-token input is null and non-token output is zero |
 | `execution.cache` | `{token_positions_reused, rebuilds}` for prefix branching within this call |
 | `execution.prefill` | Phase record described below |
 | `execution.decode` | Phase record for autoregression, null for single-step |
-| `execution.estimated_flops` | Decimal string for total estimated arithmetic, preserving integer precision |
-| `execution.flops_estimator_version` | `lfm2-dense-equivalent/1` |
-| `execution.flops_estimate_coverage` | `complete` for completed calls, `partial` for failures |
+| `execution.estimated_flops` | Decimal string for estimated sequence work, preserving integer precision |
+| `execution.flops_estimator_version` | `sequence-dense-equivalent/1` |
+| `execution.flops_estimate_coverage` | `complete` for successful calls within the estimator's scope, `partial` for failures |
 | `execution.fallback_used` | A cached attempt required full-prompt recomputation |
 | `single_step` | `{predictions_produced, alternatives_evaluated}` or null |
 | `autoregressive` | `{decoding_mode, constraint, max_output_tokens, stop_reason}` or null |
+
+## Model and device identity
+
+`model.architecture` is descriptive, not an execution selector. A supplied label is eligible
+only if it is 1–64 ASCII bytes, starts with a letter or digit and otherwise contains only
+letters, digits, `_` or `-`. An absent or ineligible value is JSON `null`. The runtime
+doesn't trim or truncate a label, extract a filename or try another field to replace an
+ineligible value. This reporting rule does not change the configuration or reject inference.
+Use public, non-sensitive labels.
+
+The bundle fingerprint is
+`SHA256("minifield.runtime-bundle/1\0" || config_digest || weights_digest || tokenizer_digest)`.
+The separator ends with one zero byte. Each digest is 32 raw bytes, not hexadecimal text.
+For a directory the first two digests cover the exact config and SafeTensors file bytes.
+For a single GGUF they cover the original header up to the aligned tensor-data start
+(including alignment padding) and the entire file, respectively. For a pair, the config
+digest hashes the primary and companion aligned headers followed by the exact JSON
+supplement bytes (empty if absent). The weights digest hashes both complete files in
+primary, companion order. Each part in either paired digest is prefixed by its byte length
+as a little-endian unsigned 64-bit integer. The final digest covers the tokenizer
+bytes if consumed, or is 32 zero bytes if not. Renaming files doesn't change identity;
+changing a consumed file, even its descriptive metadata, changes its fingerprint.
+
+The inventory counts the root sequence, nested sequences, projections, tables, biases
+and norms. Tied aliases and shared decoder weights count once. Packed matrices count as
+their unpacked shapes, without scales or backend-private copies. Storage labels include
+`fp32`, `bf16`, `fp16` (also for stored half-precision scales), `int8`, `nf4` and `ternary`
+as admitted per tensor. GGUF reports the normalized representation actually admitted,
+including any eligible INT8 repack, not a format guessed from the filename.
+
+Hardware describes the executing device, not the model or the requested backend.
+WebGPU may use a software adapter. The browser reports no GPU architecture because the
+adapter interface doesn't expose one; it doesn't substitute the CPU architecture, backend
+name or a marketing name. Unknown vendors stay null. No machine ID is created.
+
+## Phase and prediction counts
 
 Each phase contains `elapsed_ms`, `forward_passes`, `token_positions_processed`, and
 `estimated_flops`. Prefill covers input preparation after tokenization and all prompt-side
 passes, including cache creation and discarded work before fallback. Decode begins after
 the first usable prefix. A failed prefill leaves decode measurements unavailable. Single-step
-criterion scoring puts all passes in prefill.
+calls charge **all** passes to prefill, including criterion scoring or work performed after
+preparing the input. Returning last-position logits or classes does not append a sampled
+token. Neither scores nor audio samples are generated tokens.
 
-`predictions_produced` is 1 for successful classification/choice and 0 on failure.
-`alternatives_evaluated` is the classifier width or number of criteria. Choice input tokens
-count the base once plus all criterion tails. Cache reuse counts each branched prefix,
+`predictions_produced` is 1 for a successful single-step call and 0 on failure.
+`alternatives_evaluated` reports the classifier width or number of criteria when available.
+Choice input tokens count the base once plus all criterion tails. Cache reuse counts each branched prefix,
 including prefixes constructed within the same inference. Decode KV-cache reads are already
 accounted for by the FLOP estimator and aren't added to the prompt-cache reuse counter.
 
 Autoregression currently uses `greedy` decoding. Constraint is `none` or `tool_call`.
 The requested maximum is retained; stop reason distinguishes `end_token`, `output_limit`,
-`context_limit`, `constraint_complete`, and `error`. Browser generation appends each emitted
-token except the final one; native generation currently appends every emitted token. Counters
-record those actual passes instead of deriving work from output-token count.
-
-GPU architecture stays null because the current wgpu adapter interface doesn't expose the
-browser's architecture field. It isn't inferred from the browser's CPU architecture or from
-a device marketing name. Unknown browser vendors also stay null. No machine ID is created.
+`context_limit`, `constraint_complete`, and `error`. Browser and native plaintext generation
+don't append the last token at the output limit. For example, three emitted tokens can use
+one prefill and two decode passes. Native stepped token generation from numeric input advances
+even the final token, so three emitted tokens can use three decode passes. A zero generation
+budget requires no model work. Counters measure actual passes, not a formula based on output
+length.
 
 ## FLOP estimator
 
-The estimate counts dense-equivalent matrix products, causal QK/AV products, and convolution,
-using 2 FLOPs per multiply-add. It excludes normalization, nonlinearities, dequantization,
-sampling, and data movement. `complete` means every recorded forward pass was included in
-this estimator's defined scope; it doesn't claim a hardware instruction count or energy use.
+`sequence-dense-equivalent/1` estimates arithmetic for recorded sequence passes, using
+2 FLOPs per multiply-add. It counts matrix products, QK/AV attention over visible keys
+and short convolutions. It uses actual row counts, windows, cached context, final-layer
+feed-forward row reduction and the classifier or vocabulary head width when scored.
+Mixed precision doesn't change the equivalent arithmetic count. Warmup outside an
+inference is excluded; new caches and fallback recomputation inside it are included.
 
-The executor counts actual rows, cached context lengths, final-layer FFN row reduction, and
-the actual classifier/vocabulary head width. Mixed precision doesn't change the equivalent
-arithmetic count. Warmup outside an inference is excluded; newly built caches and fallback
-recomputation inside the inference are included. Parameter count comes from an equivalent
-dense inventory so packed codes and scales don't inflate it.
-
-The bundle hash is `SHA256("minifield.runtime-bundle/1\0" || config_digest || weights_digest || tokenizer_digest)`,
-where the separator ends with a single zero byte and each digest is 32 raw bytes. It describes
-the exact loaded assets, independent of filenames or download URLs.
+This scope differs from the whole-bundle parameter inventory. Media calls include work
+recorded by the participating sequences, not all arithmetic in downsampling, auxiliary
+projections, code selection or waveform synthesis. Feature and code rows can contribute
+to positions processed without counting as input tokens. The estimate also excludes
+normalization, nonlinearities, dequantization, sampling and data movement. `complete`
+means every recorded pass is included within this scope, not that all pipeline operations,
+hardware instructions or energy were measured.
 
 ## Data and verification
 
-The record builder receives counts and timings. Prompts, generated text, token IDs, logits,
-selected classes, tool names, full URLs, error messages, machine identifiers, and user/session
-identifiers are excluded. Browser transport sends no cookies and no referrer. No storage or
-session identifier is used for telemetry.
+Records exclude prompts, generated text, token IDs, model payloads, frame data, codes,
+samples, scores, selected classes, tool names, file paths, full URLs, error messages,
+machine identifiers and user/session identifiers. Browser transport sends no cookies and
+no referrer. No storage or session identifier is used for telemetry.
 
-`cargo test -p minifield-runtime-telemetry -p minifield-infer -p minifield-executor-core`
-checks TypeID conformance, phase totals, mixed formats, logical parameter counts, full/cached
-work, native completion boundaries, rejected input, and zero-output work. `npm test` checks
-batch bounds, configuration, opt-out, origin stripping, and failed delivery.
+For local qualification, `cargo +1.89.0 test --locked -p minifield-runtime-telemetry`
+checks TypeIDs, label filtering, bundle hashes, formats, logical counts and phase totals.
+`cargo +1.89.0 test --locked -p minifield-infer` exercises terminal callbacks, including
+mixed media inventory, rejected input and zero-output work, without production delivery.
+`npm test` checks batch bounds, configuration, opt-out, origin stripping and failed delivery.
 
-The browser harness checks actual WebGPU classification and delivery to a loopback receiver.
-With `--generation-bundle`, it also checks generation, choice, constrained fallback, and
-failed generation. Its synthetic LM must have a 65,536-token head, a contiguous tokenizer
+The [browser harness](../web/README.md#actual-browser-qualification) checks actual WebGPU
+classification and delivery to a loopback receiver.
+With `--generation-bundle`, it also checks generation, choice, cached constrained generation
+and zero-budget output. Its synthetic LM must have a 65,536-token head, a contiguous tokenizer
 covering ASCII and single-token `true`/`false`, and weights that greedily select `a`.
-All qualification records use environment `test` and a local receiver.
+Browser qualification uses environment `test` and a local receiver. For a manual CLI
+run with a local receiver, set `MINIFIELD_ENVIRONMENT=test` **and**
+`MINIFIELD_TELEMETRY_ENDPOINT=http://127.0.0.1:8080/insert/jsonline` (adjust the port
+for your receiver). Setting the environment alone does not redirect delivery.

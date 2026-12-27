@@ -1,10 +1,11 @@
 # Minifield converters
 
-Independent Python tooling for offline LFM2 asset packaging and explicit weight
+Independent Python tooling for offline sequence asset packaging and explicit weight
 quantization. Rust builds don't invoke this package. It imports no training,
 runtime, or sibling source trees.
 
-`convert` validates a canonical dense LFM2 export and copies its bytes unchanged.
+`convert` validates a canonical dense sequence export and copies its bytes
+unchanged (`canonical-sequence-copy/1`).
 `quantize` applies one declared lossy quantizer to every backbone rank-2 matmul
 role, including the tied embedding/head. An explicitly declared classifier head,
 norms, and convolution kernels retain their original BF16 or F32 bytes.
@@ -19,9 +20,9 @@ Run commands inside this directory:
 uv sync --locked
 uv run --locked minifield-convert convert /absolute/source /absolute/bundle
 uv run --locked minifield-convert quantize /absolute/source /absolute/ternary-bundle \
-  --scheme ternary --source-model LiquidAI/LFM2.5-230M --source-revision EXACT_REVISION
+  --scheme ternary --source-model SOURCE_ID --source-revision EXACT_REVISION
 uv run --locked minifield-convert quantize /absolute/source /absolute/nf4-bundle \
-  --scheme nf4 --source-model LiquidAI/LFM2.5-230M --source-revision EXACT_REVISION
+  --scheme nf4 --source-model SOURCE_ID --source-revision EXACT_REVISION
 uv run --locked minifield-convert validate /absolute/bundle
 uv run --locked minifield-convert convert /absolute/classifier-source \
   /absolute/classifier-bundle --classes 8
@@ -45,17 +46,32 @@ Failures leave the existing bundle intact and remove pending output.
 
 ## Supported scope
 
-The admitted architecture is `model_type=lfm2`, tied embedding/LM head, SwiGLU,
-default unscaled RoPE, bias-free convolution, and `conv`/`full_attention` layers.
-Configuration aliases and effective FF dimension adjustment follow the runtime.
-The source tensor inventory must match the config exactly; storage is uniformly
-F32 or BF16 as declared by `dtype`. `--classes N` explicitly admits an independent
-dense `classification_head.weight` `[N,hidden_size]`; the manifest records this
-mode and validation reads it from the manifest. Omit the flag for an LM bundle.
-The classifier backbone still requires the supported tied-embedding config.
-We reject unknown architectures, F16 dense sources, shards, adapters, separate
-untied heads, packed source inputs, mixed quantization, and general checkpoint
-recovery.
+Admission depends on the config object and exact tensor inventory, not a model
+name. `model_type`, `architecture`, and `architectures` are optional opaque
+metadata. `--source-model` and `--source-revision` record provenance, not an
+execution profile.
+
+The converter supports a subset of runtime graphs: explicitly tied embedding/LM
+head, pre-norm SwiGLU, default unscaled RoPE, bias-free short convolution and
+ungated full attention with QK normalization. `layer_types` must contain exactly
+`num_hidden_layers` entries: `conv` or `short_conv`, and `full_attention`.
+Convolution requires a positive `conv_width` or `conv_L_cache`; if both are
+present they must agree. Attention-only configs don't need either. The attention
+head width is `hidden_size / num_attention_heads`. Head-count and tying aliases
+and effective FF dimension adjustment follow the runtime.
+
+For `convert` and `quantize`, storage is uniformly F32 or BF16 as declared by
+`dtype`. `--classes N` explicitly admits an independent dense
+`classification_head.weight` `[N,hidden_size]`; the manifest records this mode
+and validation reads it from the manifest. Omit the flag for an LM bundle. The
+classifier backbone still requires the supported tied-embedding config.
+Across conversion, checkpoint preparation, QAT packaging and validation, an
+optional `num_labels` in `config.json` must be an integer from 1 through 65536
+matching both the explicit class count and the classifier weight's row count.
+Omit `num_labels` for LM and pointer-encoder bundles.
+These commands reject other layer types, F16 dense sources, shards, adapters,
+separate untied heads, packed source inputs, mixed quantization and general
+checkpoint recovery.
 
 Tokenizer admission supports the pinned Split/ByteLevel/BPE/BOS-only profile.
 These checks establish supported structure and hashes. Model execution and
@@ -87,8 +103,8 @@ An all-zero or FP16-underflowed scale group gets scale 0 and zero-level codes.
 FP16 scale overflow and non-finite weights are rejected. `pack_codes`,
 `unpack_codes`, and `dequantize` provide lossless code-stream operations;
 `quantize` explicitly changes weight values. MFQ8 is a separate single-matrix
-INT8 parity format and isn't emitted as an LFM2 bundle. No QAT, optimizer state,
-training, KV-cache quantization, or external-format adapters are included.
+INT8 parity format and isn't emitted as a sequence bundle. The converter doesn't
+perform training, quantize KV caches or export optimizer state.
 
 Quantization processes one source matrix at a time and retains output streams
 until writing. The converter caps weights at 8 GiB and safetensors headers at
@@ -97,23 +113,23 @@ until writing. The converter caps weights at 8 GiB and safetensors headers at
 ## Synthetic fixture and Rust integration
 
 ```sh
-uv run --locked minifield-convert fixture /private/tmp/lfm2-converter-source
-uv run --locked minifield-convert convert /private/tmp/lfm2-converter-source \
-  /private/tmp/lfm2-converter-dense
-uv run --locked minifield-convert quantize /private/tmp/lfm2-converter-source \
-  /private/tmp/lfm2-converter-ternary --scheme ternary \
-  --source-model synthetic/lfm2 --source-revision converter-fixture-v1
-uv run --locked minifield-convert quantize /private/tmp/lfm2-converter-source \
-  /private/tmp/lfm2-converter-nf4 --scheme nf4 \
-  --source-model synthetic/lfm2 --source-revision converter-fixture-v1
-uv run --locked minifield-convert fixture /private/tmp/lfm2-classifier-source --classes 8
-uv run --locked minifield-convert convert /private/tmp/lfm2-classifier-source \
-  /private/tmp/lfm2-classifier-dense --classes 8
+fixtures=$(mktemp -d)
+fixtures=$(cd "$fixtures" && pwd -P)
+uv run --locked minifield-convert fixture "$fixtures/source"
+uv run --locked minifield-convert convert "$fixtures/source" "$fixtures/dense"
+uv run --locked minifield-convert quantize "$fixtures/source" "$fixtures/ternary" \
+  --scheme ternary --source-model synthetic/hybrid --source-revision converter-fixture-v1
+uv run --locked minifield-convert quantize "$fixtures/source" "$fixtures/nf4" \
+  --scheme nf4 --source-model synthetic/hybrid --source-revision converter-fixture-v1
+uv run --locked minifield-convert fixture "$fixtures/classifier-source" --classes 8
+uv run --locked minifield-convert convert "$fixtures/classifier-source" \
+  "$fixtures/classifier-dense" --classes 8
 uv run --locked python tests/check_rust_compatibility.py --repo-root ../..
 ```
 
-The generator in `minifield_converters.fixture` emits a deterministic synthetic
-2-layer conv/attention model with hidden and FF widths 128 and vocabulary 32.
+The generator in `minifield_converters.fixture` emits `synthetic-hybrid`, a
+deterministic 2-layer conv/attention model with hidden and FF widths 128 and
+vocabulary 32.
 Its weights are hand-defined ternary values with scale 0.125, so both ternary
 and NF4 packing/decode are exact. `--classes 8` adds a dense 8-class head for
 browser qualification without private weights. The tokenizer encodes `ab` as
@@ -121,8 +137,9 @@ browser qualification without private weights. The tokenizer encodes `ab` as
 or customer data. Generate files outside Git; the package tests use temporary
 directories and source-defined golden bytes.
 
-The explicit compatibility command generates LM and classifier inputs and their
-dense, ternary, and NF4 bundles in a temporary directory. It checks original vs
+The compatibility command generates an LM without `model_type` and a classifier
+with a custom `model_type` and unrelated `architectures`. It converts each to
+dense, ternary and NF4 bundles in a temporary directory. It checks original vs
 dense asset hashes, exact Python decode, actual Rust loader/inference logits
 against the dense baseline (`rtol=2e-5`, `atol=2e-5`), and cached append vs fresh
 prefill. It requires Cargo and fails if Rust cannot build or run; pytest doesn't
@@ -133,7 +150,7 @@ The CPU example is a development probe with config capped at 1 MiB, weights at
 
 ```sh
 cargo run --locked -p minifield-executor-core --example converter_probe -- \
-  /private/tmp/lfm2-classifier-dense --classes 8
+  "$fixtures/classifier-dense" --classes 8
 ```
 
 Run the Cargo command from the repository root. Omit `--classes` for an LM. JSON
@@ -171,15 +188,23 @@ uv run --locked minifield-convert validate /absolute/pointer-nf4
 Preparation has its own `minifield.prepared-evaluation-bundle/1` provenance
 manifest. It records checkpoint, config, tokenizer and output hashes; the
 training cursor; normalized parameter names and hashes; and the exact role
-precision policy. It refuses existing destinations. Legacy `convert` and
-`quantize` keep their original admission and quantization policy.
+precision policy. It refuses existing destinations.
 
-The supported preparation modes are a causal classifier with an independent
-head, and the bidirectional LFM2 MagicBox joint-pointer encoder with 4 output
-projections. Encoder `lfm2.*` names become `model.*`; the 4
-`magicbox.pointer.{start,end}_{query,key}` masters become
-`pointer.{start,end}_{query,key}.weight`. The encoder config retains its
-bidirectional architecture and declares the versioned pointer dimensions.
+Choose `--mode classifier --classes N` for a causal classifier with an
+independent head. For a bidirectional joint-pointer encoder, use
+`--mode pointer-encoder --pointer-width N` with an integer from 1 through 4096.
+The source config must declare `use_cache: false`. Preparation preserves opaque
+metadata, sets `dtype` to `float16` and writes
+`"pointer_head": {"format": "minifield.joint-pointer/1", "projection_dim": N}`.
+Any existing descriptor must match. Validation checks the descriptor, cache flag,
+manifest dimensions and all four F16 `[N,hidden_size]` projections together.
+
+Only pointer mode normalizes producer prefixes under `params/`. The prefix
+before `embed_tokens.weight`, `embedding_norm.weight` or `layers.I.*` becomes
+`model.`. The four `pointer.{start,end}_{query,key}` masters become
+`pointer.{start,end}_{query,key}.weight`. Canonical names are also accepted.
+Original parameter names and digests stay in provenance. Missing or extra roles
+and collisions after normalization reject the checkpoint.
 
 `fp16` stores every master as F16. `int8`, `nf4`, and `ternary` store only
 backbone rank-2 projections at the requested precision. Embeddings (including

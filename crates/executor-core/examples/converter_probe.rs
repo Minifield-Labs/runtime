@@ -9,8 +9,8 @@ use minifield_engine_api::{
     TokenChunk, TokenExecutor,
 };
 use minifield_executor_core::{
-    Lfm2Classifier, Lfm2ExecutionLimits, Lfm2Executor, Lfm2LoadRequest, Lfm2TypedWeights,
-    Lfm2WeightLoadTask, LoaderLimits, LoaderPoll,
+    LoaderLimits, LoaderPoll, ModelLoadRequest, ModelTypedWeights, ModelWeightLoadTask,
+    SequenceClassifier, SequenceExecutionLimits, SequenceExecutor,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -19,7 +19,7 @@ const PROMPT: [u32; 2] = [1, 3];
 const TAIL: [u32; 1] = [4];
 const FULL: [u32; 3] = [1, 3, 4];
 const MAX_POLLS: usize = 1_000_000;
-type CpuWeights = Lfm2TypedWeights<<CpuBackend as minifield_engine_api::InferenceOps>::Buffer>;
+type CpuWeights = ModelTypedWeights<<CpuBackend as minifield_engine_api::InferenceOps>::Buffer>;
 
 fn complete<T: InferenceCompletion>(mut task: T) -> Result<T::Output, ExecutorError> {
     for _ in 0..MAX_POLLS {
@@ -60,7 +60,7 @@ fn load(
         max_rank: 4,
     };
     let request =
-        Lfm2LoadRequest::discover(config, config_hash, &asset, asset_hash, limits, classes)?;
+        ModelLoadRequest::discover(config, config_hash, &asset, asset_hash, limits, classes)?;
     let mut backend = CpuBackend::new(
         0xC017,
         ResourceLimits {
@@ -70,7 +70,7 @@ fn load(
         },
     );
     let mut provider = MemoryAssetProvider::new(asset, size);
-    let mut task = Lfm2WeightLoadTask::begin(request)?;
+    let mut task = ModelWeightLoadTask::begin(request)?;
     for _ in 0..MAX_POLLS {
         if let LoaderPoll::Ready(result) = task.poll_step(&mut provider, &mut backend) {
             return Ok((backend, result?));
@@ -80,10 +80,10 @@ fn load(
 }
 
 fn lm(backend: CpuBackend, weights: CpuWeights) -> Result<Value, ExecutorError> {
-    let mut executor = Lfm2Executor::new(
+    let mut executor = SequenceExecutor::new(
         backend,
         weights,
-        Lfm2ExecutionLimits {
+        SequenceExecutionLimits {
             max_logical_tokens: 8,
         },
     )?;
@@ -102,10 +102,10 @@ fn lm(backend: CpuBackend, weights: CpuWeights) -> Result<Value, ExecutorError> 
 }
 
 fn classifier(backend: CpuBackend, weights: CpuWeights) -> Result<Value, ExecutorError> {
-    let mut executor = Lfm2Classifier::new(
+    let mut executor = SequenceClassifier::new(
         backend,
         weights,
-        Lfm2ExecutionLimits {
+        SequenceExecutionLimits {
             max_logical_tokens: 8,
         },
     )?;

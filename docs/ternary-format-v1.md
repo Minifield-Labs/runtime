@@ -1,22 +1,18 @@
 # Ternary packed format v1
 
-Created September 18, 2026. Status: v1 contract, pending first consumer
-(T4 packed loader). Format identifier: `minifield.ternary.v1`.
+Created September 18, 2026. Status: v1 contract.
+Format identifier: `minifield.ternary.v1`.
 
-This document is the versioned contract between the weight producer
-(export tooling in `training/`) and the consumer (this repository's loader,
-ops, and kernels). Once a packed artifact ships, fields defined here are
-immutable; changes land as a new format version.
+This is the byte contract between a weight producer and the runtime loader,
+operations and kernels. Changes to the stored representation require a new
+format version. Backend-private repacks don't change this format.
 
-## Source model pin
+## Example tensor inventory
 
-- Model: `LiquidAI/LFM2.5-230M`
-- Revision: `40cb2ad3b3044d5a41eee083a6103c8b523afa45`
-- File: single `model.safetensors`, 132 tensors, all BF16,
-  229,693,184 parameters
-- Vocabulary: 65,536. Tied embedding / LM head.
-
-## Tensor coverage
+Consider a single `model.safetensors` with 132 BF16 source tensors,
+229,693,184 parameters, a 65,536-row vocabulary and a tied LM head. These
+dimensions illustrate the encoding, not an admission requirement. The
+[sequence config and inventory](architecture.md) determine the actual roles.
 
 Packed (ternary codes + scales):
 
@@ -51,8 +47,10 @@ Notes:
   the selected row, the LM head uses the packed matvec.
 - Attention layers: indices 2, 4, 6, 8, 10, 12. Conv layers: 0, 1, 3, 5, 7,
   9, 11, 13. Per `layer_types` in the model config.
-- 104 projection tensors pack; 28 dense tensors remain. Packed weight bytes
-  are approximately 61 MB versus approximately 920 MB expanded F32.
+- The 83 matrices (one embedding, 24 attention, 16 conv projection
+  and 42 FFN) become 83 pairs of streams; 49 tensors stay dense.
+  The streams occupy 60,997,632 bytes plus 110,080 bytes of dense BF16,
+  versus 918,772,736 bytes for all parameters expanded to F32.
 
 ## Packed representation (safetensors container)
 
@@ -74,10 +72,10 @@ q in {0, 1, 2} decodes to {-1, 0, +1} times the group scale.
 
 - `q = 3` is reserved in v1. It would decode to `+2 * scale`; consumers must
   reject a packed artifact containing code 3 rather than decode it.
-- Scales are stored IEEE-754 binary16 and dequantized after conversion to
-  F32. The stored fp16 value is the semantic value.
-- v1 requires `K % 128 == 0` for every packed tensor. All packed tensors in
-  the pinned model satisfy this (K in {1024, 2560}); no tail handling exists.
+- Scales are finite, nonnegative IEEE-754 binary16 values converted to F32
+  before multiplication. The stored fp16 value is the semantic value.
+- v1 requires `K % 128 == 0` for every packed tensor. The example uses
+  K in {1024, 2560}; no tail handling exists.
 - v1 requires two-dimensional packed tensors. The LM head shares the packed
   embedding tensor; there is no separate `lm_head` entry.
 
@@ -88,66 +86,48 @@ Container metadata: the safetensors `__metadata__` block must contain:
 | `format` | `minifield.ternary.v1` |
 | `group_size` | `128` |
 | `code_order` | `little-endian-byte-sequential` |
-| `quantizer` | producer identifier, e.g. `absmax-v1` |
-| `source_model` | `LiquidAI/LFM2.5-230M` |
-| `source_revision` | `40cb2ad3b3044d5a41eee083a6103c8b523afa45` |
+| `quantizer` | producer's versioned algorithm identifier |
+| `source_model` | producer's opaque source identifier |
+| `source_revision` | exact source revision |
 | `producer` | tool name + version string |
 
-Dense tensors keep their original names and may be BF16 or F32. The runtime
-loader treats `X.codes`/`X.scales` pairs as one packed logical tensor `X`.
+Dense tensors keep their original names and declared dense dtype. The runtime
+treats `X.codes`/`X.scales` as one logical tensor `X`. In `minifield.mixed.v1`
+the `tensor_quantization` entry `ternary-v1` selects this encoding per role.
+Provenance never selects an executor.
 
 ## Reference quantizer (producer-side)
 
-The format defines the code semantics, not the quantization algorithm. The
-development exporter implements the reference rule, matching the Prism
-quantizer so artifacts stay comparable:
+The format defines the code semantics, not the quantization algorithm.
+The [offline converter](../tools/converters/README.md) names its rule
+`minifield-converters/ternary-absmax-stored-fp16/1`:
 
-- Per 128-weight group: `d = max |w|` computed in fp32, stored fp16.
-- `q = clamp(round_half_away_from_zero(w / d) + 1, 0, 2)`. The producer never
-  emits code 3 in v1.
-- All-zero group: `d = 0`, every `q = 1`.
-- On already-ternary inputs with an fp16-representable scale this rule is
-  lossless.
+- For each group of 128 finite F32 values, round `max(abs(w))` to F16 to
+  get `d`. Reject scale overflow. If `d` is zero (including underflow),
+  emit only `q = 1`.
+- Otherwise divide by the **stored** scale in F64, round the quotient to
+  F32 and use `q = clamp(round_half_away_from_zero(quotient) + 1, 0, 2)`.
+  The producer never emits code 3.
+- This is lossless for already-ternary values with an F16-representable
+  scale. General quantization is lossy.
 
-## GGUF oracle variant (external validation only)
+## Validation
 
-For cross-checking in Prism's `PrismML-Eng/llama.cpp` fork, an artifact may
-be emitted in the fork's Q2_0 group-128 layout: per row, contiguous blocks of
-`[2-byte fp16 scale][32 bytes of codes]` (34 bytes per 128 weights).
+1. **Packing:** check exact codes, scales and decoded values on synthetic
+   vectors, including group boundaries. Reject code 3, incomplete pairs,
+   bad dtypes, non-finite scales and incompatible dimensions.
+2. **Kernel:** compare packed linear operations to independently decoded
+   F32 operations on the same weights. Require exact integer accumulation
+   where applicable and the declared per-operation tolerance for floating
+   accumulation. Compare raw and repacked execution, including short rows.
+3. **End to end:** the [converter compatibility check](../tools/converters/README.md)
+   runs synthetic language and classifier bundles through the actual CPU
+   loader and checks cached and fresh predictions. Compare continuous
+   scores as well as discrete decisions. Accuracy relative to the original
+   pre-quantization weights is a separate quality measurement.
 
-- GGUF type id 42 denotes g128 in the fork but g64 upstream; the two are not
-  interchangeable and carry no in-file marker. Emit g128 only, and record the
-  exact Prism fork commit used for validation (watch the planned `PQ2_0`
-  rename).
-- The GGUF variant is a validation artifact. The delivery container is the
-  split-stream safetensors described above.
-
-## Validation spec
-
-Ordered gates; each comparison has exactly one moving part.
-
-1. **Architecture gate (T3).** Existing F32 executor vs llama.cpp BF16
-   oracle on the fixture prompts. Required: top-1 agreement at every
-   evaluated position. Report max `|Δ logit|` and mean `|Δ|`; values are
-   recorded in the run evidence. A max `|Δ|` above 0.5 stops the line for
-   diagnosis (provisional threshold, tightened after measurement).
-   Oracle capture rules: CPU-only build, `-t 1`, `--temp 0 --top-k 1`,
-   `-ctk f32 -ctv f32`, prompts fed to our executor with the same token IDs
-   llama.cpp used, including leading BOS id 1.
-2. **Packing gate (T1/T4).** pack then dequant on ternary inputs with
-   fp16-representable scales must be exact: codes preserved, dequantized
-   values equal to inputs. Worked vectors live in
-   `crates/executor-core/tests/fixtures/ternary-v1-001/`.
-3. **Kernel gate (T4+).** Fused packed-linear output vs dequantize-then-F32-
-   linear on identical inputs: near-exact. Integer-accumulation kernels are
-   held to exact equality; float-accumulation paths to `|Δ| <= 1e-5`
-   relative to output scale, declared per op in its test.
-4. **Activation-quantization gate (deferred).** When int8 activation paths
-   land (T5 follow-on), a separate declared tolerance applies versus the
-   f32-activation packed path. Not part of v1 acceptance.
-
-Accuracy of the ternary model versus BF16 (KL, top-1 drift) is reported as
-information only and never gates a merge.
+GGUF v3 `Q8_0` blocks aren't this encoding. Don't interleave scales and
+codes in a v1 SafeTensors stream.
 
 ## Worked examples
 
@@ -155,14 +135,15 @@ information only and never gates a merge.
 
 - `[d, -d, 0, 0.5d]`: `w/d = [1, -1, 0, 0.5]`, round-half-away gives
   `[1, -1, 0, 1]`, so `q = [2, 0, 1, 2]`, byte `0x92`. Dequantizes to
-  `[d, -d, 0, d]` — the 0.5d case shows the rounding rule, not an error.
-- All-zero group of 4: `q = [1, 1, 1, 1]`, byte `0x55`, scale `0`.
+  `[d, -d, 0, d]`. The 0.5d case shows the rounding rule, not an error.
+- All-zero group of 128: each quartet has `q = [1, 1, 1, 1]`,
+  so the code stream contains 32 bytes of `0x55` and the scale is `0`.
 - `[-0.49d, -0.51d]`: `w/d = [-0.49, -0.51]` rounds to `[0, -1]`,
   `q = [1, 0]`. The -0.51 case flips to -d; ties and near-ties follow the
   same rule.
 
-A full set of vectors including a complete 128-weight group is in the
-`ternary-v1-001` fixture directory with a manifest.
+See the [hand-packed vector manifest](../crates/executor-core/tests/fixtures/ternary-v1-001/manifest.json)
+for complete 128-weight groups, including a non-unit scale.
 
 ## Out of scope for v1
 

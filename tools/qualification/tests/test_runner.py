@@ -2,11 +2,15 @@
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+from tools.qualification.profile import load_profile
 
 RUNNER = Path(__file__).resolve().parents[1] / "runner.py"
 FAKE = r"""
@@ -139,6 +143,24 @@ class RunnerTests(unittest.TestCase):
         )
         self.assertEqual(process.stderr, "", process.stderr)
         return process.returncode, json.loads(process.stdout)
+
+    def test_default_command_uses_cargo_target_unless_overridden(self):
+        path = self.root / "profile.json"
+        command = self.profile.pop("command")
+        path.write_text(json.dumps(self.profile))
+        absolute = self.root.resolve() / "custom target"
+        for target in (absolute, Path("relative target")):
+            with (
+                self.subTest(target=target),
+                patch.dict(os.environ, CARGO_TARGET_DIR=str(target)),
+            ):
+                expected = RUNNER.parents[2] / target / "release/examples/classify"
+                self.assertEqual(load_profile(path).command, (str(expected),))
+
+        self.profile["command"] = command
+        path.write_text(json.dumps(self.profile))
+        with patch.dict(os.environ, CARGO_TARGET_DIR=str(absolute)):
+            self.assertEqual(load_profile(path).command, tuple(command))
 
     def test_qualification_binds_hashes_and_separates_initialization(self):
         code, result = self.run_tool()

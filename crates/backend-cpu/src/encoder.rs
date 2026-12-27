@@ -47,6 +47,12 @@ impl EncoderOps for CpuBackend {
             .map_err(|_| ExecutorError::Overflow("encoder KV width exceeds usize"))?;
         let query_width = heads * dim;
         let scale = 1.0 / (dim as f32).sqrt();
+        let window = spec
+            .window_size()
+            .map(usize::try_from)
+            .transpose()
+            .map_err(|_| ExecutorError::Overflow("encoder GQA window exceeds usize"))?
+            .unwrap_or(tokens);
         // Both temporary regions are simultaneously live. Admit their total
         // in one checked staging allocation rather than checking each in isolation.
         let staging_elements =
@@ -65,15 +71,15 @@ impl EncoderOps for CpuBackend {
             if segment == 0 {
                 continue;
             }
+            let start = (token + 1).saturating_sub(window);
+            let end = token.saturating_add(window).min(tokens);
+            let visible = (start..end).filter(|&other| segments.ids()[other] == segment);
             for head in 0..heads {
                 let q_offset = token * query_width + head * dim;
                 let kv_head = head / group;
                 let mut maximum = f32::NEG_INFINITY;
-                for (other, score) in scores.iter_mut().enumerate() {
-                    *score = f32::NEG_INFINITY;
-                    if segments.ids()[other] != segment {
-                        continue;
-                    }
+                for other in visible.clone() {
+                    let score = &mut scores[other];
                     let k_offset = other * kv_width + kv_head * dim;
                     let mut dot = 0.0;
                     for channel in 0..dim {
@@ -88,12 +94,9 @@ impl EncoderOps for CpuBackend {
                     maximum = maximum.max(*score);
                 }
                 let mut denominator = 0.0;
-                for (other, score) in scores.iter_mut().enumerate() {
-                    *score = if segments.ids()[other] == segment {
-                        (*score - maximum).exp()
-                    } else {
-                        0.0
-                    };
+                for other in visible.clone() {
+                    let score = &mut scores[other];
+                    *score = (*score - maximum).exp();
                     denominator += *score;
                 }
                 if !denominator.is_finite() || denominator <= 0.0 {
@@ -103,12 +106,9 @@ impl EncoderOps for CpuBackend {
                 }
                 for channel in 0..dim {
                     let mut weighted = 0.0;
-                    for (other, &score) in scores.iter().enumerate() {
-                        // Skip invalid rows rather than multiplying NaN padding by zero.
-                        if segments.ids()[other] == segment {
-                            weighted += (score / denominator)
-                                * value.values[other * kv_width + kv_head * dim + channel];
-                        }
+                    for other in visible.clone() {
+                        weighted += (scores[other] / denominator)
+                            * value.values[other * kv_width + kv_head * dim + channel];
                     }
                     if !weighted.is_finite() {
                         return Err(ExecutorError::BackendFailure(

@@ -10,7 +10,8 @@ const scratch = await mkdtemp(resolve(tmpdir(), "minifield-web-build-"));
 try {
   execFileSync("cargo", ["+1.89.0", "build", "--release", "--locked", "-p", "minifield-web-demo", "--target", "wasm32-unknown-unknown"], { cwd: root, stdio: "inherit" });
   const bindings = resolve(scratch, "bindings");
-  execFileSync("wasm-bindgen", ["target/wasm32-unknown-unknown/release/minifield_web_demo.wasm", "--target", "web", "--out-dir", bindings], { cwd: root, stdio: "inherit" });
+  const wasm = resolve(root, process.env.CARGO_TARGET_DIR || "target", "wasm32-unknown-unknown/release/minifield_web_demo.wasm");
+  execFileSync("wasm-bindgen", [wasm, "--target", "web", "--out-dir", bindings], { cwd: root, stdio: "inherit" });
   const output = resolve(scratch, "pkg");
   const assets = await bundleWeb(bindings, output);
   const destination = resolve(root, "web/pkg");

@@ -1,93 +1,199 @@
 # Runtime architecture
 
-The artifact declares what the weights mean. The runtime selects an implementation that can execute them on the chosen platform within the caller's limits.
+A model is a validated configuration plus a physical tensor inventory. One sequence engine records the operations for token and continuous inputs, causal and complete sequences, and the sequence components of audio pipelines. The names of models, producers and products never select equations, defaults or kernels.
 
 ## Dependency direction
 
 ```text
-native host / browser bindings / qualification
-                 |
-      generation + tokenizer + grammar
-                 |
-         model executor + loader
-                 |
-              engine-api
-      /       |        |       \
- backend-cpu wgpu   metal     cuda
+native hosts / browser bindings / qualification
+     |             generation + tokenizer + grammar
+     |                         |
+     +----- resident model + session -----+
+                |                        |
+       checked loaders          sequence / audio / codec
+                |                        |
+                +------ engine-api ------+
+                     /    |    |    \
+                   CPU   WGPU Metal CUDA
 
-offline converters -> versioned files -> loader
+offline converters -> versioned files -> loaders
 ```
 
-The executor is generic over `InferenceOps`. Backend crates implement that finite contract; the core never imports a concrete backend. A host constructs CPU, WebGPU, native Metal, or native CUDA, then the same loader and model executor run against it. `decoding-protocol` is a separate schema/framing component for callers.
+Hosts choose a backend, bound reads, supply bytes and settings, tokenize when needed and schedule polls. `minifield-executor-core` doesn't open files, read environment variables or select a concrete backend. `SequenceExecutor` records against `InferenceOps`; `EncoderOps` adds complete, segmented execution. `SequenceClassifier` and `SequencePointerEncoder` adapt the same backbone. `decoding-protocol` is a separate schema and framing component. Applications own templates, policy, authorization and tool execution.
 
-This is the strategy boundary. Keep model equations, stored encodings, platform capabilities, and individual kernels separate. A new kernel shouldn't require a new model implementation or a larger model file.
+## Bundle admission
 
-| Decision | Source | Owner |
+`BundleLoadTask` accepts `config.json` plus `model.safetensors`, one little-endian GGUF v3 container, or a primary GGUF and an explicit media companion (`BundleSource::GgufPair`). Both loaders produce `SequenceModelConfig` and checked role bindings. They bound metadata, offsets, extents, staging and uploads, check shapes rather than element counts alone, and reject missing, duplicate, unexpected or ambiguous roles. Each physical weight is consumed once, including declared ties and slices. Hashes bind the exact input bytes. No graph is published before its uploads and final fence complete.
+
+Identity is optional and opaque. JSON checks `architecture`, then `model_type`, then `architectures[0]` for a string. GGUF uses `general.architecture` or a scoped `model_type`. None is a required prefix or an admission test. Different labels can change hashes, not numerical behavior. [Telemetry](runtime-telemetry.md) separately filters labels for safe reporting.
+
+### JSON sequence geometry
+
+`parse_sequence_config` accepts an object. Here's an attention-only example, deliberately without a model name or convolution width:
+
+```json
+{
+  "hidden_size": 12,
+  "intermediate_size": 24,
+  "block_auto_adjust_ff_dim": false,
+  "num_hidden_layers": 1,
+  "layer_types": ["full_attention"],
+  "num_attention_heads": 2,
+  "num_key_value_heads": 1,
+  "head_dim": 4,
+  "rope_theta": 10000,
+  "norm_eps": 0.00001,
+  "tie_word_embeddings": true,
+  "vocab_size": 32,
+  "max_position_embeddings": 64,
+  "dtype": "float32"
+}
+```
+
+- `hidden_size` is residual width `H`. The number of ordered `layer_types` must equal `num_hidden_layers`. Each entry is `conv` or `short_conv`, `full_attention` or `sliding_attention`. Only short convolution needs `conv_width` or `conv_L_cache`; only sliding attention needs a positive `sliding_window`. Short convolution is bias-free. A convolution-only tower doesn't require attention or rotary geometry.
+- Each block has a SwiGLU FFN. Its width `F` is `intermediate_size` unless `block_auto_adjust_ff_dim` is true. Then truncate `2 * intermediate_size / 3`, multiply by `block_ffn_dim_multiplier`, truncate again and round up to `block_multiple_of`. Matching aliases such as `block_dim`, `conv_dim` and `block_ff_dim` must agree with the corresponding original dimensions.
+- For attention, `num_attention_heads` (or `num_heads`) must be a positive multiple of `num_key_value_heads`. `head_dim` (`D`) defaults to `H / heads` only for exact division. Explicit `heads * D` can differ from `H`: the example has query width 8 and KV width 4.
+- `norm_style` is `pre_norm` (default) or `sandwich_norm`. Both use input RMS normalization. Sandwich mode also normalizes each branch before residual addition. `norm_eps` and `block_norm_eps` (defaults to `norm_eps`) must be finite and positive. `attention_gate` defaults to false; if set, apply one sigmoid per head before the output projection. `qk_norm` defaults to true. Boolean aliases `use_sandwich_norm` and `use_attn_gate` must agree with explicit settings.
+- Full attention uses `rope_theta` and `rope_dim` (default `D`). `sliding_rope_theta` and `sliding_rope_dim` inherit the full settings unless specified. Matching `full_attn_theta`, `full_attn_rotary_dim`, `sliding_attn_theta`, `sliding_attn_rotary_dim` and default `rope_parameters.rope_theta` are accepted. Use positive finite bases and positive even rotary widths at most `D`. Rotate the first `rope_dim / 2` split-half pairs across the full head, retaining denominator `D`; scaled RoPE isn't supported.
+- `max_position_embeddings`, when present, bounds logical context. Optional `bos_token_id` and `eos_token_id` must lie in the vocabulary. Token models declare a positive `vocab_size` and an explicit boolean `tie_word_embeddings` (alias `tie_embedding`). Continuous-only sequences omit the vocabulary or set it to zero, with no tie, token IDs, embedding or LM head. A root without a prediction head needs a consumer for its hidden rows, such as a predictor or shared decoder.
+
+### Roles and heads
+
+Shapes below are logical row-major `[out,in]` for matrices, before packing. `model.embed_tokens.weight` is `[vocab_size,H]` when present. `model.embedding_norm.weight` is the final `[H]` gain. The table gives the remaining names under `model.layers.I.` for zero-based layer `I`.
+
+| SafeTensors role | Shape | When required |
 | --- | --- | --- |
-| Architecture and tensor roles | Validated config and inventory | Model loader/executor |
-| Dense, ternary, NF4, or signed INT8 representation | Tensor descriptors and format metadata | Loader/encoding contract |
-| CPU, WebGPU, native Metal, or native CUDA implementation | Host platform and explicit backend construction | Host |
-| Kernel and optional repack | Encoding, shape, capabilities, resource policy | Backend and executor |
+| `operator_norm.weight`, `ffn_norm.weight` | `[H]` each | Every block |
+| `post_operator_norm.weight`, `post_ffn_norm.weight` | `[H]` each | Every sandwich block |
+| `feed_forward.w1.weight`, `feed_forward.w3.weight`, `feed_forward.w2.weight` | `[F,H]`, `[F,H]`, `[H,F]` | Gate, up, down |
+| `conv.in_proj.weight`, `conv.conv.weight`, `conv.out_proj.weight` | `[3H,H]`, `[H,1,conv_width]`, `[H,H]` | Short convolution |
+| `self_attn.q_proj.weight`, `self_attn.out_proj.weight` | `[heads*D,H]`, `[H,heads*D]` | Attention |
+| `self_attn.k_proj.weight`, `self_attn.v_proj.weight` | `[kv_heads*D,H]` each | Attention |
+| `self_attn.q_layernorm.weight`, `self_attn.k_layernorm.weight` | `[D]` each | Attention with `qk_norm` |
+| `self_attn.gate_proj.weight` | `[heads,H]` | Attention with `attention_gate` |
 
-The host currently selects a backend explicitly. Within it, dispatch selects compatible implementations. There is no calibrated cross-device autotuner or universal claim that one kernel is fastest.
+Where accepted, `model.norm`, `o_proj`, `q_norm`, `k_norm`, `post_attention_norm` and `post_ffw_norm` are alternative spellings, not extra weights. Never supply both names for one role.
 
-Keep the existing trait and typed enums until a real extension needs another interface. Each strategy needs a tested capability boundary and an independent correctness reference.
+- **Language model:** with `tie_word_embeddings: true`, the input embedding also projects to vocabulary logits. With `false`, supply a separate `lm_head.weight` of shape `[vocab_size,H]`; mixed storage can encode the two matrices independently. Raw logits have `vocab_size` entries, not necessarily the number of mapped tokenizer IDs. Classifier and pointer heads replace this projection and don't admit a separate LM weight.
+- **Classifier:** a dense `classification_head.weight` of shape `[C,H]` replaces the vocabulary projection even with tied input embeddings. Its class count must agree with any explicit class count and `num_labels` (`1..=65536`). Predictions are raw last-position class scores, not probabilities.
+- **Joint pointer:** declare `"use_cache": false` and `"pointer_head": {"format":"minifield.joint-pointer/1","projection_dim":64}` with width `1..=4096`. Supply four dense `pointer.{start_query,start_key,end_query,end_key}.weight` matrices `[projection_dim,H]`. This is a complete-sequence, pointer-only graph. Questions and selectable positions stay within active segments; segment zero is padding. The [evaluation host](../crates/evaluation-host/README.md) supports up to 8192 tokens and 64 questions; the [browser](../web/README.md) caps these at 512 and 32. Caller and model limits can be tighter.
 
-## Stored formats and internal layouts
+### SafeTensors storage
 
-Dense F32/BF16/F16 assets become F32 backend values. Packed ternary, NF4, and signed INT8 store U8 code streams with F16 group-128 scales. Ternary uses 2 bits per code; NF4 uses 4; INT8 uses one two's-complement byte. Reserved ternary codes and signed INT8 -128, invalid shapes/scales, unknown formats, and incompatible inventories reject during admission.
+Absent `__metadata__.format` or `pt` selects dense storage. `dtype` supports `float32`, `bfloat16`, `float16` and their short names `f32`, `bf16`, `f16`. Dense values expand to finite F32. Unknown format markers reject. For packed matrix `X` of shape `[N,K]`, `K` must be divisible by 128. Store `X.codes` as U8 and `X.scales` as F16 `[N,K/128]`, one scale per contiguous row-local group.
 
-Known safetensors `format=pt` and absent format metadata admit dense assets. Custom product markers aren't inferred as dense. Such exports need explicit offline normalization into a supported format.
+| `format` | Code shape | Byte interpretation |
+| --- | --- | --- |
+| [`minifield.ternary.v1`](ternary-format-v1.md) | `[N,K/4]` | Low two bits first; 0, 1, 2 mean -1, 0, +1; 3 rejects |
+| [`minifield.nf4.v1`](nf4-format-v1.md) | `[N,K/2]` | Low nibble first, all 16 codebook indices valid |
+| `minifield.int8.v1` | `[N,K]` | Two's-complement signed byte, -128 reserved |
 
-Each packed matrix resolves its format from validated descriptors. Mixed ternary/NF4 pairs use independent operations when a fused kernel can't share one format. Classifier heads remain distinct from vocabulary-sized language-model heads.
+`minifield.mixed.v1` uses the JSON-encoded string `__metadata__.tensor_quantization` mapping logical tensor names to `ternary-v1`, `nf4-v1`, `int8-v1` or dense storage (`dense`, `f32`, `bf16`, `f16`). Unlisted mixed matrices stay dense. Norms, biases, convolution kernels and classifier and pointer heads stay dense. A split pair is one logical matrix; ties share both streams. A layout tag distinguishes canonical bytes from backend-private repacks.
 
-Canonical packed bytes are portable. LUT2 and PN4 are backend-private representations with explicit layout tags. Raw operations reject repacked buffers. Serialized artifacts must never depend on an experimental shader name or a developer's environment variable.
+### GGUF v3 bindings
 
-## Execution policy
+GGUF resolves complete, scoped metadata suffixes independently of the namespace spelling. Conflicting matches reject. Root lookup excludes nested `audio.`, `predictor.` and `codec.` keys. Dimensions must agree with the contiguous block inventory and reversed GGML tensor dimensions. Missing dimensions must be unambiguous; the loader never fills gaps from a named preset.
 
-`Lfm2ExecutionOptions` makes ternary LUT2 policy explicit:
+- Geometry uses `block_count`, `embedding_length`, `context_length`, `feed_forward_length`, `vocab_size`, `attention.head_count`, `attention.head_count_kv`, `attention.key_length` or `head_dim`, `attention.layer_norm_rms_epsilon` and `shortconv.l_cache`. The convolution roles identify short-convolution blocks. Other blocks default to full attention. `attention.sliding_window_pattern` can mark sliding blocks with a per-block boolean or 0/1 array, or give a period `N` with every Nth attention full. It doesn't replace convolution blocks. `attention.sliding_window` gives the window size.
+- `attention.head_count_kv` accepts a scalar or one integer per block in order. In the array, convolution entries must be zero. Full and sliding attention must share one positive count consistent with both K and V projections. A list of attention layers alone doesn't cover a hybrid tower.
+- `rope.freq_base`, `rope.dimension_count`, `rope.freq_base_swa` and `rope.dimension_count_swa` describe full and sliding rotation. Each scope checks its own vectors. With neither a width nor a vector, use the full head. Projection width alone doesn't identify partial rotation.
+- For pair `i` starting at zero, raw inverse frequencies must match `theta^(-2*i/D)` even for partial rotation. Metadata arrays `rope.freqs` and `rope.inv_freq` and explicit `rope.inv_freq` tensors are raw only. F32 vector tensors `rope_freqs.weight`, `rope_freqs` and `rope.freqs` also accept a divisor mask: one or more exact ones followed by zero or more finite values at least `1e10`. Only the leading ones rotate. Arbitrary scaling and holes in the active prefix aren't supported. For sliding attention append `_swa` before any `.weight` suffix.
+- A vector of `P` pairs must fit the head (`2*P <= D`). All raw pairs are active. For a mask with `A` active pairs, the effective width is `2*A` even if `dimension_count` gives the padded width `2*P`. An explicit width must match the active or stored extent.
+- A rotary tensor requires enough information in its own GGUF to determine the sequence geometry and rotary base. Neither the other container nor supplemental JSON can supply missing information for that check or reinterpret a validated tensor.
+- For a token LM, `output.weight` of shape `[vocab_size,H]` selects an independent vocabulary projection. Without it, reuse `token_embd.weight`. Explicit tie flags must agree with this inventory.
+- `token_embd.weight`, `output_norm.weight` and optional `classification_head.weight` bind the root. `blk.I.` roles, each with `.weight`, are `attn_norm`, `ffn_norm`, `post_attention_norm`, `post_ffw_norm`, `attn_q_norm`, `attn_k_norm`, `attn_gate`, `attn_q`, `attn_k`, `attn_v`, `attn_output`, `ffn_gate`, `ffn_down`, `ffn_up` and `shortconv.{in_proj,conv,out_proj}`. Post-norm and Q/K norm pairs and gate presence determine their options consistently across applicable layers.
+- Supported tensors are F32 or Q8_0. A Q8_0 block holds a little-endian F16 scale and 32 signed bytes (34 bytes total); rows must contain complete blocks. The default decodes to F32. Opting into `--repack-int8 true` recomputes a scale from four decoded blocks per row-local group of 128 for eligible matrices: `absmax / 127` (1 for a zero group), then round and clamp to `[-127,127]`. This is a lossy in-memory conversion with F32 scales, not a byte reinterpretation. Dense-only roles and incompatible widths stay dense. The source file doesn't change.
 
-- `Off` uses canonical streams and performs no repacking.
-- `DownOnly` admits FFN down projections first.
-- `Auto` also admits eligible gate/up pairs.
-- `max_lut2_bytes` caps duplicate repack storage, defaulting to 64 MiB.
+### Split media metadata
 
-The constructor validates the model/backend before repacking. Down projections receive priority; gate/up streams are admitted together. Unsupported or resource-limited optimizations keep canonical execution available. Other backend failures propagate. Requested mode, admitted streams, and skipped roles are inspectable.
+Pass `--gguf FILE --companion FILE` to the [CLI](../crates/infer-cli/README.md). The host doesn't search for a companion. Each file has its own header, alignment and tensor offsets. One load task checks the combined roles and dimensions; neither file overrides the other. The asset limit covers both files and any JSON supplement together.
 
-Changing dispatch mode later only selects already admitted streams. It never allocates a representation. The repack allowance doesn't reserve every later cache or activation allocation; backend admission still applies.
+Header and physical tensor limits apply across both containers. For a pair, `weights_hash` hashes both complete GGUFs in primary-then-companion order. `config_hash` hashes their aligned headers in that order followed by the raw JSON bytes (empty if absent). Both use SHA-256 with each input prefixed by its byte length as a little-endian `u64`, including the zero length for an absent supplement. Single-GGUF hashes don't use these prefixes.
 
-`WgpuOptions` carries diagnostics and experimental NF4 staging precision. Environment parsing belongs in host executables. Numerical core crates don't read process-global configuration.
+The companion can describe the encoder under `audio` and code prediction under `gen.audio`. The two scopes are distinct: `embedding_length`, `feed_forward_length`, `block_count`, attention head counts and normalization epsilon apply to their own sequences. `audio.num_mel_bins` specifies feature width. `audio.window_size` makes all encoder attention sliding. Don't combine it with `sliding`, `sliding_window` or `sliding_window_pattern` under `audio.sequence.attention`, even if the values agree. The loader checks projection widths, book counts, vocabulary and table shapes against the inventory. Tensor shapes alone don't identify rotary bases, a reveal schedule, EOS semantics or timing.
 
-## Ownership and resource limits
+If required settings are missing, supply `--companion-config FILE` (at most 1 MiB). Use one JSON object with nested keys, not dotted strings. Omit it when the pair is complete. Supply only missing fields, not a second root config. Unknown keys, duplicate declarations, overlap with existing metadata and conflicts with the weights reject.
 
-Every buffer belongs to one backend identity and generation. Cross-backend or stale values reject. Completions and abandoned tasks retain storage until the last submitted GPU consumer finishes.
+| Object | Supplemental fields |
+| --- | --- |
+| `audio` | `mel_bins`, `projector.norm_eps`, `sequence` |
+| `predictor` | `eos_code`, `reveal_schedule`, `sequence` |
+| `codec` | `frame_stack`, `n_fft`, `hop_length`, `sample_rate`, `spectrum`, `sequence` |
+| Each `sequence` | `norm_eps`, `block_norm_eps`, `use_cache`, `context_length`, `rope`, `attention` |
+| `sequence.rope` | `freq_base`, `freq_base_swa`, `dimension_count`, `dimension_count_swa` |
+| `sequence.attention` | `sliding_window`, `sliding`, `sliding_window_pattern` |
 
-WebGPU accounts physical buffer classes, alignment padding, pooled allocations, readback staging, retained results, and fixed host/device uniform storage. A dropped allocation remains charged while pending work or a pool owns it. Safe completed pools may be evicted under budget pressure.
+For example, `{"audio":{"sequence":{"use_cache":false}}}` supplies only a missing encoder execution mode. Supply `n_fft` explicitly when absent: adjacent even and odd transform sizes can produce the same bin count.
 
-Resource reports classify logical live weights/caches and place physical overhead in scratch. Their total describes backend-accounted storage at that moment. `peak_accounted_bytes` retains the highest classified total, including completion-owned results. CPU internal mathematical vectors, driver memory, pipelines, and process RSS need separate instrumentation.
+## Optional media components
 
-Input capacity, selector width, and constraint masks are checked before recording work where possible. Invalid caller input returns an error while preserving the usable executor. A backend failure after partial recording may quarantine it.
+`audio`, `predictor` and `codec` are top-level JSON objects or corresponding GGUF metadata scopes. Each nested `sequence` uses the geometry above but consumes continuous rows without token weights. Its tensors use the component prefix, for example `audio.sequence.model.layers.0.` or `audio.sequence.blk.0.` and `audio.sequence.output_norm.weight`. Adjacent widths, component contexts, positive sizes, products and exact inventories must agree before upload. Auxiliary tensor names below take `.weight` unless a bias is specified. Host arrays are time-major; numeric inputs never insert a BOS.
 
-## Code organization
+### Mel input
 
-`engine-api` separates errors, tensors, capabilities, resources/completion, operations, assets, and tokens. CPU/GPU modules follow operation families. The executor separates construction, storage, execution, dispatch, prefix tasks, readback, and scoring.
+`"audio": {"mel_bins": 12}` admits direct mel frames of width 12 for the example backbone. With no learned blocks, `audio.mel_bins` must equal `H`. These are finite model features, not waveform samples. Optional learned stages run in this order:
 
-WebGPU shader bodies live in `crates/backend-wgpu/src/shaders`, including the single-pass online-softmax `encoder_gqa.wgsl` kernel that avoids global score scratch buffers. Native Metal owns its baseline MSL kernels in `crates/backend-metal/src/kernels.metal`, its specialized shader modules in `crates/backend-metal/src/shaders/` (`packed_tile8.metal`, `attention_flash.metal`, `argmax_simd.metal`, `fused_ops.metal`, `packed_gemv.metal`, and `mma_gemm.metal`), and its audited Objective-C bridge in `bridge.rs` (including uninitialized scratch allocation via `allocate_f32_uninit`). Native CUDA owns its baseline CUDA C++ kernels in `crates/backend-cuda/src/kernels.cu`, its specialized SM 86 shader modules in `crates/backend-cuda/src/shaders/` (`attention_flash.cu`, `argmax_warp.cu`, `fused_ops.cu`, `packed_gemv.cu`, and `mma_gemm.cu`), and its zero-dependency dynamic `libcuda.so.1` / `libnvrtc.so.12` / `libcublas.so.12` bridge in `bridge.rs` (with a non-Linux stub so macOS and WASM compile cleanly). All GPU backends implement the same typed operations; each owns its buffers, command submission, and kernel dispatch. `kernels.rs` is the registry. Research shaders live under `shaders/experimental`, exposed through the explicit `experimental-kernels` feature and experimental API. Default execution stays on qualified production paths.
+1. `audio.downsampler` declares `stem_channels` (`C`) and `output_size` (`A`). `conv_in`, `conv_mid` and `conv_end` have `[C,1,3,3]` weights; the latter two are depthwise. Each uses stride 2 and padding 1. `lin_mid` and `lin_end` mix channels with `[C,C]`. After SiLU stages, flatten channels then frequency and apply `lin_out` `[A,C*ceil(mel_bins/8)]`. All six roles under `audio.downsampler.` have output-width biases. `T` frames yield `ceil(T/8)` rows.
+2. `audio.sequence` matches the preceding width (`A` or `mel_bins`). It runs causally by default; `use_cache: false` requests complete bidirectional execution.
+3. `audio.projector` declares `hidden_size` (`P`) and positive finite `norm_eps`. With incoming width `U`, `audio.projector.norm` `[U]` applies LayerNorm, then `linear1` `[P,U]`, GELU and `linear2` `[H,P]`. All three have biases. Without a projector the incoming width must already equal `H`.
 
-Split modules when ownership or invariants become hard to inspect. A file-length target alone doesn't justify more abstraction.
+Consecutive mel chunks continue one segment. A downsampler may revise its last incomplete stride; a complete encoder can revisit its segment. Changing modality or advancing generation seals that segment.
 
-## Offline converters
+### Code prediction
 
-Converters belong here because they produce runtime input formats. They live in an independent Python package under `tools/converters`, with their own lockfile and tests.
+`predictor` declares `codebook_count` (`K`), its own `vocab_size` (`V`), `eos_code` (`E < V`), `reveal_schedule` and a complete `sequence` of width `U` and capacity at least `K`. Positive reveal counts must sum to `K`. The sequence is noncausal (`use_cache: false` if specified).
 
-Structural `convert` copies canonical dense weights unchanged. `quantize` is explicitly lossy, with a named algorithm, source identity, and source/output hashes. QAT, checkpoint recovery, optimizer state, and product-specific training logic stay with training.
+Under `predictor.`, `proj_in` `[K*U,H]` with `[K*U]` bias projects the last root hidden row. `mask_embd` `[1,U]` marks unknown codes. Each pass scores all books with `head_norm` `[K,U]` and tied `codebook_embds.I` `[V,U]` tables, revealing the scheduled count before the next pass. `I` is the decimal book index. EOS in any book ends the frame without decoding or feedback. Otherwise sum `out_embds.I` `[V,H]` rows for feedback. A compatible decoder needs the same book count and must admit every possible non-EOS code. Code prediction can coexist with a tied or independent LM head.
 
-The converter's `minifield.converter-bundle/1` manifest records inference assets and provenance. Training's `model-bundle/0.1.0` release contract also requires product identities, a chat template, and a product contract. The low-level loader accepts assets; the host must verify any complete release envelope it claims to support.
+### Waveform decoding
 
-Cross-language checks generate synthetic LM and classifier bundles, convert each to dense/ternary/NF4, compare exact decoded weights, then run the actual Rust CPU loader and inference. No sibling import or Python subprocess sits in the Rust inference path.
+For a standalone codes-to-waveform path, add this block to the sequence config and supply the two projections:
 
-## Scope control
+```json
+{
+  "codec": {
+    "codebook_count": 2, "codebook_size": 4, "fsq_dim": 2,
+    "frame_stack": 3, "n_fft": 8, "hop_length": 2, "sample_rate": 8000
+  }
+}
+```
 
-Product adapters, old JavaScript lifecycle prototypes, static report renderers, and the subprocess-based external engine adapter have been retired from the active tree. Historical reasoning remains in `docs/research`; generated evidence belongs outside the source repository.
+Each input frame contains `codebook_count` (`K`) unsigned indices below `codebook_size` (`S`). `fsq_dim` (`F`) is the number of coordinates per book. Use a dense `codec.codebook.weight` `[S,F]` **or** decode least-significant radix first using `levels` (F integers at least 2 with product S). Omit `levels` only for an exact uniform integer Fth root, such as binary levels in the example. Normalize each digit as `(digit - floor(level/2)) / floor(level/2)`.
 
-Add another architecture, backend, or external converter for a named use case, with contract fixtures and qualification evidence. Interfaces shouldn't imply support that hasn't been implemented.
+- A codec can consume queued code rows directly, or follow a predictor for conditioned synthesis. Without `codec.sequence`, it reuses the root weights with independent causal state. A separate `codec.sequence` supplies its own causal width `U` (`use_cache: true` if specified); otherwise `U = H`.
+- Concatenate coordinates in book order. Optional `projection_size` (`Q`) adds `codec.quant_proj.weight` `[Q,K*F]`. `codec.input_proj.weight` is `[U,Q]` with that projection or `[U,K*F]` without. Repeat each projected row `frame_stack` times. `codec.output_proj.weight` is `[2*bins,U]`, where `bins = floor(n_fft/2)+1`. Each projection can have an output-width `.bias`.
+- `spectrum` defaults to `cartesian` (real bins then imaginary bins); `polar` means log magnitude then phase. Require `n_fft >= 2`, `0 < hop_length <= n_fft` and a positive sample rate. Streaming inverse FFT and windowed overlap-add trim the boundaries once. Finished length is decoded frames times `frame_stack * hop_length`. PCM is mono signed i16, clipped to `[-1,1]` before scaling by 32767 and rounding. WAV wraps the same little-endian samples at `sample_rate`.
+
+### GGUF companion tensor names
+
+Encoder, predictor and decoder sequences can use `a.`, `a.gen.code.` and `a.gen.wav.tfm.` respectively. Block spellings include `ln1`, `ln2`, `attn_out`, `attn_post_norm`, `ffn_post_norm` and `conv_pw1/conv_dw/conv_pw2`. The encoder downsampler uses `a.conv1d.` and the projector uses `mm.a.mlp.`. These are alternative physical spellings, not extra components or sources of default geometry.
+
+Under `a.gen.code.`, `embd.weight` and `out_embd.weight` split into contiguous book slices. The code embedding stack must be `[K,V,U]`. Only the feedback stack accepts either `[K,V,H]` or `[K*V,H]`. The same scope binds `proj_in`, the raw `[U]` vector `mask_embd` and `head_norm`. `a.gen.wav.quant.first.{codebook,out_proj}` binds the table and quant projection; `a.gen.wav.tfm.{in_proj,out_proj}` binds the decoder projections.
+
+## Sessions and completion
+
+Poll `BundleLoadTask` with `InferenceCompletion::poll_step` and yield on `Pending`. A `ResidentModel` shares immutable weights across opens on its creating backend lane. Check `capabilities()` for admitted inputs, outputs, sample rate and maximum context. `open(SessionLimits { max_tokens })` starts fresh state within that maximum, bounded by the host and declared context. Decoder capacity also accounts for expanded spectral rows. No backend borrow spans a yield.
+
+- Start one `prefill` while idle. `Session::poll` advances bounded work; `Prefilled` commits the entire input atomically. Inputs include tokens, embedding rows, mel frames, queued code frames or a segmented pointer request as admitted. Full attention keeps active history. Sliding attention retains at most `window - 1` old KV rows, with absolute rotary positions. A window of one needs no previous rows. Short convolution keeps `conv_width - 1` rows. Complete segments restart positions, exclude padding and other segments, and apply `abs(i-j) < window` for sliding attention.
+- Start `generate` once, then poll until `Generated { chunk, done }` reports `done`. Consume the last chunk on that same poll. Each poll publishes at most one chunk with its corresponding state. `Pending` means yield, including synthesis steps that haven't produced visible samples. An absent chunk is terminal only.
+- Advancing token/logit generation uses a positive step limit. Logits describe the pre-append position; each emitted step commits its selected token, including the last. A one-step nonadvancing logit read only inspects the current scores. Classes and pointers are single nonadvancing results. Predictive codes or PCM use a positive frame bound. Direct code-to-PCM drains the queue without a step limit.
+- For PCM, `finish: false` keeps overlap for another call. `finish: true` or predictor EOS flushes the tail once and finalizes the decoder, even when EOS precedes the first frame. Before switching from unfinished PCM to code prediction, drain the stream with `Pcm`, `max_steps: None`, `finish: true`. Restore an earlier state before continuing a finished decoder.
+- Cancellation or error discards unpublished work, not earlier emitted results. Idle `snapshot` returns a reusable same-session ID. `restore` checks ownership and backend generation before replacing state, including prefixes, positions, sampling history and RNG, mel boundaries, code queues, overlap and finish flags. It doesn't replay prompts or reset work counters. `close` cancels pending work and releases that session's snapshots and state.
+
+Specialized plaintext, browser and evaluation hosts can instead use idle executor, classifier or pointer views on a session opened at resident capacity. Their explicit prefixes and completions use `poll_step`, not the stepped session cursor. Don't mix these modes. Greedy plaintext generation can stop after sampling its last output without another append. Choice scoring reads selected columns; cached classification branches from one immutable base.
+
+## Execution policy and limits
+
+`SequenceExecutionOptions` sets `lut2_mode` (`SequenceLut2Mode`) and `max_lut2_bytes` (64 MiB by default). `Off` keeps canonical ternary codes only. `DownOnly` admits eligible FFN down projections. `Auto` (default) also admits matched gate/up pairs together, prioritizing down projections. Only a supporting backend can build these extra streams. A capability or duplicate-storage limit can leave roles on canonical execution; other backend failures propagate. Changing mode later only selects streams already admitted. Raw and LUT2 buffers aren't interchangeable.
+
+Packed gate/up and K/V pairs need matching formats for paired dispatch. Mixed pairs use independent operations. At 96 or more FFN rows, compatible packed projections can fuse SwiGLU into the pair producer. Short rows use the canonical path. Last-position-only scoring can prune the final FFN to one row; requests for all hidden rows and complete encoders cannot. See the [historical FFN measurements](ffn-prefill-experiments.md) for the crossover, not a universal speed claim.
+
+Backends own their dispatch and synchronization. WGPU uses WGSL and asynchronous readback, including single-pass online-softmax encoder attention. Native Metal uses independent MSL pipelines and an Objective-C bridge. Linux CUDA dynamically loads the driver, NVRTC and cuBLAS; specialized warp attention for head dimensions 32, 64, 96 and 128 isn't a schema restriction. `WgpuOptions` controls diagnostics and optional NF4 staging precision. Research kernels require explicit opt-in. No host silently substitutes a different device.
+
+Every buffer belongs to one backend instance and generation. Stale or foreign values reject. Abandoned work keeps storage charged until confirmed completion; an unconfirmed backend failure can quarantine the context. `resident_bytes()` counts distinct weight storage, admitted repacks and immutable device constants, not source bytes. The predictor's unit RMS gain counts once per resident graph, not once per session or frame. It isn't a learned parameter. Backend resource reports also cover live caches, scratch and retained work. WebGPU includes physical padding, pools, staging and uniform storage. `peak_accounted_bytes` isn't process RSS, driver memory or a measure of CPU mathematical temporaries.
+
+## Host and conversion boundaries
+
+[Text tokenization](../crates/text-tokenizer/README.md) accepts an ordered Unicode Split, ByteLevel, BPE and a BOS-only template, not arbitrary tokenizer JSON. IDs are contiguous from zero and below 64,402 in this profile. BOS ID 1 is inserted only on request. An unmapped generated ID fails decoding; a wider model head doesn't extend tokenizer coverage. Machine-only [CLI](../crates/infer-cli/README.md) paths require no tokenizer.
+
+[Offline conversion](../tools/converters/README.md) is a narrower Python tool, not a general importer for every runtime graph. Structural `convert` copies supported canonical dense F32/BF16 sequence assets unchanged. `quantize` explicitly changes matrix values and records the algorithm and provenance. Protected classifier and pointer preparation has separate precision rules. These commands don't automatically convert GGUF, arbitrary attention variants or composed audio graphs. The converter manifest describes inference assets, not a product release. Synthetic cross-language checks compare exact encodings and actual Rust CPU predictions; see the [qualification procedure](procedure.md).

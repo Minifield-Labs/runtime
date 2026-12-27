@@ -1,4 +1,4 @@
-//! Kernel micro-benchmark at real LFM2.5-230M shapes (dev tool, not a gate).
+//! Kernel micro-benchmark at representative sequence shapes (dev tool, not a gate).
 //!
 //! Dispatches each op N times inside one submission and reports per-dispatch
 //! wall time — dominated by GPU execution plus per-dispatch launch overhead.
@@ -160,7 +160,7 @@ fn adapter_features_probe() {
 
 #[test]
 #[ignore = "device timing experiment; run explicitly with --ignored --nocapture"]
-fn kernel_bench_lfm25_shapes() {
+fn kernel_bench_sequence_shapes() {
     let Some(backend) = gpu() else {
         eprintln!("no wgpu adapter; skipping");
         return;

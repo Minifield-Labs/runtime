@@ -51,6 +51,7 @@ case "$mode" in
         cargo +1.89.0 clippy --workspace --all-targets --all-features --locked -- -D warnings
         RUSTDOCFLAGS="-D warnings" cargo +1.89.0 doc --workspace --all-features --no-deps --locked
         uv run --locked --project tools/qualification python scripts/check_contracts.py
+        uv run --locked --project tools/qualification python scripts/check_repository.py --self-test
         uv run --locked --project tools/qualification python scripts/check_repository.py
         cargo +1.89.0 test --manifest-path tools/quant-reference/Cargo.toml --locked
         qualification_tests

@@ -14,9 +14,7 @@ const FILES = {
   tokenizer: new URL("tokenizer/tokenizer.json", base),
 };
 
-// Task-manager schemas for the demo's default tool names, in the same
-// {type, function:{name, description, parameters}} wire shape the generator
-// writes into training records. Names outside this catalog get a bare def.
+// Tool schemas for this page's example prompts. Other names get a bare definition.
 const TOOL_DEFS = {
   create_task: {
     type: "function",
@@ -90,11 +88,8 @@ const TOOL_DEFS = {
   },
 };
 
-// Match the lfm2-chatml-tool-json-v1 serializer used by the training worker:
-// the tokenizer prepends <|startoftext|>, each turn is
-// <|im_start|>role\nbody<|im_end|>\n, and generation follows
-// <|im_start|>assistant\n. The system block is kept separate from the
-// user/assistant tail so generate_json can cache its prefilled KV state.
+// This page owns the chat template. Keep the system block separate from
+// the user/assistant tail so generate_json can reuse its prefilled state.
 function chatmlSys(toolNames) {
   if (!toolNames.length) return "";
   const tools = toolNames.map(

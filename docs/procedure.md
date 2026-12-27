@@ -11,17 +11,20 @@ Ship a reproducible runtime whose admitted formats, numerical behavior, and test
 5. Run `scripts/check.sh ci` before review. Record commands, results, skips, and hardware requirements accurately.
 6. Review the final diff, documentation, and tracked files. Use conventional commits.
 
-The pinned toolchain and lockfiles support reproducibility. Core libraries don't read environment configuration or import sibling repositories. Host programs pass typed settings.
+Use the pinned Rust 1.89.0 toolchain, Python 3.11+ with uv, Node.js 22+ and `npm ci`. Use `--locked` with Cargo and uv. Core libraries don't read environment configuration or import sibling repositories. Hosts pass typed settings.
+
+Repository tests use compact deterministic synthetic data, either checked in or generated locally. Don't fetch weights, read private expected results, depend on machine paths or configure tests through environment variables. `MINIFIELD_REQUIRE_GPU` is the one hardware-test switch. Keep application quality measurements and private data outside the test suite and Git.
 
 ## Required checks
 
 | Change | Required evidence |
 | --- | --- |
 | Every code change | Formatting, relevant tests, `quick` |
-| Merge candidate | `ci`: workspace tests/Clippy, contract pins, JS, reference tools, converters, cross-language checks |
+| Merge candidate | `ci`: formatting, locked all-target workspace tests, all-feature Clippy and rustdoc with warnings denied, contract pins, repository audit and self-test, quantization reference, qualification and converter tests/lints, JS and real Rust converter compatibility |
 | WebGPU shader, ownership, dispatch | `gpu` on a real adapter, including representation and shape boundaries |
 | Native Metal shader, ownership, dispatch | `gpu-metal` on macOS, requiring native device construction and MSL compilation |
 | Native CUDA shader, ownership, dispatch | `gpu-cuda` on Linux, requiring native CUDA device construction and NVRTC compilation |
+| CUDA host or packaging | Locked CUDA-feature builds, real CPU/CUDA predictions and invalid-device rejection; inspect both Linux archives |
 | Loading/execution or visible output | Actual bundle qualification against matched expected results |
 | Browser bindings/host | `wasm`, actual browser execution, JavaScript tests |
 | Performance claim | Matched repeated benchmark, correctness pass, artifact/device identity, raw samples |
@@ -29,7 +32,25 @@ The pinned toolchain and lockfiles support reproducibility. Core libraries don't
 
 `gpu` requires an adapter and fails when none is available. `gpu-metal` requires macOS and a native Metal device; `gpu-cuda` requires Linux and a native CUDA device. Both native gates run all explicitly ignored hardware parity cases and fail on other operating systems. Portable workspace tests may skip adapter-dependent cases; that output doesn't establish GPU qualification. `wasm` checks compilation only.
 
-Hosted CI covers portable checks and WASM compilation. Hardware release evidence comes from a real supported host. Never label a skipped GPU test or a WASM build as a browser pass.
+Hosted CI covers portable checks and WASM compilation. Hardware release evidence comes from a real supported host. Report missing prerequisites as blocked. A skipped GPU test, zero selected cases, native WGPU parity or a WASM build isn't a browser pass.
+
+## Native CUDA gate
+
+Check both feature-enabled packages with `cargo +1.89.0 check --locked -p minifield-evaluation -p minifield-infer --features cuda`. On Linux with a CUDA device, run `scripts/check.sh gpu-cuda` and the host comparison below. Set `Q` to an empty, canonical scratch directory outside Git. This uses a generated classifier, not an external checkpoint.
+
+```sh
+uv run --locked --project tools/converters minifield-convert fixture "$Q/classifier" --classes 8
+nvidia-smi --query-gpu=index,name,driver_version --format=csv
+cargo +1.89.0 test --locked -p minifield-infer --features cuda --test prediction -- --ignored --exact cuda_classifier_matches_cpu --nocapture
+cargo +1.89.0 build --locked --release -p minifield-infer --features cuda --bin minifield-infer
+for device in cpu cuda:0; do
+  printf '%s\n' '[1,3,4]' | MINIFIELD_TELEMETRY=0 "${CARGO_TARGET_DIR:-target}/release/minifield-infer" \
+    --backend "$device" --model-dir "$Q/classifier" --input tokens --output classes \
+    --max-context-tokens 64 > "$Q/$device.json" || exit 1
+done
+```
+
+Record the driver, device, requested ordinal, actual reported backend, test count and exit statuses. Require eight finite scores per run, a nonconstant CPU result, equal first argmax and `abs(gpu - cpu) <= 2e-5 + 2e-5 * abs(cpu)` per score. Repeat with `--backend cuda:9999`: require failure, a diagnostic on stderr and no prediction on stdout. The telemetry opt-out applies only to the standalone binary.
 
 ## Four measurements
 
@@ -54,15 +75,61 @@ The runner records hashes, source identity, adapter, requested/effective policy,
 
 Historical [FFN measurements](ffn-prefill-experiments.md) explain LUT2 and useful shapes. They belong to their recorded revision/device. Use a fresh matched baseline when accepting a change.
 
+### Split GGUF prediction checks
+
+Use the [prediction CLI](../crates/infer-cli/README.md) directly for paired media paths. Keep manual checks separate from the synthetic repository tests. Prepare a matched primary and companion, their reference outputs and an empty scratch directory `Q` outside Git. Record the revision, backend, hashes of both containers, any JSON supplement and each input, and the comparison tolerances before the run. Use raw JSON arrays: token IDs, time-major mel rows at the declared width and code frames in book order. Don't add a BOS, text wrapper or tokenizer.
+
+Set `INFER` to the built binary, `PRIMARY` and `COMPANION` to the input paths and `CONFIG` only if missing media settings require a [JSON supplement](architecture.md#split-media-metadata). Set `ASSET` to cover both containers and the optional JSON together, `RUNTIME` to at least that limit with room for decoded weights and working storage, and `CONTEXT` to cover the inputs and expanded decoder rows. Set `DEVICE` to `cpu` or an explicit CUDA ordinal such as `cuda:0`. Place `tokens.json`, `mel.json` and `codes.json` in `Q`. For a pair supporting all these paths, run in Bash:
+
+```bash
+pair=(--gguf "$PRIMARY" --companion "$COMPANION" --backend "$DEVICE"
+      --max-asset-bytes "$ASSET" --max-runtime-bytes "$RUNTIME"
+      --max-context-tokens "$CONTEXT")
+if [[ -n ${CONFIG:-} ]]; then pair+=(--companion-config "$CONFIG"); fi
+predict() {
+  MINIFIELD_TELEMETRY=0 "$INFER" "${pair[@]}" --input "$1" --output "$2" "${@:3}" \
+    < "$Q/$1.json" > "$Q/$DEVICE-$1.$2"
+}
+predict tokens logits || exit 1
+predict mel logits || exit 1
+predict tokens wav --max-output-tokens 1 || exit 1
+predict codes wav || exit 1
+```
+
+Require one finite score per vocabulary row and compare scores and argmax with the matching references. Direct codes test the decoder, not prediction: check mono 16-bit WAV headers, sample rate, exactly `frames * frame_stack * hop_length` samples and reference PCM. For conditioned synthesis use an input known to produce a non-EOS frame; an empty WAV doesn't demonstrate synthesis. Record unsupported paths separately. Repeat on each claimed device; compare `--repack-int8 true` against a reference for that lossy conversion, not byte equality with the default decode.
+
+With synthetic pairs, compare scalar KV counts with equivalent block arrays containing zeros for convolution. Compare raw frequencies and padded rotary masks with their explicit active widths. Use different input and output matrices so an accidental tie changes logits. Require inconsistent attention counts, a conflicting supplement, a missing required field, duplicate or unused weights and an aggregate asset limit one byte short to fail with a diagnostic and empty stdout.
+
 ## Browser gate
 
-Build with the locked `wasm-bindgen` version and run [actual browser qualification](../web/README.md). Execute WebGPU inference, compare full/cached results, exercise rejected input and recovery, and save browser/adapter identities.
+Run `scripts/check.sh wasm` and `npm test`, then [actual browser qualification](../web/README.md) with installed Chrome, hardware WebGPU and the `wasm-bindgen` CLI matching `web/Cargo.toml`. Use a synthetic eight-class classifier, repeated prompts sharing a prefix and a separate synthetic generation bundle with compositional choice tails, selectors and grammar coverage. The converter's small classifier tokenizer alone isn't a generation fixture.
 
-A browser-specific failure blocks browser support. Native Metal parity doesn't cover JavaScript scheduling, WASM memory, asynchronous device creation, or browser callbacks.
+Build the native `classify` example and use the **same** classifier and prompts in both runs. With the scratch files prepared as described in the browser guide:
+
+```sh
+cargo +1.89.0 build --locked --release -p minifield-web-demo --example classify
+"${CARGO_TARGET_DIR:-target}/release/examples/classify" "$Q/classifier" "$Q/prompts.json" \
+  --classes 8 --context 512 --lut2 raw --prefix false > "$Q/native.json"
+scripts/check.sh browser --bundle "$Q/classifier" --generation-bundle "$Q/lm" \
+  --prompts "$Q/prompts.json" --classes 8 --expected "$Q/native.json" \
+  --out "$Q/browser.json" --module blob
+```
+
+Require `passed` and `nativeComparison`, a real adapter, matching asset hashes, finite full/cached/native scores, exact argmax and `abs(delta) <= 0.000025 + 0.00001 * abs(reference)`. Check all 64 scheduler yields, rejected empty input followed by recovery, streaming, choice, warmed constrained generation, zero budget and content-free telemetry including opt-out and failed delivery. Record browser, adapter, revision and WASM identity. A browser-specific failure blocks browser support.
 
 ## Publication checklist
 
-The [runtime build workflow](../.github/workflows/build.yml) builds and publishes 9 target packages (6 native CLI packages, 2 Linux CUDA packages containing `minifield-eval` and `minifield-voice-bench`, and 1 browser WASM package) from `main` on pushes, manual runs, and a nightly schedule at 03:17 America/Toronto. Pushes to `main` and manual runs publish both a Cloudflare R2 release and a dated GitHub Release (`vYYYY.MM.DD.<run_number>`) with all tarballs and `SHA256SUMS`; nightly runs continue publishing to Cloudflare R2 without creating empty daily GitHub Releases.
+The [runtime build workflow](../.github/workflows/build.yml) produces nine `.tar.gz` archives. Each includes `LICENSE`, `THIRD_PARTY.md` and `REVISION`.
+
+| Count | Package | Contents |
+| --- | --- | --- |
+| 6 | `minifield-infer-<target>` | CPU `minifield-infer` for x86_64 and aarch64 on Linux, macOS and Windows (`.exe`) |
+| 2 | `minifield-cuda-<target>` | CUDA-enabled `minifield-eval` and `minifield-infer` for x86_64 and aarch64 Linux |
+| 1 | `minifield-web-wasm32-unknown-unknown` | Paired JavaScript and WASM under `pkg/` |
+
+A pull request changing `build.yml` runs all nine target builds and uploads artifacts without publishing a release. Require all nine jobs to pass and inspect both CUDA tarballs for both binaries. A local `check` doesn't verify release packaging.
+
+Pushes and manual runs on `main` publish a Cloudflare R2 release and a dated GitHub Release (`vYYYY.MM.DD.<run_number>`) with the archives and `SHA256SUMS`. The nightly run at 03:17 America/Toronto publishes to Cloudflare R2 only.
 
 - A fresh clone runs portable checks without sibling repositories, private models, or global Python packages.
 - README commands, supported-format claims, active links, and crate paths match the tree.

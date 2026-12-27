@@ -1,0 +1,737 @@
+//! Validated construction and optional packed execution policy.
+
+use super::{
+    AllocationClass, AppendChoiceTask, Cell, ExecutorError, FenceRetirement, HashMap, InferenceOps,
+    LayerKind, LayerWeightRole, ModelContext, ModelTypedWeights, ModelWeightRole, NormStyle,
+    PrefillChoiceTask, PrefixTask, Rc, RefCell, ResolvedWeight, Result, SequenceExecutionLimits,
+    SequenceExecutionOptions, SequenceExecutor, SequenceLut2Mode, SequenceModelConfig,
+    SequencePrefix, TokenChoiceExecutor, TokenChunk, TokenId, TokenIds, WeightFormat, allocate,
+    allocate_empty, append_tokens, layer_role, scratch::Scratch, shape,
+};
+use minifield_engine_api::{BackendCapabilities, DType, OperationKind as Op};
+
+impl<B: InferenceOps> SequenceExecutor<B> {
+    pub fn new(
+        backend: B,
+        weights: ModelTypedWeights<B::Buffer>,
+        limits: SequenceExecutionLimits,
+    ) -> Result<Self> {
+        Self::new_with_options(
+            backend,
+            weights,
+            limits,
+            SequenceExecutionOptions::default(),
+        )
+    }
+
+    pub fn new_with_options(
+        backend: B,
+        weights: ModelTypedWeights<B::Buffer>,
+        limits: SequenceExecutionLimits,
+        options: SequenceExecutionOptions,
+    ) -> Result<Self> {
+        if weights.classes().is_some() {
+            return Err(ExecutorError::InvalidArgument(
+                "use SequenceClassifier for classification weights",
+            ));
+        }
+        Self::new_shared(Rc::new(RefCell::new(backend)), weights, limits, options)
+    }
+
+    /// Admit a language, classification or hidden-only component on a shared device lane.
+    pub fn new_shared(
+        backend: Rc<RefCell<B>>,
+        weights: ModelTypedWeights<B::Buffer>,
+        limits: SequenceExecutionLimits,
+        options: SequenceExecutionOptions,
+    ) -> Result<Self> {
+        weights.config().validate()?;
+        limits.validate(weights.config())?;
+        let mut device = backend
+            .try_borrow_mut()
+            .map_err(|_| ExecutorError::BackendFailure("sequence backend is busy"))?;
+        let lease = device.lease();
+        if !weights.inner().matches_backend_lease(&lease) {
+            return Err(ExecutorError::WrongBackend);
+        }
+        validate_backbone(&*device, &weights, Some(limits.max_logical_tokens))?;
+        device.poll_retired_fences()?;
+        let retirement = device.fence_retirement();
+        let lut2 = repack_lut2(&mut *device, &weights, &*retirement, options)?;
+        drop(device);
+        let weight_bytes = weights
+            .inner()
+            .owned_uploaded_bytes()
+            .checked_add(lut2.bytes)
+            .ok_or(ExecutorError::Overflow(
+                "uploaded sequence storage overflows u64",
+            ))?;
+        Ok(Self {
+            context: Rc::new(ModelContext {
+                owner: Rc::new(()),
+                limits,
+                model: Rc::new(super::SharedModel {
+                    work: Cell::new(crate::InferenceWork::default()),
+                    backend,
+                    weight_bytes,
+                    retirement,
+                    weights,
+                    lease,
+                    quarantined: Cell::new(false),
+                    unfenced_buffers: RefCell::new(Vec::new()),
+                    unfenced_prefixes: RefCell::new(Vec::new()),
+                    abandoned_prefixes: RefCell::new(Vec::new()),
+                    lut2_codes: lut2.codes,
+                    lut2_mode: Cell::new(options.lut2_mode),
+                    skipped_lut2_roles: lut2.skipped_roles,
+                }),
+            }),
+        })
+    }
+
+    #[must_use]
+    pub fn limits(&self) -> SequenceExecutionLimits {
+        self.context.limits
+    }
+
+    #[must_use]
+    pub fn config(&self) -> &SequenceModelConfig {
+        self.context.config()
+    }
+
+    pub(crate) fn fork_view(&self) -> Self {
+        Self {
+            context: Rc::clone(&self.context),
+        }
+    }
+
+    /// Independent cache domain for a component sharing weights with an expanded
+    /// decoder sequence. A view cannot widen its parent's admitted capacity.
+    pub(crate) fn limited_view(&self, max_logical_tokens: u64) -> Result<Self> {
+        self.validate_live()?;
+        let limits = SequenceExecutionLimits { max_logical_tokens };
+        limits.validate(self.config())?;
+        self.context.checked_length(0, max_logical_tokens)?;
+        Ok(Self {
+            context: Rc::new(ModelContext {
+                model: Rc::clone(&self.context.model),
+                owner: Rc::new(()),
+                limits,
+            }),
+        })
+    }
+
+    pub(crate) fn backend_handle(&self) -> Rc<RefCell<B>> {
+        Rc::clone(&self.context.backend)
+    }
+
+    pub(crate) fn validate_live(&self) -> Result<()> {
+        self.context.validate_backend()?;
+        self.poll_retired()
+    }
+
+    pub(crate) fn session_info(&self) -> super::SessionInfo<'_> {
+        let weights = &self.context.weights;
+        let inner = weights.inner();
+        (
+            weights.config(),
+            weights.format(),
+            inner.config_sha256(),
+            inner.asset_sha256(),
+            self.context.limits.max_logical_tokens,
+            self.context.weight_bytes,
+        )
+    }
+
+    /// Share the immutable checkpoint without copying its device storage.
+    pub fn snapshot_state(&self, prefix: &SequencePrefix<B>) -> Result<SequencePrefix<B>> {
+        self.context.validate_prefix(prefix)?;
+        Ok(prefix.clone())
+    }
+
+    /// Revalidate the checkpoint before reusing it as a branch source.
+    pub fn restore_state(&self, prefix: &SequencePrefix<B>) -> Result<SequencePrefix<B>> {
+        self.snapshot_state(prefix)
+    }
+
+    /// Content-free counters for all recorded forward passes on this model instance.
+    #[must_use]
+    pub fn inference_work(&self) -> crate::InferenceWork {
+        self.context.work.get()
+    }
+    pub fn poll_retired(&self) -> Result<()> {
+        self.context.poll_retired()
+    }
+
+    /// Return current backend resource classifications without forcing synchronization.
+    pub fn resource_report(&self) -> Result<minifield_engine_api::ResourceReport> {
+        self.context.validate_backend()?;
+        Ok(self.context.borrow_backend()?.resource_report())
+    }
+
+    /// Inspect the current backend through a checked shared borrow.
+    pub fn inspect_backend<T>(&self, inspect: impl FnOnce(&B) -> T) -> Result<T> {
+        self.context.validate_backend()?;
+        let backend = self.context.backend.try_borrow().map_err(|_| {
+            ExecutorError::BackendFailure("backend is busy with another portable task")
+        })?;
+        Ok(inspect(&*backend))
+    }
+
+    /// Invalidate this loaded executor after its backend has been reloaded or quarantined.
+    ///
+    /// Loaded weights and every prefix remain bound to the old generation, so callers must
+    /// construct a new executor from a freshly loaded model before submitting more work.
+    pub fn advance_backend_generation(&mut self) -> Result<()> {
+        self.context.borrow_backend()?.advance_generation()
+    }
+
+    /// Select which FFN ops consume LUT2-repacked codes (see [`SequenceLut2Mode`]).
+    /// This selects among streams admitted by the construction policy; it never repacks.
+    /// Unavailable streams keep using the raw kernels.
+    pub fn set_lut2_mode(&self, mode: SequenceLut2Mode) {
+        self.context.lut2_mode.set(mode);
+    }
+
+    /// The active LUT2 dispatch mode.
+    #[must_use]
+    pub fn lut2_mode(&self) -> SequenceLut2Mode {
+        self.context.lut2_mode.get()
+    }
+
+    /// Whether construction admitted a LUT2 stream for this validated weight role.
+    #[must_use]
+    pub fn has_lut2_codes(&self, role: ModelWeightRole) -> bool {
+        self.context.lut2_codes.contains_key(&role)
+    }
+
+    /// Eligible ternary FFN roles kept on raw codes by policy, capability, or resource limits.
+    #[must_use]
+    pub fn skipped_lut2_roles(&self) -> &[ModelWeightRole] {
+        &self.context.skipped_lut2_roles
+    }
+
+    pub(super) fn prefill_selected(
+        &mut self,
+        input: TokenChunk<'_>,
+        token_ids: &[TokenId],
+    ) -> Result<PrefillChoiceTask<B>> {
+        let tokens = self.accepted_tokens(input, 0)?;
+        if tokens.is_empty() {
+            return Err(ExecutorError::InvalidArgument(
+                "choice prefill requires a nonempty prompt",
+            ));
+        }
+        if token_ids.is_empty() {
+            return Err(ExecutorError::InvalidArgument(
+                "choice selector list is empty",
+            ));
+        }
+        for token in token_ids {
+            if *token >= self.context.weights.output_width() {
+                return Err(ExecutorError::OutOfBounds(
+                    "choice token ID exceeds loaded model vocabulary",
+                ));
+            }
+        }
+        self.context.validate_backend()?;
+        self.context
+            .validate_rows(tokens.len() as u64, Some(0), false)?;
+        let count = u64::try_from(token_ids.len())
+            .map_err(|_| ExecutorError::Overflow("choice token count exceeds u64"))?;
+        let mut backend = self.context.borrow_backend()?;
+        let mut staged = allocate_empty(&self.context, &mut *backend)?;
+        let mut scratch = Scratch::default();
+        let mut gathered = allocate(&mut *backend, shape(1, count)?, AllocationClass::Scratch)?;
+        let recorded = (|| -> Result<B::Readback> {
+            append_tokens(
+                &self.context,
+                &mut *backend,
+                &mut staged,
+                &tokens,
+                TokenIds::Host(&tokens),
+                true,
+                &mut scratch,
+            )?;
+            let Some(logits) = staged.next_logits.as_ref() else {
+                return Err(ExecutorError::BackendFailure(
+                    "choice prefill produced no logits boundary",
+                ));
+            };
+            backend.gather_columns(&mut gathered.buffer, &logits.buffer, token_ids)?;
+            backend.read_f32_async(&gathered.buffer)
+        })();
+        let readback = match recorded {
+            Ok(readback) => readback,
+            Err(error) => {
+                // Recorded work may be live in a pending device queue without a
+                // completion boundary; retain every owned buffer rather than
+                // dropping it into an unknown device state.
+                let mut scratch = scratch.into_buffers();
+                scratch.push(gathered.buffer);
+                scratch.extend(staged.into_buffers());
+                drop(backend);
+                self.context.quarantine_unfenced(scratch, Vec::new());
+                return Err(error);
+            }
+        };
+        drop(backend);
+        Ok(PrefillChoiceTask::new(
+            Rc::clone(&self.context),
+            staged,
+            gathered,
+            scratch.into_buffers(),
+            readback,
+            token_ids.len(),
+        ))
+    }
+
+    pub(super) fn accepted_tokens(&self, input: TokenChunk<'_>, base: u64) -> Result<Vec<TokenId>> {
+        input.validate()?;
+        let mut tokens = Vec::new();
+        tokens
+            .try_reserve_exact(input.ids.len())
+            .map_err(|_| ExecutorError::ResourceLimit("token chunk host allocation failed"))?;
+        for (index, token) in input.ids.iter().copied().enumerate() {
+            if input.is_valid(index)? {
+                if token >= self.context.config().vocab_size {
+                    return Err(ExecutorError::OutOfBounds(
+                        "valid token ID exceeds loaded model vocabulary",
+                    ));
+                }
+                tokens.push(token);
+            }
+        }
+        self.context.checked_length(
+            base,
+            u64::try_from(tokens.len())
+                .map_err(|_| ExecutorError::Overflow("token chunk logical length exceeds u64"))?,
+        )?;
+        Ok(tokens)
+    }
+}
+
+/// Last-valid-token classifier sharing the sequence backbone and finite backend ops.
+/// Every call starts with empty attention and convolution state.
+pub struct SequenceClassifier<B: InferenceOps> {
+    pub(super) executor: SequenceExecutor<B>,
+    selectors: Vec<TokenId>,
+    pub(super) cache: super::classifier_cache::ClassifierCache<B>,
+}
+
+impl<B: InferenceOps> SequenceClassifier<B> {
+    /// Includes shared-base creation, full classification, and cached-tail passes.
+    #[must_use]
+    pub fn inference_work(&self) -> crate::InferenceWork {
+        self.executor.inference_work()
+    }
+
+    pub fn new(
+        backend: B,
+        weights: ModelTypedWeights<B::Buffer>,
+        limits: SequenceExecutionLimits,
+    ) -> Result<Self> {
+        Self::new_with_options(
+            backend,
+            weights,
+            limits,
+            SequenceExecutionOptions::default(),
+        )
+    }
+
+    pub fn new_with_options(
+        backend: B,
+        weights: ModelTypedWeights<B::Buffer>,
+        limits: SequenceExecutionLimits,
+        options: SequenceExecutionOptions,
+    ) -> Result<Self> {
+        if weights.classes().is_none() {
+            return Err(ExecutorError::InvalidArgument(
+                "classification head required",
+            ));
+        }
+        Self::from_executor(SequenceExecutor::new_shared(
+            Rc::new(RefCell::new(backend)),
+            weights,
+            limits,
+            options,
+        )?)
+    }
+
+    /// Start a fresh classifier cache over an existing model view.
+    pub fn from_executor(executor: SequenceExecutor<B>) -> Result<Self> {
+        let classes = executor
+            .context
+            .weights
+            .classes()
+            .ok_or(ExecutorError::InvalidArgument(
+                "classification head required",
+            ))?;
+        executor.validate_live()?;
+        Ok(Self {
+            executor,
+            selectors: (0..classes).collect(),
+            cache: super::classifier_cache::ClassifierCache::default(),
+        })
+    }
+
+    #[must_use]
+    pub fn executor(&self) -> &SequenceExecutor<B> {
+        &self.executor
+    }
+
+    #[must_use]
+    pub fn into_executor(self) -> SequenceExecutor<B> {
+        self.executor
+    }
+
+    /// Return raw class logits. The caller owns any action mask and sampling policy.
+    pub fn classify(&mut self, input: TokenChunk<'_>) -> Result<PrefillChoiceTask<B>> {
+        self.executor.prefill_selected(input, &self.selectors)
+    }
+
+    /// Select which FFN ops consume LUT2-repacked codes; forwards to the
+    /// inner executor (see [`SequenceExecutor::set_lut2_mode`]).
+    pub fn set_lut2_mode(&self, mode: SequenceLut2Mode) {
+        self.executor.set_lut2_mode(mode);
+    }
+
+    #[must_use]
+    pub fn lut2_mode(&self) -> SequenceLut2Mode {
+        self.executor.lut2_mode()
+    }
+
+    #[must_use]
+    pub fn has_lut2_codes(&self, role: ModelWeightRole) -> bool {
+        self.executor.has_lut2_codes(role)
+    }
+
+    #[must_use]
+    pub fn skipped_lut2_roles(&self) -> &[ModelWeightRole] {
+        self.executor.skipped_lut2_roles()
+    }
+
+    pub fn resource_report(&self) -> Result<minifield_engine_api::ResourceReport> {
+        self.executor.resource_report()
+    }
+
+    /// Inspect the current backend through a checked shared borrow.
+    pub fn inspect_backend<T>(&self, inspect: impl FnOnce(&B) -> T) -> Result<T> {
+        self.executor.inspect_backend(inspect)
+    }
+
+    /// Prefill the shared prompt head once; the returned prefix is a reusable
+    /// source for [`Self::classify_tail`] calls that append each decision's
+    /// varying suffix instead of re-prefilling the whole prompt.
+    pub fn prefill_base(&mut self, input: TokenChunk<'_>) -> Result<PrefixTask<B>> {
+        self.executor.prefill_choice_base(input)
+    }
+
+    /// Classify a prompt that continues from `prefix`, returning the class
+    /// logits gathered from the appended tail's final position.
+    pub fn classify_tail(
+        &mut self,
+        prefix: &SequencePrefix<B>,
+        tail: TokenChunk<'_>,
+    ) -> Result<AppendChoiceTask<B>> {
+        self.executor
+            .append_choice_logits(prefix, tail, &self.selectors)
+    }
+}
+
+/// Check the selected kernels before any optional repack. Complete pointers
+/// need neither a vocabulary projection nor any causal cache storage.
+pub(in crate::sequence) fn validate_backbone<B: InferenceOps>(
+    backend: &B,
+    weights: &ModelTypedWeights<B::Buffer>,
+    causal_capacity: Option<u64>,
+) -> Result<()> {
+    let config = weights.config();
+    let caps = backend.capabilities();
+    if !caps.supports_nonblocking_completion {
+        return Err(ExecutorError::Unsupported(
+            "sequence execution needs nonblocking completion",
+        ));
+    }
+    let kernels = Requirements { caps, weights };
+    kernels.require(Op::RowRmsNorm)?;
+    weights.buffer_for(ModelWeightRole::EmbeddingNorm)?;
+    if config.vocab_size > 0 {
+        kernels.require(match weights.resolve(ModelWeightRole::TokenEmbedding)? {
+            ResolvedWeight::Dense(_) => Op::GatherRows,
+            ResolvedWeight::Packed { .. } => Op::PackedGatherRows,
+        })?;
+    }
+    if causal_capacity.is_none() {
+        for op in [Op::Multiply, Op::GatherRows, Op::Linear, Op::RectCopy2d] {
+            kernels.require(op)?;
+        }
+    } else if weights.output_width() > 0 {
+        kernels.require(Op::Copy)?;
+        kernels.require(Op::RectCopy2d)?;
+        if config.vocab_size > 0 {
+            kernels.require(Op::GatherColumns)?;
+        }
+        if weights.classes().is_none() {
+            if config.vocab_size > 1 << 24 {
+                return Err(ExecutorError::Unsupported(
+                    "vocabulary exceeds exact device argmax range",
+                ));
+            }
+            kernels.require(Op::Argmax)?;
+        }
+        kernels.project(weights.output_role())?;
+    }
+    for (index, &kind) in config.layers.iter().enumerate() {
+        kernels.layer(index, kind, causal_capacity)?;
+    }
+    Ok(())
+}
+
+struct Requirements<'a, Buffer> {
+    caps: BackendCapabilities,
+    weights: &'a ModelTypedWeights<Buffer>,
+}
+
+impl<Buffer> Requirements<'_, Buffer> {
+    fn require(&self, op: Op) -> Result<()> {
+        self.caps.validate(DType::F32, op, 2, 0, 0)
+    }
+
+    fn cache(&self, op: Op, rows: u64, width: u64) -> Result<()> {
+        let elements = rows
+            .checked_mul(width)
+            .ok_or(ExecutorError::Overflow("cache element count overflows u64"))?;
+        let bytes = elements
+            .checked_mul(4)
+            .ok_or(ExecutorError::Overflow("cache size overflows u64"))?;
+        self.caps.validate(DType::F32, op, 2, elements, bytes)
+    }
+
+    fn project(&self, role: ModelWeightRole) -> Result<()> {
+        self.require(match self.weights.resolve(role)? {
+            ResolvedWeight::Dense(_) => Op::Linear,
+            ResolvedWeight::Packed { .. } => Op::PackedLinear,
+        })
+    }
+
+    fn pair(&self, left: ModelWeightRole, right: ModelWeightRole) -> Result<bool> {
+        if self.weights.role_quant(left) == self.weights.role_quant(right)
+            && matches!(self.weights.resolve(left)?, ResolvedWeight::Packed { .. })
+            && matches!(self.weights.resolve(right)?, ResolvedWeight::Packed { .. })
+        {
+            self.require(Op::PackedLinearPair)?;
+            Ok(true)
+        } else {
+            self.project(left)?;
+            self.project(right)?;
+            Ok(false)
+        }
+    }
+
+    fn layer(&self, index: usize, kind: LayerKind, capacity: Option<u64>) -> Result<()> {
+        use LayerWeightRole as Role;
+        let role = |role| layer_role(index, role);
+        let config = self.weights.config();
+        self.weights.buffer_for(role(Role::OperatorNorm))?;
+        self.weights.buffer_for(role(Role::FfnNorm))?;
+        match config.norm_style {
+            NormStyle::PreNorm => self.require(Op::AddRowRmsNorm)?,
+            NormStyle::SandwichNorm => {
+                self.require(Op::RmsNormAdd)?;
+                self.weights.buffer_for(role(Role::PostOperatorNorm))?;
+                self.weights.buffer_for(role(Role::PostFfnNorm))?;
+            }
+        }
+        match kind {
+            LayerKind::ShortConv => {
+                self.require(Op::GatedShortConvolution)?;
+                self.weights.buffer_for(role(Role::ConvKernel))?;
+                self.project(role(Role::ConvInProjection))?;
+                self.project(role(Role::ConvOutProjection))?;
+                if capacity.is_some() {
+                    self.cache(
+                        Op::Copy,
+                        u64::from(config.conv_width.unwrap_or_default().saturating_sub(1)),
+                        u64::from(config.hidden_size),
+                    )?;
+                }
+            }
+            LayerKind::FullAttention | LayerKind::SlidingAttention => {
+                self.require(Op::GroupedQueryAttention)?;
+                if let Some(cap) = capacity {
+                    let rows = if kind == LayerKind::SlidingAttention {
+                        cap.min(u64::from(config.sliding_window.unwrap_or_default()))
+                    } else {
+                        cap
+                    };
+                    self.cache(
+                        Op::RectCopy2d,
+                        rows,
+                        u64::from(config.key_value_heads) * u64::from(config.head_dim),
+                    )?;
+                }
+                if config.qk_norm {
+                    self.require(Op::QkNormRope)?;
+                    self.weights.buffer_for(role(Role::QueryNorm))?;
+                    self.weights.buffer_for(role(Role::KeyNorm))?;
+                } else {
+                    self.require(Op::Rotary)?;
+                }
+                if config.attention_gate {
+                    self.require(Op::SigmoidGateHeads)?;
+                    self.project(role(Role::AttentionGate))?;
+                }
+                self.project(role(Role::QueryProjection))?;
+                self.pair(role(Role::KeyProjection), role(Role::ValueProjection))?;
+                self.project(role(Role::OutputProjection))?;
+            }
+        }
+        let packed_pair = self.pair(role(Role::FfnW1), role(Role::FfnW3))?;
+        match self.weights.resolve(role(Role::FfnW2))? {
+            ResolvedWeight::Dense(_) => {
+                self.require(Op::SwiGlu)?;
+                self.require(Op::Linear)?;
+            }
+            ResolvedWeight::Packed { .. } => {
+                self.require(Op::PackedSwigluLinear)?;
+                if packed_pair
+                    && capacity.is_none_or(|rows| rows >= super::execution::PACKED_PREFILL_ROWS)
+                {
+                    self.require(Op::PackedSwigluPair)?;
+                    self.require(Op::PackedLinear)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Lut2Storage<Buffer> {
+    bytes: u64,
+    codes: HashMap<ModelWeightRole, Buffer>,
+    skipped_roles: Vec<ModelWeightRole>,
+}
+
+/// Only optional admission pressure may fall back to canonical streams.
+fn try_repack<B: InferenceOps>(
+    backend: &mut B,
+    weights: &ModelTypedWeights<B::Buffer>,
+    role: ModelWeightRole,
+) -> Result<Option<B::Buffer>> {
+    let ResolvedWeight::Packed { codes, .. } = weights.resolve(role)? else {
+        return Err(ExecutorError::InvalidDType(
+            "ternary LUT2 role requires packed streams",
+        ));
+    };
+    match backend.repack_ternary_lut2(codes) {
+        Ok(repacked) => Ok(Some(repacked)),
+        Err(ExecutorError::ResourceLimit(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn repack_lut2<B: InferenceOps>(
+    backend: &mut B,
+    weights: &ModelTypedWeights<B::Buffer>,
+    retirement: &B::FenceRetirement,
+    options: SequenceExecutionOptions,
+) -> Result<Lut2Storage<B::Buffer>> {
+    // Every validated FFN matrix has hidden * intermediate weights, four ternary codes per byte.
+    let code_bytes = u64::from(weights.config().hidden_size)
+        .checked_mul(u64::from(weights.config().effective_intermediate_size))
+        .ok_or(ExecutorError::Overflow("LUT2 code extent overflows u64"))?
+        / 4;
+    let pair_bytes = code_bytes
+        .checked_mul(2)
+        .ok_or(ExecutorError::Overflow("LUT2 pair extent overflows u64"))?;
+    let supported = backend.supports_ternary_lut2();
+    let mut remaining = options.max_lut2_bytes;
+    let mut codes = HashMap::new();
+    let mut skipped_roles = Vec::new();
+    let mut attempted = false;
+    let mut discarded = Vec::new();
+    let result = (|| -> Result<()> {
+        for index in 0..weights.config().layers.len() {
+            // A limited budget can fund a useful down projection before the two-stream producer.
+            let down_role = layer_role(index, LayerWeightRole::FfnW2);
+            if weights.role_quant(down_role) == WeightFormat::TernaryV1 {
+                if supported
+                    && options.lut2_mode != SequenceLut2Mode::Off
+                    && code_bytes <= remaining
+                {
+                    attempted = true;
+                    if let Some(repacked) = try_repack(backend, weights, down_role)? {
+                        remaining -= code_bytes;
+                        codes.insert(down_role, repacked);
+                    } else {
+                        skipped_roles.push(down_role);
+                    }
+                } else {
+                    skipped_roles.push(down_role);
+                }
+            }
+        }
+        for index in 0..weights.config().layers.len() {
+            let gate_role = layer_role(index, LayerWeightRole::FfnW1);
+            let up_role = layer_role(index, LayerWeightRole::FfnW3);
+            let gate_ternary = weights.role_quant(gate_role) == WeightFormat::TernaryV1;
+            let up_ternary = weights.role_quant(up_role) == WeightFormat::TernaryV1;
+            if !supported
+                || options.lut2_mode != SequenceLut2Mode::Auto
+                || !gate_ternary
+                || !up_ternary
+                || pair_bytes > remaining
+            {
+                if gate_ternary {
+                    skipped_roles.push(gate_role);
+                }
+                if up_ternary {
+                    skipped_roles.push(up_role);
+                }
+                continue;
+            }
+            attempted = true;
+            let Some(gate) = try_repack(backend, weights, gate_role)? else {
+                skipped_roles.extend([gate_role, up_role]);
+                continue;
+            };
+            match try_repack(backend, weights, up_role) {
+                Ok(Some(up)) => {
+                    remaining -= pair_bytes;
+                    codes.insert(gate_role, gate);
+                    codes.insert(up_role, up);
+                }
+                Ok(None) => {
+                    // A single producer has no consumer; retire it with the attempted repack.
+                    discarded.push(gate);
+                    skipped_roles.extend([gate_role, up_role]);
+                }
+                Err(error) => {
+                    discarded.push(gate);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    })();
+    if attempted {
+        if result.is_err() {
+            discarded.extend(codes.drain().map(|(_, buffer)| buffer));
+        }
+        // Fence every attempted repack, including an optional allocation that was rejected.
+        // The backend owns queued inputs; retirement advances completion without blocking the host.
+        let fence = backend.fence()?;
+        if let Err(rejected) = retirement.retire(fence, discarded) {
+            let cause = rejected.cause().clone();
+            retirement.quarantine_rejected(rejected);
+            return Err(cause);
+        }
+    }
+    result?;
+    Ok(Lut2Storage {
+        bytes: options.max_lut2_bytes - remaining,
+        codes,
+        skipped_roles,
+    })
+}

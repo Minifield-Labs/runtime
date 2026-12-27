@@ -1,6 +1,6 @@
 //! Nonblocking CUDA submission observation and abandoned-task ownership.
 
-use crate::{Bucket, CudaBuffer, Device, Submission, bridge};
+use crate::{CudaBuffer, Device, ReadbackStaging, SubmissionResult};
 use minifield_engine_api::{
     CompletionPoll, ExecutorError, FenceRetirement, InferenceCompletion, Result,
     RetirementRejection,
@@ -10,12 +10,12 @@ use std::{cell::RefCell, rc::Rc};
 /// One submitted native CUDA completion boundary backed by a CUDA event.
 pub struct CudaFence {
     device: Rc<Device>,
-    submission: Rc<Submission>,
+    submission: SubmissionResult,
     consumed: bool,
 }
 
 impl CudaFence {
-    pub(crate) fn new(device: Rc<Device>, submission: Rc<Submission>) -> Self {
+    pub(crate) fn new(device: Rc<Device>, submission: SubmissionResult) -> Self {
         Self {
             device,
             submission,
@@ -32,7 +32,7 @@ impl InferenceCompletion for CudaFence {
             return CompletionPoll::Ready(Err(ExecutorError::CompletionConsumed));
         }
         self.device.reap();
-        match self.submission.poll() {
+        match self.submission.get().cloned() {
             Some(result) => {
                 self.consumed = true;
                 CompletionPoll::Ready(result)
@@ -54,46 +54,21 @@ impl InferenceCompletion for CudaFence {
 /// Snapshot readback backed by pinned host staging and a CUDA event.
 pub struct CudaReadback {
     device: Rc<Device>,
-    submission: Rc<Submission>,
-    staging: Option<bridge::PinnedHost>,
-    bytes: u64,
-    reserved: u64,
-    consumed: bool,
+    submission: SubmissionResult,
+    staging: Option<Rc<ReadbackStaging>>,
 }
 
 impl CudaReadback {
     pub(crate) fn new(
         device: Rc<Device>,
-        submission: Rc<Submission>,
-        staging: bridge::PinnedHost,
-        bytes: u64,
-        reserved: u64,
+        submission: SubmissionResult,
+        staging: Rc<ReadbackStaging>,
     ) -> Self {
         Self {
             device,
             submission,
             staging: Some(staging),
-            bytes,
-            reserved,
-            consumed: false,
         }
-    }
-
-    fn release(&mut self) {
-        if self.reserved > 0 {
-            self.device
-                .accounting
-                .borrow_mut()
-                .subtract(Bucket::Pending, self.reserved);
-            self.reserved = 0;
-        }
-        self.staging = None;
-    }
-}
-
-impl Drop for CudaReadback {
-    fn drop(&mut self) {
-        self.release();
     }
 }
 
@@ -101,28 +76,20 @@ impl InferenceCompletion for CudaReadback {
     type Output = Vec<f32>;
 
     fn poll_step(&mut self) -> CompletionPoll<Vec<f32>> {
-        if self.consumed {
+        let Some(staging) = self.staging.as_ref() else {
             return CompletionPoll::Ready(Err(ExecutorError::CompletionConsumed));
-        }
+        };
         self.device.reap();
-        let Some(result) = self.submission.poll() else {
+        let Some(result) = self.submission.get().cloned() else {
             return CompletionPoll::Pending;
         };
-        self.consumed = true;
-        let output = result.and_then(|()| {
-            let staging = self.staging.as_ref().ok_or(ExecutorError::BackendFailure(
-                "CUDA readback staging missing",
-            ))?;
-            let length = usize::try_from(self.bytes)
-                .map_err(|_| ExecutorError::ResourceLimit("CUDA readback exceeds address space"))?;
-            staging.read_f32_completed(length)
-        });
-        self.release();
+        let output = result.and_then(|()| staging.pinned.read_f32_completed(staging.bytes));
+        self.staging = None;
         CompletionPoll::Ready(output)
     }
 
     fn cancel(&mut self) -> Result<()> {
-        if self.consumed {
+        if self.staging.is_none() {
             return Err(ExecutorError::CompletionConsumed);
         }
         Err(ExecutorError::Unsupported(

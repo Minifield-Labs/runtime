@@ -1,6 +1,6 @@
 # Browser WebGPU harness
 
-The browser harness loads LFM2 assets, performs generation/classification in Rust/WASM, and streams results through thin JavaScript bindings. It requires WebGPU. Model quality depends on the supplied weights.
+The browser harness loads a local sequence bundle and runs generation, classification, or pointer prediction in Rust/WASM on WebGPU. JavaScript supplies the assets and receives results. Model quality depends on the supplied weights.
 
 ## Build and run
 
@@ -11,7 +11,10 @@ npm run build:web
 python3 -m http.server 8642 --bind 127.0.0.1
 ```
 
-The CLI version must match `web/Cargo.toml`. `web/pkg/` is ignored generated output.
+The CLI version must match `web/Cargo.toml`. The build reads
+`wasm32-unknown-unknown/release/minifield_web_demo.wasm` under `CARGO_TARGET_DIR`
+(default `target/`; relative paths start at the runtime root). It replaces the
+generated `web/pkg/` only after compiling and bundling successfully.
 Deploy `minifield_web_demo.js` and `minifield_web_demo_bg.wasm` together. The JavaScript
 includes telemetry and has no external module imports. For blob URL imports in a
 Worker, pass WASM bytes to `init({ module_or_path: bytes })`. TypeScript definitions
@@ -31,11 +34,73 @@ This command builds the WASM package, then launches installed Chrome with an iso
 
 Prompts are a nonempty JSON array of nonempty strings. `--expected` accepts a native qualification result, native classifier JSON result, or hash-bound expected-logit fixture. The weight, config, tokenizer, and prompt hashes and class count must match. Omitting expected evidence checks full/cached parity and recovery only.
 
-The check runs actual WebGPU inference, full and cached classification, 64 concurrent scheduler yields, empty-input rejection, and successful inference afterward. It requires finite outputs, matching argmax, and the declared tolerances. It records browser/adapter identity, WASM/asset hashes, source revision/dirty status, timing samples, and comparison results. A deadline or absent adapter fails the command.
+The check verifies all eight callable exports and their public methods, then runs actual WebGPU inference, full and cached classification, 64 concurrent scheduler yields, empty-input rejection, and successful inference afterward. It requires finite outputs, matching argmax, and the declared tolerances. It records browser/adapter identity, WASM/asset hashes, source revision/dirty status, timing samples, and comparison results. A deadline or absent adapter fails the command.
 
 Compilation uses `scripts/check.sh wasm`. JavaScript helper checks use `npm test`. Neither command establishes browser inference support.
 
 The runner uses official [Chrome headless](https://developer.chrome.com/docs/automation-and-testing/headless) and [DevTools Runtime](https://chromedevtools.github.io/devtools-protocol/tot/Runtime/) interfaces.
+
+### Synthetic native and browser comparison
+
+From the runtime root, with the build prerequisites above, uv, and a hardware GPU,
+create a fresh scratch directory. The repeated prompts exercise a cached base and
+one-token tails. Use the same unmodified classifier assets and prompts for both runs.
+
+```sh
+Q=$(mktemp -d)
+Q=$(cd "$Q" && pwd -P)
+(cd tools/converters && uv run --locked minifield-convert fixture "$Q/classifier" --classes 8)
+printf '%s\n' '["aaaaaaaaaaaaaaaaaaaax","aaaaaaaaaaaaaaaaaaaax","aaaaaaaaaaaaaaaaaaaab"]' > "$Q/prompts.json"
+cargo +1.89.0 build --release --locked -p minifield-web-demo --example classify
+"${CARGO_TARGET_DIR:-target}/release/examples/classify" "$Q/classifier" "$Q/prompts.json" \
+  --classes 8 --context 512 --lut2 raw --prefix false > "$Q/native.json"
+```
+
+For generation, create a separate temporary bundle with single-token selectors,
+composable tails and bytes for the assistant grammar. The default converter
+tokenizer merges `a` and `b`, so it won't exercise these choices. Tied zero
+embeddings give a deterministic greedy tie, not a measure of model quality.
+
+```sh
+uv run --locked --project tools/converters python - "$Q/lm" <<'PY'
+import json, sys
+from pathlib import Path
+import numpy as np
+from safetensors.numpy import load_file, save_file
+from minifield_converters.fixture import fixture_tokenizer
+
+root = Path(sys.argv[1])
+(root / "tokenizer").mkdir(parents=True)
+assets = Path("crates/executor-core/tests/fixtures")
+config = json.loads((assets / "synthetic-hybrid-001-config.json").read_text())
+config["vocab_size"] = 65536
+(root / "config.json").write_text(json.dumps(config))
+weights = load_file(str(assets / "synthetic-hybrid-001-weights.safetensors"))
+weights["model.embed_tokens.weight"] = np.zeros(
+    (config["vocab_size"], config["hidden_size"]), dtype=np.float32
+)
+save_file(weights, str(root / "model.safetensors"), metadata={"format": "pt"})
+tok = fixture_tokenizer()
+symbols = ["a", "<|startoftext|>", "b", "x", "true", "false", "c", "<extra>"]
+for byte in range(128):
+    symbol = chr(byte if 33 <= byte <= 126 else 256 + min(byte, 33))
+    if symbol not in symbols:
+        symbols.append(symbol)
+tok["model"].update(vocab={s: i for i, s in enumerate(symbols)}, merges=[])
+for i in (4, 5, 7):
+    tok["added_tokens"].append(dict(tok["added_tokens"][0], id=i, content=symbols[i], special=i == 7))
+(root / "tokenizer/tokenizer.json").write_text(json.dumps(tok))
+PY
+scripts/check.sh browser --bundle "$Q/classifier" --generation-bundle "$Q/lm" \
+  --prompts "$Q/prompts.json" --classes 8 --expected "$Q/native.json" \
+  --out "$Q/browser.json" --module blob
+```
+
+Require `passed: true` and `nativeComparison: true` in the report. The generation
+bundle adds checks for streamed fragments, choice scoring, warmed constrained
+generation, zero output budget, and content-free telemetry delivered to the
+runner's local sink. Save the evidence outside Git and remove the scratch assets.
+A classifier-only run doesn't qualify generation.
 
 ## Binding behavior
 
@@ -46,12 +111,13 @@ and deployment settings. Build with `npm run build:web` and distribute the paire
 JavaScript and WASM files from `web/pkg/`.
 
 - Async backend creation and cooperative completion polling keep the browser event loop active. `__minifieldYield` uses a queued MessageChannel scheduler; every concurrent waiter resolves.
-- `load` and `generate` run bounded greedy language-model inference with incremental token callbacks.
-- `generate_json` applies grammar masks to on-device argmax. Grammar validity and registered tool names don't establish application authorization or complete JSON Schema validation.
+- Each loader opens one session for repeated calls. Call `free()` on the returned object once its operations have finished.
+- `load` returns a `WebDemo`. `generate` runs bounded greedy inference with incremental token callbacks. Generation adds the tokenizer's BOS and stops at the configured `eos_token_id` if present.
+- `warm_tools` caches the system prefix. `generate_json` applies grammar masks over the model vocabulary to on-device argmax. Grammar validity and registered tool names don't establish application authorization or complete JSON Schema validation.
 - `choose` prefills shared context once and scores criterion tails serially, reading only selector logits.
-- `load_classifier` loads an explicit dense classifier head `[classes, hidden]`. Dense F32/BF16 and packed ternary/NF4 backbones share the same API.
+- `load_classifier` returns a `WebClassifier` with an explicit dense head `[classes, hidden]`. Prompts use the caller's exact template without an added BOS.
 - `classify` starts fresh state. `classify_cached` reuses a shared prefix when possible, with independent class width and input vocabulary. Callers own prompts, action masks, and application state.
-- `load_pointer_encoder` loads the bidirectional model, with a 512-token and 32-question limit. `tokenize(text, bos)` returns IDs and UTF-8 byte offsets, with `[0,0]` for an inserted BOS; `predict(JSON)` accepts `token_ids`, optional `segment_ids`, and explicit pointer questions, then returns scores and decoded answers. Hosts own wording, joint layouts, and conversion from source-relative token spans to source characters; pointer calls don't emit telemetry.
+- `load_pointer_encoder` returns a `WebPointerEncoder` for a bidirectional bundle with `use_cache: false` and `pointer_head` declaring `format: "minifield.joint-pointer/1"` and `projection_dim`. Requests are limited to 512 tokens and 32 questions, subject to the model context. `tokenize(text, bos)` returns IDs and UTF-8 byte offsets, with `[0,0]` for an inserted BOS; `predict(JSON)` accepts `token_ids`, optional `segment_ids`, and explicit pointer questions, then returns scores and decoded answers. Hosts own wording, joint layouts, and conversion from source-relative token spans to source characters; pointer calls don't emit telemetry.
 
 ## Native bundle evidence
 

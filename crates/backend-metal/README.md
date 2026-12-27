@@ -35,13 +35,17 @@ Dense arithmetic, activations, caches and accumulation use F32. Model loaders ha
 
 The validated model loader rejects reserved codes and malformed artifacts. Backend methods check ownership, generation, dtype, shape products, output geometry and alias policy before encoding. Fused QK admission also validates the complete key rotary descriptor before allocating or recording work.
 
-The baseline gives each linear output a sequential reduction. Attention gives each query/head a disjoint score row and output row. Causal KV cache append and history update use ordered encoders; encoder attention and centered convolution isolate contiguous segments.
+The baseline gives each linear output a sequential reduction. Scalar attention uses a disjoint score row per query head. Admitted flash attention uses online softmax without a score buffer. Both paths apply the same window: causal attention includes the current token and up to `W - 1` previous keys; complete attention includes keys at distances less than `W` in either direction within the active segment. Without a window, the full causal prefix or active segment is visible. Padding queries produce zeros.
+
+Causal KV cache append and history update use ordered encoders. Centered convolution isolates contiguous segments. The 2D convolution maps `[channels, height, width]` to `[output_channels, ceil(height / 2), ceil(width / 2)]` using a 3×3 filter, stride two, one cell of zero padding, channel bias and optional SiLU. It supports regular and depthwise filters.
 
 This branch implements one cooperative canonical packed family with an 8×32×32 tile and 256 complete-group threads. It stages F32 input and decoded/scaled weights, while each output retains ascending-K scalar accumulation.
 
 Single and pair entry points cover the existing input/epilogue fusion modes and independently formatted pairs. Unsupported shapes or observed pipeline limits retain scalar dispatch.
 
-RMS normalization uses one complete 256-thread group per row for widths from 256 through `u32::MAX - 255` when the compiled pipeline supports 32-lane SIMD groups and its thread/memory limits fit. Each SIMD group sums its F32 partials, then one thread combines the 8 group sums. Widths outside that range and incompatible pipeline limits retain the scalar kernel; this changes the addition order for admitted rows.
+Row RMS normalization can use one complete 256-thread group per row for widths from 256 through `u32::MAX - 255`, or a 32-lane SIMD group for smaller multiples of 32. Cooperative reductions change the F32 addition order. Incompatible shapes or pipeline limits retain scalar dispatch.
+
+Post-RMS addition normalizes the input before adding the residual. It differs from the fused residual add followed by RMS normalization, which returns both the sum and its normalized value. LayerNorm uses the row mean and population variance, then applies gain and bias per column. Post-RMS and LayerNorm use one 32-lane SIMD group per row for admitted widths of at least 32, with a scalar fallback. The backend also supports a sigmoid gate per token and head, column bias, erf-form GELU and elementwise SiLU.
 
 Metal fast math is disabled. Rotary parameters reproduce the portable contract's explicit F64-to-F32 frequency/trig boundaries on the host, then normalization and rotation execute on Metal. Canonical ternary remains the native path; LUT2 repacking isn't advertised.
 
@@ -64,6 +68,8 @@ Metal fast math is disabled. Rotary parameters reproduce the portable contract's
 | `completion.rs` | Pollable completions, readback snapshots and fence retirement |
 | `kernels.metal` | Independent MSL kernels with parameter layouts |
 | `shaders/packed_tile8.metal` | Candidate cooperative packed single/pair bodies |
+| `shaders/attention_flash.metal` | Online softmax for causal and complete attention |
+| `shaders/fused_ops.metal` | Fused residual, normalization, rotary and short-convolution operations |
 
 Unsafe code is denied throughout the crate and allowed only in `bridge.rs`. The workspace policy remains unchanged.
 
@@ -78,6 +84,6 @@ MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-backend-metal -
 
 Hardware tests are explicitly ignored by portable CI. The hardware command requires actual native Metal construction and shader compilation, and fails if either is unavailable.
 
-The hardware gate includes `--lib`, `parity` and `packed_tile8`: 1 capability unit, 14 parity cases and 4 tile8 cases. The parity cases include dependent dispatches across copy/submission boundaries and RMS widths 64, 255, 256, 257, 1024 and 1025, with zero rows and varying gains. The private unit retains two JSON records of actual compiled tile8 limits and requires their admission.
+The hardware gate includes `--lib`, `parity` and `packed_tile8`. The parity cases cover dependent dispatches across copy/submission boundaries, RMS width boundaries, scalar and cooperative normalization, head gating, activations, regular and depthwise convolution, and windowed complete attention in scalar and flash kernels. The private unit retains two JSON records of actual compiled tile8 limits and requires their admission.
 
 Both reference-device pipelines report execution width 32 and a 1,024-thread limit; their static allocations are 5,248 and 9,472 bytes against the device's 32,768-byte capacity.

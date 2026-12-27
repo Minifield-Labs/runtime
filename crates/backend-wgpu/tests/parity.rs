@@ -19,8 +19,9 @@ mod common;
 use minifield_backend_cpu::CpuBackend;
 use minifield_backend_wgpu::{WgpuBackend, WgpuBuffer};
 use minifield_engine_api::{
-    AllocationClass, CompletionPoll, GatedShortConvSpec, GqaSpec, InferenceCompletion,
-    PackedHeadSpec, RectCopy2d, ResourceLimits, RotarySpec, Shape, TokenIds,
+    AllocationClass, CompletionPoll, Conv2dStride2Spec, ExecutorError, GatedShortConvSpec, GqaSpec,
+    InferenceCompletion, InferenceOps, PackedHeadSpec, RectCopy2d, ResourceLimits, RotarySpec,
+    Shape, TokenIds,
 };
 
 fn limits() -> ResourceLimits {
@@ -396,6 +397,184 @@ fn rms_norms_match_cpu() {
         .head_rms_norm(&mut cpu_out, &cpu_in, &cpu_hw, heads, 1e-5)
         .expect("cpu head rms");
     assert_close(&read(&backend, &gpu_out), cpu_out.as_slice(), 1e-5, 1e-4);
+}
+
+#[test]
+fn post_norm_layer_norm_and_column_bias_match_cpu() {
+    let Some(mut backend) = gpu() else { return };
+    let mut reference = cpu();
+    // A strided reduction with a tail, then a padded two-dimensional row grid.
+    for (rows, width) in [(3, 257), (65_536, 1)] {
+        let shape = Shape::new(&[rows, width]).expect("rows");
+        let vector = Shape::new(&[width]).expect("columns");
+        let mut input = values(101, (rows * width) as usize);
+        input[..width as usize].fill(1.25); // zero population variance
+        let residual = values(103, input.len());
+        let weight = values(107, width as usize);
+        let bias = values(109, width as usize);
+        let src = backend.upload_f32(shape, &input).expect("input");
+        let skip = backend.upload_f32(shape, &residual).expect("residual");
+        let gamma = backend.upload_f32(vector, &weight).expect("weight");
+        let beta = backend.upload_f32(vector, &bias).expect("bias");
+        let mut out = backend.allocate_f32(shape).expect("output");
+        let cpu_src = reference.upload_f32(shape, &input).expect("input");
+        let cpu_skip = reference.upload_f32(shape, &residual).expect("residual");
+        let cpu_gamma = reference.upload_f32(vector, &weight).expect("weight");
+        let cpu_beta = reference.upload_f32(vector, &bias).expect("bias");
+        let mut expected = reference.allocate_f32(shape).expect("CPU output");
+
+        InferenceOps::rms_norm_add(&backend, &mut out, &skip, &src, &gamma, 1e-4)
+            .expect("GPU post-norm");
+        reference
+            .rms_norm_add(&mut expected, &cpu_skip, &cpu_src, &cpu_gamma, 1e-4)
+            .expect("CPU post-norm");
+        assert_close(&read(&backend, &out), expected.as_slice(), 1e-5, 1e-5);
+
+        InferenceOps::layer_norm(&backend, &mut out, &src, &gamma, &beta, 1e-4)
+            .expect("GPU layer norm");
+        reference
+            .layer_norm(&mut expected, &cpu_src, &cpu_gamma, &cpu_beta, 1e-4)
+            .expect("CPU layer norm");
+        assert_close(&read(&backend, &out), expected.as_slice(), 1e-5, 1e-5);
+
+        InferenceOps::add_bias(&backend, &mut out, &src, &beta).expect("GPU bias");
+        reference
+            .add_bias(&mut expected, &cpu_src, &cpu_beta)
+            .expect("CPU bias");
+        assert_exact(&read(&backend, &out), expected.as_slice());
+    }
+}
+
+#[test]
+fn sigmoid_gate_broadcasts_per_head_and_token() {
+    let Some(mut backend) = gpu() else { return };
+    let mut reference = cpu();
+    let heads = PackedHeadSpec::new(3, 47).expect("heads");
+    let shape = Shape::new(&[2, 141]).expect("packed");
+    let gate_shape = Shape::new(&[2, 3]).expect("gate");
+    let gates = [-8.0, 0.0, 1.5, 5.0, -0.5, -2.0];
+    let input = values(127, 282);
+    let src = backend.upload_f32(shape, &input).expect("input");
+    let gate = backend.upload_f32(gate_shape, &gates).expect("gate");
+    let mut out = backend.allocate_f32(shape).expect("output");
+    let cpu_src = reference.upload_f32(shape, &input).expect("input");
+    let cpu_gate = reference.upload_f32(gate_shape, &gates).expect("gate");
+    let mut expected = reference.allocate_f32(shape).expect("CPU output");
+    InferenceOps::sigmoid_gate_heads(&backend, &mut out, &src, &gate, heads).expect("GPU gate");
+    reference
+        .sigmoid_gate_heads(&mut expected, &cpu_src, &cpu_gate, heads)
+        .expect("CPU gate");
+    assert_close(&read(&backend, &out), expected.as_slice(), 1e-6, 1e-6);
+}
+
+#[test]
+fn erf_gelu_and_silu_match_cpu_including_both_tails() {
+    let Some(mut backend) = gpu() else { return };
+    let mut reference = cpu();
+    let shape = Shape::new(&[3, 171]).expect("shape");
+    let input: Vec<_> = (-256_i16..=256).map(|i| f32::from(i) / 16.0).collect();
+    let src = backend.upload_f32(shape, &input).expect("input");
+    let mut out = backend.allocate_f32(shape).expect("output");
+    let cpu_src = reference.upload_f32(shape, &input).expect("input");
+    let mut expected = reference.allocate_f32(shape).expect("CPU output");
+    InferenceOps::gelu(&backend, &mut out, &src).expect("GPU GELU");
+    reference.gelu(&mut expected, &cpu_src).expect("CPU GELU");
+    assert_close(&read(&backend, &out), expected.as_slice(), 5e-7, 1e-6);
+    InferenceOps::silu(&backend, &mut out, &src).expect("GPU SiLU");
+    reference.silu(&mut expected, &cpu_src).expect("CPU SiLU");
+    assert_close(&read(&backend, &out), expected.as_slice(), 1e-6, 1e-6);
+}
+
+#[test]
+fn stride_two_convolution_matches_cpu_for_padding_groups_and_activation() {
+    let Some(mut backend) = gpu() else { return };
+    let mut reference = cpu();
+    for (channels, outputs, height, width, depthwise) in [
+        (1, 1, 1, 1, false),
+        (2, 4, 31, 18, false),
+        (3, 3, 6, 7, true),
+        (3, 3, 7, 1, true),
+    ] {
+        for silu in [false, true] {
+            let spec = Conv2dStride2Spec::new(channels, outputs, height, width, depthwise, silu)
+                .expect("convolution");
+            let input_shape = spec.input_shape().expect("input shape");
+            let weight_shape = spec.weight_shape().expect("weight shape");
+            let bias_shape = Shape::new(&[u64::from(outputs)]).expect("bias shape");
+            let output_shape = spec.output_shape().expect("output shape");
+            let input = values(131, input_shape.element_count().expect("size") as usize);
+            let weights = values(137, weight_shape.element_count().expect("size") as usize);
+            let bias = values(139, outputs as usize);
+            let src = backend.upload_f32(input_shape, &input).expect("input");
+            let kernel = backend.upload_f32(weight_shape, &weights).expect("kernel");
+            let offset = backend.upload_f32(bias_shape, &bias).expect("bias");
+            let mut out = backend.allocate_f32(output_shape).expect("output");
+            let cpu_src = reference.upload_f32(input_shape, &input).expect("input");
+            let cpu_kernel = reference
+                .upload_f32(weight_shape, &weights)
+                .expect("kernel");
+            let cpu_offset = reference.upload_f32(bias_shape, &bias).expect("bias");
+            let mut expected = reference.allocate_f32(output_shape).expect("CPU output");
+            InferenceOps::conv2d_3x3_stride2(&backend, &mut out, &src, &kernel, &offset, spec)
+                .expect("GPU convolution");
+            reference
+                .conv2d_3x3_stride2(&mut expected, &cpu_src, &cpu_kernel, &cpu_offset, spec)
+                .expect("CPU convolution");
+            assert_close(&read(&backend, &out), expected.as_slice(), 1e-5, 1e-5);
+        }
+    }
+}
+
+#[test]
+fn media_ops_reject_invalid_geometry_dtype_and_epsilon_before_dispatch() {
+    let Some(mut backend) = gpu() else { return };
+    let shape = Shape::new(&[2, 3]).expect("rows");
+    let vector = Shape::new(&[3]).expect("columns");
+    let src = backend.upload_f32(shape, &[1.0; 6]).expect("input");
+    let bias = backend.upload_f32(vector, &[2.0; 3]).expect("bias");
+    let bytes = backend
+        .upload_u8_classified(shape, &[1; 6], AllocationClass::Weight)
+        .expect("bytes");
+    let mut out = backend.allocate_f32(shape).expect("output");
+    let heads = PackedHeadSpec::new(1, 3).expect("heads");
+    let spec = Conv2dStride2Spec::new(1, 3, 2, 3, false, false).expect("conv");
+    let empty = Shape::new(&[0, 3]).expect("empty rows");
+    let empty_src = backend.allocate_f32(empty).expect("empty input");
+    let mut empty_out = backend.allocate_f32(empty).expect("empty output");
+    let before = backend.stats().dispatches;
+    for epsilon in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        assert!(matches!(
+            backend.rms_norm_add(&mut out, &src, &src, &bias, epsilon),
+            Err(ExecutorError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            backend.layer_norm(&mut out, &src, &bias, &bias, epsilon),
+            Err(ExecutorError::InvalidArgument(_))
+        ));
+    }
+    for result in [
+        backend.rms_norm_add(&mut out, &bias, &src, &bias, 1e-5),
+        backend.layer_norm(&mut out, &src, &bias, &src, 1e-5),
+        backend.add_bias(&mut out, &src, &src),
+        backend.sigmoid_gate_heads(&mut out, &src, &src, heads),
+        backend.conv2d_3x3_stride2(&mut out, &src, &src, &bias, spec),
+        backend.silu(&mut out, &bias),
+    ] {
+        assert!(matches!(result, Err(ExecutorError::InvalidShape(_))));
+    }
+    assert!(matches!(
+        backend.gelu(&mut out, &bytes),
+        Err(ExecutorError::InvalidDType(_))
+    ));
+    backend
+        .layer_norm(&mut empty_out, &empty_src, &bias, &bias, 1e-5)
+        .expect("empty layer norm");
+    backend
+        .add_bias(&mut empty_out, &empty_src, &bias)
+        .expect("empty bias");
+    assert_eq!(backend.stats().dispatches, before);
+    backend.add_bias(&mut out, &src, &bias).expect("recovery");
+    assert_exact(&read(&backend, &out), &[3.0; 6]);
 }
 
 #[test]

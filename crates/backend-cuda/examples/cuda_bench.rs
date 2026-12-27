@@ -1,4 +1,4 @@
-//! Lightweight native CUDA microbenchmark for LFM3-Audio and Detector E shapes.
+//! Lightweight native CUDA microbenchmark for sequence and media workloads.
 //!
 //! Runs >= 2 warmups and >= 5 measured cycles per workload on GPU 0 and prints
 //! a JSON summary with median, min, and max milliseconds.
@@ -75,8 +75,8 @@ fn run_bench() {
         info.name, info.compute_major, info.compute_minor, info.driver_version
     );
 
-    // 1. LFM3 24L shapes: H=2048, FFN=7680, D=128, Q=16, KV=4, L=7, W=256 (T=1 and T=128)
-    for (label, tokens) in [("lfm3_t1", 1_u64), ("lfm3_t128", 128_u64)] {
+    // 1. Sequence: H=2048, FFN=7680, D=128, Q=16, KV=4, L=7, W=256 (T=1 and T=128)
+    for (label, tokens) in [("sequence_t1", 1_u64), ("sequence_t128", 128_u64)] {
         let x = gpu
             .allocate_f32(Shape::new(&[tokens, 2048]).expect("s"))
             .expect("x");
@@ -200,7 +200,7 @@ fn run_bench() {
         });
     }
 
-    // 3. Depthformer: H=1024, D=32, Q=32, KV=8, T=12
+    // 3. Predictor: H=1024, D=32, Q=32, KV=8, T=12
     {
         let q = gpu
             .allocate_f32(Shape::new(&[12, 1024]).expect("s"))
@@ -221,14 +221,14 @@ fn run_bench() {
             .allocate_f32(Shape::new(&[12, 1024]).expect("s"))
             .expect("o");
         let spec = GqaSpec::new(32, 8, 32).expect("gqa");
-        measure(&gpu, "depthformer_t12_gqa_q32_kv8_d32", 2, 5, |b| {
+        measure(&gpu, "predictor_t12_gqa_q32_kv8_d32", 2, 5, |b| {
             let mut len = 0_u64;
             b.causal_gqa(&mut out, &q, &k, &v, &mut kc, &mut vc, &mut len, spec)
                 .expect("gqa");
         });
     }
 
-    // 4. Liquid-Codec: H=512, D=64, Q=8, KV=2, W=30, T=6
+    // 4. Codec: H=512, D=64, Q=8, KV=2, W=30, T=6
     {
         let q = gpu
             .allocate_f32(Shape::new(&[6, 512]).expect("s"))
@@ -252,7 +252,7 @@ fn run_bench() {
             .expect("gqa")
             .with_window(30)
             .expect("w");
-        measure(&gpu, "liquid_codec_t6_gqa_q8_kv2_d64_w30", 2, 5, |b| {
+        measure(&gpu, "codec_t6_gqa_q8_kv2_d64_w30", 2, 5, |b| {
             let mut len = 24_u64;
             b.causal_gqa(&mut out, &q, &k, &v, &mut kc, &mut vc, &mut len, spec)
                 .expect("gqa");

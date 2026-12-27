@@ -24,6 +24,15 @@ pub(crate) enum Kernel {
     RmsNormSimd,
     RmsNormSimd32,
     AddRmsNormSimd,
+    RmsNormAdd,
+    RmsNormAddSimd32,
+    SigmoidGateHeads,
+    LayerNorm,
+    LayerNormSimd32,
+    AddBias,
+    Gelu,
+    Silu,
+    Conv2dStride2,
     Rotary,
     QkNormRopeSimd,
     Attention,
@@ -38,7 +47,7 @@ pub(crate) enum Kernel {
 
 impl Kernel {
     #[cfg(any(target_os = "macos", test))]
-    pub(crate) const ALL: [Self; 32] = [
+    pub(crate) const ALL: [Self; 41] = [
         Self::Elementwise,
         Self::RectCopy,
         Self::Gather,
@@ -61,6 +70,15 @@ impl Kernel {
         Self::RmsNormSimd,
         Self::RmsNormSimd32,
         Self::AddRmsNormSimd,
+        Self::RmsNormAdd,
+        Self::RmsNormAddSimd32,
+        Self::SigmoidGateHeads,
+        Self::LayerNorm,
+        Self::LayerNormSimd32,
+        Self::AddBias,
+        Self::Gelu,
+        Self::Silu,
+        Self::Conv2dStride2,
         Self::Rotary,
         Self::QkNormRopeSimd,
         Self::Attention,
@@ -97,6 +115,15 @@ impl Kernel {
             Self::RmsNormSimd => "rms_norm_simd",
             Self::RmsNormSimd32 => "rms_norm_simd32",
             Self::AddRmsNormSimd => "add_rms_norm_simd",
+            Self::RmsNormAdd => "rms_norm_add",
+            Self::RmsNormAddSimd32 => "rms_norm_add_simd32",
+            Self::SigmoidGateHeads => "sigmoid_gate_heads",
+            Self::LayerNorm => "layer_norm",
+            Self::LayerNormSimd32 => "layer_norm_simd32",
+            Self::AddBias => "add_bias",
+            Self::Gelu => "gelu",
+            Self::Silu => "silu_elementwise",
+            Self::Conv2dStride2 => "conv2d_3x3_stride2",
             Self::Rotary => "rotary",
             Self::QkNormRopeSimd => "qk_norm_rope_simd",
             Self::Attention => "attention",
@@ -214,6 +241,23 @@ mod tests {
         assert!(names.contains("packed_linear_mma"));
         assert!(names.contains("packed_pair_mma"));
         assert!(names.contains("dense_linear_mma"));
-        assert_eq!(names.len(), legacy.len() + tiled.len() + 15);
+        let additional = [
+            "rms_norm_add",
+            "rms_norm_add_simd32",
+            "sigmoid_gate_heads",
+            "layer_norm",
+            "layer_norm_simd32",
+            "add_bias",
+            "gelu",
+            "silu_elementwise",
+            "conv2d_3x3_stride2",
+        ];
+        for name in additional {
+            assert!(names.contains(name), "{name}");
+        }
+        assert_eq!(
+            names.len(),
+            legacy.len() + tiled.len() + 15 + additional.len()
+        );
     }
 }

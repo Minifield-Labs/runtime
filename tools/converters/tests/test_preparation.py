@@ -1,16 +1,23 @@
 """Golden representation bytes and explicit full-state extraction boundaries."""
 
+import hashlib
 import json
 from pathlib import Path
 
 import numpy as np
 import pytest
-from safetensors.numpy import save_file
+from safetensors.numpy import load_file, save_file
 
-from minifield_converters.container import TensorFile, float_values
+from minifield_converters.container import (
+    Tensor,
+    TensorFile,
+    float_values,
+    write_tensors,
+)
 from minifield_converters.errors import ConversionError
 from minifield_converters.fixture import write_fixture
-from minifield_converters.jsonio import digest, json_bytes
+from minifield_converters.jsonio import digest, file_record, json_bytes
+from minifield_converters.paths import ASSETS, MANIFEST
 from minifield_converters.preparation import (
     CheckpointParameters,
     package_mixed_bundle,
@@ -24,24 +31,30 @@ from minifield_converters.quantization import (
     unpack_codes,
 )
 
+POINTER_ROOTS = ("training.encoder.", "readout.")
+POINTER_HEAD = {"format": "minifield.joint-pointer/1", "projection_dim": 16}
 
-def checkpoint(tmp_path: Path, *, pointer: bool = False):
+
+def checkpoint(tmp_path: Path, *, roots=None, extra_parameter=None):
     source = tmp_path / "source"
-    write_fixture(source, classes=None if pointer else 8)
+    write_fixture(source, classes=None if roots else 8)
     artifact = TensorFile(source / "model.safetensors")
     arrays = {}
     for name in artifact.entries:
-        raw = name.replace("model.", "lfm2.", 1) if pointer else name
+        raw = name.replace("model.", roots[0], 1) if roots else name
         arrays["params/" + raw] = float_values(artifact.tensor(name))
     config = json.loads((source / "config.json").read_text())
-    if pointer:
-        config["architectures"] = ["Lfm2BidirectionalForMaskedLM"]
+    if roots:
+        del config["model_type"]
         config["use_cache"] = False
         for end in ("start", "end"):
             for role in ("query", "key"):
-                arrays[f"params/magicbox.pointer.{end}_{role}"] = np.full(
-                    (16, 128), 0.1234, dtype=np.float32
-                )
+                name = f"params/{roots[1]}pointer.{end}_{role}"
+                if not roots[1]:
+                    name += ".weight"
+                arrays[name] = np.full((16, 128), 0.1234, dtype=np.float32)
+    if extra_parameter:
+        arrays["params/" + extra_parameter] = np.ones((16, 128), dtype=np.float32)
     # Distinct sentinel moments must never become inference weights.
     for name, value in list(arrays.items()):
         arrays["m/" + name.removeprefix("params/")] = np.full_like(value, 42)
@@ -71,8 +84,19 @@ def checkpoint(tmp_path: Path, *, pointer: bool = False):
     return path, source
 
 
-def prepare(tmp_path, *, precision="ternary", pointer=False):
-    state, source = checkpoint(tmp_path, pointer=pointer)
+def prepare(
+    tmp_path,
+    *,
+    precision="ternary",
+    roots=None,
+    overrides=None,
+    width=16,
+    extra_parameter=None,
+):
+    state, source = checkpoint(tmp_path, roots=roots, extra_parameter=extra_parameter)
+    if overrides:
+        path = source / "config.json"
+        path.write_bytes(json_bytes({**json.loads(path.read_bytes()), **overrides}))
     output = tmp_path / "prepared"
     manifest = prepare_checkpoint(
         state,
@@ -80,11 +104,11 @@ def prepare(tmp_path, *, precision="ternary", pointer=False):
         source / "tokenizer/tokenizer.json",
         output,
         precision=precision,
-        mode="pointer-encoder" if pointer else "classifier",
-        source_model="synthetic/lfm2",
+        mode="pointer-encoder" if roots else "classifier",
+        source_model="synthetic/hybrid",
         source_revision="fixture-v1",
-        classes=None if pointer else 8,
-        pointer_width=16 if pointer else None,
+        classes=None if roots else 8,
+        pointer_width=width if roots else None,
         expected_tokenizer_sha256=digest(source / "tokenizer/tokenizer.json"),
     )
     return state, source, output, manifest
@@ -162,22 +186,179 @@ def test_checkpoint_export_preserves_protected_roles_and_excludes_optimizer(
         assert artifact.entries[role + ".codes"]["shape"] == [128, 128]
 
 
-def test_pointer_normalization_and_dense_output_heads(tmp_path):
-    _, _, output, manifest = prepare(tmp_path, pointer=True, precision="nf4")
+@pytest.mark.parametrize(
+    "roots,metadata",
+    [
+        (POINTER_ROOTS, {}),
+        (
+            ("trunk.", "another.producer."),
+            {"model_type": "foreign", "architectures": ["Unrelated"]},
+        ),
+        (("model.", ""), {"pointer_head": POINTER_HEAD, "origin": {"revision": 2}}),
+    ],
+)
+def test_pointer_normalization_and_dense_output_heads(tmp_path, roots, metadata):
+    state, source, output, manifest = prepare(
+        tmp_path, roots=roots, overrides=metadata, precision="nf4"
+    )
+    assert manifest == validate_prepared_bundle(output)
+    assert manifest["model"] == {
+        "mode": "pointer-encoder",
+        "pointer_width": 16,
+        "classes": None,
+    }
+    assert manifest["source_files"] == [
+        file_record(state, "checkpoint"),
+        file_record(state.parent / "manifest.json", "checkpoint-manifest"),
+        file_record(source / "config.json", "config"),
+        file_record(source / "tokenizer/tokenizer.json", "tokenizer"),
+    ]
+    assert manifest["files"] == [file_record(output / name, name) for name in ASSETS]
+    config = json.loads((source / "config.json").read_bytes())
+    assert json.loads((output / "config.json").read_bytes()) == {
+        **config,
+        "dtype": "float16",
+        "pointer_head": POINTER_HEAD,
+    }
+    masters = load_file(str(state))
     artifact = TensorFile(output / "model.safetensors")
+    for record in manifest["source_tensors"]:
+        name = record["name"]
+        if name.startswith("pointer."):
+            raw = roots[1] + name.removesuffix(".weight") if roots[1] else name
+        else:
+            raw = name.replace("model.", roots[0], 1)
+        assert record["source_name"] == "params/" + raw
+        values = masters[record["source_name"]]
+        assert record["sha256"] == hashlib.sha256(values.tobytes()).hexdigest()
+        if name.startswith("pointer.") or name == "model.embed_tokens.weight":
+            assert manifest["role_precision"][name] == "f16"
+            assert artifact.tensor(name).data == values.astype("<f2").tobytes()
     for end in ("start", "end"):
         for role in ("query", "key"):
             name = f"pointer.{end}_{role}.weight"
             assert artifact.entries[name]["dtype"] == "F16"
             assert artifact.entries[name]["shape"] == [16, 128]
-    config = json.loads((output / "config.json").read_text())
-    assert config["architectures"] == ["Lfm2BidirectionalForMaskedLM"]
-    assert config["minifield_pointer"]["projection_dim"] == 16
-    assert config["minifield_runtime_model"] == "lfm2-pointer-encoder/1"
-    assert any(
-        record["source_name"].startswith("params/lfm2.")
-        for record in manifest["source_tensors"]
-    )
+
+
+@pytest.mark.parametrize("width", [None, 0, True, 16.0, 4097])
+def test_pointer_width_requires_a_bounded_integer(tmp_path, width):
+    with pytest.raises(ConversionError, match="pointer_width"):
+        prepare(tmp_path, roots=POINTER_ROOTS, width=width)
+    assert not (tmp_path / "prepared").exists()
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"use_cache": True},
+        {"use_cache": 0},
+        {"pointer_head": {**POINTER_HEAD, "projection_dim": 8}},
+        {"pointer_head": {**POINTER_HEAD, "projection_dim": 16.0}},
+        {"pointer_head": {**POINTER_HEAD, "format": "unrelated"}},
+    ],
+)
+def test_pointer_preparation_refuses_conflicting_declarations(tmp_path, overrides):
+    with pytest.raises(ConversionError, match="pointer_head|use_cache"):
+        prepare(tmp_path, roots=POINTER_ROOTS, overrides=overrides)
+    assert not (tmp_path / "prepared").exists()
+
+
+@pytest.mark.parametrize(
+    "extra,reason",
+    [
+        ("model.embed_tokens.weight", "collision"),
+        ("pointer.start_query.weight", "collision"),
+        ("other.pointer.middle_query", "inventory"),
+        ("other.layers.0.extra.weight", "inventory"),
+    ],
+)
+def test_pointer_normalization_refuses_duplicate_and_unknown_roles(
+    tmp_path, extra, reason
+):
+    with pytest.raises(ConversionError, match=reason):
+        prepare(tmp_path, roots=POINTER_ROOTS, extra_parameter=extra)
+    assert not (tmp_path / "prepared").exists()
+
+
+def update_hashes(output, manifest):
+    # Keep digests valid so the semantic checks must catch the mismatch.
+    manifest["files"] = [file_record(output / name, name) for name in ASSETS]
+    del manifest["bundle_digest"]
+    manifest["bundle_digest"] = hashlib.sha256(json_bytes(manifest)).hexdigest()
+    (output / MANIFEST).write_bytes(json_bytes(manifest))
+
+
+@pytest.mark.parametrize("roots", [None, POINTER_ROOTS])
+def test_checkpoint_rejects_incompatible_num_labels(tmp_path, roots):
+    with pytest.raises(ConversionError, match="num_labels"):
+        prepare(tmp_path, roots=roots, overrides={"num_labels": 7})
+    assert not (tmp_path / "prepared").exists()
+
+
+@pytest.mark.parametrize("roots", [None, POINTER_ROOTS])
+def test_prepared_heads_must_agree_with_num_labels(tmp_path, roots):
+    overrides = {} if roots else {"num_labels": 8}
+    _, _, output, manifest = prepare(tmp_path, roots=roots, overrides=overrides)
+    path = output / "config.json"
+    config = json.loads(path.read_bytes())
+    if not roots:
+        assert config["num_labels"] == 8
+    config["num_labels"] = 7
+    path.write_bytes(json_bytes(config))
+    update_hashes(output, manifest)
+    with pytest.raises(ConversionError, match="num_labels"):
+        validate_prepared_bundle(output)
+    if not roots:
+        with pytest.raises(ConversionError, match="num_labels"):
+            package_mixed_bundle(
+                output / "model.safetensors",
+                path,
+                output / "tokenizer/tokenizer.json",
+                tmp_path / "qat-copy",
+                classes=8,
+                source_model="synthetic/qat",
+                source_revision="fixture-v1",
+            )
+
+
+@pytest.mark.parametrize("case", ["missing", "width", "float", "cache"])
+def test_pointer_validation_checks_head_against_manifest(tmp_path, case):
+    _, _, output, manifest = prepare(tmp_path, roots=POINTER_ROOTS, precision="fp16")
+    path = output / "config.json"
+    config = json.loads(path.read_bytes())
+    if case == "missing":
+        del config["pointer_head"]
+    elif case == "width":
+        manifest["model"]["pointer_width"] = 8
+    elif case == "float":
+        config["pointer_head"]["projection_dim"] = 16.0
+    else:
+        config["use_cache"] = True
+    path.write_bytes(json_bytes(config))
+    update_hashes(output, manifest)
+    with pytest.raises(ConversionError, match="pointer_head|use_cache"):
+        validate_prepared_bundle(output)
+
+
+def test_pointer_validation_requires_f16_projections_in_mixed_weights(tmp_path):
+    _, _, output, manifest = prepare(tmp_path, roots=POINTER_ROOTS)
+    path = output / "model.safetensors"
+    artifact = TensorFile(path)
+    tensors = {name: artifact.tensor(name) for name in artifact.entries}
+    role = "pointer.start_key.weight"
+    tensors[role] = Tensor("BF16", (16, 128), bytes(16 * 128 * 2))
+    manifest["role_precision"][role] = "bf16"
+    for record in manifest["tensors"]:
+        if record["name"] == role:
+            record["dtype"] = "BF16"
+    metadata = dict(artifact.metadata)
+    metadata["tensor_quantization"] = json.dumps(manifest["role_precision"])
+    path.unlink()
+    write_tensors(path, tensors, metadata)
+    update_hashes(output, manifest)
+    with pytest.raises(ConversionError, match="pointer.*F16"):
+        validate_prepared_bundle(output)
 
 
 def test_package_qat_preserves_every_weight_byte_and_rejects_wrong_assets(tmp_path):
@@ -216,8 +397,6 @@ def test_package_qat_preserves_every_weight_byte_and_rejects_wrong_assets(tmp_pa
 def test_checkpoint_rejects_invalid_source_and_leaves_no_output(tmp_path, failure):
     state, source = checkpoint(tmp_path)
     if failure in ("nonfinite", "overflow", "extra"):
-        from safetensors.numpy import load_file
-
         arrays = load_file(str(state))  # Small synthetic fixture only.
         if failure == "extra":
             arrays["params/extra.weight"] = np.zeros((1, 128), dtype=np.float32)
@@ -243,7 +422,7 @@ def test_checkpoint_rejects_invalid_source_and_leaves_no_output(tmp_path, failur
             precision="ternary",
             mode="classifier",
             classes=8,
-            source_model="synthetic/lfm2",
+            source_model="synthetic/hybrid",
             source_revision="fixture-v1",
             expected_tokenizer_sha256="0" * 64 if failure == "tokenizer" else None,
         )
@@ -285,8 +464,6 @@ def test_cli_preparation_and_validation_use_explicit_new_contract(tmp_path, caps
 
 
 def test_mixed_packaging_rejects_low_bit_protected_embedding(tmp_path):
-    from minifield_converters.container import write_tensors
-
     _, _, prepared, _ = prepare(tmp_path)
     artifact = TensorFile(prepared / "model.safetensors")
     metadata = dict(artifact.metadata)

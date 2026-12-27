@@ -43,6 +43,77 @@ kernel void elementwise(device float *out [[buffer(0)]],
     else out[index] = silu(a[index]) * b[index];
 }
 
+// Params: [tokens * heads, head_dimension]. One sigmoid per packed head.
+kernel void sigmoid_gate_heads(device float *out [[buffer(0)]],
+                               device const float *in [[buffer(1)]],
+                               device const float *gate [[buffer(2)]],
+                               constant Params &p [[buffer(8)]], uint head [[thread_position_in_grid]]) {
+    if (head >= p.v[0]) return;
+    uint dimension = p.v[1], base = head * dimension;
+    float scale = 1.0f / (1.0f + exp(-gate[head]));
+    for (uint column = 0; column < dimension; column++) {
+        out[base + column] = in[base + column] * scale;
+    }
+}
+
+// Params: [elements, width].
+kernel void add_bias(device float *out [[buffer(0)]], device const float *in [[buffer(1)]],
+                     device const float *bias [[buffer(2)]], constant Params &p [[buffer(8)]],
+                     uint index [[thread_position_in_grid]]) {
+    if (index < p.v[0]) out[index] = in[index] + bias[index % p.v[1]];
+}
+
+// Params: [elements]. Evaluate 1 + erf(x / sqrt(2)) via erfc(|x| / sqrt(2))
+// to avoid cancellation on the negative tail. Abramowitz & Stegun 7.1.26
+// bounds the error of the erfc polynomial by 1.5e-7 before F32 rounding.
+kernel void gelu(device float *out [[buffer(0)]], device const float *in [[buffer(1)]],
+                 constant Params &p [[buffer(8)]], uint index [[thread_position_in_grid]]) {
+    if (index >= p.v[0]) return;
+    float x = in[index], z = fabs(x) * 0.7071067811865475f;
+    float t = 1.0f / (1.0f + 0.3275911f * z);
+    float poly = ((((1.061405429f * t - 1.453152027f) * t + 1.421413741f) * t
+                   - 0.284496736f) * t + 0.254829592f) * t;
+    float tail = poly * exp(-z * z);
+    out[index] = 0.5f * x * (x < 0.0f ? tail : 2.0f - tail);
+}
+
+kernel void silu_elementwise(device float *out [[buffer(0)]], device const float *in [[buffer(1)]],
+                             constant Params &p [[buffer(8)]], uint index [[thread_position_in_grid]]) {
+    if (index < p.v[0]) out[index] = silu(in[index]);
+}
+
+// Params: [outputs, input_channels, height, width, out_height, out_width, depthwise, silu].
+// Each output channel uses all input planes or just its corresponding depthwise plane.
+kernel void conv2d_3x3_stride2(device float *out [[buffer(0)]],
+                              device const float *in [[buffer(1)]],
+                              device const float *weights [[buffer(2)]],
+                              device const float *bias [[buffer(3)]],
+                              constant Params &p [[buffer(8)]], uint index [[thread_position_in_grid]]) {
+    if (index >= p.v[0]) return;
+    uint height = p.v[2], width = p.v[3], out_height = p.v[4], out_width = p.v[5];
+    uint plane_row = index / out_width;
+    uint oc = plane_row / out_height;
+    uint cy = 2u * (plane_row % out_height), cx = 2u * (index % out_width);
+    uint channels = p.v[6] ? 1u : p.v[1];
+    uint first_channel = p.v[6] ? oc : 0u;
+    float sum = bias[oc];
+    for (uint channel = 0; channel < channels; channel++) {
+        uint plane = (first_channel + channel) * height;
+        uint filter = (oc * channels + channel) * 9u;
+        for (uint ky = 0; ky < 3u; ky++) {
+            // A tap before the top or left edge wraps to UINT_MAX and is skipped.
+            uint y = cy - 1u + ky;
+            if (y >= height) continue;
+            for (uint kx = 0; kx < 3u; kx++) {
+                uint x = cx - 1u + kx;
+                if (x >= width) continue;
+                sum += in[(plane + y) * width + x] * weights[filter + ky * 3u + kx];
+            }
+        }
+    }
+    out[index] = p.v[7] ? silu(sum) : sum;
+}
+
 // Params: [rows,columns,dest_row,dest_stride,dest_col,source_row,source_stride,source_col].
 kernel void rect_copy(device float *out [[buffer(0)]], device const float *in [[buffer(1)]],
                       constant Params &p [[buffer(8)]], uint index [[thread_position_in_grid]]) {
@@ -254,9 +325,19 @@ kernel void rotary(device float *out [[buffer(0)]], device const float *in [[buf
 }
 
 // Params: [query_tokens,query_heads,head_dimension,kv_heads,key_tokens,cache_offset,bidirectional,window_size].
+// Both kernels iterate [start, end). Complete sequences have zero cache offset;
+// clamp the right radius before adding so even a UINT_MAX window cannot wrap.
+inline uint2 attention_bounds(constant Params &p, uint token) {
+    uint window = p.v[7], end = p.v[5] + token + 1u;
+    uint start = window && end > window ? end - window : 0u;
+    if (p.v[6]) {
+        uint keys = p.v[4];
+        end = window ? token + min(window, keys - token) : keys;
+    }
+    return uint2(start, end);
+}
+
 // One thread owns one query/head score row and output row. Scores are disjoint.
-// Causal rows see only their populated prefix (clamped to window_size when nonzero);
-// encoder rows see their active segment.
 kernel void attention(device float *out [[buffer(0)]], device const float *query [[buffer(1)]],
                       device const float *key [[buffer(2)]], device const float *value [[buffer(3)]],
                       device float *scores [[buffer(4)]], device const uint *segments [[buffer(5)]],
@@ -265,26 +346,24 @@ kernel void attention(device float *out [[buffer(0)]], device const float *query
     if (row >= tokens * heads) return;
     uint token = row / heads, head = row % heads, kv_head = head / (heads / kv_heads);
     bool bidirectional = p.v[6] != 0;
-    uint visible_tokens = bidirectional ? key_tokens : p.v[5] + token + 1;
-    uint window = p.v[7];
-    uint start = (!bidirectional && window > 0 && visible_tokens > window) ? (visible_tokens - window) : 0;
+    uint2 bounds = attention_bounds(p, token);
+    uint start = bounds.x, visible_tokens = bounds.y;
     if (bidirectional && segments[token] == 0) {
         for (uint column = 0; column < dimension; column++) out[row * dimension + column] = 0;
         return;
     }
     float maximum = -INFINITY;
     for (uint source = start; source < visible_tokens; source++) {
-        float score = -INFINITY;
-        if (!bidirectional || segments[source] == segments[token]) {
-            score = 0;
-            for (uint column = 0; column < dimension; column++) score += query[row * dimension + column] * key[(source * kv_heads + kv_head) * dimension + column];
-            score *= rsqrt(float(dimension));
-        }
+        if (bidirectional && segments[source] != segments[token]) continue;
+        float score = 0;
+        for (uint column = 0; column < dimension; column++) score += query[row * dimension + column] * key[(source * kv_heads + kv_head) * dimension + column];
+        score *= rsqrt(float(dimension));
         scores[row * key_tokens + source] = score;
         maximum = max(maximum, score);
     }
     float denominator = 0;
     for (uint source = start; source < visible_tokens; source++) {
+        if (bidirectional && segments[source] != segments[token]) continue;
         float probability = exp(scores[row * key_tokens + source] - maximum);
         scores[row * key_tokens + source] = probability;
         denominator += probability;

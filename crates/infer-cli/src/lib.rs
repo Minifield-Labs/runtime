@@ -1,43 +1,83 @@
 #![forbid(unsafe_code)]
-//! Native plaintext adapter for a caller-owned local LFM2 bundle.
+//! One bounded native prediction over a caller-owned local bundle.
 //!
-//! The binary layer owns bounded local file and stdin/stdout I/O. The generation loop, tokenizer,
-//! loader, and executor remain separate reusable Rust crates.
+//! This library reads local assets and streams only. The binary owns telemetry transport.
+
+mod prediction;
 
 use std::{
+    cell::RefCell,
     ffi::OsString,
     fmt,
     fs::File,
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    rc::Rc,
 };
 
 use minifield_backend_cpu::CpuBackend;
-use minifield_engine_api::{MemoryAssetProvider, ResourceLimits};
+use minifield_engine_api::{
+    BackendKind, CompletionPoll, EncoderOps, InferenceCompletion, ResourceLimits,
+};
 use minifield_executor_core::{
-    Lfm2ExecutionLimits, Lfm2Executor, Lfm2LoadRequest, Lfm2WeightLoadTask, LoaderLimits,
-    LoaderPoll,
+    LoaderLimits, SequenceExecutionOptions,
+    session::{BundleLoadTask, BundleOptions, BundleSource, ResidentModel, SessionLimits},
 };
-use minifield_runtime_telemetry::{Measurement, Mode, Model};
-use minifield_text_generation::{
-    GenerationPolicy, GenerationProgress, GenerationRequest, GenerationResult, NeverCancel,
-    StopReason, generate_observed,
-};
+use minifield_runtime_telemetry::{Hardware, Measurement, Model};
 use minifield_text_tokenizer::{Tokenizer, TokenizerLimits};
 use sha2::{Digest, Sha256};
+
+pub use prediction::Prediction;
 
 const DEFAULT_MAX_PROMPT_BYTES: u64 = 4 * 1024 * 1024;
 const DEFAULT_MAX_ASSET_BYTES: u64 = 512 * 1024 * 1024;
 const DEFAULT_MAX_RUNTIME_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
-const MAX_LOADER_STEPS: usize = 16 * 1024;
-const CPU_BACKEND_OWNER: u64 = 0x4D49_4E49_4649_454C;
-const EOS_TOKEN_ID: u32 = 7;
+const MAX_PENDING_POLLS: usize = 1024 * 1024;
+const BACKEND_OWNER: u64 = 0x4D49_4E49_4649_454C;
 
-/// Exact bounded options accepted by the native plaintext runner.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ModelSource {
+    Directory(PathBuf),
+    Gguf(PathBuf),
+    GgufPair {
+        primary: PathBuf,
+        companion: PathBuf,
+        config: Option<PathBuf>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Backend {
+    Cpu,
+    Cuda(u32),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InputKind {
+    Text,
+    Tokens,
+    Mel,
+    Codes,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OutputFormat {
+    Text,
+    Logits,
+    Classes,
+    Pcm,
+    Wav,
+}
+
+/// Exact bounded options accepted by the native runner.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CliOptions {
-    pub model_dir: PathBuf,
+    pub source: ModelSource,
+    pub backend: Backend,
+    pub input: InputKind,
+    pub output: OutputFormat,
+    pub repack_int8: bool,
     pub add_bos: bool,
     pub max_output_tokens: usize,
     pub max_context_tokens: usize,
@@ -55,7 +95,8 @@ pub enum CliError {
     InvalidUtf8Prompt,
     Limit(String),
     Tokenizer(minifield_text_tokenizer::TokenizerError),
-    Loader(minifield_executor_core::LoaderError),
+    Json(serde_json::Error),
+    Prediction(&'static str),
     Executor(minifield_engine_api::ExecutorError),
     Generation(minifield_text_generation::GenerationError),
 }
@@ -73,7 +114,8 @@ impl fmt::Display for CliError {
             }
             Self::InvalidUtf8Prompt => formatter.write_str("stdin prompt is not valid UTF-8"),
             Self::Tokenizer(error) => write!(formatter, "tokenizer: {error}"),
-            Self::Loader(error) => write!(formatter, "model loader: {error}"),
+            Self::Json(error) => write!(formatter, "JSON: {error}"),
+            Self::Prediction(error) => formatter.write_str(error),
             Self::Executor(error) => write!(formatter, "executor: {error}"),
             Self::Generation(error) => write!(formatter, "generation: {error}"),
         }
@@ -85,10 +127,11 @@ impl std::error::Error for CliError {
         match self {
             Self::Io { source, .. } => Some(source),
             Self::Tokenizer(error) => Some(error),
-            Self::Loader(error) => Some(error),
+            Self::Json(error) => Some(error),
             Self::Executor(error) => Some(error),
             Self::Generation(error) => Some(error),
             Self::Usage(_)
+            | Self::Prediction(_)
             | Self::InputTooLarge { .. }
             | Self::InvalidUtf8Prompt
             | Self::Limit(_) => None,
@@ -102,9 +145,9 @@ impl From<minifield_text_tokenizer::TokenizerError> for CliError {
     }
 }
 
-impl From<minifield_executor_core::LoaderError> for CliError {
-    fn from(error: minifield_executor_core::LoaderError) -> Self {
-        Self::Loader(error)
+impl From<serde_json::Error> for CliError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Json(error)
     }
 }
 
@@ -120,157 +163,247 @@ impl From<minifield_text_generation::GenerationError> for CliError {
     }
 }
 
+#[derive(Default)]
+struct Arguments {
+    source: Option<ModelSource>,
+    companion: Option<PathBuf>,
+    companion_config: Option<PathBuf>,
+    backend: Option<Backend>,
+    repack: Option<bool>,
+    input: Option<InputKind>,
+    output: Option<OutputFormat>,
+    bos: Option<bool>,
+    steps: Option<usize>,
+    context: Option<usize>,
+    prompt: Option<u64>,
+    asset: Option<u64>,
+    runtime: Option<u64>,
+}
+
+impl Arguments {
+    fn set(&mut self, flag: &str, value: OsString) -> Result<(), CliError> {
+        if flag == "--companion" {
+            return assign_once(&mut self.companion, value.into(), flag);
+        }
+        if flag == "--companion-config" {
+            return assign_once(&mut self.companion_config, value.into(), flag);
+        }
+        if matches!(flag, "--model-dir" | "--gguf") {
+            let path = PathBuf::from(value);
+            let model = if flag == "--gguf" {
+                ModelSource::Gguf(path)
+            } else {
+                ModelSource::Directory(path)
+            };
+            return assign_once(&mut self.source, model, "--model-dir or --gguf");
+        }
+        let value = value
+            .to_str()
+            .ok_or_else(|| CliError::Usage(format!("{flag} value must be UTF-8")))?;
+        match flag {
+            "--input" => assign_once(&mut self.input, parse_input_kind(value)?, flag),
+            "--output" => assign_once(&mut self.output, parse_output_format(value)?, flag),
+            "--backend" => assign_once(&mut self.backend, parse_backend(value)?, flag),
+            "--bos" | "--repack-int8" => {
+                let boolean = value.parse::<bool>().map_err(|_| {
+                    CliError::Usage(format!("{flag} must be exactly true or false"))
+                })?;
+                let slot = if flag == "--bos" {
+                    &mut self.bos
+                } else {
+                    &mut self.repack
+                };
+                assign_once(slot, boolean, flag)
+            }
+            "--max-output-tokens" => assign_once(
+                &mut self.steps,
+                parse_usize_option(flag, value, true)?,
+                flag,
+            ),
+            "--max-context-tokens" => assign_once(
+                &mut self.context,
+                parse_usize_option(flag, value, false)?,
+                flag,
+            ),
+            "--max-prompt-bytes" => assign_once(
+                &mut self.prompt,
+                parse_u64_option(flag, value, false)?,
+                flag,
+            ),
+            "--max-asset-bytes" => {
+                assign_once(&mut self.asset, parse_u64_option(flag, value, false)?, flag)
+            }
+            "--max-runtime-bytes" => assign_once(
+                &mut self.runtime,
+                parse_u64_option(flag, value, false)?,
+                flag,
+            ),
+            _ => Err(CliError::Usage(format!(
+                "unknown option {flag:?}\n\n{}",
+                help_text()
+            ))),
+        }
+    }
+}
+
 /// Parses command-line arguments without reading model or prompt bytes.
 ///
 /// # Errors
 ///
 /// Returns a usage error for missing, duplicate, malformed, or unsupported options.
-#[allow(clippy::too_many_lines)] // Fixed explicit option surface keeps CLI behavior easy to audit.
 pub fn parse_args(arguments: impl IntoIterator<Item = OsString>) -> Result<CliOptions, CliError> {
-    let mut model_dir = None;
-    let mut add_bos = None;
-    let mut max_output_tokens = None;
-    let mut max_context_tokens = None;
-    let mut max_prompt_bytes = None;
-    let mut max_asset_bytes = None;
-    let mut max_runtime_bytes = None;
-
+    let mut args = Arguments::default();
     let mut arguments = arguments.into_iter();
     while let Some(flag) = arguments.next() {
         let flag = flag
             .to_str()
             .ok_or_else(|| CliError::Usage("option names must be UTF-8".into()))?;
-        match flag {
-            "--model-dir" => {
-                let path = next_value(&mut arguments, flag)?;
-                if path.is_empty() || model_dir.replace(PathBuf::from(path)).is_some() {
-                    return Err(CliError::Usage(
-                        "--model-dir must appear exactly once with a nonempty path".into(),
-                    ));
-                }
-            }
-            "--bos" => {
-                let value = next_value(&mut arguments, flag)?;
-                let value = value
-                    .to_str()
-                    .ok_or_else(|| CliError::Usage("--bos value must be UTF-8".into()))?;
-                let parsed = match value {
-                    "true" => true,
-                    "false" => false,
-                    _ => {
-                        return Err(CliError::Usage(
-                            "--bos must be exactly true or false".into(),
-                        ));
-                    }
-                };
-                if add_bos.replace(parsed).is_some() {
-                    return Err(CliError::Usage("--bos must appear exactly once".into()));
-                }
-            }
-            "--max-output-tokens" => {
-                assign_once(
-                    &mut max_output_tokens,
-                    parse_usize_option(
-                        "--max-output-tokens",
-                        &next_value(&mut arguments, flag)?,
-                        true,
-                    )?,
-                    "--max-output-tokens",
-                )?;
-            }
-            "--max-context-tokens" => {
-                assign_once(
-                    &mut max_context_tokens,
-                    parse_usize_option(
-                        "--max-context-tokens",
-                        &next_value(&mut arguments, flag)?,
-                        false,
-                    )?,
-                    "--max-context-tokens",
-                )?;
-            }
-            "--max-prompt-bytes" => {
-                assign_once(
-                    &mut max_prompt_bytes,
-                    parse_u64_option(
-                        "--max-prompt-bytes",
-                        &next_value(&mut arguments, flag)?,
-                        false,
-                    )?,
-                    "--max-prompt-bytes",
-                )?;
-            }
-            "--max-asset-bytes" => {
-                assign_once(
-                    &mut max_asset_bytes,
-                    parse_u64_option(
-                        "--max-asset-bytes",
-                        &next_value(&mut arguments, flag)?,
-                        false,
-                    )?,
-                    "--max-asset-bytes",
-                )?;
-            }
-            "--max-runtime-bytes" => {
-                assign_once(
-                    &mut max_runtime_bytes,
-                    parse_u64_option(
-                        "--max-runtime-bytes",
-                        &next_value(&mut arguments, flag)?,
-                        false,
-                    )?,
-                    "--max-runtime-bytes",
-                )?;
-            }
-            "--help" | "-h" => return Err(CliError::Usage(help_text().into())),
-            _ => {
-                return Err(CliError::Usage(format!(
-                    "unknown option {flag:?}\n\n{}",
-                    help_text()
-                )));
-            }
+        if matches!(flag, "--help" | "-h") {
+            return Err(CliError::Usage(help_text().into()));
         }
+        let value = arguments
+            .next()
+            .filter(|v| !v.is_empty() && !v.as_encoded_bytes().starts_with(b"--"))
+            .ok_or_else(|| CliError::Usage(format!("{flag} requires a following value")))?;
+        args.set(flag, value)?;
     }
 
-    let model_dir = model_dir
-        .ok_or_else(|| CliError::Usage("--model-dir is required\n\n".to_owned() + help_text()))?;
-    let add_bos =
-        add_bos.ok_or_else(|| CliError::Usage("--bos is required\n\n".to_owned() + help_text()))?;
-    let max_output_tokens = max_output_tokens.ok_or_else(|| {
-        CliError::Usage("--max-output-tokens is required\n\n".to_owned() + help_text())
+    let source = args.source.ok_or_else(|| {
+        CliError::Usage(format!(
+            "--model-dir or --gguf is required\n\n{}",
+            help_text()
+        ))
     })?;
-    let max_context_tokens = max_context_tokens.ok_or_else(|| {
-        CliError::Usage("--max-context-tokens is required\n\n".to_owned() + help_text())
-    })?;
-
-    let max_prompt_bytes = max_prompt_bytes.unwrap_or(DEFAULT_MAX_PROMPT_BYTES);
-    let max_asset_bytes = max_asset_bytes.unwrap_or(DEFAULT_MAX_ASSET_BYTES);
-    let max_runtime_bytes = max_runtime_bytes.unwrap_or(DEFAULT_MAX_RUNTIME_BYTES);
-
-    if max_runtime_bytes < max_asset_bytes {
+    let source = match (source, args.companion, args.companion_config) {
+        (ModelSource::Gguf(primary), Some(companion), config) => ModelSource::GgufPair {
+            primary,
+            companion,
+            config,
+        },
+        (source, None, None) => source,
+        (_, None, Some(_)) => {
+            return Err(CliError::Usage(
+                "--companion-config requires --companion".into(),
+            ));
+        }
+        _ => return Err(CliError::Usage("--companion requires --gguf".into())),
+    };
+    let input = args.input.unwrap_or(InputKind::Text);
+    let output = args.output.unwrap_or(OutputFormat::Text);
+    if input == InputKind::Text
+        && output == OutputFormat::Text
+        && (args.bos.is_none() || args.steps.is_none() || args.context.is_none())
+    {
         return Err(CliError::Usage(
-            "--max-runtime-bytes must be at least --max-asset-bytes".into(),
+            "plaintext generation requires --bos, --max-output-tokens and --max-context-tokens"
+                .into(),
         ));
     }
-
-    Ok(CliOptions {
-        model_dir,
-        add_bos,
-        max_output_tokens,
-        max_context_tokens,
-        max_prompt_bytes,
-        max_asset_bytes,
-        max_runtime_bytes,
-    })
+    if matches!(source, ModelSource::Directory(_)) && args.repack.is_some() {
+        return Err(CliError::Usage("--repack-int8 requires --gguf".into()));
+    }
+    let options = CliOptions {
+        source,
+        backend: args.backend.unwrap_or(Backend::Cpu),
+        input,
+        output,
+        repack_int8: args.repack.unwrap_or(false),
+        add_bos: args.bos.unwrap_or(false),
+        max_output_tokens: args.steps.unwrap_or(1),
+        max_context_tokens: args.context.unwrap_or(512),
+        max_prompt_bytes: args.prompt.unwrap_or(DEFAULT_MAX_PROMPT_BYTES),
+        max_asset_bytes: args.asset.unwrap_or(DEFAULT_MAX_ASSET_BYTES),
+        max_runtime_bytes: args.runtime.unwrap_or(DEFAULT_MAX_RUNTIME_BYTES),
+    };
+    options.validate()?;
+    Ok(options)
 }
 
-/// Returns the stable, plaintext-only command usage text.
+impl CliOptions {
+    fn validate(&self) -> Result<(), CliError> {
+        if self.add_bos && self.input != InputKind::Text {
+            return Err(CliError::Usage("--bos true requires text input".into()));
+        }
+        if self.input == InputKind::Codes
+            && !matches!(self.output, OutputFormat::Pcm | OutputFormat::Wav)
+        {
+            return Err(CliError::Usage(
+                "code input requires PCM or WAV output".into(),
+            ));
+        }
+        if self.repack_int8 && matches!(self.source, ModelSource::Directory(_)) {
+            return Err(CliError::Usage("--repack-int8 requires --gguf".into()));
+        }
+        if self.max_context_tokens == 0 || self.max_prompt_bytes == 0 || self.max_asset_bytes == 0 {
+            return Err(CliError::Usage(
+                "context and byte limits must be positive".into(),
+            ));
+        }
+        if self.max_runtime_bytes < self.max_asset_bytes {
+            return Err(CliError::Usage(
+                "--max-runtime-bytes must be at least --max-asset-bytes".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn parse_input_kind(value: &str) -> Result<InputKind, CliError> {
+    match value {
+        "text" => Ok(InputKind::Text),
+        "tokens" => Ok(InputKind::Tokens),
+        "mel" => Ok(InputKind::Mel),
+        "codes" => Ok(InputKind::Codes),
+        _ => Err(CliError::Usage(
+            "--input must be text, tokens, mel or codes".into(),
+        )),
+    }
+}
+
+fn parse_output_format(value: &str) -> Result<OutputFormat, CliError> {
+    match value {
+        "text" => Ok(OutputFormat::Text),
+        "logits" => Ok(OutputFormat::Logits),
+        "classes" => Ok(OutputFormat::Classes),
+        "pcm" => Ok(OutputFormat::Pcm),
+        "wav" => Ok(OutputFormat::Wav),
+        _ => Err(CliError::Usage(
+            "--output must be text, logits, classes, pcm or wav".into(),
+        )),
+    }
+}
+
+fn parse_backend(value: &str) -> Result<Backend, CliError> {
+    match value {
+        "cpu" => Ok(Backend::Cpu),
+        "cuda" => Ok(Backend::Cuda(0)),
+        _ => value
+            .strip_prefix("cuda:")
+            .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse().ok())
+            .map(Backend::Cuda)
+            .ok_or_else(|| CliError::Usage("--backend must be cpu, cuda or cuda:N".into())),
+    }
+}
+
+/// Command usage, endpoint formats and default limits.
 #[must_use]
 pub const fn help_text() -> &'static str {
-    "Usage: minifield-infer --model-dir PATH --bos true|false --max-output-tokens N \\\n     --max-context-tokens N [--max-prompt-bytes N] [--max-asset-bytes N] \\\n     [--max-runtime-bytes N]\n\n\
-Reads exactly one UTF-8 prompt from stdin through EOF and writes only generated plaintext to stdout.\n\
-PATH must contain config.json, model.safetensors, and tokenizer/tokenizer.json. No chat template is applied.\n\
-BOS insertion is controlled only by the required --bos option. EOS token ID 7 stops generation."
+    "Usage: minifield-infer (--model-dir DIR | --gguf FILE [--companion FILE [--companion-config FILE]])\n\
+     [--backend cpu|cuda|cuda:N]\n\
+     [--repack-int8 true|false] [--input text|tokens|mel|codes] [--output text|logits|classes|pcm|wav]\n\
+     [--bos true|false] [--max-output-tokens N] [--max-context-tokens N]\n\
+     [--max-prompt-bytes N] [--max-asset-bytes N] [--max-runtime-bytes N]\n\n\
+DIR contains config.json and model.safetensors. CPU is default; CUDA requires a Linux cuda build.\n\
+Repacking is opt-in and GGUF-only. The asset limit covers both GGUF files plus optional JSON (max 1 MiB).\n\
+Text input or output requires tokenizer/tokenizer.json in DIR or beside the primary GGUF.\n\
+Default text to text requires explicit BOS and both token limits. Reads strict UTF-8 through EOF; no template or newline.\n\
+Other modes default to no BOS, one generated step and at most 512 context positions. BOS is text input only.\n\
+JSON stdin: tokens [id,...], mel [[feature,...],...], codes [[index,...],...] in time order.\n\
+Logits/classes are raw last-position JSON score arrays. PCM is mono signed 16-bit little endian; WAV adds a header.\n\
+Output limits count generated tokens or predicted frames, not one-shot scores or directly supplied code frames.\n\
+Byte defaults: stdin 4 MiB, assets 512 MiB, runtime 2 GiB. Runtime must cover the asset limit.\n\
+Failures return nonzero with diagnostics on stderr."
 }
 
 /// Reads one strictly UTF-8 prompt up to the caller-provided bound, retaining all whitespace.
@@ -283,21 +416,20 @@ pub fn read_prompt(reader: impl Read, max_bytes: u64) -> Result<String, CliError
     String::from_utf8(bytes).map_err(|_| CliError::InvalidUtf8Prompt)
 }
 
-/// Loads local assets, runs greedy plaintext generation, and writes no envelope or newline.
+/// Run one prediction without networking, writing only the completed output.
 ///
 /// # Errors
-///
-/// Returns a checked error for local I/O, model/tokenizer admission, execution, or generation.
+/// Returns an error for invalid input, rejected assets, execution or I/O failure.
 pub fn run_with_io(
     options: &CliOptions,
     input: impl Read,
     output: &mut impl Write,
-) -> Result<GenerationResult, CliError> {
+) -> Result<Prediction, CliError> {
     run_with_reporter(options, input, output, |_| {})
 }
 
-/// Run one inference and pass its content-free terminal record to the host.
-/// Model loading failures are outside the inference boundary. The callback runs before stdout I/O.
+/// Report one content-free terminal record per inference, before stdout I/O.
+/// Asset admission is outside the inference boundary.
 ///
 /// # Errors
 /// Returns the same errors as [`run_with_io`].
@@ -305,74 +437,120 @@ pub fn run_with_reporter(
     options: &CliOptions,
     input: impl Read,
     output: &mut impl Write,
-    mut report: impl FnMut(serde_json::Value),
-) -> Result<GenerationResult, CliError> {
-    let prompt = read_prompt(input, options.max_prompt_bytes)?;
-    let tokenizer_bytes = read_file(
-        &options.model_dir.join("tokenizer").join("tokenizer.json"),
-        MAX_CONFIG_BYTES.saturating_mul(8),
-        "tokenizer.json",
-    )?;
-    let config_bytes = read_file(
-        &options.model_dir.join("config.json"),
-        MAX_CONFIG_BYTES,
-        "config.json",
-    )?;
-    let weight_bytes = read_file(
-        &options.model_dir.join("model.safetensors"),
-        options.max_asset_bytes,
-        "model.safetensors",
-    )?;
-    let tokenizer = Tokenizer::from_json_bytes(&tokenizer_bytes, TokenizerLimits::default())?;
-    let (mut executor, model) = load_cpu_executor(
-        options,
-        &config_bytes,
-        weight_bytes,
-        digest(&tokenizer_bytes),
-    )?;
-    let mut cancellation = NeverCancel;
-    let request = GenerationRequest {
-        prompt: &prompt,
-        add_bos: options.add_bos,
-        max_output_tokens: options.max_output_tokens,
-        max_context_tokens: options.max_context_tokens,
-        stop_token_ids: &[EOS_TOKEN_ID],
-        skip_special_tokens: true,
-        policy: GenerationPolicy::Greedy,
+    report: impl FnMut(serde_json::Value),
+) -> Result<Prediction, CliError> {
+    run_bounded(options, input, output, report, MAX_PENDING_POLLS)
+}
+
+fn run_bounded(
+    options: &CliOptions,
+    input: impl Read,
+    output: &mut impl Write,
+    report: impl FnMut(serde_json::Value),
+    text_poll_limit: usize,
+) -> Result<Prediction, CliError> {
+    options.validate()?;
+    let bytes = read_bounded(input, options.max_prompt_bytes, "stdin")?;
+    let limits = ResourceLimits {
+        max_allocation_bytes: options.max_runtime_bytes,
+        max_total_bytes: options.max_runtime_bytes,
+        max_pending_operations: 256,
     };
-    let mut measurement = Measurement::new(Mode::Autoregressive, executor.inference_work());
-    measurement.max_output_tokens = request.max_output_tokens;
-    let result = generate_observed(
-        &mut executor,
-        &tokenizer,
-        &request,
-        &mut cancellation,
-        &mut |progress, executor| match progress {
-            GenerationProgress::Tokenized(count) => measurement.tokenized(count),
-            GenerationProgress::Prefilled => measurement.prefilled(executor.inference_work()),
-            GenerationProgress::TokenEmitted => measurement.emitted(),
-        },
-    );
-    if let Ok(result) = &result {
-        measurement.stop_reason = match result.stop_reason {
-            StopReason::MaxOutputTokens => "output_limit",
-            StopReason::StopToken(_) => "end_token",
-            StopReason::ConstraintComplete => "constraint_complete",
-        };
-    }
-    report(measurement.finish(&model, executor.inference_work(), result.is_ok(), "cpu"));
-    let result = result?;
-    output
-        .write_all(result.text.as_bytes())
-        .map_err(|source| CliError::Io {
-            context: "writing generated plaintext to stdout".into(),
-            source,
-        })?;
-    output.flush().map_err(|source| CliError::Io {
-        context: "flushing generated plaintext to stdout".into(),
-        source,
-    })?;
+    let result = match options.backend {
+        Backend::Cpu => infer(
+            CpuBackend::new(BACKEND_OWNER, limits),
+            options,
+            &bytes,
+            report,
+            text_poll_limit,
+        ),
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        Backend::Cuda(ordinal) => {
+            let device =
+                minifield_backend_cuda::CudaBackend::new_on_device(BACKEND_OWNER, ordinal, limits)?;
+            infer(device, options, &bytes, report, text_poll_limit)
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        Backend::Cuda(_) => Err(CliError::Usage(
+            "CUDA requires a Linux build with the cuda feature".into(),
+        )),
+    }?;
+    result.write_to(options.output, output)?;
     Ok(result)
+}
+
+fn infer<B: EncoderOps>(
+    backend: B,
+    options: &CliOptions,
+    input: &[u8],
+    mut report: impl FnMut(serde_json::Value),
+    text_poll_limit: usize,
+) -> Result<Prediction, CliError> {
+    let identity = backend.identity();
+    let (name, hardware) = match (identity.kind, identity.ordinal, options.backend) {
+        (BackendKind::Cpu, 0, Backend::Cpu) => (
+            "cpu",
+            Hardware {
+                kind: "cpu",
+                vendor: None,
+                architecture: Some(match std::env::consts::ARCH {
+                    "aarch64" | "arm" => "arm",
+                    "x86_64" => "x64",
+                    other => other,
+                }),
+            },
+        ),
+        (BackendKind::Cuda, ordinal, Backend::Cuda(requested)) if ordinal == requested => (
+            "cuda",
+            Hardware {
+                kind: "gpu",
+                vendor: Some("nvidia"),
+                architecture: None,
+            },
+        ),
+        _ => {
+            return Err(CliError::Prediction(
+                "opened backend does not match the requested device",
+            ));
+        }
+    };
+    let (tokenizer, tokenizer_hash) = load_tokenizer(options)?;
+    let resident = load_bundle(backend, options, tokenizer_hash)?;
+    let model = Model::from_bundle(
+        resident.config(),
+        resident
+            .inventory()
+            .ok_or(CliError::Prediction("missing bundle inventory"))?,
+        [
+            resident.config_hash(),
+            resident.weights_hash(),
+            resident.tokenizer_hash(),
+        ],
+    );
+    let mut session = resident.open(SessionLimits {
+        max_tokens: resident.capabilities().max_tokens,
+    })?;
+    let mut measurement = Measurement::new(options.mode(), session.inference_work());
+    let result = prediction::predict(
+        &mut session,
+        &resident,
+        options,
+        tokenizer.as_ref(),
+        input,
+        &mut measurement,
+        text_poll_limit,
+    );
+    let work = session.inference_work();
+    // Closing cancels any unpublished operation, including after a failed decoder or poll limit.
+    let closed = session.close();
+    let result = result.and_then(|prediction| {
+        closed?;
+        Ok(prediction)
+    });
+    let mut record = measurement.finish(&model, work, result.is_ok(), name);
+    record["hardware"] = serde_json::json!(hardware);
+    report(record);
+    result
 }
 
 fn assign_once<T>(slot: &mut Option<T>, value: T, name: &str) -> Result<(), CliError> {
@@ -382,24 +560,13 @@ fn assign_once<T>(slot: &mut Option<T>, value: T, name: &str) -> Result<(), CliE
     Ok(())
 }
 
-fn next_value<I>(arguments: &mut I, flag: &str) -> Result<OsString, CliError>
-where
-    I: Iterator<Item = OsString>,
-{
-    arguments
-        .next()
-        .ok_or_else(|| CliError::Usage(format!("{flag} requires a following value")))
-}
-fn parse_usize_option(name: &str, value: &OsString, allow_zero: bool) -> Result<usize, CliError> {
+fn parse_usize_option(name: &str, value: &str, allow_zero: bool) -> Result<usize, CliError> {
     let value = parse_u64_option(name, value, allow_zero)?;
     usize::try_from(value)
         .map_err(|_| CliError::Usage(format!("{name} does not fit this platform's usize")))
 }
 
-fn parse_u64_option(name: &str, value: &OsString, allow_zero: bool) -> Result<u64, CliError> {
-    let value = value
-        .to_str()
-        .ok_or_else(|| CliError::Usage(format!("{name} value must be UTF-8")))?;
+fn parse_u64_option(name: &str, value: &str, allow_zero: bool) -> Result<u64, CliError> {
     if value.is_empty()
         || value.starts_with('+')
         || value.starts_with('-')
@@ -458,57 +625,95 @@ fn read_bounded(mut reader: impl Read, max_bytes: u64, label: &str) -> Result<Ve
     Ok(bytes)
 }
 
-fn load_cpu_executor(
+fn load_tokenizer(options: &CliOptions) -> Result<(Option<Tokenizer>, [u8; 32]), CliError> {
+    if options.input != InputKind::Text && options.output != OutputFormat::Text {
+        return Ok((None, [0; 32]));
+    }
+    let directory = match &options.source {
+        ModelSource::Directory(path) => path.as_path(),
+        ModelSource::Gguf(path) | ModelSource::GgufPair { primary: path, .. } => path
+            .parent()
+            .ok_or_else(|| CliError::Usage("GGUF requires a file path".into()))?,
+    };
+    let bytes = read_file(
+        &directory.join("tokenizer").join("tokenizer.json"),
+        MAX_CONFIG_BYTES * 8,
+        "tokenizer.json",
+    )?;
+    let tokenizer = Tokenizer::from_json_bytes(&bytes, TokenizerLimits::default())?;
+    Ok((Some(tokenizer), Sha256::digest(&bytes).into()))
+}
+
+fn load_bundle<B: EncoderOps>(
+    backend: B,
     options: &CliOptions,
-    config_bytes: &[u8],
-    weight_bytes: Vec<u8>,
     tokenizer_hash: [u8; 32],
-) -> Result<(Lfm2Executor<CpuBackend>, Model), CliError> {
-    let config_hash = digest(config_bytes);
-    let weight_hash = digest(&weight_bytes);
-    let request = Lfm2LoadRequest::discover(
-        config_bytes.to_owned(),
-        config_hash,
-        &weight_bytes,
-        weight_hash,
-        LoaderLimits {
+) -> Result<ResidentModel<B>, CliError> {
+    let admission = BundleOptions {
+        tokenizer_hash,
+        max_tokens: u64::try_from(options.max_context_tokens)
+            .map_err(|_| CliError::Limit("context token limit exceeds executor capacity".into()))?,
+        execution: SequenceExecutionOptions::default(),
+        loader: LoaderLimits {
             max_asset_bytes: options.max_asset_bytes,
-            max_header_bytes: MAX_CONFIG_BYTES,
+            max_header_bytes: match &options.source {
+                ModelSource::Directory(_) => MAX_CONFIG_BYTES,
+                // Embedded tokenizer tables are part of the bounded GGUF asset.
+                ModelSource::Gguf(_) | ModelSource::GgufPair { .. } => options.max_asset_bytes,
+            },
             max_source_tensor_bytes: options.max_asset_bytes,
             max_retained_host_bytes: loader_retained_host_bound(options.max_asset_bytes)?,
             max_tensor_name_bytes: 1024,
             max_tensors: 4096,
             max_rank: 4,
         },
-        None,
-    )?;
-    let model = Model::from_plan(
-        request.plan(),
-        request.quantization(),
-        [config_hash, weight_hash, tokenizer_hash],
-    );
-    let mut backend = CpuBackend::new(
-        CPU_BACKEND_OWNER,
-        ResourceLimits {
-            max_allocation_bytes: options.max_runtime_bytes,
-            max_total_bytes: options.max_runtime_bytes,
-            max_pending_operations: 256,
+    };
+    let source = match &options.source {
+        ModelSource::Directory(dir) => BundleSource::Safetensors {
+            config: read_file(&dir.join("config.json"), MAX_CONFIG_BYTES, "config.json")?,
+            weights: read_file(
+                &dir.join("model.safetensors"),
+                options.max_asset_bytes,
+                "model.safetensors",
+            )?,
         },
-    );
-    let mut provider = MemoryAssetProvider::new(weight_bytes, options.max_asset_bytes);
-    let mut task = Lfm2WeightLoadTask::begin(request)?;
-    let weights = drive_loader(&mut task, &mut provider, &mut backend)?;
-    let executor = Lfm2Executor::new(
-        backend,
-        weights,
-        Lfm2ExecutionLimits {
-            max_logical_tokens: u64::try_from(options.max_context_tokens).map_err(|_| {
-                CliError::Limit("--max-context-tokens does not fit executor capacity".into())
-            })?,
+        ModelSource::Gguf(path) => BundleSource::Gguf {
+            bytes: read_file(path, options.max_asset_bytes, "GGUF")?,
+            repack_int8: options.repack_int8,
         },
-    )
-    .map_err(CliError::from)?;
-    Ok((executor, model))
+        ModelSource::GgufPair {
+            primary,
+            companion,
+            config,
+        } => {
+            let mut remaining = options.max_asset_bytes;
+            let mut read = |path: &Path, cap, label: &str| -> Result<_, CliError> {
+                let bytes = read_file(path, remaining.min(cap), label)?;
+                remaining -= bytes.len() as u64;
+                Ok(bytes)
+            };
+            BundleSource::GgufPair {
+                bytes: read(primary, options.max_asset_bytes, "GGUF")?,
+                companion: read(companion, options.max_asset_bytes, "companion GGUF")?,
+                config: config
+                    .as_deref()
+                    .map(|path| read(path, MAX_CONFIG_BYTES, "companion config"))
+                    .transpose()?,
+                repack_int8: options.repack_int8,
+            }
+        }
+    };
+    let mut task = BundleLoadTask::new(Rc::new(RefCell::new(backend)), source, admission)?;
+    for _ in 0..MAX_PENDING_POLLS {
+        match task.poll_step() {
+            CompletionPoll::Pending => std::thread::yield_now(),
+            CompletionPoll::Ready(result) => return result.map_err(CliError::from),
+        }
+    }
+    task.cancel()?;
+    Err(CliError::Limit(
+        "model load exceeded bounded completion steps".into(),
+    ))
 }
 
 fn loader_retained_host_bound(max_asset_bytes: u64) -> Result<u64, CliError> {
@@ -516,30 +721,6 @@ fn loader_retained_host_bound(max_asset_bytes: u64) -> Result<u64, CliError> {
         .checked_mul(3)
         .and_then(|value| value.checked_add(MAX_CONFIG_BYTES))
         .ok_or_else(|| CliError::Limit("loader retained byte limit overflows u64".into()))
-}
-
-fn drive_loader(
-    task: &mut Lfm2WeightLoadTask<
-        minifield_engine_api::MemoryAssetRead,
-        minifield_backend_cpu::CpuCompletion<()>,
-        minifield_backend_cpu::CpuBuffer,
-    >,
-    provider: &mut MemoryAssetProvider,
-    backend: &mut CpuBackend,
-) -> Result<minifield_executor_core::Lfm2TypedWeights<minifield_backend_cpu::CpuBuffer>, CliError> {
-    for _ in 0..MAX_LOADER_STEPS {
-        match task.poll_step(provider, backend) {
-            LoaderPoll::Pending => {}
-            LoaderPoll::Ready(result) => return result.map_err(CliError::from),
-        }
-    }
-    Err(CliError::Limit(
-        "model loader exceeded bounded completion steps".into(),
-    ))
-}
-
-fn digest(bytes: &[u8]) -> [u8; 32] {
-    Sha256::digest(bytes).into()
 }
 
 #[cfg(test)]
@@ -565,7 +746,13 @@ mod tests {
             "16",
         ]))
         .unwrap_or_else(|error| panic!("complete explicit options should parse: {error}"));
-        assert_eq!(options.model_dir, PathBuf::from("bundle"));
+        assert_eq!(
+            options.source,
+            ModelSource::Directory(PathBuf::from("bundle"))
+        );
+        assert_eq!(options.backend, Backend::Cpu);
+        assert_eq!(options.input, InputKind::Text);
+        assert_eq!(options.output, OutputFormat::Text);
         assert!(options.add_bos);
         assert_eq!(options.max_output_tokens, 0);
         assert_eq!(options.max_context_tokens, 16);
@@ -626,6 +813,175 @@ mod tests {
             ])),
             Err(CliError::Usage(_))
         ));
+    }
+
+    #[test]
+    fn numeric_defaults_allow_explicit_device_and_gguf_repacking() {
+        let options = parse_args(arguments(&[
+            "--input",
+            "tokens",
+            "--output",
+            "logits",
+            "--gguf",
+            "weights.gguf",
+            "--repack-int8",
+            "true",
+            "--backend",
+            "cuda:2",
+        ]))
+        .unwrap_or_else(|error| panic!("machine options: {error}"));
+        assert_eq!(options.source, ModelSource::Gguf("weights.gguf".into()));
+        assert_eq!(options.backend, Backend::Cuda(2));
+        assert!(options.repack_int8);
+        assert!(!options.add_bos);
+        assert_eq!(options.max_context_tokens, 512);
+        assert_eq!(options.max_output_tokens, 1);
+        let options = parse_args(arguments(&[
+            "--input",
+            "codes",
+            "--output",
+            "wav",
+            "--model-dir",
+            "bundle",
+            "--backend",
+            "cuda",
+            "--bos",
+            "false",
+        ]))
+        .unwrap_or_else(|error| panic!("machine options: {error}"));
+        assert_eq!(options.backend, Backend::Cuda(0));
+        assert!(!options.repack_int8);
+    }
+
+    #[test]
+    fn rejects_incompatible_sources_modalities_and_duplicates() {
+        for flags in [
+            "--input tokens --output logits",
+            "--gguf a --model-dir b --input tokens",
+            "--model-dir a --model-dir b --input tokens",
+            "--gguf a --gguf b --input tokens",
+            "--model-dir a --repack-int8 false --input tokens",
+            "--model-dir a --companion b --input tokens",
+            "--model-dir a --companion-config b --input tokens",
+            "--gguf a --companion-config c --input tokens",
+            "--gguf a --companion b --companion b --input tokens",
+            "--gguf a --companion b --companion-config c --companion-config c --input tokens",
+            "--gguf a --input tokens --companion",
+            "--gguf a --companion b --input tokens --companion-config",
+            "--gguf a --input codes --output classes",
+            "--gguf a --input mel --output logits --bos true",
+            "--gguf a --input tokens --input tokens",
+            "--gguf a --output pcm --output wav",
+            "--gguf a --output logits --backend cpu --backend cpu",
+            "--gguf a --input tokens --repack-int8 false --repack-int8 true",
+            "--gguf a --input tokens --repack-int8 1",
+            "--gguf a --input waveform --output logits",
+            "--gguf a --input tokens --output scores",
+            "--gguf a --input tokens --max-asset-bytes 42 --max-runtime-bytes 41",
+            "--gguf a --input tokens --max-prompt-bytes 18446744073709551616",
+            "--gguf a --input tokens --max-context-tokens -1",
+            "--gguf a --input tokens --max-asset-bytes 0",
+            "--gguf a --input tokens --bos false --bos false",
+            "--gguf a --input tokens --backend",
+            "--gguf --input tokens",
+        ] {
+            assert!(
+                matches!(
+                    parse_args(flags.split_whitespace().map(OsString::from)),
+                    Err(CliError::Usage(_))
+                ),
+                "{flags}"
+            );
+        }
+        for device in [
+            "gpu",
+            "cpu:1",
+            "cuda:",
+            "cuda:+1",
+            "cuda:-1",
+            "cuda:4294967296",
+        ] {
+            assert!(
+                matches!(
+                    parse_args(arguments(&[
+                        "--gguf",
+                        "a",
+                        "--input",
+                        "tokens",
+                        "--backend",
+                        device
+                    ])),
+                    Err(CliError::Usage(_))
+                ),
+                "{device}"
+            );
+        }
+    }
+
+    #[test]
+    fn plaintext_poll_exhaustion_reports_failure_without_output()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::fs;
+
+        struct Bundle(PathBuf);
+        impl Drop for Bundle {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let path = std::env::temp_dir().join(format!("minifield-poll-{}", std::process::id()));
+        fs::create_dir(&path)?;
+        let bundle = Bundle(path);
+        fs::create_dir(bundle.0.join("tokenizer"))?;
+        for (name, bytes) in [
+            (
+                "model.safetensors",
+                include_bytes!(
+                    "../../executor-core/tests/fixtures/synthetic-hybrid-001-weights.safetensors"
+                )
+                .as_slice(),
+            ),
+            (
+                "config.json",
+                include_bytes!(
+                    "../../executor-core/tests/fixtures/synthetic-hybrid-001-config.json"
+                ),
+            ),
+            (
+                "tokenizer/tokenizer.json",
+                include_bytes!("../../text-generation/tests/compact_tokenizer.json"),
+            ),
+        ] {
+            fs::write(bundle.0.join(name), bytes)?;
+        }
+        let options = parse_args([
+            "--model-dir".into(),
+            bundle.0.clone().into_os_string(),
+            "--bos".into(),
+            "true".into(),
+            "--max-output-tokens".into(),
+            "3".into(),
+            "--max-context-tokens".into(),
+            "16".into(),
+        ])?;
+        let mut output = Vec::new();
+        let mut records = Vec::new();
+        // Even on CPU the first prefill poll stages work and returns Pending.
+        let result = run_bounded(
+            &options,
+            Cursor::new("a"),
+            &mut output,
+            |r| records.push(r),
+            1,
+        );
+        assert!(matches!(result, Err(CliError::Limit(_))));
+        assert!(output.is_empty());
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["status"], "failed");
+        assert_eq!(records[0]["error_code"], "execution_failed");
+        assert_eq!(records[0]["execution"]["tokens"]["output"], 0);
+        Ok(())
     }
 
     #[test]

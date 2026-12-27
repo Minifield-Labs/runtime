@@ -1,9 +1,10 @@
 //! Immutable execution views share checked operands; cursor state lives in `Session`.
 
 use super::{
-    BundleInventory, BundleOptions, ModelCapabilities, Session, SessionLimits,
+    BundleInventory, BundleOptions, ModelCapabilities, PrefixSharing, Session, SessionLimits,
     media::MediaWeights,
     schema::{BundlePlan, RootPlan},
+    shared_prefix::Domains,
 };
 use crate::{
     EncoderLimits, InferenceWork, ModelWeightPlan, SequenceClassifier, SequenceExecutionLimits,
@@ -137,7 +138,7 @@ impl<B: EncoderOps> Graph<B> {
 
     // Bind once per open: every append and checkpoint must use the same prefix
     // owner and cache geometry. Complete pointer requests have no causal cache.
-    fn session_view(self: &Rc<Self>, max_tokens: u64) -> Result<Rc<Self>> {
+    pub(super) fn session_view(self: &Rc<Self>, max_tokens: u64) -> Result<Rc<Self>> {
         let Some(root) = self
             .root()
             .filter(|_| max_tokens < self.capabilities.max_tokens)
@@ -363,6 +364,7 @@ impl<B: EncoderOps> Graph<B> {
 /// Checked, immutable resources shared by any number of sessions on their creating lane.
 pub struct ResidentModel<B: EncoderOps> {
     pub(crate) graph: Rc<Graph<B>>,
+    domains: Domains<B>,
     inventory: Option<BundleInventory>,
     tokenizer_hash: [u8; 32],
     resident_bytes: u64,
@@ -383,6 +385,7 @@ impl<B: EncoderOps> ResidentModel<B> {
         Ok(Self {
             resident_bytes: graph.owned_bytes()?,
             graph: Rc::new(graph),
+            domains: Domains::new(),
             inventory,
             tokenizer_hash,
         })
@@ -448,7 +451,18 @@ impl<B: EncoderOps> ResidentModel<B> {
         self.graph.capabilities()
     }
 
+    /// Open an isolated cursor without consulting other sessions' prefills.
     pub fn open(&self, limits: SessionLimits) -> Result<Session<B>> {
+        self.open_with_prefix_sharing(limits, PrefixSharing::Isolated)
+    }
+
+    /// Choose token-prefill sharing for the lifetime of this stepped session.
+    /// Explicit prefix operations do not participate in automatic sharing.
+    pub fn open_with_prefix_sharing(
+        &self,
+        limits: SessionLimits,
+        sharing: PrefixSharing,
+    ) -> Result<Session<B>> {
         if limits.max_tokens == 0 {
             return Err(ExecutorError::InvalidArgument(
                 "session requires a positive token limit",
@@ -460,7 +474,15 @@ impl<B: EncoderOps> ResidentModel<B> {
             ));
         }
         self.graph.validate_live()?;
-        Session::new(self.graph.session_view(limits.max_tokens)?, limits)
+        match sharing {
+            PrefixSharing::Isolated => {
+                Session::new(self.graph.session_view(limits.max_tokens)?, limits, None)
+            }
+            PrefixSharing::Resident => {
+                let domain = self.domains.acquire(&self.graph, limits.max_tokens)?;
+                Session::new(Rc::clone(&domain.graph), limits, Some(domain))
+            }
+        }
     }
 }
 

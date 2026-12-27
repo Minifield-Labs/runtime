@@ -25,6 +25,9 @@ pub const INSPECT: u8 = 3;
 pub const OPEN: u8 = 4;
 pub const PREFILL: u8 = 5;
 pub const GENERATE: u8 = 6;
+pub const SNAPSHOT: u8 = 7;
+pub const RESTORE: u8 = 8;
+pub const CANCEL: u8 = 9;
 pub const CLOSE: u8 = 10;
 pub const CREDIT: u8 = 11;
 pub const OK: u16 = 1;
@@ -82,8 +85,12 @@ impl Process {
         limits: &[(&str, u64)],
         total: usize,
         per_model: usize,
+        sharing: Option<&str>,
     ) -> Result<Self> {
         let mut cmd = command(socket);
+        if let Some(policy) = sharing {
+            cmd.arg("--prefix-sharing").arg(policy);
+        }
         for (device, bytes) in limits {
             cmd.arg("--memory-limit").arg(format!("{device}={bytes}"));
         }
@@ -122,8 +129,17 @@ impl Process {
 
 impl Server {
     pub fn start(limits: &[(&str, u64)], total: usize, per_model: usize) -> Result<Self> {
+        Self::with_sharing(limits, total, per_model, None)
+    }
+
+    fn with_sharing(
+        limits: &[(&str, u64)],
+        total: usize,
+        per_model: usize,
+        sharing: Option<&str>,
+    ) -> Result<Self> {
         let dir = Directory::new()?;
-        let process = Process::start(&dir.0.join("s"), limits, total, per_model)?;
+        let process = Process::start(&dir.0.join("s"), limits, total, per_model, sharing)?;
         // First real hardware use can include shader or kernel compilation.
         let timeout = if limits.iter().any(|&(device, _)| device != "cpu") {
             Duration::from_secs(120)
@@ -215,6 +231,101 @@ pub struct Client {
 }
 
 impl Client {
+    pub fn snapshot(&mut self, session: u64) -> Result<u64> {
+        let id = self.send(SNAPSHOT, session, &json!({}))?;
+        let reply = self.read()?;
+        reply.check(SNAPSHOT, id, session, OK);
+        let snapshot = number(&reply.body["snapshot_id"])?;
+        assert_ne!(snapshot, 0);
+        Ok(snapshot)
+    }
+
+    pub fn restore(&mut self, session: u64, snapshot: u64) -> Result {
+        self.ack(RESTORE, session, &json!({"snapshot_id":snapshot}))
+    }
+
+    pub fn generate(&mut self, session: u64, request: &Value) -> Result<Vec<Value>> {
+        let id = self.send(GENERATE, session, request)?;
+        let mut chunks = Vec::new();
+        for _ in 0..=number(&request["credits"])? {
+            let frame = self.read()?;
+            if frame.flags == CHUNK {
+                frame.check(GENERATE, id, session, CHUNK);
+                chunks.push(frame.body);
+            } else {
+                frame.ack(GENERATE, id, session);
+                return Ok(chunks);
+            }
+        }
+        Err("generation exceeded its credit budget".into())
+    }
+
+    pub fn scores(&mut self, session: u64, steps: usize) -> Result<Vec<Vec<f32>>> {
+        let chunks = self.generate(session, &advance("logits", u64::try_from(steps)?))?;
+        assert_eq!(chunks.len(), steps);
+        chunks.into_iter().map(logits).collect()
+    }
+
+    pub fn tokens(&mut self, session: u64, steps: usize) -> Result<Vec<u32>> {
+        let chunks = self.generate(session, &advance("tokens", u64::try_from(steps)?))?;
+        assert_eq!(chunks.len(), steps);
+        chunks
+            .into_iter()
+            .map(|c| Ok(u32::try_from(number(&c["token"])?)?))
+            .collect()
+    }
+
+    pub fn one_credit(&mut self, stream: Stream) -> Result<Vec<f32>> {
+        let grant = self.send(
+            CREDIT,
+            0,
+            &json!({"grants":[{"request_id":stream.id,"credits":1}]}),
+        )?;
+        let first = self.read()?;
+        let second = self.read()?;
+        let (control, chunk) = if first.id == grant {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        control.ack(CREDIT, grant, 0);
+        chunk.check(GENERATE, stream.id, stream.session, CHUNK);
+        self.inspect()?;
+        logits(chunk.body)
+    }
+
+    pub fn cancel(&mut self, stream: Stream) -> Result {
+        let id = self.send(CANCEL, 0, &json!({"request_id":stream.id}))?;
+        let first = self.read()?;
+        let second = self.read()?;
+        let (control, target) = if first.id == id {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        target.error(GENERATE, stream.id, stream.session, "cancelled");
+        control.ack(CANCEL, id, 0);
+        self.send_as(stream.id, CANCEL, 0, &json!({"request_id":stream.id}))?;
+        self.read()?.error(CANCEL, stream.id, 0, "not_found");
+        self.inspect()?;
+        Ok(())
+    }
+
+    pub fn wait_active(&mut self, name: &str, expected: usize) -> Result {
+        // There is no cross-client ordering before the reader reports EOF or a control.
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let report = self.inspect()?;
+            if model(&report, name)?["active_sessions"] == expected {
+                return Ok(());
+            }
+            assert!(
+                Instant::now() < deadline,
+                "session count never reached {expected}"
+            );
+        }
+    }
+
     pub fn connect(socket: &Path, timeout: Duration) -> Result<Self> {
         let io = UnixStream::connect(socket)?;
         io.set_read_timeout(Some(timeout))?;
@@ -387,6 +498,62 @@ impl Client {
     }
 }
 
+pub fn advance(output: &str, steps: u64) -> Value {
+    json!({"output":output,"max_steps":steps,"priority":"Live","credits":steps})
+}
+
+pub fn pcm(client: &mut Client, session: u64, request: &Value) -> Result<Vec<i16>> {
+    let mut samples = Vec::new();
+    for mut chunk in client.generate(session, request)? {
+        assert_eq!(chunk["sample_rate"], 8000);
+        let data: Vec<i16> = serde_json::from_value(chunk["pcm"].take())?;
+        assert!(!data.is_empty());
+        samples.extend(data);
+    }
+    assert!(!samples.is_empty());
+    Ok(samples)
+}
+
+pub fn replay_pcm(client: &mut Client, path: &Path, backend: &str) -> Result<Vec<i16>> {
+    let mut bundle = Bundle::new(true, false);
+    bundle.config["codec"] = json!({
+        "codebook_count":1,"codebook_size":4,"fsq_dim":2,"levels":[2,2],
+        "frame_stack":1,"n_fft":8,"hop_length":2,"sample_rate":8000
+    });
+    bundle.tensor("codec.input_proj.weight", &[WIDTH, 2]);
+    bundle.tensor("codec.output_proj.weight", &[10, WIDTH]);
+    bundle.save(path)?;
+    client.load("stream", path, backend)?;
+    let session = client.open("stream")?;
+    let rows: Vec<_> = (0..32_u32).map(|i| vec![i % 4]).collect();
+    let batch = json!({"codes":&rows[..16]});
+    let drain = json!({"output":"pcm","priority":"Live","credits":16});
+    let finish = json!({"output":"pcm","priority":"Live","credits":1,"finish":true});
+
+    client.prefill(session, &batch)?;
+    let mut actual = pcm(client, session, &drain)?;
+    let checkpoint = client.snapshot(session)?;
+    client.prefill(session, &batch)?;
+    let continuation = pcm(client, session, &drain)?;
+    let tail = pcm(client, session, &finish)?;
+    // The first hop starts inside the (FFT - hop) / 2 left trim. Later drains
+    // emit full hops, and only the explicit finish releases the matching tail.
+    assert_eq!(actual.len(), 29);
+    assert_eq!(continuation.len(), 32);
+    assert_eq!(tail.len(), 3);
+    client.restore(session, checkpoint)?;
+    client.prefill(session, &batch)?;
+    assert_eq!(pcm(client, session, &drain)?, continuation);
+    assert_eq!(pcm(client, session, &finish)?, tail);
+    client.reject(GENERATE, session, &finish, "invalid_request")?;
+
+    actual.extend(continuation);
+    actual.extend(tail);
+    client.close(session)?;
+    client.unload("stream")?;
+    Ok(actual)
+}
+
 pub fn logits(mut body: Value) -> Result<Vec<f32>> {
     let row: Vec<f32> = serde_json::from_value(body["logits"].take())?;
     assert_eq!(row.len(), VOCAB);
@@ -413,6 +580,179 @@ pub fn number(value: &Value) -> Result<u64> {
     value
         .as_u64()
         .ok_or_else(|| "expected unsigned integer".into())
+}
+
+const SLOTS: usize = 16;
+
+struct Branch {
+    client: Client,
+    session: u64,
+    saved: u64,
+}
+
+#[derive(Debug, PartialEq)]
+struct Continuation {
+    logits: Vec<Vec<u32>>,
+    tokens: Vec<u32>,
+}
+
+impl Branch {
+    fn new(server: &Server, prompt: &Value) -> Result<Self> {
+        let mut client = server.connect()?;
+        let session = client.open("shared")?;
+        client.prefill(session, prompt)?;
+        let saved = client.snapshot(session)?;
+        for _ in 1..64 {
+            assert_ne!(client.snapshot(session)?, saved);
+        }
+        client.reject(SNAPSHOT, session, &json!({}), "resource_limit")?;
+        Ok(Self {
+            client,
+            session,
+            saved,
+        })
+    }
+
+    fn continue_with(&mut self, token: usize) -> Result<Continuation> {
+        let input = json!({"tokens":[token]});
+        self.client.prefill(self.session, &input)?;
+        let logits = self
+            .client
+            .scores(self.session, 2)?
+            .into_iter()
+            .map(|row| row.into_iter().map(f32::to_bits).collect())
+            .collect();
+        let tokens = self.client.tokens(self.session, 2)?;
+        Ok(Continuation { logits, tokens })
+    }
+}
+
+fn owned(client: &mut Client, backend: &str) -> Result<u64> {
+    number(&device(&client.inspect()?, backend)?["resident_bytes"])
+}
+
+fn prefill_branches(
+    server: &Server,
+    monitor: &mut Client,
+    backend: &str,
+    shared: bool,
+) -> Result<Vec<Branch>> {
+    let ids: Vec<_> = (0..97).map(|i| i % VOCAB).collect();
+    let prompt = json!({"tokens":ids});
+    let baseline = owned(monitor, backend)?;
+    let mut branches = Vec::with_capacity(SLOTS);
+    let mut charge = 0;
+    for i in 0..SLOTS {
+        branches.push(Branch::new(server, &prompt)?);
+        let bytes = owned(monitor, backend)?;
+        if backend == "cpu" {
+            if i == 0 {
+                charge = bytes - baseline;
+                // Full attention alone has at least 97 visible K/V rows.
+                assert!(charge >= 97 * 2 * u64::try_from(WIDTH)? * 4);
+            }
+            let copies = if shared { 1 } else { u64::try_from(i + 1)? };
+            assert_eq!(bytes, baseline + copies * charge);
+        }
+    }
+    assert_eq!(
+        model(&monitor.inspect()?, "shared")?["active_sessions"],
+        SLOTS
+    );
+    monitor.reject(
+        OPEN,
+        0,
+        &json!({"model_id":"shared","limits":{}}),
+        "resource_limit",
+    )?;
+    Ok(branches)
+}
+
+fn run_branches(server: &Server, backend: &str, shared: bool) -> Result<Vec<Continuation>> {
+    let path = server.path("hybrid");
+    let mut bundle = Bundle::new(true, true);
+    bundle.config["max_position_embeddings"] = json!(128);
+    bundle.config["num_hidden_layers"] = json!(3);
+    bundle.config["layer_types"] = json!(["conv", "sliding_attention", "full_attention"]);
+    bundle.feed_forward("", 2, WIDTH);
+    bundle.attention("", 2);
+    bundle.save(&path)?;
+    let mut monitor = server.connect()?;
+    monitor.load("shared", &path, backend)?;
+    assert_eq!(model(&monitor.inspect()?, "shared")?["device"], backend);
+    let baseline = owned(&mut monitor, backend)?;
+    let mut branches = prefill_branches(server, &mut monitor, backend, shared)?;
+    let foreign = json!({"snapshot_id":branches[0].saved});
+    let peer = &mut branches[1];
+    peer.client
+        .reject(RESTORE, peer.session, &foreign, "not_found")?;
+    let mut controls = Vec::with_capacity(SLOTS);
+    let mut before = owned(&mut monitor, backend)?;
+    for (i, branch) in branches.iter_mut().enumerate() {
+        controls.push(branch.continue_with(i)?);
+        let after = owned(&mut monitor, backend)?;
+        if backend == "cpu" {
+            // Five writes fit the partial full-attention page and the wrapped
+            // four-row sliding page. Allow convolution, logits and sample too.
+            let max_delta = (32 + 4) * 2 * u64::try_from(WIDTH)? * 4 + 1024;
+            assert!(after > before && after - before <= max_delta);
+        }
+        before = after;
+    }
+    assert!(
+        controls
+            .windows(2)
+            .any(|pair| pair[0].logits != pair[1].logits)
+    );
+
+    // Lose the producing connection with an outstanding, credit-starved stream.
+    let mut producer = branches.remove(0);
+    let stream = producer.client.park(producer.session, 3, "Live")?;
+    producer.client.one_credit(stream)?;
+    producer.client.cancel(stream)?;
+    producer.client.park(producer.session, 2, "Live")?;
+    producer.client.inspect()?;
+    drop(producer);
+    monitor.wait_active("shared", SLOTS - 1)?;
+    for (i, mut branch) in (1..SLOTS).zip(branches).rev() {
+        branch
+            .client
+            .reject(RESTORE, branch.session, &foreign, "not_found")?;
+        for _ in 0..2 {
+            branch.client.restore(branch.session, branch.saved)?;
+            assert_eq!(branch.continue_with(i)?, controls[i]);
+        }
+        branch.client.close(branch.session)?;
+        branch
+            .client
+            .reject(SNAPSHOT, branch.session, &json!({}), "not_found")?;
+    }
+    monitor.wait_active("shared", 0)?;
+    if backend == "cpu" {
+        assert_eq!(owned(&mut monitor, backend)?, baseline);
+    }
+    monitor.unload("shared")?;
+    assert_eq!(monitor.inspect()?["models"], json!([]));
+    if backend == "cpu" {
+        assert_eq!(owned(&mut monitor, backend)?, 0);
+    }
+    Ok(controls)
+}
+
+pub fn shared_socket(backend: &str) -> Result {
+    let mut expected = None;
+    for policy in [None, Some("isolated"), Some("resident")] {
+        let server = Server::with_sharing(&[(backend, 512 << 20)], SLOTS, SLOTS, policy)?;
+        let controls = run_branches(&server, backend, policy == Some("resident"))?;
+        let samples = replay_pcm(&mut server.connect()?, &server.path("speech"), backend)?;
+        if let Some(reference) = &expected {
+            assert_eq!(&(controls, samples), reference);
+        } else {
+            expected = Some((controls, samples));
+        }
+        server.terminate()?;
+    }
+    Ok(())
 }
 
 pub const WIDTH: usize = 16;
@@ -487,26 +827,34 @@ impl Bundle {
         }
         let last = usize::from(hybrid);
         for layer in 0..=last {
-            let stem = format!("{prefix}model.layers.{layer}");
-            for role in ["operator_norm", "ffn_norm"] {
-                self.tensor(&format!("{stem}.{role}.weight"), &[WIDTH]);
-            }
-            for (role, shape) in [
-                ("w1", [intermediate, WIDTH]),
-                ("w2", [WIDTH, intermediate]),
-                ("w3", [intermediate, WIDTH]),
-            ] {
-                self.tensor(&format!("{stem}.feed_forward.{role}.weight"), &shape);
-            }
+            self.feed_forward(prefix, layer, intermediate);
         }
-        let stem = format!("{prefix}model.layers.{last}.self_attn");
+        self.attention(prefix, last);
+        config
+    }
+
+    fn feed_forward(&mut self, prefix: &str, layer: usize, intermediate: usize) {
+        let stem = format!("{prefix}model.layers.{layer}");
+        for role in ["operator_norm", "ffn_norm"] {
+            self.tensor(&format!("{stem}.{role}.weight"), &[WIDTH]);
+        }
+        for (role, shape) in [
+            ("w1", [intermediate, WIDTH]),
+            ("w2", [WIDTH, intermediate]),
+            ("w3", [intermediate, WIDTH]),
+        ] {
+            self.tensor(&format!("{stem}.feed_forward.{role}.weight"), &shape);
+        }
+    }
+
+    fn attention(&mut self, prefix: &str, layer: usize) {
+        let stem = format!("{prefix}model.layers.{layer}.self_attn");
         for role in ["q_proj", "k_proj", "v_proj", "out_proj"] {
             self.tensor(&format!("{stem}.{role}.weight"), &[WIDTH, WIDTH]);
         }
         for role in ["q_layernorm", "k_layernorm"] {
             self.tensor(&format!("{stem}.{role}.weight"), &[WIDTH]);
         }
-        config
     }
 
     pub fn save(&self, path: &Path) -> Result {

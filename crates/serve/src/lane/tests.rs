@@ -153,6 +153,7 @@ impl Client {
 
 fn open(id: &str, max_tokens: u64) -> Action {
     Action::Open {
+        sharing: minifield_executor_core::session::PrefixSharing::Isolated,
         model_id: id.into(),
         max_tokens,
     }

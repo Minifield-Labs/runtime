@@ -53,6 +53,8 @@ A source build (`cargo build --locked --release -p minifield-serve`) includes CP
 
 Only give trusted clients access to the `0600` socket: they can supply paths readable by the server and manage the shared registry. The server doesn't authorize application users.
 
+By default, independent sessions don't reuse one another's prompts. Add `--prefix-sharing resident` only if all clients may learn about matching prompts through timing or memory usage. This lets sessions on the same loaded model reuse matching token prefills without sharing mutable state or snapshot IDs. Use `--prefix-sharing isolated` to select the default explicitly.
+
 Use the [version 1 socket protocol](docs/serve-protocol.md) to `Load` a server-local bundle directory or GGUF file under a client-chosen ID. Model options belong in the framed request, not on the server command line. For example, the `Load` payload for a split bundle with INT8 repacking is:
 
 ```json

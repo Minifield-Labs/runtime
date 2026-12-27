@@ -4,6 +4,7 @@ use super::{Sampling, sampling::shuffle};
 use crate::{
     ForwardTask, SequenceExecutor,
     session::{
+        checkpoint::HiddenRow,
         media::{MediaTask, MediaWeights},
         schema::PredictorConfig,
     },
@@ -12,7 +13,7 @@ use minifield_engine_api::{
     AllocationClass, CompletionPoll, DType, EncoderOps, ExecutorError, InferenceCompletion,
     RectCopy2d, Result, Shape,
 };
-use std::{ops::Range, rc::Rc};
+use std::{ops::Range, rc::Rc, sync::Arc};
 
 #[cfg(test)]
 mod tests;
@@ -132,8 +133,8 @@ impl<B: EncoderOps> MaskedCodePredictor<B> {
 
     pub(crate) fn begin(
         &self,
-        hidden: Rc<[f32]>,
-        history: Rc<Vec<Vec<u32>>>,
+        hidden: HiddenRow,
+        history: Arc<Vec<Vec<u32>>>,
         sampling: Sampling,
         mut rng: u64,
     ) -> Result<PredictTask<B>> {
@@ -316,7 +317,7 @@ pub(crate) struct PredictedFrame {
 
 pub(crate) struct PredictTask<B: EncoderOps> {
     model: Rc<Model<B>>,
-    history: Rc<Vec<Vec<u32>>>,
+    history: Arc<Vec<Vec<u32>>>,
     sampling: Sampling,
     rng: u64,
     // Only indices in order[..revealed] have a code. Other slots are never read.
@@ -329,7 +330,7 @@ pub(crate) struct PredictTask<B: EncoderOps> {
 }
 
 enum Stage<B: EncoderOps> {
-    Project(Rc<[f32]>),
+    Project(HiddenRow),
     Input(MediaTask<B>),
     Sequence,
     Score(Vec<f32>),

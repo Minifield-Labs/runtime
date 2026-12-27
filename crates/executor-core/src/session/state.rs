@@ -1,14 +1,19 @@
 //! Session-private committed state. A checkpoint owns immutable prefix handles, never
 //! a list of instructions to replay on a mutable model.
 
-use super::{Graph, SessionLimits, SnapshotId, Views, step::Operation};
+use super::{
+    Graph, SessionLimits, SnapshotId, Views,
+    checkpoint::{FrozenStatePayload, HiddenRow},
+    shared_prefix::{Domain, Record},
+    step::Operation,
+};
 use crate::{
-    ForwardOutput, PointerOutput, SequenceExecutor, SequencePrefix,
+    ForwardOutput, SequenceExecutor, SequencePrefix,
     audio::AudioEncoder,
     codec::{DecoderState, FsqWaveformDecoder},
 };
 use minifield_engine_api::{EncoderOps, ExecutorError, Result};
-use std::{cell::Cell, collections::HashMap, rc::Rc};
+use std::{cell::Cell, collections::HashMap, rc::Rc, sync::Arc};
 
 thread_local! {
     // The creating lane owns every graph, task and session. IDs are never recycled,
@@ -17,7 +22,6 @@ thread_local! {
 }
 
 pub(super) struct MelSegment<B: EncoderOps> {
-    pub frames: Rc<Vec<Vec<f32>>>,
     pub total: usize,
     pub root_edge: Option<SequencePrefix<B>>,
     pub audio_edge: Option<SequencePrefix<B>>,
@@ -27,12 +31,9 @@ pub(super) struct MelSegment<B: EncoderOps> {
 pub(super) struct State<B: EncoderOps> {
     pub position: u64,
     pub prefix: Option<SequencePrefix<B>>,
-    pub hidden: Rc<[f32]>,
-    pub scores: Rc<Vec<f32>>,
+    pub payload: Arc<FrozenStatePayload>,
+    pub record: Option<Rc<Record<B>>>,
     pub mel: Option<MelSegment<B>>,
-    pub pointer: Option<Rc<PointerOutput>>,
-    pub history: Rc<Vec<Vec<u32>>>,
-    pub queue: Rc<Vec<Vec<u32>>>,
     pub cursor: usize,
     pub decoder: Option<DecoderState<B>>,
     pub rng: u64,
@@ -71,12 +72,9 @@ impl<B: EncoderOps> State<B> {
         Self {
             position: 0,
             prefix: None,
-            hidden: Rc::default(),
-            scores: Rc::default(),
+            payload: Arc::default(),
+            record: None,
             mel: None,
-            pointer: None,
-            history: Rc::default(),
-            queue: Rc::default(),
             cursor: 0,
             decoder: None,
             rng: 0,
@@ -91,7 +89,6 @@ impl<B: EncoderOps> State<B> {
         let mel = if let Some(segment) = &self.mel {
             let nested = graph.audio.as_ref().and_then(AudioEncoder::sequence);
             Some(MelSegment {
-                frames: Rc::clone(&segment.frames),
                 total: segment.total,
                 root_edge: transfer.prefix(root, segment.root_edge.as_ref())?,
                 audio_edge: transfer.prefix(nested, segment.audio_edge.as_ref())?,
@@ -108,12 +105,9 @@ impl<B: EncoderOps> State<B> {
         Ok(Self {
             position: self.position,
             prefix,
-            hidden: Rc::clone(&self.hidden),
-            scores: Rc::clone(&self.scores),
+            payload: Arc::clone(&self.payload),
+            record: self.record.clone(),
             mel,
-            pointer: self.pointer.clone(),
-            history: Rc::clone(&self.history),
-            queue: Rc::clone(&self.queue),
             cursor: self.cursor,
             decoder,
             rng: self.rng,
@@ -124,15 +118,16 @@ impl<B: EncoderOps> State<B> {
 
     pub fn set_root(&mut self, result: ForwardOutput<B>, width: usize) {
         self.prefix = result.prefix;
-        // The immutable root's output selection is the same at every boundary.
+        self.record = None;
+        self.mel = None;
+        let payload = Arc::make_mut(&mut self.payload);
+        payload.mel_frames = None;
         if !result.scores.is_empty() {
-            self.scores = Rc::new(result.scores);
+            payload.scores = Arc::new(result.scores);
         }
         if !result.hidden.is_empty() {
-            let start = result.hidden.len().saturating_sub(width);
-            self.hidden = Rc::from(&result.hidden[start..]);
+            payload.hidden = HiddenRow::last(result.hidden, width);
         }
-        self.mel = None;
         self.token_eos = false;
         self.frame_eos = false;
     }
@@ -142,6 +137,7 @@ impl<B: EncoderOps> State<B> {
 /// and the stepped interface are mutually exclusive within a session.
 pub struct Session<B: EncoderOps> {
     pub(super) graph: Rc<Graph<B>>,
+    pub(super) domain: Option<Rc<Domain<B>>>,
     pub(super) views: Views<B>,
     pub(super) limits: SessionLimits,
     pub(super) state: State<B>,
@@ -151,10 +147,15 @@ pub struct Session<B: EncoderOps> {
 }
 
 impl<B: EncoderOps> Session<B> {
-    pub(super) fn new(graph: Rc<Graph<B>>, limits: SessionLimits) -> Result<Self> {
+    pub(super) fn new(
+        graph: Rc<Graph<B>>,
+        limits: SessionLimits,
+        domain: Option<Rc<Domain<B>>>,
+    ) -> Result<Self> {
         Ok(Self {
             views: Views::new(&graph, limits)?,
             graph,
+            domain,
             limits,
             state: State::empty(),
             pending: None,

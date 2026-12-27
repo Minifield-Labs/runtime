@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap, io, os::unix::net::UnixStream, path::PathBuf, sync::mpsc::SyncSender,
 };
 
-use minifield_executor_core::session::{GenerateParams, InputChunk, SessionStep};
+use minifield_executor_core::session::{GenerateParams, InputChunk, PrefixSharing, SessionStep};
 
 use crate::wire::{Adapter, Device, Fault, Frame, LoadSource, Rejection, Request};
 
@@ -16,6 +16,7 @@ pub(crate) struct Config {
     pub limits: BTreeMap<Device, u64>,
     pub max_sessions: usize,
     pub max_sessions_per_model: usize,
+    pub prefix_sharing: PrefixSharing,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -41,6 +42,7 @@ pub(crate) enum Action {
     Open {
         model_id: String,
         max_tokens: u64,
+        sharing: PrefixSharing,
     },
     Prefill(InputChunk),
     Generate(GenerateParams),

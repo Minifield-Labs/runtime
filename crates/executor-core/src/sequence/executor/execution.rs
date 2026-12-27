@@ -3,8 +3,9 @@
 
 use super::{
     ExecutorError, InferenceOps, LayerCache, LayerKind, LayerWeightRole as Role, ModelContext,
-    ModelTypedWeights, ModelWeightRole, NormStyle, PrefixStorage, RectCopy2d, ResolvedWeight,
+    ModelTypedWeights, ModelWeightRole, NormStyle, PrefixStorage, Rc, RectCopy2d, ResolvedWeight,
     Result, SequenceLut2Mode, Shape, TokenId, TokenIds, layer_role,
+    paged_attention::causal_attention,
     scratch::{Scratch, compute, compute_pair},
     shape,
     storage::overwrite_cache,
@@ -129,6 +130,10 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
         positions: &'a [u64],
         rows: u64,
     ) -> Self {
+        if scratch.attention_rows == 0 && !positions.is_empty() {
+            // Admission checked this absolute end before creating positions.
+            scratch.attention_rows = context.attention_rows(state.length + rows, rows);
+        }
         Self {
             backend,
             weights: &context.weights,
@@ -394,6 +399,9 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
                             "expected convolution history",
                         ));
                     };
+                    let history = Rc::get_mut(history).ok_or(ExecutorError::BackendFailure(
+                        "shared convolution destination",
+                    ))?;
                     b.gated_short_convolution(out, input, kernel, &mut history.buffer, spec)
                 }
                 Mode::Complete { segments, ops } => {
@@ -631,85 +639,6 @@ fn linear<B: InferenceOps>(
     }
 }
 
-/// A sliding layer has a bounded persistent tail and a separate working cache
-/// exactly large enough for that tail plus this chunk. `RoPE` already used absolute
-/// positions; only the attention kernel sees a compacted local offset.
-fn causal_attention<B: InferenceOps>(
-    backend: &mut B,
-    scratch: &mut Scratch<B::Buffer>,
-    layer: &mut LayerCache<B>,
-    [query, key, value]: [usize; 3],
-    extent: Shape,
-    spec: GqaSpec,
-) -> Result<usize> {
-    let LayerCache::Attention {
-        key: keys,
-        value: values,
-        length,
-    } = layer
-    else {
-        return Err(ExecutorError::InvalidArgument("expected attention cache"));
-    };
-    let total = length
-        .checked_add(extent.dim(0)?)
-        .ok_or(ExecutorError::Overflow(
-            "attention working extent overflows u64",
-        ))?;
-    // No compaction is needed while every appended row will survive. In a
-    // multi-step append, this also avoids parking a differently sized working
-    // pair for each successive length before the first wrap.
-    let retained = spec
-        .window_size()
-        .map_or(total, |window| total.min(u64::from(window - 1)));
-    if retained == total {
-        return compute(backend, scratch, extent, |b, out, s| {
-            b.causal_gqa(
-                out,
-                s.buffer(query)?,
-                s.buffer(key)?,
-                s.buffer(value)?,
-                &mut keys.buffer,
-                &mut values.buffer,
-                length,
-                spec,
-            )
-        });
-    }
-    let width = spec.key_value_heads().packed_width()?;
-    let cache_shape = shape(total, width)?;
-    let (output, (work_key, work_value)) =
-        scratch.record(backend, extent, |backend, out, scratch| {
-            compute_pair(backend, scratch, [cache_shape; 2], |b, k, v, s| {
-                if *length > 0 {
-                    let active = RectCopy2d::new(0, 0, 0, 0, *length, width);
-                    b.copy_rect_2d(k, &keys.buffer, active)?;
-                    b.copy_rect_2d(v, &values.buffer, active)?;
-                }
-                let mut local = *length;
-                b.causal_gqa(
-                    out,
-                    s.buffer(query)?,
-                    s.buffer(key)?,
-                    s.buffer(value)?,
-                    k,
-                    v,
-                    &mut local,
-                    spec,
-                )?;
-                if retained > 0 {
-                    let tail = RectCopy2d::new(total - retained, 0, 0, 0, retained, width);
-                    b.copy_rect_2d(&mut keys.buffer, k, tail)?;
-                    b.copy_rect_2d(&mut values.buffer, v, tail)?;
-                }
-                *length = retained;
-                Ok(())
-            })
-        })?;
-    scratch.release(work_key)?;
-    scratch.release(work_value)?;
-    Ok(output)
-}
-
 fn last_row<B: InferenceOps>(
     backend: &mut B,
     scratch: &mut Scratch<B::Buffer>,
@@ -750,15 +679,19 @@ pub(super) fn score<B: InferenceOps>(
         normalized
     };
     if state.next_logits.is_none() {
-        state.next_logits = Some(overwrite_cache(
+        state.next_logits = Some(Rc::new(overwrite_cache(
             backend,
             shape(1, u64::from(context.weights.output_width()))?,
-        )?);
+        )?));
     }
-    let logits = state
-        .next_logits
-        .as_mut()
-        .ok_or(ExecutorError::BackendFailure("missing score destination"))?;
+    let logits =
+        state
+            .next_logits
+            .as_mut()
+            .and_then(Rc::get_mut)
+            .ok_or(ExecutorError::BackendFailure(
+                "missing private score destination",
+            ))?;
     linear(
         backend,
         &mut logits.buffer,
@@ -783,10 +716,9 @@ pub(super) fn append_tokens<B: InferenceOps>(
     let rows = tokens.len() as u64;
     let base = state.length;
     let length = context.checked_length(base, rows)?;
-    state
-        .history
-        .try_reserve(tokens.len())
-        .map_err(|_| ExecutorError::ResourceLimit("token history allocation failed"))?;
+    if !scratch.discard_cache {
+        state.reserve_tokens(tokens.len())?;
+    }
     let positions = positions(context.config(), base, rows)?;
     let normalized = Recorder::causal(context, backend, scratch, state, &positions, rows)
         .advance(&mut None, Input::Tokens(ids), false, usize::MAX)?
@@ -795,8 +727,10 @@ pub(super) fn append_tokens<B: InferenceOps>(
         score(context, backend, state, scratch, normalized, 1)?;
     }
     scratch.release(normalized)?;
-    state.history.extend_from_slice(tokens);
-    state.length = length;
+    if !scratch.discard_cache {
+        state.tokens_mut()?.extend_from_slice(tokens);
+        state.length = length;
+    }
     let mut work = context.work.get();
     work.record(
         context.config(),

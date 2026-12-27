@@ -69,6 +69,57 @@ fn automatic_cache_keeps_a_tail_and_counts_only_the_required_passes() {
 }
 
 #[test]
+fn cow_cached_classifier_reuses_multi_page_head_without_retaining_choice_tails() {
+    let (backend, weights) = load(classifier_weights(), Some(3));
+    let mut classifier = SequenceClassifier::new(
+        backend,
+        weights,
+        SequenceExecutionLimits {
+            max_logical_tokens: 96,
+        },
+    )
+    .expect("classifier");
+    let mut ids: Vec<u32> = (1..=29).cycle().take(66).collect();
+    let original = ready(
+        classifier
+            .classify_cached(TokenChunk::all(&ids))
+            .expect("build"),
+    );
+    let retained = classifier.resource_report().expect("base").cache_bytes;
+    assert_eq!(retained, (96 * 2 * 8 + 2 * 16) * 4);
+    for token in [17, 4, 8] {
+        ids[65] = token;
+        let control = ready(classifier.classify(TokenChunk::all(&ids)).expect("full"));
+        let mut cached = classifier
+            .classify_cached(TokenChunk::all(&ids))
+            .expect("cached");
+        assert_eq!(cached.cache_stats().reused_tokens, 65);
+        let scores = loop {
+            if let CompletionPoll::Ready(result) = cached.poll_step() {
+                break result.expect("tail");
+            }
+        };
+        drop(cached);
+        assert_eq!(scores.len(), CLASSES.len());
+        for (&a, &b) in scores.iter().zip(&control) {
+            assert!((a - b).abs() < 1e-5);
+        }
+        if token == 8 {
+            assert!(
+                scores
+                    .iter()
+                    .zip(&original)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
+        assert_eq!(
+            classifier.resource_report().expect("released").cache_bytes,
+            retained
+        );
+    }
+}
+
+#[test]
 fn cancelled_rebuild_and_invalid_inputs_preserve_the_published_cache() {
     let (backend, weights) = load(classifier_weights(), Some(3));
     let mut classifier = SequenceClassifier::new(

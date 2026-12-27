@@ -71,8 +71,8 @@ pub trait TokenExecutor {
     /// A successful append publishes a new immutable prefix. The input snapshot is never
     /// mutated: callers replace it only after this completion is ready.
     type Append: InferenceCompletion<Output = Self::Prefix>;
-    /// A fork copies backend-resident state asynchronously before publishing an independent
-    /// prefix snapshot.
+    /// A fork publishes a logically independent prefix. Immutable backend storage
+    /// may be shared until a branch writes to it.
     type Fork: InferenceCompletion<Output = Self::Prefix>;
     type Scores: InferenceCompletion<Output = Vec<CandidateScore>>;
     type Logits: InferenceCompletion<Output = Vec<f32>>;

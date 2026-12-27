@@ -1,12 +1,11 @@
 //! Validated construction and optional packed execution policy.
 
 use super::{
-    AllocationClass, AppendChoiceTask, Cell, ExecutorError, FenceRetirement, HashMap, InferenceOps,
-    LayerKind, LayerWeightRole, ModelContext, ModelTypedWeights, ModelWeightRole, NormStyle,
+    AppendChoiceTask, Cell, ExecutorError, FenceRetirement, HashMap, InferenceOps, LayerKind,
+    LayerWeightRole, ModelContext, ModelTypedWeights, ModelWeightRole, NormStyle,
     PrefillChoiceTask, PrefixTask, Rc, RefCell, ResolvedWeight, Result, SequenceExecutionLimits,
     SequenceExecutionOptions, SequenceExecutor, SequenceLut2Mode, SequenceModelConfig,
-    SequencePrefix, TokenChoiceExecutor, TokenChunk, TokenId, TokenIds, WeightFormat, allocate,
-    allocate_empty, append_tokens, layer_role, scratch::Scratch, shape,
+    SequencePrefix, TokenChoiceExecutor, TokenChunk, TokenId, WeightFormat, layer_role,
 };
 use minifield_engine_api::{BackendCapabilities, DType, OperationKind as Op};
 
@@ -81,8 +80,11 @@ impl<B: InferenceOps> SequenceExecutor<B> {
                     unfenced_buffers: RefCell::new(Vec::new()),
                     unfenced_prefixes: RefCell::new(Vec::new()),
                     abandoned_prefixes: RefCell::new(Vec::new()),
+                    abandoned_shared: RefCell::default(),
+                    unfenced_shared: RefCell::default(),
                     lut2_codes: lut2.codes,
                     lut2_mode: Cell::new(options.lut2_mode),
+                    policy_epoch: RefCell::default(),
                     skipped_lut2_roles: lut2.skipped_roles,
                 }),
             }),
@@ -190,7 +192,13 @@ impl<B: InferenceOps> SequenceExecutor<B> {
     /// This selects among streams admitted by the construction policy; it never repacks.
     /// Unavailable streams keep using the raw kernels.
     pub fn set_lut2_mode(&self, mode: SequenceLut2Mode) {
-        self.context.lut2_mode.set(mode);
+        if self.context.lut2_mode.replace(mode) != mode {
+            self.context.policy_epoch.replace(Rc::new(()));
+        }
+    }
+
+    pub(crate) fn policy_epoch(&self) -> Rc<()> {
+        Rc::clone(&self.context.policy_epoch.borrow())
     }
 
     /// The active LUT2 dispatch mode.
@@ -237,53 +245,7 @@ impl<B: InferenceOps> SequenceExecutor<B> {
         self.context.validate_backend()?;
         self.context
             .validate_rows(tokens.len() as u64, Some(0), false)?;
-        let count = u64::try_from(token_ids.len())
-            .map_err(|_| ExecutorError::Overflow("choice token count exceeds u64"))?;
-        let mut backend = self.context.borrow_backend()?;
-        let mut staged = allocate_empty(&self.context, &mut *backend)?;
-        let mut scratch = Scratch::default();
-        let mut gathered = allocate(&mut *backend, shape(1, count)?, AllocationClass::Scratch)?;
-        let recorded = (|| -> Result<B::Readback> {
-            append_tokens(
-                &self.context,
-                &mut *backend,
-                &mut staged,
-                &tokens,
-                TokenIds::Host(&tokens),
-                true,
-                &mut scratch,
-            )?;
-            let Some(logits) = staged.next_logits.as_ref() else {
-                return Err(ExecutorError::BackendFailure(
-                    "choice prefill produced no logits boundary",
-                ));
-            };
-            backend.gather_columns(&mut gathered.buffer, &logits.buffer, token_ids)?;
-            backend.read_f32_async(&gathered.buffer)
-        })();
-        let readback = match recorded {
-            Ok(readback) => readback,
-            Err(error) => {
-                // Recorded work may be live in a pending device queue without a
-                // completion boundary; retain every owned buffer rather than
-                // dropping it into an unknown device state.
-                let mut scratch = scratch.into_buffers();
-                scratch.push(gathered.buffer);
-                scratch.extend(staged.into_buffers());
-                drop(backend);
-                self.context.quarantine_unfenced(scratch, Vec::new());
-                return Err(error);
-            }
-        };
-        drop(backend);
-        Ok(PrefillChoiceTask::new(
-            Rc::clone(&self.context),
-            staged,
-            gathered,
-            scratch.into_buffers(),
-            readback,
-            token_ids.len(),
-        ))
+        PrefillChoiceTask::record(Rc::clone(&self.context), None, &tokens, token_ids)
     }
 
     pub(super) fn accepted_tokens(&self, input: TokenChunk<'_>, base: u64) -> Result<Vec<TokenId>> {

@@ -92,6 +92,21 @@ fn independent_open_limits_bound_live_and_snapshotted_kv_over_one_weight_set() {
 }
 
 #[test]
+fn cow_full_pages_charge_only_touched_rows_and_clip_the_final_page() {
+    let (model, lane) = constrained(Fixture::text(), 8192);
+    let mut s = model.open(SessionLimits { max_tokens: 35 }).expect("short");
+    prefill(&mut s, InputChunk::Tokens(vec![1; 32]));
+    let first = lane.borrow().resource_report().cache_bytes;
+    assert!((32 * 32..=prefix_budget(32, 4)).contains(&first));
+    let boundary = s.snapshot().expect("full page");
+    prefill(&mut s, InputChunk::Tokens(vec![2; 3]));
+    let extra = lane.borrow().resource_report().cache_bytes - first;
+    assert!((3 * 32..=prefix_budget(3, 4)).contains(&extra));
+    s.restore(boundary).expect("release tail");
+    assert_eq!(lane.borrow().resource_report().cache_bytes, first);
+}
+
+#[test]
 fn sliding_cache_is_bounded_by_both_open_limit_and_window() {
     let mut fixture = Fixture::text();
     fixture.config["layer_types"] = json!(["sliding_attention"]);

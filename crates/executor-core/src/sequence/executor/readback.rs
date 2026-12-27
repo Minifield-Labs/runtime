@@ -1,8 +1,10 @@
 //! Bounded logit and choice readback tasks.
 
 use super::{
-    CompletionPoll, ExecutorError, InferenceCompletion, InferenceOps, ModelContext, PrefixStorage,
-    Rc, Result, SequencePrefix, Tensor,
+    CompletionPoll, ExecutorError, InferenceCompletion, InferenceOps, ModelContext, Rc, Result,
+    SequencePrefix, Tensor, TokenId, TokenIds, append_tokens,
+    prefix_task::{CopyState, Submission},
+    shape,
 };
 
 /// Nonblocking host-visible final logits. The prefix remains retained until readback is terminal.
@@ -192,176 +194,125 @@ impl<B: InferenceOps> InferenceCompletion for ChoiceLogitsTask<B> {
 /// K f32 values ever cross to the host. No prefix is published and no greedy
 /// sample is computed.
 pub struct PrefillChoiceTask<B: InferenceOps> {
-    context: Rc<ModelContext<B>>,
-    staged: Option<PrefixStorage<B>>,
-    gathered: Option<Tensor<B>>,
-    scratch: Vec<B::Buffer>,
+    // Fields drop in declaration order. Free the pending readback slot before
+    // submission abandonment requests its retirement fence.
     readback: Option<B::Readback>,
+    submission: Submission<B>,
     expected: usize,
-    terminal: bool,
 }
 
 impl<B: InferenceOps> PrefillChoiceTask<B> {
-    pub(super) fn new(
+    pub(super) fn record(
         context: Rc<ModelContext<B>>,
-        staged: PrefixStorage<B>,
-        gathered: Tensor<B>,
-        scratch: Vec<B::Buffer>,
-        readback: B::Readback,
-        expected: usize,
-    ) -> Self {
-        Self {
-            context,
-            staged: Some(staged),
-            gathered: Some(gathered),
-            scratch,
-            readback: Some(readback),
-            expected,
-            terminal: false,
+        source: Option<SequencePrefix<B>>,
+        tokens: &[TokenId],
+        selectors: &[TokenId],
+    ) -> Result<Self> {
+        let count = u64::try_from(selectors.len())
+            .map_err(|_| ExecutorError::Overflow("choice token count exceeds u64"))?;
+        let extent = shape(1, count)?;
+        let mut task = Submission::new(context, source);
+        task.scratch.discard_cache = true;
+        // Duplicate selectors can make the output wider than the vocabulary.
+        // Reserve against both per-buffer and aggregate limits before recording.
+        let gathered = task
+            .scratch
+            .reserve_output(&mut *task.context.borrow_backend()?, extent)?;
+        let recorded = (|| -> Result<B::Readback> {
+            task.prepare(CopyState::Cache)?;
+            task.recording();
+            let mut backend = task.context.borrow_backend()?;
+            let state = task
+                .staged
+                .as_mut()
+                .ok_or(ExecutorError::CompletionConsumed)?;
+            append_tokens(
+                &task.context,
+                &mut *backend,
+                state,
+                tokens,
+                TokenIds::Host(tokens),
+                true,
+                &mut task.scratch,
+            )?;
+            let logits = state
+                .next_logits
+                .as_ref()
+                .ok_or(ExecutorError::BackendFailure(
+                    "choice pass produced no logits boundary",
+                ))?;
+            let output = task.scratch.output_mut(gathered)?;
+            backend.gather_columns(output, &logits.buffer, selectors)?;
+            backend.read_f32_async(output)
+        })();
+        match recorded {
+            Ok(readback) => Ok(Self {
+                readback: Some(readback),
+                submission: task,
+                expected: selectors.len(),
+            }),
+            Err(error) => {
+                task.quarantine_recording();
+                Err(error)
+            }
         }
-    }
-
-    fn finish(&mut self, result: Result<Vec<f32>>) -> CompletionPoll<Vec<f32>> {
-        self.staged = None;
-        self.gathered = None;
-        self.scratch.clear();
-        self.readback = None;
-        self.terminal = true;
-        CompletionPoll::Ready(result)
     }
 }
 
 impl<B: InferenceOps> InferenceCompletion for PrefillChoiceTask<B> {
     type Output = Vec<f32>;
+
     fn poll_step(&mut self) -> CompletionPoll<Self::Output> {
-        if self.terminal {
-            return CompletionPoll::Ready(Err(ExecutorError::CompletionConsumed));
-        }
         let Some(readback) = self.readback.as_mut() else {
-            return self.finish(Err(ExecutorError::CompletionConsumed));
+            return CompletionPoll::Ready(Err(ExecutorError::CompletionConsumed));
         };
-        match readback.poll_step() {
-            CompletionPoll::Pending => CompletionPoll::Pending,
-            CompletionPoll::Ready(Err(error)) => self.finish(Err(error)),
-            CompletionPoll::Ready(Ok(values)) if values.len() != self.expected => self.finish(Err(
-                ExecutorError::BackendFailure("choice readback returned the wrong value count"),
-            )),
-            CompletionPoll::Ready(Ok(values)) if values.iter().all(|value| value.is_finite()) => {
-                if let Err(error) = self.context.validate_backend() {
-                    return self.finish(Err(error));
-                }
-                self.finish(Ok(values))
+        let CompletionPoll::Ready(result) = readback.poll_step() else {
+            return CompletionPoll::Pending;
+        };
+        self.readback = None;
+        // The terminal readback confirms all preceding work. Until then the
+        // submission is recording, so abandonment fences every input and slot.
+        self.submission.choice_completed();
+        let result = result.and_then(|values| {
+            self.submission.context.validate_backend()?;
+            if values.len() != self.expected {
+                return Err(ExecutorError::BackendFailure(
+                    "choice readback returned the wrong value count",
+                ));
             }
-            CompletionPoll::Ready(Ok(_)) => self.finish(Err(ExecutorError::BackendFailure(
-                "selected sequence logits contain a non-finite value",
-            ))),
-        }
+            if !values.iter().all(|value| value.is_finite()) {
+                return Err(ExecutorError::BackendFailure(
+                    "selected sequence logits contain a non-finite value",
+                ));
+            }
+            Ok(values)
+        });
+        self.submission.finish(result)
     }
+
     fn cancel(&mut self) -> Result<()> {
-        if self.terminal {
-            return Err(ExecutorError::CompletionConsumed);
-        }
-        if let Some(readback) = self.readback.as_mut() {
-            readback.cancel()?;
-        }
-        self.staged = None;
-        self.gathered = None;
-        self.scratch.clear();
+        let readback = self
+            .readback
+            .as_mut()
+            .ok_or(ExecutorError::CompletionConsumed)?;
+        readback.cancel()?;
         self.readback = None;
-        self.terminal = true;
-        Ok(())
+        self.submission.cancel()
     }
 }
 
-/// Nonblocking shared-base branch: clones an unscored base prefix's cache
-/// state, appends one criterion tail in a single `[T, ...]` pass, gathers the
-/// selected columns of its final `[1, V]` logits into `[1, K]`, and reads
-/// them back. The base snapshot stays retained until the readback is
-/// terminal, so the same base can serve every criterion serially. No branch
-/// prefix is published and no greedy sample is computed.
-pub struct AppendChoiceTask<B: InferenceOps> {
-    context: Rc<ModelContext<B>>,
-    base: Option<SequencePrefix<B>>,
-    staged: Option<PrefixStorage<B>>,
-    gathered: Option<Tensor<B>>,
-    scratch: Vec<B::Buffer>,
-    readback: Option<B::Readback>,
-    expected: usize,
-    terminal: bool,
-}
-
-impl<B: InferenceOps> AppendChoiceTask<B> {
-    pub(super) fn new(
-        context: Rc<ModelContext<B>>,
-        base: SequencePrefix<B>,
-        staged: PrefixStorage<B>,
-        gathered: Tensor<B>,
-        scratch: Vec<B::Buffer>,
-        readback: B::Readback,
-        expected: usize,
-    ) -> Self {
-        Self {
-            context,
-            base: Some(base),
-            staged: Some(staged),
-            gathered: Some(gathered),
-            scratch,
-            readback: Some(readback),
-            expected,
-            terminal: false,
-        }
-    }
-
-    fn finish(&mut self, result: Result<Vec<f32>>) -> CompletionPoll<Vec<f32>> {
-        self.base = None;
-        self.staged = None;
-        self.gathered = None;
-        self.scratch.clear();
-        self.readback = None;
-        self.terminal = true;
-        CompletionPoll::Ready(result)
-    }
-}
+/// A single-pass choice tail borrows the immutable base until readback completes.
+/// No changed attention pages, token history or greedy sample are published.
+pub struct AppendChoiceTask<B: InferenceOps>(pub(super) PrefillChoiceTask<B>);
 
 impl<B: InferenceOps> InferenceCompletion for AppendChoiceTask<B> {
     type Output = Vec<f32>;
+
     fn poll_step(&mut self) -> CompletionPoll<Self::Output> {
-        if self.terminal {
-            return CompletionPoll::Ready(Err(ExecutorError::CompletionConsumed));
-        }
-        let Some(readback) = self.readback.as_mut() else {
-            return self.finish(Err(ExecutorError::CompletionConsumed));
-        };
-        match readback.poll_step() {
-            CompletionPoll::Pending => CompletionPoll::Pending,
-            CompletionPoll::Ready(Err(error)) => self.finish(Err(error)),
-            CompletionPoll::Ready(Ok(values)) if values.len() != self.expected => self.finish(Err(
-                ExecutorError::BackendFailure("choice readback returned the wrong value count"),
-            )),
-            CompletionPoll::Ready(Ok(values)) if values.iter().all(|value| value.is_finite()) => {
-                if let Err(error) = self.context.validate_backend() {
-                    return self.finish(Err(error));
-                }
-                self.finish(Ok(values))
-            }
-            CompletionPoll::Ready(Ok(_)) => self.finish(Err(ExecutorError::BackendFailure(
-                "selected sequence logits contain a non-finite value",
-            ))),
-        }
+        self.0.poll_step()
     }
+
     fn cancel(&mut self) -> Result<()> {
-        if self.terminal {
-            return Err(ExecutorError::CompletionConsumed);
-        }
-        if let Some(readback) = self.readback.as_mut() {
-            readback.cancel()?;
-        }
-        self.base = None;
-        self.staged = None;
-        self.gathered = None;
-        self.scratch.clear();
-        self.readback = None;
-        self.terminal = true;
-        Ok(())
+        self.0.cancel()
     }
 }

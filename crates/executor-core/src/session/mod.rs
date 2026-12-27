@@ -1,18 +1,20 @@
 //! Single-lane admission, resident models and independent, cooperative inference sessions.
 //!
 //! Supply one backend handle per device lane. Loading a bundle publishes its complete graph
-//! after upload; opening a session shares those weights, not another session's cursor or cache.
+//! after upload; opening a session shares those weights, not another session's mutable cursor.
 
 use crate::{
     EncoderInput, LoaderLimits, PointerOutput, SequenceExecutionOptions, StorageDType, WeightFormat,
 };
 
+pub(crate) mod checkpoint;
 #[cfg(test)]
 mod fixtures;
 mod load;
 pub(crate) mod media;
 mod resident;
 pub(crate) mod schema;
+mod shared_prefix;
 mod state;
 mod step;
 #[cfg(test)]
@@ -77,6 +79,17 @@ pub struct ModelCapabilities {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SessionLimits {
     pub max_tokens: u64,
+}
+
+/// Whether stepped token prefills may reuse another open's committed results.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PrefixSharing {
+    /// Always compute independent requests, even on equal inputs.
+    #[default]
+    Isolated,
+    /// Share exact token-prefill matches within one resident model and limit.
+    /// Use only across trusted clients: timing and allocation changes reveal hits.
+    Resident,
 }
 
 pub type SnapshotId = u64;

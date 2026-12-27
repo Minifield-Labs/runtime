@@ -1,0 +1,204 @@
+//! Adapt the chronological contiguous GQA contract to circular, shared pages.
+//! Only the attention operation uses a flat working pair. `RoPE` positions remain
+//! absolute; GQA sees the old active rows followed by the entire new chunk.
+
+use super::{
+    ExecutorError, InferenceOps, LayerCache, RectCopy2d, Result, Shape,
+    pages::{PAGE_ROWS, Page, Pages},
+    scratch::{Scratch, compute, compute_pair},
+    shape,
+};
+use minifield_engine_api::GqaSpec;
+use std::ops::Range;
+
+fn copy<B: InferenceOps>(
+    backend: &B,
+    destination: [&mut B::Buffer; 2],
+    source: [&B::Buffer; 2],
+    rect: RectCopy2d,
+) -> Result<()> {
+    for (out, input) in destination.into_iter().zip(source) {
+        backend.copy_rect_2d(out, input, rect)?;
+        #[cfg(test)]
+        super::pages::copied();
+    }
+    Ok(())
+}
+
+// Each call stops at both the page boundary and the physical end of the ring.
+fn span(row: u64, end: u64, capacity: u64) -> (u64, u64, u64) {
+    let physical = row % capacity;
+    let offset = physical % PAGE_ROWS;
+    let rows = (end - row).min(PAGE_ROWS - offset).min(capacity - physical);
+    (physical / PAGE_ROWS, offset, rows)
+}
+
+fn gather<B: InferenceOps>(
+    backend: &B,
+    pages: &Pages<B>,
+    start: u64,
+    key: &mut B::Buffer,
+    value: &mut B::Buffer,
+) -> Result<()> {
+    let mut row = start;
+    while row < pages.end {
+        let (index, offset, rows) = span(row, pages.end, pages.capacity);
+        let page = pages.page(index).ok_or(ExecutorError::InvalidArgument(
+            "missing live attention page",
+        ))?;
+        copy(
+            backend,
+            [key, value],
+            [&page.key.buffer, &page.value.buffer],
+            RectCopy2d::new(offset, 0, row - start, 0, rows, pages.width),
+        )?;
+        row += rows;
+    }
+    Ok(())
+}
+
+// A shared page can contain survivors on either side of a wrapped write. Only
+// intersect the two physical intervals with this page, not the whole table.
+fn preserve<B: InferenceOps>(
+    backend: &B,
+    target: &mut Page<B>,
+    source: &Page<B>,
+    old: Range<u64>,
+    index: u64,
+    capacity: u64,
+) -> Result<()> {
+    let first = old.start % capacity;
+    let count = old.end - old.start;
+    let before_wrap = count.min(capacity - first);
+    let base = index * PAGE_ROWS;
+    let limit = base + target.key.shape.dim(0)?;
+    for range in [first..first + before_wrap, 0..count - before_wrap] {
+        let start = base.max(range.start);
+        let end = limit.min(range.end);
+        if start < end {
+            let offset = start - base;
+            copy(
+                backend,
+                [&mut target.key.buffer, &mut target.value.buffer],
+                [&source.key.buffer, &source.value.buffer],
+                RectCopy2d::new(offset, 0, offset, 0, end - start, target.key.shape.dim(1)?),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn scatter<B: InferenceOps>(
+    backend: &mut B,
+    pages: &mut Pages<B>,
+    working_start: u64,
+    live: Range<u64>,
+    pair: [&B::Buffer; 2],
+) -> Result<()> {
+    let (capacity, width, previous) = (pages.capacity, pages.width, pages.end);
+    let mut row = previous.max(live.start);
+    while row < live.end {
+        let (index, offset, rows) = span(row, live.end, capacity);
+        let (page, displaced) = pages.writable(backend, index)?;
+        if live.start < previous
+            && let Some(source) = displaced
+        {
+            preserve(backend, page, source, live.start..previous, index, capacity)?;
+        }
+        copy(
+            backend,
+            [&mut page.key.buffer, &mut page.value.buffer],
+            pair,
+            RectCopy2d::new(row - working_start, 0, offset, 0, rows, width),
+        )?;
+        row += rows;
+    }
+    Ok(())
+}
+
+pub(super) fn causal_attention<B: InferenceOps>(
+    backend: &mut B,
+    scratch: &mut Scratch<B::Buffer>,
+    layer: &mut LayerCache<B>,
+    [query, key, value]: [usize; 3],
+    extent: Shape,
+    spec: GqaSpec,
+) -> Result<usize> {
+    let LayerCache::Attention { pages, length } = layer else {
+        return Err(ExecutorError::InvalidArgument("expected attention cache"));
+    };
+    let start = pages
+        .end
+        .checked_sub(*length)
+        .ok_or(ExecutorError::InvalidArgument("invalid attention origin"))?;
+    let end = pages
+        .end
+        .checked_add(extent.dim(0)?)
+        .ok_or(ExecutorError::Overflow(
+            "attention working extent overflows u64",
+        ))?;
+    let total = end - start;
+    let retained = spec
+        .window_size()
+        .map_or(total, |window| total.min(u64::from(window - 1)));
+    let capacity = pages.capacity;
+    if !scratch.discard_cache && start == 0 && retained == total && total <= PAGE_ROWS.min(capacity)
+    {
+        let (page, displaced) = pages.writable(backend, 0)?;
+        if let Some(source) = displaced {
+            preserve(backend, page, source, 0..*length, 0, capacity)?;
+        }
+        let output = compute(backend, scratch, extent, |b, out, s| {
+            b.causal_gqa(
+                out,
+                s.buffer(query)?,
+                s.buffer(key)?,
+                s.buffer(value)?,
+                &mut page.key.buffer,
+                &mut page.value.buffer,
+                length,
+                spec,
+            )
+        })?;
+        pages.end = end;
+        return Ok(output);
+    }
+
+    // A known-token append records one query per poll. Reserve the largest
+    // required extent once, rather than parking a new pair at each length.
+    let bound = scratch.attention_rows;
+    let cache_shape = shape(total.max(bound), pages.width)?;
+    let (output, (k, v)) = scratch.record(backend, extent, |backend, out, scratch| {
+        if bound > total {
+            scratch.reserve_initialized_pair(backend, cache_shape)?;
+        }
+        compute_pair(backend, scratch, [cache_shape; 2], |b, k, v, s| {
+            gather(b, pages, start, k, v)?;
+            let mut local = *length;
+            b.causal_gqa(
+                out,
+                s.buffer(query)?,
+                s.buffer(key)?,
+                s.buffer(value)?,
+                k,
+                v,
+                &mut local,
+                spec,
+            )
+        })
+    })?;
+    if !scratch.discard_cache {
+        scatter(
+            backend,
+            pages,
+            start,
+            end - retained..end,
+            [scratch.buffer(k)?, scratch.buffer(v)?],
+        )?;
+        pages.end = end;
+        *length = retained;
+    }
+    scratch.release(k)?;
+    scratch.release(v)?;
+    Ok(output)
+}

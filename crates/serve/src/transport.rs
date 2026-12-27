@@ -1,3 +1,4 @@
+use minifield_executor_core::session::PrefixSharing;
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     io::Errno,
@@ -58,6 +59,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
     let mut limits = BTreeMap::new();
     let mut max_sessions = None;
     let mut max_sessions_per_model = None;
+    let mut prefix_sharing = None;
     let mut args = args.into_iter();
     while let Some(option) = args.next() {
         let value = args
@@ -80,6 +82,16 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
                     .map_err(|_| invalid("invalid device"))?;
                 if limits.insert(device, positive(bytes)?).is_some() {
                     return Err(invalid("duplicate device memory limit"));
+                }
+            }
+            Some("--prefix-sharing") => {
+                let policy = match value.to_str() {
+                    Some("isolated") => PrefixSharing::Isolated,
+                    Some("resident") => PrefixSharing::Resident,
+                    _ => return Err(invalid("expected --prefix-sharing isolated|resident")),
+                };
+                if prefix_sharing.replace(policy).is_some() {
+                    return Err(invalid("duplicate --prefix-sharing"));
                 }
             }
             Some("--max-sessions" | "--max-sessions-per-model") => {
@@ -126,6 +138,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
         max_sessions: max_sessions.ok_or_else(|| invalid("missing --max-sessions"))?,
         max_sessions_per_model: max_sessions_per_model
             .ok_or_else(|| invalid("missing --max-sessions-per-model"))?,
+        prefix_sharing: prefix_sharing.unwrap_or_default(),
     })
 }
 

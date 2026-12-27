@@ -3,8 +3,7 @@
 use super::{
     AllocationClass, AppendChoiceTask, ChoiceLogitsTask, ExecutorError, InferenceOps, LogitsTask,
     PrefillChoiceTask, PrefixTask, Rc, Result, ScoreTask, SequenceExecutor, SequencePrefix,
-    TokenChoiceExecutor, TokenChunk, TokenExecutor, TokenId, TokenIds, allocate,
-    allocate_branch_storage, append_tokens, copy_branch_storage, scratch::Scratch, shape,
+    TokenChoiceExecutor, TokenChunk, TokenExecutor, TokenId, allocate, shape,
 };
 
 impl<B: InferenceOps> TokenExecutor for SequenceExecutor<B> {
@@ -273,56 +272,12 @@ impl<B: InferenceOps> TokenChoiceExecutor for SequenceExecutor<B> {
         self.context.validate_backend()?;
         self.context
             .validate_rows(tokens.len() as u64, Some(prefix.logical_length()), false)?;
-        let count = u64::try_from(token_ids.len())
-            .map_err(|_| ExecutorError::Overflow("choice token count exceeds u64"))?;
-        let mut backend = self.context.borrow_backend()?;
-        let mut staged = allocate_branch_storage(&self.context, &mut *backend, &prefix.storage)?;
-        let mut scratch = Scratch::default();
-        let mut gathered = allocate(&mut *backend, shape(1, count)?, AllocationClass::Scratch)?;
-        let recorded = (|| -> Result<B::Readback> {
-            copy_branch_storage(&*backend, &prefix.storage, &mut staged)?;
-            append_tokens(
-                &self.context,
-                &mut *backend,
-                &mut staged,
-                &tokens,
-                TokenIds::Host(&tokens),
-                true,
-                &mut scratch,
-            )?;
-            let Some(logits) = staged.next_logits.as_ref() else {
-                return Err(ExecutorError::BackendFailure(
-                    "choice branch produced no logits boundary",
-                ));
-            };
-            backend.gather_columns(&mut gathered.buffer, &logits.buffer, token_ids)?;
-            backend.read_f32_async(&gathered.buffer)
-        })();
-        let readback = match recorded {
-            Ok(readback) => readback,
-            Err(error) => {
-                // Recorded work may be live in a pending device queue without a
-                // completion boundary; retain every owned buffer and the base
-                // snapshot rather than dropping them into an unknown device
-                // state.
-                let mut scratch = scratch.into_buffers();
-                scratch.push(gathered.buffer);
-                scratch.extend(staged.into_buffers());
-                drop(backend);
-                self.context
-                    .quarantine_unfenced(scratch, vec![prefix.clone()]);
-                return Err(error);
-            }
-        };
-        drop(backend);
-        Ok(AppendChoiceTask::new(
+        PrefillChoiceTask::record(
             Rc::clone(&self.context),
-            prefix.clone(),
-            staged,
-            gathered,
-            scratch.into_buffers(),
-            readback,
-            token_ids.len(),
-        ))
+            Some(prefix.clone()),
+            &tokens,
+            token_ids,
+        )
+        .map(AppendChoiceTask)
     }
 }

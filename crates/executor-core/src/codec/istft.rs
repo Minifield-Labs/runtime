@@ -1,7 +1,7 @@
 //! Streaming inverse STFT. Only the overlap and stream cursor belong to a session;
 //! the decoder owns the transform tables and reusable work arrays.
 
-use std::{f64::consts::TAU, rc::Rc};
+use std::{f64::consts::TAU, sync::Arc};
 
 use minifield_engine_api::{ExecutorError, Result};
 
@@ -190,7 +190,7 @@ impl IstftPlan {
     pub(super) fn start(&self) -> StreamingIstft {
         let n = self.window.len();
         StreamingIstft {
-            overlap: Rc::new(vec![Overlap::default(); n]),
+            overlap: Arc::new(vec![Overlap::default(); n]),
             head: 0,
             hop: self.hop,
             pending_left: (n - self.hop) / 2,
@@ -265,7 +265,7 @@ impl IstftPlan {
         inverse_unscaled(&mut self.values, &mut self.scratch, &self.roots);
 
         let skip = stream.pending_left.min(self.hop);
-        let (before, after) = Rc::make_mut(&mut stream.overlap).split_at_mut(stream.head);
+        let (before, after) = Arc::make_mut(&mut stream.overlap).split_at_mut(stream.head);
         for (i, slot) in after.iter_mut().chain(before).enumerate() {
             let window = self.window[i];
             slot.weighted += (self.values[i].re * self.scale) as f32 * window;
@@ -292,7 +292,7 @@ impl IstftPlan {
 
 #[derive(Clone)]
 pub(super) struct StreamingIstft {
-    overlap: Rc<Vec<Overlap>>,
+    overlap: Arc<Vec<Overlap>>,
     head: usize,
     hop: usize,
     pending_left: usize,

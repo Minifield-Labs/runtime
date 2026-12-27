@@ -899,7 +899,7 @@ fn append_choice_logits_branches_off_a_shared_unscored_base() {
     let (config, packed_bytes, dequant_bytes) = tiny_packed_fixture();
     let base_tokens = [3_u32, 5, 9];
     let tails: [&[u32]; 2] = [&[42, 7], &[11]];
-    let selectors = [41_u32, 7, 100];
+    let selectors = [41_u32, 7, 100, 7, 41];
     for (weights, format, label) in [
         (&dequant_bytes, WeightFormat::Dense, "dense"),
         (&packed_bytes, WeightFormat::TernaryV1, "packed"),
@@ -927,6 +927,8 @@ fn append_choice_logits_branches_off_a_shared_unscored_base() {
                 .append_choice_logits(&base, TokenChunk::all(tail), &selectors)
                 .expect("branch");
             let values = ready(&mut task);
+            assert_eq!(values[0].to_bits(), values[4].to_bits());
+            assert_eq!(values[1].to_bits(), values[3].to_bits());
             let full: Vec<u32> = base_tokens.iter().chain(tail.iter()).copied().collect();
             let mut direct = executor
                 .prefill_choice_logits(TokenChunk::all(&full), &selectors)
@@ -1442,6 +1444,16 @@ fn mixed_pair_encodings_match_dequantized_cpu_for_decode_and_bulk_prefill_in_bot
                     .expect("dense logits"),
             );
             assert_within_reorder(&actual, &expected, "mixed pair bulk/decode logits");
+            let saved = packed_executor
+                .snapshot_state(&packed_prefix)
+                .expect("save");
+            let sibling = ready(&mut packed_executor.fork(&saved).expect("fork"));
+            let other = ready(
+                &mut packed_executor
+                    .append_known(&sibling, TokenChunk::all(&[3]))
+                    .expect("sibling"),
+            );
+            assert_eq!(other.token_history().last(), Some(&3));
             let packed_next = ready(
                 &mut packed_executor
                     .append_known(&packed_prefix, TokenChunk::all(&[5]))
@@ -1456,6 +1468,21 @@ fn mixed_pair_encodings_match_dequantized_cpu_for_decode_and_bulk_prefill_in_bot
                 &mut packed_executor
                     .next_logits(&packed_next)
                     .expect("mixed next logits"),
+            );
+            let restored = packed_executor.restore_state(&saved).expect("restore");
+            let replay = ready(
+                &mut packed_executor
+                    .append_known(&restored, TokenChunk::all(&[5]))
+                    .expect("replay"),
+            );
+            assert_eq!(replay.token_history(), packed_next.token_history());
+            let logits = ready(&mut packed_executor.next_logits(&replay).expect("replay logits"));
+            assert_eq!(actual.len(), logits.len());
+            assert!(
+                actual
+                    .iter()
+                    .zip(logits)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
             );
             let expected = ready(
                 &mut reference_executor

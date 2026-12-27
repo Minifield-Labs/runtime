@@ -8,15 +8,18 @@
 
 mod asset;
 mod byte_level;
+mod normalize;
 mod pretokenize;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 pub use asset::TokenizerAsset;
+pub use normalize::Normalized;
 pub use pretokenize::{PretokenizedPiece, TextSpan};
 
 use crate::asset::{AddedToken, AssetModel};
+use crate::normalize::Replacements;
 
 /// The fixed model-head width, including intentionally unmapped token IDs.
 pub const MODEL_VOCAB_SIZE: u32 = 65_536;
@@ -78,6 +81,8 @@ pub enum TokenizerError {
     OutputLimit { limit: usize },
     #[error("pretokenized piece is {actual} bytes, above caller limit {limit}")]
     PieceLimit { actual: usize, limit: usize },
+    #[error("normalization scans exceed {limit} bytes")]
+    NormalizationWorkLimit { limit: usize },
     #[error("BPE merge work exceeds caller limit {limit}")]
     MergeWorkLimit { limit: usize },
     #[error("added-token matching work exceeds caller limit {limit}")]
@@ -102,6 +107,7 @@ pub struct Tokenizer {
     added_trie: Arc<AddedTrie>,
     token_bytes: Arc<Vec<Option<TokenBytes>>>,
     special_tokens: Arc<Vec<bool>>,
+    replacements: Arc<Replacements>,
 }
 
 #[derive(Clone, Debug)]
@@ -152,7 +158,7 @@ impl Tokenizer {
         asset: TokenizerAsset,
         limits: TokenizerLimits,
     ) -> Result<Self, TokenizerError> {
-        let (model, added_tokens) = asset.into_parts();
+        let (model, added_tokens, replacements) = asset.into_parts();
         let mut token_bytes = vec![None; FIRST_UNMAPPED_MODEL_TOKEN_ID as usize];
         let mut special_tokens = vec![false; FIRST_UNMAPPED_MODEL_TOKEN_ID as usize];
 
@@ -199,7 +205,22 @@ impl Tokenizer {
             added_trie: Arc::new(trie),
             token_bytes: Arc::new(token_bytes),
             special_tokens: Arc::new(special_tokens),
+            replacements: Arc::new(replacements),
         })
+    }
+
+    /// Applies the asset's normalizer, keeping each byte's original offset.
+    ///
+    /// `encode` tokenizes this text; map token spans back with
+    /// [`Normalized::original_span`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for oversized input, intermediate text or scan work.
+    pub fn normalize(&self, input: &str) -> Result<Normalized, TokenizerError> {
+        self.check_input(input)?;
+        self.replacements
+            .normalize(input, self.limits.max_input_bytes)
     }
 
     /// Returns exact pretokenized byte-level pieces and character offsets.
@@ -214,11 +235,37 @@ impl Tokenizer {
 
     /// Encodes text without implicit EOS or prompt construction.
     ///
+    /// The asset's normalizer runs first; see [`Tokenizer::normalize`].
+    ///
     /// # Errors
     ///
     /// Returns an error for caller limits or an invalid BPE asset relation.
     pub fn encode(&self, input: &str, options: EncodeOptions) -> Result<Vec<u32>, TokenizerError> {
         self.check_input(input)?;
+        let text = self.replacements.text(input, self.limits.max_input_bytes)?;
+        self.encode_normalized(&text, options)
+    }
+
+    /// Encodes once and keeps the original byte mapping for token alignment.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::encode`].
+    pub fn encode_with_normalization(
+        &self,
+        input: &str,
+        options: EncodeOptions,
+    ) -> Result<(Vec<u32>, Normalized), TokenizerError> {
+        let normalized = self.normalize(input)?;
+        let ids = self.encode_normalized(&normalized.text, options)?;
+        Ok((ids, normalized))
+    }
+
+    fn encode_normalized(
+        &self,
+        input: &str,
+        options: EncodeOptions,
+    ) -> Result<Vec<u32>, TokenizerError> {
         let mut output = Vec::new();
         let mut remaining_merge_work = self.limits.max_merge_steps;
         let mut remaining_added_token_work = self.limits.max_added_token_steps;
@@ -760,6 +807,67 @@ mod tests {
             tokenizer.decode(&[64_402], false),
             Err(TokenizerError::UnmappedToken(64_402))
         );
+    }
+
+    #[test]
+    fn postprocessor_prefix_space_flag_is_ignored_without_offset_trimming() {
+        let mut asset: serde_json::Value = serde_json::from_slice(&compact_asset())
+            .unwrap_or_else(|error| panic!("synthetic JSON parse failed: {error}"));
+        asset["post_processor"]["processors"][0]["add_prefix_space"] = json!(false);
+        let flagged = serde_json::to_vec(&asset)
+            .unwrap_or_else(|error| panic!("synthetic JSON serialization failed: {error}"));
+        let tokenizer = Tokenizer::from_json_bytes(&flagged, TokenizerLimits::default())
+            .unwrap_or_else(|error| panic!("prefix-space variant rejected: {error}"));
+        let plain = Tokenizer::from_json_bytes(&compact_asset(), TokenizerLimits::default())
+            .unwrap_or_else(|error| panic!("synthetic asset admission failed: {error}"));
+        assert_eq!(
+            tokenizer.encode(
+                " ab ab",
+                EncodeOptions {
+                    add_special_tokens: true
+                }
+            ),
+            plain.encode(
+                " ab ab",
+                EncodeOptions {
+                    add_special_tokens: true
+                }
+            )
+        );
+        asset["post_processor"]["processors"][0]["trim_offsets"] = json!(true);
+        let trimmed = serde_json::to_vec(&asset)
+            .unwrap_or_else(|error| panic!("synthetic JSON serialization failed: {error}"));
+        assert!(Tokenizer::from_json_bytes(&trimmed, TokenizerLimits::default()).is_err());
+    }
+
+    #[test]
+    fn literal_replacements_normalize_before_encoding() {
+        let mut asset: serde_json::Value = serde_json::from_slice(&compact_asset())
+            .unwrap_or_else(|error| panic!("synthetic JSON parse failed: {error}"));
+        asset["normalizer"] = json!({"type": "Sequence", "normalizers": [
+            {"type": "Replace", "pattern": {"String": "\u{2019}"}, "content": "x"}
+        ]});
+        let asset = serde_json::to_vec(&asset)
+            .unwrap_or_else(|error| panic!("synthetic JSON serialization failed: {error}"));
+        let tokenizer = Tokenizer::from_json_bytes(&asset, TokenizerLimits::default())
+            .unwrap_or_else(|error| panic!("literal replacements rejected: {error}"));
+        let text = "a\u{2019}b";
+        assert_eq!(
+            tokenizer.encode(text, EncodeOptions::default()),
+            Ok(vec![0, 4, 2])
+        );
+        let (ids, normalized) = tokenizer
+            .encode_with_normalization(
+                text,
+                EncodeOptions {
+                    add_special_tokens: true,
+                },
+            )
+            .unwrap_or_else(|error| panic!("encoding failed: {error}"));
+        assert_eq!(ids, [1, 0, 4, 2]);
+        assert_eq!(normalized.text, "axb");
+        assert_eq!(normalized.original_span(1, 2), (1, 4));
+        assert_eq!(normalized.original_span(2, 3), (4, 5));
     }
 
     #[test]

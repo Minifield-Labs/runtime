@@ -34,7 +34,7 @@ This command builds the WASM package, then launches installed Chrome with an iso
 
 Prompts are a nonempty JSON array of nonempty strings. `--expected` accepts a native qualification result, native classifier JSON result, or hash-bound expected-logit fixture. The weight, config, tokenizer, and prompt hashes and class count must match. Omitting expected evidence checks full/cached parity and recovery only.
 
-The check verifies all eight callable exports and their public methods, then runs actual WebGPU inference, full and cached classification, 64 concurrent scheduler yields, empty-input rejection, and successful inference afterward. It requires finite outputs, matching argmax, and the declared tolerances. It records browser/adapter identity, WASM/asset hashes, source revision/dirty status, timing samples, and comparison results. A deadline or absent adapter fails the command.
+The check verifies all ten callable exports and their public methods, then runs actual WebGPU inference, full and cached classification, 64 concurrent scheduler yields, empty-input rejection, and successful inference afterward. It requires finite outputs, matching argmax, and the declared tolerances. It records browser/adapter identity, WASM/asset hashes, source revision/dirty status, timing samples, and comparison results. A deadline or absent adapter fails the command.
 
 Compilation uses `scripts/check.sh wasm`. JavaScript helper checks use `npm test`. Neither command establishes browser inference support.
 
@@ -117,7 +117,15 @@ JavaScript and WASM files from `web/pkg/`.
 - `choose` prefills shared context once and scores criterion tails serially, reading only selector logits.
 - `load_classifier` returns a `WebClassifier` with an explicit dense head `[classes, hidden]`. Prompts use the caller's exact template without an added BOS.
 - `classify` starts fresh state. `classify_cached` reuses a shared prefix when possible, with independent class width and input vocabulary. Callers own prompts, action masks, and application state.
-- `load_pointer_encoder` returns a `WebPointerEncoder` for a bidirectional bundle with `use_cache: false` and `pointer_head` declaring `format: "minifield.joint-pointer/1"` and `projection_dim`. Requests are limited to 512 tokens and 32 questions, subject to the model context. `tokenize(text, bos)` returns IDs and UTF-8 byte offsets, with `[0,0]` for an inserted BOS; `predict(JSON)` accepts `token_ids`, optional `segment_ids`, and explicit pointer questions, then returns scores and decoded answers. Hosts own wording, joint layouts, and conversion from source-relative token spans to source characters; pointer calls don't emit telemetry.
+- `load_tokenizer(bytes)` returns a `WebTokenizer` without loading weights or opening a GPU device. Use it to lay out requests before loading a model.
+
+### Pointer requests
+
+`load_pointer_encoder(config, weights, tokenizer, maxTokens?)` returns a `WebPointerEncoder` for a bidirectional bundle with `use_cache: false` and `pointer_head` declaring `format: "minifield.joint-pointer/1"` and `projection_dim`. The joint token limit defaults to 2048. Set `maxTokens` to an integer from 1 through 8192; a shorter model context takes precedence. Longer sequences cost GPU memory and time.
+
+Both objects expose `tokenize(text, bos)`, returning `ids` and half-open UTF-8 byte `offsets` into the original text. An inserted BOS has offset `[0,0]`. Tokens from a literal replacement can share a source span. Byte offsets aren't JavaScript string indices.
+
+`predict(JSON)` accepts `token_ids`, optional `segment_ids`, and 1–32 explicit pointer questions, then returns scores and decoded answers. The JSON byte limit is 256 times the effective joint token limit, with a minimum of 131,072 bytes so short contexts can still carry all 32 questions. Hosts own wording, joint layouts, and conversion from source-relative token spans to source characters. Pointer calls don't emit telemetry.
 
 ## Native bundle evidence
 

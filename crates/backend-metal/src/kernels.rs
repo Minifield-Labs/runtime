@@ -37,6 +37,10 @@ pub(crate) enum Kernel {
     QkNormRopeSimd,
     Attention,
     AttentionFlashSimd,
+    KvAppendInt8,
+    KvAppendInt8Indirect,
+    AttentionFlashInt8,
+    KvCopyRange,
     CausalConv,
     CausalConvStep,
     ConvHistory,
@@ -47,7 +51,7 @@ pub(crate) enum Kernel {
 
 impl Kernel {
     #[cfg(any(target_os = "macos", test))]
-    pub(crate) const ALL: [Self; 41] = [
+    pub(crate) const ALL: [Self; 45] = [
         Self::Elementwise,
         Self::RectCopy,
         Self::Gather,
@@ -83,6 +87,10 @@ impl Kernel {
         Self::QkNormRopeSimd,
         Self::Attention,
         Self::AttentionFlashSimd,
+        Self::KvAppendInt8,
+        Self::KvAppendInt8Indirect,
+        Self::AttentionFlashInt8,
+        Self::KvCopyRange,
         Self::CausalConv,
         Self::CausalConvStep,
         Self::ConvHistory,
@@ -128,6 +136,10 @@ impl Kernel {
             Self::QkNormRopeSimd => "qk_norm_rope_simd",
             Self::Attention => "attention",
             Self::AttentionFlashSimd => "attention_flash_simd",
+            Self::KvAppendInt8 => "kv_append_int8",
+            Self::KvAppendInt8Indirect => "kv_append_int8_indirect",
+            Self::AttentionFlashInt8 => "attention_flash_int8",
+            Self::KvCopyRange => "kv_copy_range",
             Self::CausalConv => "causal_conv",
             Self::CausalConvStep => "causal_conv_step",
             Self::ConvHistory => "conv_history",
@@ -149,6 +161,7 @@ pub(crate) fn library_source() -> String {
     let baseline = include_str!("kernels.metal");
     let tiled = include_str!("shaders/packed_tile8.metal");
     let flash = include_str!("shaders/attention_flash.metal");
+    let kv = include_str!("shaders/kv.metal");
     let argmax = include_str!("shaders/argmax_simd.metal");
     let fused = include_str!("shaders/fused_ops.metal");
     let gemv = include_str!("shaders/packed_gemv.metal");
@@ -161,7 +174,8 @@ pub(crate) fn library_source() -> String {
             + fused.len()
             + gemv.len()
             + mma.len()
-            + 6,
+            + kv.len()
+            + 7,
     );
     source.push_str(baseline);
     source.push('\n');
@@ -176,6 +190,8 @@ pub(crate) fn library_source() -> String {
     source.push_str(gemv);
     source.push('\n');
     source.push_str(mma);
+    source.push('\n');
+    source.push_str(kv);
     source
 }
 
@@ -242,6 +258,10 @@ mod tests {
         assert!(names.contains("packed_pair_mma"));
         assert!(names.contains("dense_linear_mma"));
         let additional = [
+            "kv_append_int8",
+            "kv_append_int8_indirect",
+            "attention_flash_int8",
+            "kv_copy_range",
             "rms_norm_add",
             "rms_norm_add_simd32",
             "sigmoid_gate_heads",

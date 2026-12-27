@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use std::rc::Rc;
 
 mod capacity;
+mod kv;
 
 type Stream = Session<CpuBackend>;
 

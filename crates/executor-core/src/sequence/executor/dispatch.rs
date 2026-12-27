@@ -270,13 +270,23 @@ impl<B: InferenceOps> TokenChoiceExecutor for SequenceExecutor<B> {
                 ));
             }
         }
-        self.context.validate_backend()?;
+        if !self.context.retired_choices.borrow().is_empty()
+            || !self.context.trims.borrow().is_empty()
+        {
+            self.context.poll_retired()?;
+        }
         self.context
             .validate_rows(tokens.len() as u64, Some(prefix.logical_length()), false)?;
         let count = u64::try_from(token_ids.len())
             .map_err(|_| ExecutorError::Overflow("choice token count exceeds u64"))?;
         let mut backend = self.context.borrow_backend()?;
-        let mut staged = allocate_branch_storage(&self.context, &mut *backend, &prefix.storage)?;
+        let mut staged = allocate_branch_storage(
+            &self.context,
+            &mut *backend,
+            &prefix.storage,
+            tokens.len() as u64,
+            false,
+        )?;
         let mut scratch = Scratch::default();
         let mut gathered = allocate(&mut *backend, shape(1, count)?, AllocationClass::Scratch)?;
         let recorded = (|| -> Result<B::Readback> {
@@ -307,7 +317,7 @@ impl<B: InferenceOps> TokenChoiceExecutor for SequenceExecutor<B> {
                 // state.
                 let mut scratch = scratch.into_buffers();
                 scratch.push(gathered.buffer);
-                scratch.extend(staged.into_buffers());
+                scratch.extend(staged.into_buffers(&self.context));
                 drop(backend);
                 self.context
                     .quarantine_unfenced(scratch, vec![prefix.clone()]);

@@ -84,6 +84,17 @@ Only a GGUF file accepts these options. Supplying any of them for a directory, e
 - `companion_config` requires `companion`. It names a JSON file of at most **1 MiB** supplying only [missing media settings](architecture.md#split-media-metadata), not overrides. Omit it if the pair is complete.
 - `repack_int8` is a boolean, default `false`. By default Q8_0 weights decode to F32. Set it to `true` for lossy in-memory INT8 repacking of eligible matrices in a single GGUF or both files in a pair. Other weights stay dense. Source files don't change.
 
+For a directory, single GGUF or pair, select causal KV storage separately from weight repacking. For example:
+
+```json
+{"model_id":"b","device":"cuda:0","path":"./bundle","kv_precision":"int8_g64","free_vram_reserve_bytes":402653184}
+```
+
+- `kv_precision` defaults to `"f32"`. `"int8_g64"` stores 64-token pages with signed bytes and a half-precision scale per 64 values. It's lossy and can change scores and generated tokens. It applies to all sessions opened on this model. Causal attention requires CPU, native Metal or CUDA and a head dimension divisible by 64 in this mode. Unsupported configurations fail Load rather than switching precision or device. Complete encoders and convolution don't use this cache.
+- `free_vram_reserve_bytes` is an unsigned 64-bit integer, allowed only for `"int8_g64"` on `cuda:N`. Omission leaves a 384 MiB floor (402653184 bytes); zero disables that floor. The server checks available device memory before committing packed KV storage. The configured device budget still applies. A successful Load or Open doesn't guarantee room for later growth. If growth returns `resource_limit`, release unneeded sessions or reduce the request before retrying.
+
+On compatible CUDA drivers, idle slots reserve only virtual addresses for KV. Active slots map 2 MiB chunks. Without compatible virtual memory support, CUDA allocates a static paged pool on first use. Inspect counts physical storage against the device, not the reserved address range. Page rounding, retained snapshots and outstanding work can keep usage above the size of the visible tokens.
+
 The asset ceiling is twice the device budget plus 16 MiB. It applies to the SafeTensors weights file or to the **combined** GGUF files and any supplemental JSON. GGUF headers count against this asset bound. Directory `config.json` and the SafeTensors header are each bounded by 16 MiB. Each source tensor is limited by the device budget. The loader also bounds retained source and staging together to the asset ceiling plus one device budget.
 
 A graph is published only after full validation, upload and admission. A failed load doesn't evict a resident model. Only idle models may be unloaded.

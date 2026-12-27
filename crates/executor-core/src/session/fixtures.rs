@@ -146,7 +146,8 @@ impl Fixture {
 
     pub fn classifier(mut self) -> Self {
         self.config["num_labels"] = json!(3);
-        self.tensor("classification_head.weight", &[3, 4]);
+        let width = self.tensors["model.embed_tokens.weight"].0[1];
+        self.tensor("classification_head.weight", &[3, width]);
         self
     }
 
@@ -259,6 +260,25 @@ impl Fixture {
                     payload.extend(0x2000_u16.to_le_bytes());
                 }
                 header[format!("{name}.scales")] = json!({"dtype":"F16", "shape":[shape[0],shape[1]/128], "data_offsets":[mid,payload.len()]});
+            } else if matches!(self.config["dtype"].as_str(), Some("float16" | "bfloat16")) {
+                let half = self.config["dtype"] == "float16";
+                let dtype = if half { "F16" } else { "BF16" };
+                for value in data {
+                    // The fixture uses small multiples of 1/64, exactly
+                    // representable and normal in both formats except zero.
+                    let bits = value.to_bits();
+                    let encoded = if half && value != 0.0 {
+                        ((bits >> 16) & 0x8000) | (((bits & 0x7fff_ffff) >> 13) - (112 << 10))
+                    } else {
+                        bits >> 16
+                    };
+                    let Ok(word) = u16::try_from(encoded) else {
+                        unreachable!()
+                    };
+                    payload.extend(word.to_le_bytes());
+                }
+                header[name] =
+                    json!({"dtype":dtype, "shape":shape, "data_offsets":[start,payload.len()]});
             } else {
                 payload.extend(data.into_iter().flat_map(f32::to_le_bytes));
                 header[name] =

@@ -1,9 +1,9 @@
 //! Closed JSON object shapes and the lossless conversion to and from session types.
 
-use super::{Fault, LoadSource, MAX_PAYLOAD, MAX_TOKENS, Op, Priority, SCORE_BYTES};
+use super::{Device, Fault, LoadSource, MAX_PAYLOAD, MAX_TOKENS, Op, Priority, SCORE_BYTES};
 use minifield_engine_api::EncoderSegments;
 use minifield_executor_core::{
-    EncoderInput, PointerAnswer, PointerOutput, PointerQuestion, PointerQuestionKind,
+    EncoderInput, KvPrecision, PointerAnswer, PointerOutput, PointerQuestion, PointerQuestionKind,
     session::{GenerateParams, InputChunk, OutputChunk, OutputKind, Sampling},
 };
 use serde::{
@@ -69,6 +69,10 @@ struct Load {
     companion_config: Option<String>,
     #[serde(default, deserialize_with = "present")]
     repack_int8: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    kv_precision: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    free_vram_reserve_bytes: Option<u64>,
 }
 
 fn source_path(path: String) -> Result<PathBuf, Fault> {
@@ -139,6 +143,21 @@ pub(super) fn decode(op: u8, body: &[u8]) -> Result<Op, Fault> {
             if load.companion_config.is_some() && load.companion.is_none() {
                 return Err(Fault::InvalidRequest);
             }
+            let device = load.device.parse()?;
+            let kv_precision = match load.kv_precision.as_deref() {
+                None => None,
+                Some("f32") => Some(KvPrecision::F32),
+                Some("int8_g64") => Some(KvPrecision::Int8G64),
+                Some(_) => return Err(Fault::InvalidRequest),
+            };
+            if load.free_vram_reserve_bytes.is_some()
+                && !matches!(
+                    (device, kv_precision),
+                    (Device::Cuda(_), Some(KvPrecision::Int8G64))
+                )
+            {
+                return Err(Fault::InvalidRequest);
+            }
             Ok(Op::Load {
                 model_id: identifier(load.model_id)?,
                 source: LoadSource {
@@ -146,8 +165,10 @@ pub(super) fn decode(op: u8, body: &[u8]) -> Result<Op, Fault> {
                     companion: load.companion.map(source_path).transpose()?,
                     companion_config: load.companion_config.map(source_path).transpose()?,
                     repack_int8: load.repack_int8,
+                    kv_precision,
+                    free_vram_reserve_bytes: load.free_vram_reserve_bytes,
                 },
-                device: load.device.parse()?,
+                device,
             })
         }
         2 => Ok(Op::Unload {

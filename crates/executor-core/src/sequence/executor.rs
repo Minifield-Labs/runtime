@@ -98,6 +98,10 @@ impl<B: InferenceOps> std::ops::Deref for ModelContext<B> {
 }
 
 struct SharedModel<B: InferenceOps> {
+    kv: crate::KvOptions,
+    retired_kv: RefCell<Vec<Rc<kv::Pin<B>>>>,
+    retired_choices: RefCell<Vec<readback::RetiredChoice<B>>>,
+    trims: kv::Trims<B>,
     work: Cell<super::InferenceWork>,
     backend: Rc<RefCell<B>>,
     retirement: Rc<B::FenceRetirement>,
@@ -216,9 +220,25 @@ impl<B: InferenceOps> ModelContext<B> {
 
     fn poll_retired(&self) -> Result<()> {
         self.borrow_backend()?.poll_retired_fences()?;
-        if !self.retirement.has_unresolved() {
-            self.abandoned_prefixes.borrow_mut().clear();
+        self.release_retired()
+    }
+
+    fn release_retired(&self) -> Result<()> {
+        if self.retired_choices.borrow().is_empty()
+            && self.abandoned_prefixes.borrow().is_empty()
+            && self.retired_kv.borrow().is_empty()
+            && self.trims.borrow().is_empty()
+        {
+            return Ok(());
         }
+        self.retired_choices
+            .borrow_mut()
+            .retain_mut(readback::RetiredChoice::pending);
+        if !self.retirement.has_unresolved() && !self.quarantined.get() {
+            self.abandoned_prefixes.borrow_mut().clear();
+            self.retired_kv.borrow_mut().clear();
+        }
+        kv::flush(self)?;
         Ok(())
     }
 }
@@ -229,6 +249,7 @@ struct Tensor<B: InferenceOps> {
 }
 
 enum LayerCache<B: InferenceOps> {
+    Packed(kv::Layer<B>),
     Conv {
         history: Tensor<B>,
     },
@@ -253,10 +274,11 @@ struct PrefixStorage<B: InferenceOps> {
 }
 
 impl<B: InferenceOps> PrefixStorage<B> {
-    fn into_buffers(self) -> Vec<B::Buffer> {
+    fn into_buffers(self, context: &ModelContext<B>) -> Vec<B::Buffer> {
         let mut values = Vec::new();
         for layer in self.layers {
             match layer {
+                LayerCache::Packed(layer) => layer.retain(context),
                 LayerCache::Conv { history } => values.push(history.buffer),
                 LayerCache::Attention { key, value, .. } => {
                     values.push(key.buffer);
@@ -321,6 +343,7 @@ mod construction;
 mod dispatch;
 pub(super) mod execution;
 mod forward;
+mod kv;
 mod prefix_task;
 mod readback;
 mod scoring;

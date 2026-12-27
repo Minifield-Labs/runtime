@@ -1,7 +1,7 @@
 //! Versioned host input. Explicit settings keep process-global state out of the score.
 use crate::HostResult;
 use minifield_engine_api::EncoderSegments;
-use minifield_executor_core::{EncoderInput, PointerQuestion, PointerQuestionKind};
+use minifield_executor_core::{EncoderInput, KvPrecision, PointerQuestion, PointerQuestionKind};
 use serde::Deserialize;
 use std::{collections::BTreeSet, path::PathBuf};
 
@@ -11,6 +11,8 @@ pub struct Request {
     pub schema_version: u32,
     pub backend: String,
     pub arithmetic: String,
+    #[serde(default, deserialize_with = "precision")]
+    pub kv_precision: Option<KvPrecision>,
     pub task: String,
     pub bundle: PathBuf,
     pub tokenizer: PathBuf,
@@ -25,6 +27,15 @@ pub struct Request {
     pub lut2_mode: String,
     pub max_lut2_bytes: u64,
 }
+
+fn precision<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<KvPrecision>, D::Error> {
+    match String::deserialize(input)?.as_str() {
+        "f32" => Ok(Some(KvPrecision::F32)),
+        "int8_g64" => Ok(Some(KvPrecision::Int8G64)),
+        _ => Err(serde::de::Error::custom("unknown KV precision")),
+    }
+}
+
 impl Request {
     pub fn validate(&self) -> HostResult<()> {
         if self.schema_version != 1
@@ -48,6 +59,11 @@ impl Request {
         }
         if self.phase == "correctness" && self.measured_cycles != 1 {
             return Err("correctness phase requires one completed prediction per case".into());
+        }
+        if (self.task == "pointer" && self.kv_precision.is_some())
+            || (self.backend == "wgpu_metal" && self.kv_precision == Some(KvPrecision::Int8G64))
+        {
+            return Err("KV precision unsupported for this task or backend".into());
         }
         if self.task == "pointer" && self.mode != "full" {
             return Err("bidirectional pointer evaluation requires full mode".into());

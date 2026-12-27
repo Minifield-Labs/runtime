@@ -1,0 +1,295 @@
+use super::*;
+
+#[test]
+fn chunk_rounding_and_granularity() -> Result<()> {
+    assert_eq!(rounded(0)?, 0);
+    assert_eq!(rounded(CHUNK - 1)?, CHUNK);
+    assert_eq!(rounded(CHUNK)?, CHUNK);
+    assert_eq!(rounded(CHUNK + 1)?, 2 * CHUNK);
+    assert!(rounded(u64::MAX).is_err());
+    for granularity in [0, 3, CHUNK * 2] {
+        assert!(!compatible(granularity));
+    }
+    assert!(compatible(CHUNK));
+    assert!(compatible(65536));
+    Ok(())
+}
+
+#[test]
+fn headroom_includes_tables_without_overflow() {
+    assert!(admit(110, 40, 10, 60).is_ok());
+    assert!(admit(109, 40, 10, 60).is_err());
+    assert!(admit(u64::MAX, 1, 0, u64::MAX).is_err());
+    assert!(admit(u64::MAX, u64::MAX, 1, 0).is_err());
+}
+
+#[cfg(target_os = "linux")]
+mod hardware {
+    use super::*;
+    use minifield_engine_api::{KvPrecision, ResourceLimits};
+    use std::sync::{
+        OnceLock,
+        mpsc::{Receiver, Sender, channel},
+    };
+
+    const LIMITS: ResourceLimits = ResourceLimits {
+        max_total_bytes: 512 << 20,
+        max_allocation_bytes: 16 << 20,
+        max_pending_operations: 16,
+    };
+    const OPTIONS: KvOptions = KvOptions {
+        precision: KvPrecision::Int8G64,
+        free_vram_reserve_bytes: 0,
+    };
+
+    fn layout() -> Result<KvLayout> {
+        KvLayout::new(256, 8, 8, 128)
+    }
+
+    fn cache(backend: &CudaBackend) -> u64 {
+        backend.device.accounting.borrow().report.cache_bytes
+    }
+
+    fn touch(backend: &CudaBackend, slot: &KvSlot, offset: u64, value: Option<u8>) -> Result<u8> {
+        backend
+            .kv_storage(slot)?
+            .state
+            .borrow()
+            .memory
+            .probe(offset, value)
+    }
+
+    #[test]
+    #[ignore = "requires isolated CUDA VMM hardware"]
+    fn elastic_slots_and_static_release() -> Result<()> {
+        let backend = CudaBackend::new(1, LIMITS)?;
+        let layout = layout()?;
+        for kind in [KvBacking::CudaVmm, KvBacking::CudaStatic] {
+            let reserve = || {
+                if kind == KvBacking::CudaStatic {
+                    backend.reserve_static_kv(layout, OPTIONS)
+                } else {
+                    backend.reserve_kv(layout, OPTIONS)
+                }
+            };
+            for cycle in 0..3 {
+                let before = backend.memory_info()?.0;
+                let mut slots = (0..64).map(|_| reserve()).collect::<Result<Vec<_>>>()?;
+                assert_eq!(cache(&backend), 0);
+                for slot in &slots {
+                    let stats = backend.kv_stats(slot)?;
+                    assert_eq!(stats.backing, kind);
+                    assert_eq!(stats.physical_bytes + stats.table_bytes, 0);
+                }
+                let mut expected = 0;
+                for pass in [0, 1, 2, 1, 0, 2] {
+                    for (index, slot) in (0_u8..).zip(&slots) {
+                        let rows = 1 + ((u32::from(index) + pass) % 3) * 64;
+                        let old = backend.kv_stats(slot)?;
+                        expected -= old.physical_bytes + old.table_bytes;
+                        backend.resize_kv(slot, rows)?;
+                        let stats = backend.kv_stats(slot)?;
+                        let payload = layout.bytes_for_rows(rows)?;
+                        let physical = if kind == KvBacking::CudaVmm {
+                            rounded(payload)?
+                        } else {
+                            layout.capacity_bytes()
+                        };
+                        assert_eq!(stats.physical_bytes, physical);
+                        assert_eq!(
+                            stats.table_bytes,
+                            8 * (physical / layout.page_bytes()).min(4)
+                        );
+                        expected += physical + stats.table_bytes;
+                        assert_eq!(cache(&backend), expected);
+                        if old.backed_rows > 0 {
+                            assert_eq!(touch(&backend, slot, 0, None)?, index);
+                        }
+                        assert_eq!(touch(&backend, slot, 0, Some(index))?, index);
+                        assert_eq!(touch(&backend, slot, payload - 1, Some(!index))?, !index);
+                    }
+                }
+                let peak = backend.memory_info()?.0;
+                while !slots.is_empty() {
+                    let slot = slots.swap_remove(slots.len() / 3);
+                    let stats = backend.kv_stats(&slot)?;
+                    expected -= stats.physical_bytes + stats.table_bytes;
+                    if slots.len().is_multiple_of(2) {
+                        backend.resize_kv(&slot, 0)?;
+                        assert_eq!(cache(&backend), expected);
+                    }
+                    drop(slot);
+                    assert_eq!(cache(&backend), expected);
+                }
+                let after = backend.memory_info()?.0;
+                eprintln!(
+                    "{kind:?} cycle={cycle} free={before} active_free={peak} retired_free={after} cache={expected}"
+                );
+                assert_eq!(expected, 0);
+                assert_eq!(bridge::Device::live_vmm_objects(), (0, 0, 0));
+                if cycle != 0 {
+                    assert_eq!(before, after);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires isolated CUDA VMM hardware"]
+    fn rejected_growth_preserves_data_and_charge() -> Result<()> {
+        let backend = CudaBackend::new(
+            2,
+            ResourceLimits {
+                max_total_bytes: CHUNK + 8,
+                max_allocation_bytes: CHUNK,
+                ..LIMITS
+            },
+        )?;
+        let slot = backend.reserve_kv(layout()?, OPTIONS)?;
+        backend.resize_kv(&slot, 64)?;
+        touch(&backend, &slot, 7, Some(41))?;
+        assert!(matches!(
+            backend.resize_kv(&slot, 65),
+            Err(ExecutorError::ResourceLimit(_))
+        ));
+        assert_eq!(backend.kv_stats(&slot)?.backed_rows, 64);
+        assert_eq!(cache(&backend), CHUNK + 8);
+        assert_eq!(touch(&backend, &slot, 7, None)?, 41);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires isolated CUDA VMM hardware"]
+    fn saturated_rollback_reuses_table_and_readmits_growth() -> Result<()> {
+        let limit = 2 * CHUNK + 24;
+        let backend = CudaBackend::new(
+            5,
+            ResourceLimits {
+                max_total_bytes: limit,
+                max_allocation_bytes: 2 * CHUNK,
+                ..LIMITS
+            },
+        )?;
+        let slot = backend.reserve_kv(layout()?, OPTIONS)?;
+        backend.resize_kv(&slot, 65)?;
+        assert_eq!(backend.kv_stats(&slot)?.backing, KvBacking::CudaVmm);
+        assert_eq!(cache(&backend), limit);
+        touch(&backend, &slot, 7, Some(41))?;
+
+        // No spare bytes for a smaller table. Undo must still unmap the
+        // second chunk, keeping the old descriptors charged and reusable.
+        backend.resize_kv(&slot, 1)?;
+        let stats = backend.kv_stats(&slot)?;
+        assert_eq!(stats.backed_rows, 1);
+        assert_eq!(stats.physical_bytes, CHUNK);
+        assert_eq!(stats.table_bytes, 24);
+        assert_eq!(cache(&backend), CHUNK + 24);
+        backend.resize_kv(&slot, 65)?;
+        assert_eq!(cache(&backend), limit);
+        assert_eq!(touch(&backend, &slot, 7, None)?, 41);
+        assert_eq!(touch(&backend, &slot, CHUNK, Some(17))?, 17);
+        backend.resize_kv(&slot, 0)?;
+        assert_eq!(cache(&backend), 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires isolated CUDA VMM hardware"]
+    fn tables_track_mapped_pages_and_retire_with_their_submission() -> Result<()> {
+        let backend = CudaBackend::new(4, LIMITS)?;
+        let layout = KvLayout::new(1 << 30, 1, 1, 64)?;
+        let slot = backend.reserve_kv(layout, OPTIONS)?;
+        backend.resize_kv(&slot, 1)?;
+        let first = backend.kv_stats(&slot)?;
+        assert_eq!(first.backing, KvBacking::CudaVmm);
+        assert_eq!(first.table_bytes, 248 * 8);
+        let old = backend.kv_table(&slot, 1)?;
+        let weak = Rc::downgrade(&old.allocation);
+        drop(old);
+        backend.resize_kv(&slot, 248 * 64 + 1)?;
+        let second = backend.kv_stats(&slot)?;
+        assert_eq!(second.physical_bytes, 2 * CHUNK);
+        assert_eq!(second.table_bytes, (248 + 496) * 8);
+        assert_eq!(cache(&backend), second.physical_bytes + second.table_bytes);
+        assert!(weak.upgrade().is_some());
+        let device = &backend.device;
+        let completion = device.submit(device.prepare_submission()?)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while completion.get().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "CUDA table retirement timed out"
+            );
+            device.reap();
+            std::thread::yield_now();
+        }
+        assert!(matches!(completion.get(), Some(Ok(()))));
+        assert!(weak.upgrade().is_none());
+        assert_eq!(cache(&backend), 2 * CHUNK + 496 * 8);
+        backend.resize_kv(&slot, 1)?;
+        assert_eq!(cache(&backend), CHUNK + first.table_bytes);
+        backend.resize_kv(&slot, 0)?;
+        assert_eq!(cache(&backend), 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires isolated CUDA VMM hardware"]
+    fn competing_contexts_observe_one_floor() {
+        let (left_tx, left_rx) = channel();
+        let (right_tx, right_rx) = channel();
+        let floor = OnceLock::new();
+        std::thread::scope(|scope| {
+            let worker = |tx: Sender<()>, rx: Receiver<()>| -> Result<bool> {
+                let rendezvous = || {
+                    tx.send(())
+                        .map_err(|_| ExecutorError::BackendFailure("peer stopped"))?;
+                    rx.recv()
+                        .map_err(|_| ExecutorError::BackendFailure("peer stopped"))
+                };
+                let backend = CudaBackend::new(3, LIMITS)?;
+                let slot = backend.reserve_kv(layout()?, OPTIONS)?;
+                backend.resize_kv(&slot, 1)?;
+                assert_eq!(backend.kv_stats(&slot)?.backing, KvBacking::CudaVmm);
+                backend.resize_kv(&slot, 65)?;
+                backend.resize_kv(&slot, 1)?;
+                rendezvous()?;
+                let free = backend.memory_info()?.0;
+                // Growth maps one chunk and replaces the one-entry table
+                // with three entries before the old table can be retired.
+                let shared = *floor.get_or_init(|| free - CHUNK - 3 * 8);
+                let storage = backend.kv_storage(&slot)?;
+                storage.state.borrow_mut().floor = shared + 1;
+                assert!(matches!(
+                    backend.resize_kv(&slot, 65),
+                    Err(ExecutorError::ResourceLimit(_))
+                ));
+                storage.state.borrow_mut().floor = shared;
+                rendezvous()?;
+                let result = backend.resize_kv(&slot, 65);
+                let won = result.is_ok();
+                if !won {
+                    assert!(matches!(result, Err(ExecutorError::ResourceLimit(_))));
+                }
+                rendezvous()?;
+                if won {
+                    backend.resize_kv(&slot, 1)?;
+                }
+                rendezvous()?;
+                if !won {
+                    backend.resize_kv(&slot, 65)?;
+                }
+                eprintln!("free={free} floor={shared} won={won}");
+                rendezvous()?;
+                Ok(won)
+            };
+            let a = scope.spawn(move || worker(left_tx, right_rx));
+            let b = scope.spawn(move || worker(right_tx, left_rx));
+            let (Ok(Ok(a)), Ok(Ok(b))) = (a.join(), b.join()) else {
+                panic!("CUDA contention worker failed")
+            };
+            assert_ne!(a, b);
+        });
+    }
+}

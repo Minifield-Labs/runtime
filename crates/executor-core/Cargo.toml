@@ -16,5 +16,11 @@ sha2 = "=0.10.9"
 [dev-dependencies]
 minifield-backend-cpu = { path = "../backend-cpu" }
 
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+minifield-backend-metal = { path = "../backend-metal" }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+minifield-backend-cuda = { path = "../backend-cuda" }
+
 [lints]
 workspace = true

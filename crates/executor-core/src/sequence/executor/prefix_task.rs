@@ -56,10 +56,12 @@ impl<B: InferenceOps> Submission<B> {
         }
     }
 
-    pub(super) fn prepare(&mut self, copy: CopyState) -> Result<()> {
+    pub(super) fn prepare(&mut self, copy: CopyState, rows: u64) -> Result<()> {
         self.context.validate_backend()?;
         if self.context.retirement.has_unresolved()
             || !self.context.abandoned_prefixes.borrow().is_empty()
+            || !self.context.retired_kv.borrow().is_empty()
+            || !self.context.trims.borrow().is_empty()
         {
             self.context.poll_retired()?;
         }
@@ -68,11 +70,12 @@ impl<B: InferenceOps> Submission<B> {
             self.staged = Some(allocate_empty(
                 &self.context,
                 &mut *self.context.borrow_backend()?,
+                rows,
             )?);
             return Ok(());
         };
         self.context.validate_prefix(&source)?;
-        if copy == CopyState::Argmax {
+        if copy == CopyState::Argmax && self.context.kv.precision == crate::KvPrecision::F32 {
             // The owned greedy path alone may reuse storage, and only if no
             // snapshot, sibling task or other view can observe those writes.
             match Rc::try_unwrap(source.storage) {
@@ -84,7 +87,13 @@ impl<B: InferenceOps> Submission<B> {
             }
         }
         let mut backend = self.context.borrow_backend()?;
-        let mut staged = allocate_branch_storage(&self.context, &mut *backend, &source.storage)?;
+        let mut staged = allocate_branch_storage(
+            &self.context,
+            &mut *backend,
+            &source.storage,
+            rows,
+            copy == CopyState::Fork,
+        )?;
         if matches!(copy, CopyState::Fork | CopyState::Resample)
             && let Some(logits) = &source.storage.next_logits
         {
@@ -165,7 +174,7 @@ impl<B: InferenceOps> Submission<B> {
     fn buffers(&mut self) -> Vec<B::Buffer> {
         let mut buffers = std::mem::take(&mut self.scratch).into_buffers();
         if let Some(staged) = self.staged.take() {
-            buffers.extend(staged.into_buffers());
+            buffers.extend(staged.into_buffers(&self.context));
         }
         if let Some(sample) = self.consumed_sample.take() {
             buffers.push(sample.buffer);
@@ -368,7 +377,14 @@ impl<B: InferenceOps> PrefixTask<B> {
             }
             _ => {}
         }
-        task.prepare(copy)?;
+        let rows = match &self.action {
+            Action::Append(tokens) | Action::Prefill(tokens) | Action::Base(tokens) => {
+                tokens.len() as u64
+            }
+            Action::Argmax => 1,
+            Action::Fork | Action::Finished => 0,
+        };
+        task.prepare(copy, rows)?;
         match &self.action {
             Action::Prefill(tokens) if tokens.is_empty() => return task.publish().map(Some),
             Action::Fork => task.submit()?,

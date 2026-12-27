@@ -30,12 +30,29 @@ impl<B: InferenceOps> SequenceExecutor<B> {
         limits: SequenceExecutionLimits,
         options: SequenceExecutionOptions,
     ) -> Result<Self> {
+        Self::new_with_kv_options(
+            backend,
+            weights,
+            limits,
+            options,
+            crate::KvOptions::default(),
+        )
+    }
+
+    /// Select causal cache precision independently of the weight format.
+    pub fn new_with_kv_options(
+        backend: B,
+        weights: ModelTypedWeights<B::Buffer>,
+        limits: SequenceExecutionLimits,
+        options: SequenceExecutionOptions,
+        kv: crate::KvOptions,
+    ) -> Result<Self> {
         if weights.classes().is_some() {
             return Err(ExecutorError::InvalidArgument(
                 "use SequenceClassifier for classification weights",
             ));
         }
-        Self::new_shared(Rc::new(RefCell::new(backend)), weights, limits, options)
+        Self::shared_with_kv(Rc::new(RefCell::new(backend)), weights, limits, options, kv)
     }
 
     /// Admit a language, classification or hidden-only component on a shared device lane.
@@ -44,6 +61,22 @@ impl<B: InferenceOps> SequenceExecutor<B> {
         weights: ModelTypedWeights<B::Buffer>,
         limits: SequenceExecutionLimits,
         options: SequenceExecutionOptions,
+    ) -> Result<Self> {
+        Self::shared_with_kv(
+            backend,
+            weights,
+            limits,
+            options,
+            crate::KvOptions::default(),
+        )
+    }
+
+    pub(crate) fn shared_with_kv(
+        backend: Rc<RefCell<B>>,
+        weights: ModelTypedWeights<B::Buffer>,
+        limits: SequenceExecutionLimits,
+        options: SequenceExecutionOptions,
+        kv: crate::KvOptions,
     ) -> Result<Self> {
         weights.config().validate()?;
         limits.validate(weights.config())?;
@@ -54,7 +87,11 @@ impl<B: InferenceOps> SequenceExecutor<B> {
         if !weights.inner().matches_backend_lease(&lease) {
             return Err(ExecutorError::WrongBackend);
         }
-        validate_backbone(&*device, &weights, Some(limits.max_logical_tokens))?;
+        let packed = kv.precision == crate::KvPrecision::Int8G64;
+        if packed {
+            super::kv::validate(&*device, weights.config(), limits.max_logical_tokens)?;
+        }
+        validate_kernels(&*device, &weights, Some(limits.max_logical_tokens), packed)?;
         device.poll_retired_fences()?;
         let retirement = device.fence_retirement();
         let lut2 = repack_lut2(&mut *device, &weights, &*retirement, options)?;
@@ -71,6 +108,10 @@ impl<B: InferenceOps> SequenceExecutor<B> {
                 owner: Rc::new(()),
                 limits,
                 model: Rc::new(super::SharedModel {
+                    kv,
+                    trims: RefCell::default(),
+                    retired_kv: RefCell::new(Vec::new()),
+                    retired_choices: RefCell::new(Vec::new()),
                     work: Cell::new(crate::InferenceWork::default()),
                     backend,
                     weight_bytes,
@@ -163,9 +204,14 @@ impl<B: InferenceOps> SequenceExecutor<B> {
         self.context.poll_retired()
     }
 
+    pub(crate) fn release_retired(&self) -> Result<()> {
+        self.context.release_retired()
+    }
+
     /// Return current backend resource classifications without forcing synchronization.
     pub fn resource_report(&self) -> Result<minifield_engine_api::ResourceReport> {
         self.context.validate_backend()?;
+        super::kv::flush(&self.context)?;
         Ok(self.context.borrow_backend()?.resource_report())
     }
 
@@ -240,7 +286,7 @@ impl<B: InferenceOps> SequenceExecutor<B> {
         let count = u64::try_from(token_ids.len())
             .map_err(|_| ExecutorError::Overflow("choice token count exceeds u64"))?;
         let mut backend = self.context.borrow_backend()?;
-        let mut staged = allocate_empty(&self.context, &mut *backend)?;
+        let mut staged = allocate_empty(&self.context, &mut *backend, tokens.len() as u64)?;
         let mut scratch = Scratch::default();
         let mut gathered = allocate(&mut *backend, shape(1, count)?, AllocationClass::Scratch)?;
         let recorded = (|| -> Result<B::Readback> {
@@ -269,7 +315,7 @@ impl<B: InferenceOps> SequenceExecutor<B> {
                 // dropping it into an unknown device state.
                 let mut scratch = scratch.into_buffers();
                 scratch.push(gathered.buffer);
-                scratch.extend(staged.into_buffers());
+                scratch.extend(staged.into_buffers(&self.context));
                 drop(backend);
                 self.context.quarantine_unfenced(scratch, Vec::new());
                 return Err(error);
@@ -345,16 +391,34 @@ impl<B: InferenceOps> SequenceClassifier<B> {
         limits: SequenceExecutionLimits,
         options: SequenceExecutionOptions,
     ) -> Result<Self> {
+        Self::new_with_kv_options(
+            backend,
+            weights,
+            limits,
+            options,
+            crate::KvOptions::default(),
+        )
+    }
+
+    /// Select cache precision for full and shared-base classification.
+    pub fn new_with_kv_options(
+        backend: B,
+        weights: ModelTypedWeights<B::Buffer>,
+        limits: SequenceExecutionLimits,
+        options: SequenceExecutionOptions,
+        kv: crate::KvOptions,
+    ) -> Result<Self> {
         if weights.classes().is_none() {
             return Err(ExecutorError::InvalidArgument(
                 "classification head required",
             ));
         }
-        Self::from_executor(SequenceExecutor::new_shared(
+        Self::from_executor(SequenceExecutor::shared_with_kv(
             Rc::new(RefCell::new(backend)),
             weights,
             limits,
             options,
+            kv,
         )?)
     }
 
@@ -446,6 +510,15 @@ pub(in crate::sequence) fn validate_backbone<B: InferenceOps>(
     weights: &ModelTypedWeights<B::Buffer>,
     causal_capacity: Option<u64>,
 ) -> Result<()> {
+    validate_kernels(backend, weights, causal_capacity, false)
+}
+
+fn validate_kernels<B: InferenceOps>(
+    backend: &B,
+    weights: &ModelTypedWeights<B::Buffer>,
+    causal_capacity: Option<u64>,
+    packed: bool,
+) -> Result<()> {
     let config = weights.config();
     let caps = backend.capabilities();
     if !caps.supports_nonblocking_completion {
@@ -453,7 +526,11 @@ pub(in crate::sequence) fn validate_backbone<B: InferenceOps>(
             "sequence execution needs nonblocking completion",
         ));
     }
-    let kernels = Requirements { caps, weights };
+    let kernels = Requirements {
+        packed,
+        caps,
+        weights,
+    };
     kernels.require(Op::RowRmsNorm)?;
     weights.buffer_for(ModelWeightRole::EmbeddingNorm)?;
     if config.vocab_size > 0 {
@@ -489,6 +566,7 @@ pub(in crate::sequence) fn validate_backbone<B: InferenceOps>(
 }
 
 struct Requirements<'a, Buffer> {
+    packed: bool,
     caps: BackendCapabilities,
     weights: &'a ModelTypedWeights<Buffer>,
 }
@@ -558,8 +636,12 @@ impl<Buffer> Requirements<'_, Buffer> {
                 }
             }
             LayerKind::FullAttention | LayerKind::SlidingAttention => {
-                self.require(Op::GroupedQueryAttention)?;
-                if let Some(cap) = capacity {
+                if !self.packed {
+                    self.require(Op::GroupedQueryAttention)?;
+                }
+                if let Some(cap) = capacity
+                    && !self.packed
+                {
                     let rows = if kind == LayerKind::SlidingAttention {
                         cap.min(u64::from(config.sliding_window.unwrap_or_default()))
                     } else {

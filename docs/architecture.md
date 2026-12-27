@@ -184,6 +184,12 @@ Specialized plaintext, browser and evaluation hosts can instead use idle executo
 
 ## Execution policy and limits
 
+`KvOptions` selects causal attention storage independently of weight formats. `SequenceExecutor`, `SequenceClassifier` and `BundleLoadTask` accept it through `new_with_kv_options`. Existing constructors default to `KvPrecision::F32`. A resident graph shares the policy across opens, not the mutable state. Complete encoders and short convolution are unchanged.
+
+`KvPrecision::Int8G64` requires CPU, native Metal or CUDA for causal attention and a head dimension divisible by 64. Each 64-token page stores K and V separately with signed codes and one F16 scale per 64 values per head and row. Attention reads these lossy values directly, accumulating in F32. Each group costs 66 bytes instead of 256 before page padding, allocation granularity and tables. Short contexts can cost more than dense storage. Snapshots pin visible rows; restoring or closing can release unpinned storage once outstanding operations retire.
+
+CUDA reserves virtual addresses up to the slot limit on devices with compatible driver support, mapping 2 MiB chunks on demand. Otherwise it allocates a static paged pool on first use. Either path checks `free_vram_reserve_bytes` (default 384 MiB) in addition to allocation and aggregate device limits. Reservation isn't prepayment for growth. Device accounting includes physical backing, not unused address space.
+
 `SequenceExecutionOptions` sets `lut2_mode` (`SequenceLut2Mode`) and `max_lut2_bytes` (64 MiB by default). `Off` keeps canonical ternary codes only. `DownOnly` admits eligible FFN down projections. `Auto` (default) also admits matched gate/up pairs together, prioritizing down projections. Only a supporting backend can build these extra streams. A capability or duplicate-storage limit can leave roles on canonical execution; other backend failures propagate. Changing mode later only selects streams already admitted. Raw and LUT2 buffers aren't interchangeable.
 
 Packed gate/up and K/V pairs need matching formats for paired dispatch. Mixed pairs use independent operations. At 96 or more FFN rows, compatible packed projections can fuse SwiGLU into the pair producer. Short rows use the canonical path. Last-position-only scoring can prune the final FFN to one row; requests for all hidden rows and complete encoders cannot. See the [historical FFN measurements](ffn-prefill-experiments.md) for the crossover, not a universal speed claim.

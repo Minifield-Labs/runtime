@@ -220,9 +220,19 @@ impl<B: EncoderOps + 'static> Lane<B> {
         }
     }
 
+    fn poll_retired(&self) -> Result<(), ExecutorError> {
+        self.backend.borrow().poll_retired_fences()?;
+        // Fences are lane-wide, but abandoned prefixes belong to the
+        // originating graph, which may no longer have an open cursor.
+        for model in self.models.values() {
+            model.release_retired()?;
+        }
+        Ok(())
+    }
+
     fn stats(&self) -> Result<Stats, ExecutorError> {
+        self.poll_retired()?;
         let backend = self.backend.borrow();
-        backend.poll_retired_fences()?;
         Ok(Stats {
             resident_bytes: InferenceOps::resource_report(&*backend).total_owned_bytes()?,
             peak_bytes: InferenceOps::peak_accounted_bytes(&*backend)?,
@@ -231,6 +241,8 @@ impl<B: EncoderOps + 'static> Lane<B> {
     }
 
     fn execute(&mut self, work: Work) -> Result<Outcome, Fault> {
+        // Recover capacity before another graph can request it.
+        self.poll_retired()?;
         let Work {
             key,
             session,
@@ -243,12 +255,16 @@ impl<B: EncoderOps + 'static> Lane<B> {
                 {
                     return Err(Fault::AlreadyExists);
                 }
-                self.backend.borrow().poll_retired_fences()?;
                 self.loading
                     .try_reserve(1)
                     .map_err(|_| Fault::ResourceLimit)?;
-                let (source, options) = assets::read(&source, self.bytes)?;
-                let task = BundleLoadTask::new(Rc::clone(&self.backend), source, options)?;
+                let (source, options, kv) = assets::read(&source, self.bytes)?;
+                let task = BundleLoadTask::new_with_kv_options(
+                    Rc::clone(&self.backend),
+                    source,
+                    options,
+                    kv,
+                )?;
                 self.loading.insert(key, Loading { id: model_id, task });
                 return self.poll_load(key);
             }

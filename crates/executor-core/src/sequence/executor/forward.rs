@@ -100,6 +100,7 @@ impl<B: InferenceOps> ModelContext<B> {
         elements = elements.max(ffn);
         if let (Some(base), Some(window)) = (base, config.sliding_window)
             && config.layers.contains(&LayerKind::SlidingAttention)
+            && self.kv.precision == crate::KvPrecision::F32
         {
             let retained = base.min(u64::from(window - 1));
             let kv = u64::from(config.key_value_heads) * u64::from(config.head_dim);
@@ -447,7 +448,7 @@ impl<B: InferenceOps> ForwardTask<B> {
                     .as_ref()
                     .ok_or(ExecutorError::CompletionConsumed)?;
                 if matches!(request.mixing, Mixing::Causal { .. }) {
-                    self.submission.prepare(CopyState::Cache)?;
+                    self.submission.prepare(CopyState::Cache, self.rows)?;
                     if let Source::Tokens(ids) = &request.source
                         && let Some(state) = &mut self.submission.staged
                         && !state.history.is_empty()

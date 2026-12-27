@@ -121,6 +121,15 @@ impl CpuBuffer {
     }
 }
 
+pub(super) fn check_finite(values: &[f32]) -> Result<()> {
+    if !values.iter().all(|value| value.is_finite()) {
+        return Err(ExecutorError::BackendFailure(
+            "CPU buffer contains a non-finite value",
+        ));
+    }
+    Ok(())
+}
+
 impl Drop for CpuBuffer {
     fn drop(&mut self) {
         let mut tracker = self.tracker.borrow_mut();
@@ -300,6 +309,11 @@ impl CpuBackend {
     }
 
     pub(super) fn check_buffer(&self, buffer: &CpuBuffer) -> Result<()> {
+        self.check_buffer_layout(buffer)?;
+        check_finite(&buffer.values)
+    }
+
+    fn check_buffer_layout(&self, buffer: &CpuBuffer) -> Result<()> {
         if !Rc::ptr_eq(&buffer.tracker, &self.tracker) {
             return Err(ExecutorError::WrongBackend);
         }
@@ -326,11 +340,6 @@ impl CpuBackend {
                         "CPU buffer length differs from descriptor",
                     ));
                 }
-                if !buffer.values.iter().all(|value| value.is_finite()) {
-                    return Err(ExecutorError::BackendFailure(
-                        "CPU buffer contains a non-finite value",
-                    ));
-                }
             }
             DType::U8 => {
                 if elements != buffer.bytes.len() {
@@ -348,10 +357,14 @@ impl CpuBackend {
         Ok(())
     }
 
-    /// Structural checks plus an f32 dtype requirement. Ops that read or write
-    /// `values` must use this so a u8 buffer cannot reach an f32 code path.
     pub(super) fn check_f32_buffer(&self, buffer: &CpuBuffer) -> Result<()> {
-        self.check_buffer(buffer)?;
+        self.check_f32_layout(buffer)?;
+        check_finite(&buffer.values)
+    }
+
+    /// Sliced operations must separately validate the values they consume.
+    pub(super) fn check_f32_layout(&self, buffer: &CpuBuffer) -> Result<()> {
+        self.check_buffer_layout(buffer)?;
         if buffer.descriptor.layout.dtype() != DType::F32 {
             return Err(ExecutorError::InvalidDType("expected an f32 operand"));
         }
@@ -368,7 +381,12 @@ impl CpuBackend {
     }
 
     pub(super) fn check_output_shape(&self, output: &CpuBuffer, shape: Shape) -> Result<()> {
-        self.check_f32_buffer(output)?;
+        self.check_output_layout(output, shape)?;
+        check_finite(&output.values)
+    }
+
+    pub(super) fn check_output_layout(&self, output: &CpuBuffer, shape: Shape) -> Result<()> {
+        self.check_f32_layout(output)?;
         let expected = TensorLayout::contiguous(DType::F32, shape)?;
         if output.descriptor.layout != expected {
             return Err(ExecutorError::InvalidShape(
@@ -491,7 +509,30 @@ impl CpuBackend {
             shape.element_count()?,
             layout.byte_extent(),
         )?;
-        let elements = usize::try_from(shape.element_count()?)
+        self.allocate_bytes(layout, class)
+    }
+
+    // Packed pages are private byte allocations, not public tensors subject to
+    // the backend's F32 element-count cap. Both paths share the byte ledger.
+    pub(super) fn allocate_cache_page(&self, bytes: u64) -> Result<CpuBuffer> {
+        let layout = TensorLayout::contiguous(DType::U8, Shape::new(&[bytes])?)?;
+        self.allocate_bytes(layout, AllocationClass::Cache)
+    }
+
+    pub(super) fn admit_cache_growth(&self, page_bytes: u64, extra: u64) -> Result<()> {
+        let tracker = self.tracker.borrow();
+        let owned = tracker_owned_bytes(&tracker)?;
+        tracker.limits.validate_allocation(page_bytes, owned)?;
+        if extra > tracker.limits.max_total_bytes - owned {
+            return Err(ExecutorError::ResourceLimit(
+                "CPU KV pages exceed total resource limit",
+            ));
+        }
+        Ok(())
+    }
+
+    fn allocate_bytes(&self, layout: TensorLayout, class: AllocationClass) -> Result<CpuBuffer> {
+        let elements = usize::try_from(layout.shape().element_count()?)
             .map_err(|_| ExecutorError::Overflow("element count exceeds usize"))?;
 
         let (identity, allocation) = {

@@ -273,7 +273,7 @@ impl<B: InferenceOps> InferenceCompletion for PrefillChoiceTask<B> {
     }
 }
 
-/// Nonblocking shared-base branch: clones an unscored base prefix's cache
+/// Nonblocking shared-base branch: stages an unscored base prefix's cache
 /// state, appends one criterion tail in a single `[T, ...]` pass, gathers the
 /// selected columns of its final `[1, V]` logits into `[1, K]`, and reads
 /// them back. The base snapshot stays retained until the readback is
@@ -320,6 +320,38 @@ impl<B: InferenceOps> AppendChoiceTask<B> {
         self.readback = None;
         self.terminal = true;
         CompletionPoll::Ready(result)
+    }
+}
+
+// Unlike a token submission this path has no separate fence. Keep an
+// abandoned write reservation live until the readback itself is terminal.
+pub(super) struct RetiredChoice<B: InferenceOps> {
+    readback: B::Readback,
+    _staged: PrefixStorage<B>,
+    _base: SequencePrefix<B>,
+}
+
+impl<B: InferenceOps> RetiredChoice<B> {
+    pub(super) fn pending(&mut self) -> bool {
+        matches!(self.readback.poll_step(), CompletionPoll::Pending)
+    }
+}
+
+impl<B: InferenceOps> Drop for AppendChoiceTask<B> {
+    fn drop(&mut self) {
+        if self.context.kv.precision == crate::KvPrecision::Int8G64
+            && let (Some(readback), Some(staged), Some(base)) =
+                (self.readback.take(), self.staged.take(), self.base.take())
+        {
+            let mut retired = RetiredChoice {
+                readback,
+                _staged: staged,
+                _base: base,
+            };
+            if retired.pending() {
+                self.context.retired_choices.borrow_mut().push(retired);
+            }
+        }
     }
 }
 

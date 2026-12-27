@@ -642,6 +642,17 @@ fn causal_attention<B: InferenceOps>(
     extent: Shape,
     spec: GqaSpec,
 ) -> Result<usize> {
+    if let LayerCache::Packed(cache) = layer {
+        return compute(backend, scratch, extent, |b, out, s| {
+            cache.attend(
+                b,
+                out,
+                [s.buffer(query)?, s.buffer(key)?, s.buffer(value)?],
+                extent.dim(0)?,
+                spec,
+            )
+        });
+    }
     let LayerCache::Attention {
         key: keys,
         value: values,

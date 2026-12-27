@@ -469,6 +469,84 @@ impl Fixture {
 }
 
 #[test]
+fn kv_precision_is_strict_and_only_applies_to_causal_attention() {
+    for invalid in [json!(null), json!("int8"), json!(0), json!(["f32"])] {
+        let mut value = request_value();
+        value["kv_precision"] = invalid;
+        assert!(serde_json::from_value::<Request>(value).is_err());
+    }
+    let mut fixture = Fixture::classifier();
+    let default = fixture.evaluate().expect("default");
+    fixture.request.kv_precision = Some(minifield_executor_core::KvPrecision::F32);
+    let dense = fixture.evaluate().expect("explicit dense");
+    assert_eq!(default["cases"][0]["outputs"], dense["cases"][0]["outputs"]);
+    fixture.request.kv_precision = Some(minifield_executor_core::KvPrecision::Int8G64);
+    fixture.assert_rejected_before_timing(); // D=4
+    fixture.request.backend = "wgpu_metal".into();
+    assert!(fixture.request.validate().is_err());
+    let mut pointer = Fixture::pointer();
+    pointer.request.kv_precision = fixture.request.kv_precision;
+    assert!(pointer.request.validate().is_err());
+}
+
+#[test]
+fn kv_packed_classifier_full_and_cached_tails_agree() {
+    let mut fixture = Fixture::classifier();
+    let mut config: Value = serde_json::from_slice(CONFIG).expect("config");
+    config["head_dim"] = json!(64);
+    fixture.write_config(&config);
+
+    // Expand just the attention axes of the small D=4 hybrid fixture.
+    let (mut header, original) = backbone();
+    let mut payload = Vec::new();
+    for (name, tensor) in header.as_object_mut().expect("header").iter_mut() {
+        let offset = |index: usize| {
+            usize::try_from(tensor["data_offsets"][index].as_u64().expect("offset")).expect("size")
+        };
+        let data = &original[offset(0)..offset(1)];
+        let start = payload.len();
+        if name.contains(".self_attn.") {
+            let axis = usize::from(name.ends_with(".out_proj.weight"));
+            let size = tensor["shape"][axis].as_u64().expect("axis");
+            tensor["shape"][axis] = json!(size * 16);
+            for _ in 0..16 {
+                payload.extend_from_slice(data);
+            }
+        } else {
+            payload.extend_from_slice(data);
+        }
+        tensor["data_offsets"] = json!([start, payload.len()]);
+    }
+    let start = payload.len();
+    payload.extend_from_slice(&original[..3 * 16 * 4]);
+    header["classification_head.weight"] =
+        json!({"dtype":"F32","shape":[3,16],"data_offsets":[start,payload.len()]});
+    fixture.write_weights(&header, &payload);
+    let mut value = request_value();
+    value["kv_precision"] = json!("int8_g64");
+    fixture.request.kv_precision = serde_json::from_value::<Request>(value)
+        .expect("packed")
+        .kv_precision;
+    let full = fixture.evaluate().expect("packed full");
+    fixture.request.mode = "cached".into();
+    let cached = fixture.evaluate().expect("packed cached");
+    for i in 0..2 {
+        assert_eq!(
+            full["cases"][i]["predictions"],
+            cached["cases"][i]["predictions"]
+        );
+        for class in 0..3 {
+            let score = |run: &Value| {
+                run["cases"][i]["outputs"][0][class]
+                    .as_f64()
+                    .expect("score")
+            };
+            assert!((score(&full) - score(&cached)).abs() <= 3e-4);
+        }
+    }
+}
+
+#[test]
 fn actual_cpu_host_full_cached_parity_hashes_and_phase_work_are_stable() {
     let mut fixture = Fixture::classifier();
     let full = fixture.evaluate().expect("full");

@@ -48,6 +48,9 @@ pub(super) fn validate_storage<B: InferenceOps>(
     let width = u64::from(config.key_value_heads) * u64::from(config.head_dim);
     for (layer, kind) in state.layers.iter().zip(&config.layers) {
         let valid = match (layer, kind) {
+            (LayerCache::Packed(layer), LayerKind::FullAttention | LayerKind::SlidingAttention) => {
+                layer.valid(*kind, state.length)
+            }
             (LayerCache::Conv { history }, LayerKind::ShortConv) => {
                 history.shape
                     == shape(
@@ -97,6 +100,11 @@ pub(super) fn publish<B: InferenceOps>(
 ) -> Result<SequencePrefix<B>> {
     context.validate_backend()?;
     validate_storage(context, &storage)?;
+    for layer in &storage.layers {
+        if let LayerCache::Packed(layer) = layer {
+            layer.publish();
+        }
+    }
     Ok(SequencePrefix {
         owner: Rc::clone(&context.owner),
         lease: context.lease.clone(),
@@ -110,6 +118,7 @@ pub(super) fn publish<B: InferenceOps>(
 pub(super) fn allocate_empty<B: InferenceOps>(
     context: &ModelContext<B>,
     backend: &mut B,
+    rows: u64,
 ) -> Result<PrefixStorage<B>> {
     let config = context.config();
     let mut layers = Vec::new();
@@ -117,6 +126,7 @@ pub(super) fn allocate_empty<B: InferenceOps>(
         .try_reserve_exact(config.layers.len())
         .map_err(|_| ExecutorError::ResourceLimit("prefix layer-state allocation failed"))?;
     let kv_width = u64::from(config.key_value_heads) * u64::from(config.head_dim);
+    let mut groups = super::kv::Groups::new();
     for &kind in &config.layers {
         match kind {
             LayerKind::ShortConv => {
@@ -130,6 +140,11 @@ pub(super) fn allocate_empty<B: InferenceOps>(
                         AllocationClass::Cache,
                     )?,
                 });
+            }
+            _ if context.kv.precision == crate::KvPrecision::Int8G64 => {
+                layers.push(LayerCache::Packed(
+                    groups.stage(context, backend, kind, None, rows)?,
+                ));
             }
             LayerKind::FullAttention | LayerKind::SlidingAttention => {
                 let extent = shape(attention_capacity(context, kind), kv_width)?;
@@ -158,6 +173,8 @@ pub(super) fn allocate_branch_storage<B: InferenceOps>(
     context: &ModelContext<B>,
     backend: &mut B,
     source: &PrefixStorage<B>,
+    rows: u64,
+    fork: bool,
 ) -> Result<PrefixStorage<B>> {
     validate_storage(context, source)?;
     let mut history = Vec::new();
@@ -169,8 +186,16 @@ pub(super) fn allocate_branch_storage<B: InferenceOps>(
     layers
         .try_reserve_exact(source.layers.len())
         .map_err(|_| ExecutorError::ResourceLimit("branch layer-state allocation failed"))?;
-    for layer in &source.layers {
+    let mut groups = super::kv::Groups::new();
+    for (layer, &kind) in source.layers.iter().zip(&context.config().layers) {
         layers.push(match layer {
+            LayerCache::Packed(prior) => LayerCache::Packed(groups.stage(
+                context,
+                backend,
+                kind,
+                Some((prior, fork)),
+                rows,
+            )?),
             LayerCache::Conv { history } => LayerCache::Conv {
                 history: overwrite_cache(backend, history.shape)?,
             },
@@ -206,6 +231,7 @@ pub(super) fn copy_branch_storage<B: InferenceOps>(
     }
     for (layer, target) in source.layers.iter().zip(&mut destination.layers) {
         match (layer, target) {
+            (LayerCache::Packed(old), LayerCache::Packed(new)) => new.copy_from(backend, old)?,
             (LayerCache::Conv { history }, LayerCache::Conv { history: dest }) => {
                 if history.shape.dim(0)? != 0 {
                     backend.copy(&mut dest.buffer, &history.buffer)?;

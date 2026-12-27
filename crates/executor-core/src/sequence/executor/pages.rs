@@ -5,6 +5,7 @@ use super::{AllocationClass, ExecutorError, InferenceOps, Rc, Result, Tensor, al
 pub(super) const PAGE_ROWS: u64 = 32;
 const BITS: u32 = 4;
 const FANOUT: usize = 1 << BITS;
+pub(super) const SLAB_ROWS: u64 = PAGE_ROWS << BITS;
 
 #[cfg(test)]
 thread_local! {
@@ -12,7 +13,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-pub(super) fn counts() -> (usize, usize, usize) {
+pub(crate) fn counts() -> (usize, usize, usize) {
     COUNTS.get()
 }
 
@@ -36,6 +37,8 @@ pub(super) struct Page<B: InferenceOps> {
 enum Node<B: InferenceOps> {
     Branch([Option<Rc<Self>>; FANOUT]),
     Leaf([Option<Rc<Page<B>>>; FANOUT]),
+    // A completed full-attention leaf is never written again.
+    Slab(Rc<Page<B>>),
 }
 
 impl<B: InferenceOps> Clone for Node<B> {
@@ -43,6 +46,7 @@ impl<B: InferenceOps> Clone for Node<B> {
         match self {
             Self::Branch(children) => Self::Branch(children.clone()),
             Self::Leaf(pages) => Self::Leaf(pages.clone()),
+            Self::Slab(page) => Self::Slab(Rc::clone(page)),
         }
     }
 }
@@ -65,16 +69,13 @@ impl<B: InferenceOps> Node<B> {
         usize::from((index >> shift).to_le_bytes()[0]) & (FANOUT - 1)
     }
 
-    fn entry(&mut self, index: u64, shift: u32) -> &mut Option<Rc<Page<B>>> {
+    fn leaf(&mut self, index: u64, shift: u32) -> &mut Self {
+        let Self::Branch(children) = self else {
+            return self;
+        };
         let slot = Self::slot(index, shift);
-        match self {
-            Self::Leaf(pages) => &mut pages[slot],
-            Self::Branch(children) => {
-                let child =
-                    children[slot].get_or_insert_with(|| Rc::new(Self::empty(shift - BITS)));
-                Rc::make_mut(child).entry(index, shift - BITS)
-            }
-        }
+        let child = children[slot].get_or_insert_with(|| Rc::new(Self::empty(shift - BITS)));
+        Rc::make_mut(child).leaf(index, shift - BITS)
     }
 }
 
@@ -146,12 +147,44 @@ impl<B: InferenceOps> Pages<B> {
             let slot = Node::<B>::slot(index, shift);
             match node {
                 Node::Leaf(pages) => return pages[slot].as_ref(),
+                Node::Slab(page) => return Some(page),
                 Node::Branch(children) => {
                     node = children[slot].as_deref()?;
                     shift -= BITS;
                 }
             }
         }
+    }
+
+    // Only seal complete, aligned leaves belonging to the current prefill.
+    // Earlier quanta may still be gather sources until this submission fences.
+    pub(super) fn seal(&mut self, backend: &mut B, row: u64) -> Result<&mut Page<B>> {
+        if !row.is_multiple_of(SLAB_ROWS) || self.capacity.saturating_sub(row) < SLAB_ROWS {
+            return Err(ExecutorError::OutOfBounds("invalid cache slab extent"));
+        }
+        let leaf = Rc::make_mut(&mut self.root).leaf(row / PAGE_ROWS, self.shift);
+        let Node::Leaf(entries) = leaf else {
+            return Err(ExecutorError::InvalidArgument("cache slab already sealed"));
+        };
+        let extent = shape(SLAB_ROWS, self.width)?;
+        let slab = Page {
+            key: allocate(backend, extent, AllocationClass::Cache)?,
+            value: allocate(backend, extent, AllocationClass::Cache)?,
+        };
+        let occupied = entries.iter().flatten().count();
+        if occupied != 0 {
+            self.displaced
+                .try_reserve(occupied)
+                .map_err(|_| ExecutorError::ResourceLimit("cache retention allocation failed"))?;
+            self.displaced
+                .extend(entries.iter_mut().filter_map(Option::take));
+        }
+        self.allocated += (FANOUT - occupied) as u64;
+        *leaf = Node::Slab(Rc::new(slab));
+        let Node::Slab(page) = leaf else {
+            unreachable!()
+        };
+        Rc::get_mut(page).ok_or(ExecutorError::BackendFailure("cache slab is not private"))
     }
 
     // Detach the complete path before looking at the leaf reference count.
@@ -165,7 +198,12 @@ impl<B: InferenceOps> Pages<B> {
             return Err(ExecutorError::OutOfBounds("cache page outside capacity"));
         }
         let rows = PAGE_ROWS.min(self.capacity - index * PAGE_ROWS);
-        let entry = Rc::make_mut(&mut self.root).entry(index, self.shift);
+        let Node::Leaf(entries) = Rc::make_mut(&mut self.root).leaf(index, self.shift) else {
+            return Err(ExecutorError::InvalidArgument(
+                "cannot overwrite cache slab",
+            ));
+        };
+        let entry = &mut entries[Node::<B>::slot(index, 0)];
         let mut source = None;
         // Weak observers alone do not require a new device allocation.
         if entry.as_ref().is_some_and(|page| Rc::weak_count(page) != 0)
@@ -260,6 +298,7 @@ impl<B: InferenceOps> Retained<B> {
                     self.retire_node(child, buffers);
                 }
             }
+            Ok(Node::Slab(page)) => self.retire_page(page, buffers),
             Ok(Node::Leaf(pages)) => {
                 for page in pages.into_iter().flatten() {
                     self.retire_page(page, buffers);

@@ -276,6 +276,16 @@ impl<B: EncoderOps> Prefill<B> {
         let root = graph.root().ok_or(UNAVAILABLE)?;
         let Some(task) = &mut self.task else {
             self.issue(graph, root)?;
+            if matches!(self.source, Source::Tokens(_) | Source::Shared { .. })
+                && let Some(task) = &mut self.task
+            {
+                // Queued code frames advance the session but not the root KV cursor.
+                let start = state
+                    .prefix
+                    .as_ref()
+                    .map_or(0, SequencePrefix::logical_length);
+                task.set_prefill_start(start);
+            }
             return Ok(None);
         };
         let Some(result) = poll_once(task)? else {

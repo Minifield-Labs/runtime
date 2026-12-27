@@ -320,6 +320,9 @@ pub(super) mod execution;
 mod forward;
 mod paged_attention;
 mod pages;
+
+#[cfg(test)]
+pub(crate) use pages::counts as page_counts;
 mod prefix_task;
 mod readback;
 mod scoring;

@@ -13,6 +13,7 @@ struct Slot<Buffer> {
 pub(crate) struct Scratch<Buffer> {
     slots: Vec<Slot<Buffer>>,
     pub(super) attention_rows: u64,
+    pub(super) prefill_start: Option<u64>,
     pub(super) discard_cache: bool,
 }
 
@@ -21,6 +22,7 @@ impl<Buffer> Default for Scratch<Buffer> {
         Self {
             slots: Vec::new(),
             attention_rows: 0,
+            prefill_start: None,
             discard_cache: false,
         }
     }

@@ -19,6 +19,11 @@ pub struct Fixture<B: EncoderOps> {
 }
 
 pub fn load<B: EncoderOps>(backend: B, options: &Options) -> Result<Fixture<B>> {
+    let context = if options.workload == "decode" {
+        u64::from(options.prefix) + u64::from(options.steps)
+    } else {
+        CONTEXT
+    };
     let geometry = json!({
         "hidden_size":32, "intermediate_size":32, "block_auto_adjust_ff_dim":false,
         "vocab_size":160, "tie_word_embeddings":true, "num_attention_heads":2,
@@ -27,7 +32,7 @@ pub fn load<B: EncoderOps>(backend: B, options: &Options) -> Result<Fixture<B>> 
         "sliding_rope_theta":10000.0, "sliding_rope_dim":32, "norm_eps":0.00001,
         "norm_style":"sandwich_norm", "attention_gate":true, "qk_norm":true,
         "num_hidden_layers":3, "layer_types":["short_conv","full_attention","sliding_attention"],
-        "max_position_embeddings":CONTEXT, "dtype":"float32"
+        "max_position_embeddings":context, "dtype":"float32"
     });
     let config = serde_json::to_vec(&geometry)?;
     let plan = ModelWeightPlan::from_config_with_quantization(
@@ -38,7 +43,11 @@ pub fn load<B: EncoderOps>(backend: B, options: &Options) -> Result<Fixture<B>> 
     let weights = dense_asset(&plan)?;
     let size = u64::try_from(weights.len())?;
     let prompt: Vec<_> = (0..options.prefix).map(|i| (i * 37 + 17) % 160).collect();
-    let tails: Vec<_> = (1..=u32::try_from(options.slots)?).collect();
+    let tails: Vec<_> = if options.workload == "decode" {
+        Vec::new()
+    } else {
+        (1..=u32::try_from(options.slots)?).collect()
+    };
     let inputs = serde_json::to_vec(&(&prompt, &tails))?;
     let evidence = json!({
         "geometry":geometry, "config_sha256":format!("{:x}",Sha256::digest(&config)),
@@ -59,7 +68,7 @@ pub fn load<B: EncoderOps>(backend: B, options: &Options) -> Result<Fixture<B>> 
         BundleSource::Safetensors { config, weights },
         BundleOptions {
             loader,
-            max_tokens: CONTEXT,
+            max_tokens: context,
             tokenizer_hash: [0; 32],
             execution: SequenceExecutionOptions::default(),
         },

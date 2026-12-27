@@ -4,12 +4,15 @@
 
 use super::{
     ExecutorError, InferenceOps, LayerCache, RectCopy2d, Result, Shape,
-    pages::{PAGE_ROWS, Page, Pages},
+    pages::{PAGE_ROWS, Page, Pages, SLAB_ROWS},
     scratch::{Scratch, compute, compute_pair},
     shape,
 };
 use minifield_engine_api::GqaSpec;
 use std::ops::Range;
+
+#[cfg(test)]
+mod tests;
 
 fn copy<B: InferenceOps>(
     backend: &B,
@@ -42,10 +45,15 @@ fn gather<B: InferenceOps>(
 ) -> Result<()> {
     let mut row = start;
     while row < pages.end {
-        let (index, offset, rows) = span(row, pages.end, pages.capacity);
-        let page = pages.page(index).ok_or(ExecutorError::InvalidArgument(
-            "missing live attention page",
-        ))?;
+        let physical = row % pages.capacity;
+        let page = pages
+            .page(physical / PAGE_ROWS)
+            .ok_or(ExecutorError::InvalidArgument(
+                "missing live attention page",
+            ))?;
+        let extent = page.key.shape.dim(0)?;
+        let offset = physical % extent.max(PAGE_ROWS);
+        let rows = (pages.end - row).min(extent - offset);
         copy(
             backend,
             [key, value],
@@ -94,10 +102,25 @@ fn scatter<B: InferenceOps>(
     working_start: u64,
     live: Range<u64>,
     pair: [&B::Buffer; 2],
+    prefill_start: Option<u64>,
 ) -> Result<()> {
     let (capacity, width, previous) = (pages.capacity, pages.width, pages.end);
     let mut row = previous.max(live.start);
     while row < live.end {
+        // Full attention already gathered every row into the working pair.
+        // Seal each completed leaf once, never repacking a published prefix.
+        let base = row - row % SLAB_ROWS;
+        if prefill_start.is_some_and(|start| start <= base) && live.end - base >= SLAB_ROWS {
+            let slab = pages.seal(backend, base)?;
+            copy(
+                backend,
+                [&mut slab.key.buffer, &mut slab.value.buffer],
+                pair,
+                RectCopy2d::new(base - working_start, 0, 0, 0, SLAB_ROWS, width),
+            )?;
+            row = base + SLAB_ROWS;
+            continue;
+        }
         let (index, offset, rows) = span(row, live.end, capacity);
         let (page, displaced) = pages.writable(backend, index)?;
         if live.start < previous
@@ -188,12 +211,17 @@ pub(super) fn causal_attention<B: InferenceOps>(
         })
     })?;
     if !scratch.discard_cache {
+        let prefill_start = spec
+            .window_size()
+            .is_none()
+            .then_some(scratch.prefill_start.unwrap_or(pages.end));
         scatter(
             backend,
             pages,
             start,
             end - retained..end,
             [scratch.buffer(k)?, scratch.buffer(v)?],
+            prefill_start,
         )?;
         pages.end = end;
         *length = retained;

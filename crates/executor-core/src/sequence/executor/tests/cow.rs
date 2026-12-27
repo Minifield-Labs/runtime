@@ -80,7 +80,9 @@ fn weak_pages(prefix: &Prefix) -> Vec<Weak<Pair>> {
     for layer in &prefix.storage.layers {
         if let LayerCache::Attention { pages, .. } = layer {
             for index in 0..pages.capacity.div_ceil(PAGE_ROWS) {
-                if let Some(pair) = pages.page(index) {
+                if let Some(pair) = pages.page(index)
+                    && (index == 0 || pages.page(index - 1).is_none_or(|p| !Rc::ptr_eq(p, pair)))
+                {
                     weak.push(Rc::downgrade(pair));
                 }
             }
@@ -104,16 +106,24 @@ pub(super) fn assert_layout(prefix: &Prefix, capacity: u64, window: u32) {
         assert_eq!(pages.capacity, cap);
         assert_eq!(pages.width, 8);
         let mut rows = 0;
-        for slot in 0..cap.div_ceil(PAGE_ROWS) {
-            if let Some(pair) = pages.page(slot) {
-                let count = PAGE_ROWS.min(cap - slot * PAGE_ROWS);
-                assert_eq!(pair.key.shape.dim(0).expect("rows"), count);
-                assert_eq!(pair.key.shape, pair.value.shape);
-                assert_eq!(pair.key.buffer.len() as u64, count * 8);
-                assert_eq!(pair.value.buffer.len(), pair.key.buffer.len());
-                rows += count;
+        let mut slot = 0;
+        while slot < cap.div_ceil(PAGE_ROWS) {
+            let Some(pair) = pages.page(slot) else {
+                slot += 1;
+                continue;
+            };
+            let first = slot;
+            while pages.page(slot).is_some_and(|p| Rc::ptr_eq(p, pair)) {
+                slot += 1;
             }
+            let count = cap.min(slot * PAGE_ROWS) - first * PAGE_ROWS;
+            assert_eq!(pair.key.shape.dim(0).expect("rows"), count);
+            assert_eq!(pair.key.shape, pair.value.shape);
+            assert_eq!(pair.key.buffer.len() as u64, count * 8);
+            assert_eq!(pair.value.buffer.len(), pair.key.buffer.len());
+            rows += count;
         }
+        assert!(pages.page(cap.div_ceil(PAGE_ROWS)).is_none());
         assert!(rows <= cap);
         if active == 0 {
             assert_eq!(rows, 0);
@@ -294,10 +304,25 @@ fn cow_checkpoint_64_retained_forks_do_no_work_or_traversal() {
                     .expect("radix branch"),
             );
             assert_ne!(root(&source, 1), root(&next, 1));
-            for index in 0..17 {
+            let tail = source.logical_length() / PAGE_ROWS;
+            for index in 0..tail {
                 assert!(Rc::ptr_eq(page(&source, 1, index), page(&next, 1, index)));
             }
-            assert!(!Rc::ptr_eq(page(&source, 1, 17), page(&next, 1, 17)));
+            let private = Rc::downgrade(page(&next, 1, tail));
+            assert!(!Rc::ptr_eq(page(&source, 1, tail), page(&next, 1, tail)));
+            assert_layout(&next, 548, 67);
+            let expected = logits(&mut exec, &next);
+            drop(next);
+            idle(&exec, before.cache_bytes);
+            assert_eq!(private.strong_count(), 0);
+            let restored = exec
+                .restore_state(&saved)
+                .expect("restore after divergence");
+            let replay = ready(
+                exec.append_known(&restored, TokenChunk::all(&[3]))
+                    .expect("replay"),
+            );
+            identical(&expected, &logits(&mut exec, &replay));
         }
         drop((forks, clones, saved, source));
         idle(&exec, 0);
@@ -470,7 +495,7 @@ fn cow_unique_greedy_reuses_partial_pair_and_shared_greedy_detaches_once() {
     idle(&exec, 0);
 }
 
-// Four full-attention allocations and a complete ring of 32 + 32 + 3 rows.
+// Full attention through the partial page and a complete sliding ring.
 const MUTABLE: u64 = (2 * 16 + 64 + 1) * 4;
 const BASE_BYTES: u64 = (128 + 67) * 2 * 8 * 4 + MUTABLE;
 const TAIL_BYTES: u64 = 2 * 32 * 2 * 8 * 4 + MUTABLE;
@@ -567,7 +592,16 @@ fn cow_thousand_restore_cycles_release_only_private_deltas() {
     let mut exec = configured(67, 1, 160, 3, 4);
     let base = prefill(&mut exec, &tokens(97));
     let retained = weak_pages(&base);
-    assert_eq!(retained.len(), 7);
+    let bytes: u64 = retained
+        .iter()
+        .map(|pair| {
+            let pair = pair.upgrade().expect("retained page");
+            (pair.key.buffer.len() + pair.value.buffer.len()) as u64 * 4
+        })
+        .sum();
+    assert_eq!(bytes + MUTABLE, BASE_BYTES);
+    let tail = base.logical_length() / PAGE_ROWS;
+    assert_eq!(Rc::strong_count(page(&base, 1, tail)), 1);
     for i in 0..=1000 {
         let snapshot = exec.snapshot_state(&base).expect("save");
         let child = ready(
@@ -577,7 +611,7 @@ fn cow_thousand_restore_cycles_release_only_private_deltas() {
         assert_changed_tail(&base, &child);
         idle(&exec, BASE_BYTES + TAIL_BYTES);
         let private = [
-            Rc::downgrade(page(&child, 1, 3)),
+            Rc::downgrade(page(&child, 1, tail)),
             Rc::downgrade(page(&child, 2, 0)),
         ];
         let restored = exec.restore_state(&snapshot).expect("rollback");

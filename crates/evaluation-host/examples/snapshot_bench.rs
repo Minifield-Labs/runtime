@@ -1,4 +1,4 @@
-//! Completed public-API snapshot and independent-session workloads.
+//! Completed public-API snapshot, independent-session and steady decode workloads.
 
 #[path = "snapshot_bench/fixture.rs"]
 mod fixture;
@@ -34,6 +34,7 @@ struct Options {
     sharing: Option<String>,
     prefix: u32,
     slots: usize,
+    steps: u32,
     warmups: usize,
     cycles: usize,
 }
@@ -46,6 +47,7 @@ impl Options {
             sharing: None,
             prefix: 97,
             slots: 64,
+            steps: 32,
             warmups: 2,
             cycles: 7,
         };
@@ -59,26 +61,41 @@ impl Options {
                 "--backend" if matches!(arg, "cpu" | "metal" | "cuda:0" | "wgpu") => {
                     opts.backend = arg.into();
                 }
-                "--workload" if matches!(arg, "branches" | "sessions") => {
+                "--workload" if matches!(arg, "branches" | "sessions" | "decode") => {
                     opts.workload = arg.into();
                 }
                 "--prefix-sharing" if matches!(arg, "isolated" | "resident") => {
                     opts.sharing = Some(arg.into());
                 }
                 "--slots" => opts.slots = arg.parse()?,
+                "--steps" => opts.steps = arg.parse()?,
                 "--prefix" => opts.prefix = arg.parse()?,
                 "--warmups" => opts.warmups = arg.parse()?,
                 "--cycles" => opts.cycles = arg.parse()?,
                 _ => return Err(format!("invalid option: {key} {arg}").into()),
             }
         }
-        if !(2..=64).contains(&opts.slots)
+        if opts.workload == "decode" {
+            if !seen.contains("--prefix") {
+                opts.prefix = 4096;
+            }
+            if seen.contains("--slots")
+                || opts.sharing.is_some()
+                || !(1..=4096).contains(&opts.prefix)
+                || !(1..=64).contains(&opts.steps)
+                || opts.cycles == 0
+            {
+                return Err("decode requires 1..4096 prefix tokens, 1..64 steps, positive cycles and no slots or sharing policy".into());
+            }
+            opts.slots = 1;
+        } else if seen.contains("--steps")
+            || !(2..=64).contains(&opts.slots)
             || opts.prefix == 0
             || u64::from(opts.prefix) + 2 > CONTEXT
             || opts.cycles == 0
             || (opts.workload != "sessions" && opts.sharing.is_some())
         {
-            return Err("expected 2..64 slots, a nonempty prefix with space for two steps, positive cycles and sharing only for sessions".into());
+            return Err("expected 2..64 slots, a nonempty prefix with space for two steps, positive cycles, sharing only for sessions and --steps only for decode".into());
         }
         Ok(opts)
     }
@@ -178,7 +195,7 @@ fn complete<C: InferenceCompletion>(mut task: C) -> Result<C::Output> {
     poll(|| task.poll_step())
 }
 
-fn check_dispatch(backend: &str, n: u64, prefix: u32, counts: &Counts) -> Result<()> {
+fn check_dispatch(backend: &str, n: u64, split: u64, counts: &Counts) -> Result<()> {
     let require = |kernel: &str, expected: u64| -> Result<()> {
         if counts.get(kernel) != Some(&expected) {
             return Err(
@@ -194,13 +211,11 @@ fn check_dispatch(backend: &str, n: u64, prefix: u32, counts: &Counts) -> Result
             require("causal_conv_step", n)
         }
         "cuda:0" => {
-            if prefix + 1 >= 256 {
-                require("attention_flash_splitk", n)?;
-                require("attention_flash_reduce", n)?;
-                require("attention_flash_warp", n)?;
-            } else {
-                require("attention_flash_warp", 2 * n)?;
+            if split != 0 {
+                require("attention_flash_splitk", split)?;
+                require("attention_flash_reduce", split)?;
             }
+            require("attention_flash_warp", 2 * n - split)?;
             require("causal_conv_fused", n)
         }
         "wgpu" => {
@@ -275,7 +290,12 @@ impl<B: EncoderOps> Cycle<'_, B> {
             .ok_or("positions decreased")?;
         let bytes = after.bytes;
         let delta = i64::try_from(bytes.cache_bytes)? - i64::try_from(before.bytes.cache_bytes)?;
-        let n = u64::try_from(self.opts.slots)?;
+        let decoding = self.opts.workload == "decode" && name == "advance";
+        let n = if decoding {
+            u64::from(self.opts.steps)
+        } else {
+            u64::try_from(self.opts.slots)?
+        };
         match name {
             "prefill" => {
                 if positions != u64::from(self.opts.prefix) || passes == 0 {
@@ -295,8 +315,15 @@ impl<B: EncoderOps> Cycle<'_, B> {
                     )
                     .into());
                 }
-                let offset = u32::from(name.ends_with("advance"));
-                check_dispatch(&self.opts.backend, n, self.opts.prefix + offset, &counts)?;
+                // Only sequential decode can cross the CUDA split-K boundary in a batch.
+                let split = if decoding {
+                    n.saturating_sub(255_u64.saturating_sub(u64::from(self.opts.prefix)))
+                } else if self.opts.prefix + u32::from(name.ends_with("advance")) >= 255 {
+                    n
+                } else {
+                    0
+                };
+                check_dispatch(&self.opts.backend, n, split, &counts)?;
             }
             // A pre-sharing runtime may launch copy kernels for a deep fork.
             "snapshot" | "clone" | "restore" | "fork"
@@ -471,7 +498,7 @@ fn branches<B: EncoderOps>(
 
 fn open<B: EncoderOps>(model: &ResidentModel<B>, policy: Option<&str>) -> Result<Session<B>> {
     let limits = SessionLimits {
-        max_tokens: CONTEXT,
+        max_tokens: model.capabilities().max_tokens,
     };
     if let Some(policy) = policy {
         use minifield_executor_core::session::PrefixSharing;
@@ -645,6 +672,57 @@ fn sessions<B: EncoderOps>(
     Ok(json!({"hits":hits,"misses":opts.slots-hits,"outputs":outputs(&control,&replay)?}))
 }
 
+fn decode<B: EncoderOps>(
+    cycle: &mut Cycle<B>,
+    exec: &mut SequenceExecutor<B>,
+    session: &mut Session<B>,
+    saved: minifield_executor_core::session::SnapshotId,
+) -> Result<Value> {
+    cycle.measure("restore", exec, |e| {
+        session.restore(saved)?;
+        Ok(e.poll_retired()?)
+    })?;
+    let prefix = u64::from(cycle.opts.prefix);
+    if session.position() != prefix {
+        return Err("incorrect starting position".into());
+    }
+    let steps = usize::try_from(cycle.opts.steps)?;
+    let mut samples = Vec::with_capacity(steps);
+    let mut scores = Vec::with_capacity(steps + 1);
+    let before = cycle.read(exec)?;
+    let mut elapsed = Duration::ZERO;
+    for step in 0..=steps {
+        // Read the committed scores outside timing, including the final append's result.
+        let OutputChunk::Logits(row) = generate(session, OutputKind::Logits, false)? else {
+            return Err("missing decode scores".into());
+        };
+        check_scores(&row)?;
+        scores.push(row);
+        if step == steps {
+            break;
+        }
+        let start = Instant::now();
+        let chunk = generate(session, OutputKind::Tokens, true)?;
+        elapsed += start.elapsed();
+        let OutputChunk::Token(id) = chunk else {
+            return Err("missing decode token".into());
+        };
+        samples.push(id);
+        if session.position() != prefix + u64::try_from(samples.len())? {
+            return Err("incorrect decode position".into());
+        }
+    }
+    cycle.record("advance", before, cycle.read(exec)?, elapsed)?;
+    let mut hash = Sha256::new();
+    for score in scores.iter().flatten() {
+        hash.update(score.to_le_bytes());
+    }
+    Ok(
+        json!({"outputs":{"score_bits_sha256":format!("{:x}", hash.finalize()),
+        "scores":scores,"samples":samples,"position":session.position()}}),
+    )
+}
+
 fn summary(cycles: &[Value]) -> Result<Value> {
     let mut summary = serde_json::Map::new();
     for name in cycles[0]["phases"]
@@ -683,13 +761,26 @@ fn benchmark<B: EncoderOps>(
     let mut observer = open(&fixture.model, None)?;
     let exec = observer.executor_mut()?;
     let init = started.elapsed().as_secs_f64();
+    let new_cycle = || Cycle {
+        opts,
+        counts,
+        phases: BTreeMap::new(),
+    };
+    let mut setup = new_cycle();
+    let mut decoder = if opts.workload == "decode" {
+        let mut session = open(&fixture.model, None)?;
+        let ids = fixture.prompt.clone();
+        setup.measure("prefill", exec, |_| prefill(&mut session, ids))?;
+        let saved = setup.measure("snapshot", exec, |_| Ok(session.snapshot()?))?;
+        Some((session, saved))
+    } else {
+        None
+    };
     let mut one = || -> Result<Value> {
-        let mut cycle = Cycle {
-            opts,
-            counts,
-            phases: BTreeMap::new(),
-        };
-        let mut row = if opts.workload == "sessions" {
+        let mut cycle = new_cycle();
+        let mut row = if let Some((session, saved)) = &mut decoder {
+            decode(&mut cycle, exec, session, *saved)?
+        } else if opts.workload == "sessions" {
             sessions(&mut cycle, exec, &fixture)?
         } else {
             branches(&mut cycle, exec, &fixture)?
@@ -705,6 +796,13 @@ fn benchmark<B: EncoderOps>(
     let cycles = (0..opts.cycles)
         .map(|_| one())
         .collect::<Result<Vec<_>>>()?;
+    let mut teardown = new_cycle();
+    if let Some((session, _)) = decoder {
+        teardown.measure("closed", exec, |e| {
+            session.close()?;
+            Ok(e.poll_retired()?)
+        })?;
+    }
     observer.close()?;
     if cycles
         .windows(2)
@@ -717,6 +815,11 @@ fn benchmark<B: EncoderOps>(
         "initialization_seconds":init,"warmup_seconds":warmup_seconds,"measured_cycles":opts.cycles,
         "summary":summary(&cycles)?,"cycles":cycles});
     report["backend"] = identity;
+    if opts.workload == "decode" {
+        report["steps"] = json!(opts.steps);
+        report["setup"] = serde_json::to_value(setup.phases)?;
+        report["teardown"] = serde_json::to_value(teardown.phases)?;
+    }
     if opts.workload == "sessions" {
         report["prefix_sharing"] = json!(opts.sharing.as_deref().unwrap_or("isolated"));
     }
@@ -767,6 +870,30 @@ mod tests {
     }
 
     #[test]
+    fn sequential_decode() -> Result<()> {
+        let args = "--workload decode --prefix 7 --steps 3 --cycles 2 --warmups 1";
+        let report = run(&Options::parse(args.split_whitespace())?)?;
+        assert_eq!(report["setup"]["prefill"]["token_positions_processed"], 7);
+        assert_eq!(report["teardown"]["closed"]["cache_bytes"], 0);
+        for cycle in report["cycles"].as_array().ok_or("missing cycles")? {
+            assert_eq!(cycle["phases"]["restore"]["forward_passes"], 0);
+            assert_eq!(cycle["phases"]["advance"]["operations"], 3);
+            assert_eq!(cycle["phases"]["advance"]["forward_passes"], 3);
+            let output = &cycle["outputs"];
+            assert_eq!(output["position"], 10);
+            let scores = output["scores"].as_array().ok_or("missing scores")?;
+            assert_eq!(scores.len(), 4);
+            for (i, row) in scores.iter().take(3).enumerate() {
+                let logits: Vec<f32> = serde_json::from_value(row.clone())?;
+                let best = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let first = logits.iter().position(|&v| v >= best).ok_or("no maximum")?;
+                assert_eq!(output["samples"][i], first);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rejects_incomplete_evidence() {
         for args in [
             "--backend auto",
@@ -775,11 +902,17 @@ mod tests {
             "--slots 65",
             "--prefix 0",
             "--prefix 320",
+            "--steps 2",
+            "--workload decode --slots 2",
+            "--workload decode --steps 0",
+            "--workload decode --steps 65",
+            "--workload decode --prefix 4097",
+            "--workload decode --prefix-sharing resident",
             "--cycles 3 --cycles 4",
         ] {
             assert!(Options::parse(args.split_whitespace()).is_err());
         }
-        assert!(check_dispatch("metal", 2, 97, &Counts::new()).is_err());
+        assert!(check_dispatch("metal", 2, 0, &Counts::new()).is_err());
         assert!(check_scores(&[1., f32::NAN]).is_err());
         assert!(check_scores(&[1., 1.]).is_err());
     }

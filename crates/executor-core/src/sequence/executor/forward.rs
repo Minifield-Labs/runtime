@@ -277,6 +277,11 @@ impl<B: InferenceOps> SequenceExecutor<B> {
 }
 
 impl<B: InferenceOps> ForwardTask<B> {
+    /// Only rows from this unpublished token prefill may be repacked together.
+    pub(crate) fn set_prefill_start(&mut self, start: u64) {
+        self.submission.scratch.prefill_start = Some(start);
+    }
+
     fn record(&mut self) -> Result<()> {
         let task = &mut self.submission;
         task.context.validate_backend()?;

@@ -215,6 +215,27 @@ done
 
 Compare matching device identities, input and asset hashes, cycle outputs and raw per-phase dispatches before interpreting median and spread. `write` and `replay` each measure 64 completed one-token appends; stepped `advance` and `replay_advance` are separate. Clone batches reuse reserved holders. Timing excludes diagnostics and uses cooperative yielding, not the evaluator's 1 ms sleep. Live `cache_bytes` counts shared backing once. `scratch_bytes` can include reusable pools; `peak_accounted_bytes` includes initialization and warmups and doesn't fall on release. Compare `released` with the retained base and `closed` with zero live cache, staged and pending bytes. Don't infer an improvement in historical peak from a smaller live delta.
 
+### Steady one-token decode
+
+Use the same two binaries built above. `--workload decode` opens one isolated session, prefills once and saves one checkpoint per process. Each warmup and measured cycle restores that checkpoint once, then advances the same cursor by 32 consecutive greedy one-token requests, starting at position 4096. `--prefix` accepts 1 to 4096 and `--steps` accepts 1 to 64; the defaults are 4096 and 32. Don't pass `--slots` or `--prefix-sharing`.
+
+```bash
+args=(--backend cuda:0 --workload decode --prefix 4096 --steps 32 --warmups 2 --cycles 7)
+for S in 1 2 3 4 5 6; do
+  pair=(before after)
+  if (( S % 2 == 0 )); then pair=(after before); fi
+  for rev in "${pair[@]}"; do
+    "$Q/snapshot-$rev" "${args[@]}" > "$Q/decode-$rev-$S.json"
+  done
+done
+```
+
+Compare `backend`, `artifacts`, `prefix`, `steps` and every cycle's `outputs` across each pair. `scores` contains all 160 logits at the starting position and after each append; `samples[i]` is the token chosen from `scores[i]`. Require matching `score_bits_sha256`, token IDs and final `position` (4128). Check `cycles[].phases.advance` for 32 forward passes and positions, with 32 launches each of `attention_flash_splitk`, `attention_flash_reduce`, `attention_flash_warp` and `causal_conv_fused` on CUDA.
+
+`summary.advance.median_ns` is the median of the seven cycle means in nanoseconds per completed token. Compare paired process medians and report spread, keeping the raw cycles. Only token generation through completion contributes to `advance.seconds`. Nonadvancing score reads, validation and reporting are outside the timer. Inspect `setup.prefill`, `setup.snapshot`, each cycle's `phases.restore` and `teardown.closed` separately. There's no snapshot or restore between tokens.
+
+### Classifier comparison
+
 For a separate classifier regression comparison, prepare the v1 `full` and `cached` requests above with frozen token IDs sharing a long nonempty head and distinct nonempty tails. Name them `$Q/request-$D-$mode-$phase.json` for each device and phase. Use identical assets, context and precision; set warmups and cycles to 0 and 1 for correctness, 2 and 7 for measurement. These runs don't measure 64-way forking.
 
 ```bash
@@ -240,6 +261,7 @@ done
 
 ```sh
 cargo test --locked -p minifield-evaluation
+cargo test --locked -p minifield-evaluation --example snapshot_bench
 cargo clippy --locked -p minifield-evaluation --all-targets --features wgpu -- -D warnings
 ```
 

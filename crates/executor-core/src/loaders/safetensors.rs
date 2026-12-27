@@ -11,6 +11,7 @@ use minifield_engine_api::{
 };
 use sha2::{Digest, Sha256};
 
+use super::bitplane::{HeadRequest, Pair, Preparation};
 use super::{
     LoadedTensor, LoaderError, LoaderLimits, LoaderPoll, LoaderResourceReport, LoaderStage,
     StorageDType, TypedWeights, WeightLayout, WeightPlan, publication::Publication,
@@ -543,6 +544,15 @@ fn at(stage: LoaderStage) -> impl FnOnce(ExecutorError) -> LoaderError {
     move |cause| LoaderError { stage, cause }
 }
 
+enum SafeHead {
+    Requested(HeadRequest),
+    Collect {
+        pair: Pair,
+        first: Option<AssetBytes>,
+    },
+    Preparing(Preparation),
+}
+
 /// A portable, poll-driven loader task. It owns staged weights until its final identity and fence
 /// checks complete, so an error cannot expose a partially usable model.
 pub struct WeightLoadTask<Read, Fence, Buffer> {
@@ -556,6 +566,7 @@ pub struct WeightLoadTask<Read, Fence, Buffer> {
     next_tensor: usize,
     hasher: Sha256,
     report: LoaderResourceReport,
+    head: Option<Box<SafeHead>>,
 }
 
 impl<Read, Fence, Buffer> WeightLoadTask<Read, Fence, Buffer>
@@ -563,6 +574,10 @@ where
     Read: InferenceCompletion<Output = AssetBytes>,
     Fence: InferenceCompletion<Output = ()>,
 {
+    pub(crate) fn select_head(&mut self, request: Option<HeadRequest>) {
+        self.head = request.map(|request| Box::new(SafeHead::Requested(request)));
+    }
+
     pub fn begin(request: LoadRequest) -> core::result::Result<Self, LoaderError> {
         Self::begin_inner(request, None, false)
     }
@@ -624,6 +639,7 @@ where
         Ok(Self {
             request,
             phase: LoadPhase::NeedPrefix,
+            head: None,
             parsed: None,
             checked_header,
             sequence_inventory,
@@ -644,6 +660,7 @@ where
     }
 
     fn release_transient_host(&mut self) {
+        self.head = None;
         self.checked_header = None;
         self.parsed = None;
         self.request.config_bytes = Vec::new();
@@ -746,6 +763,9 @@ where
                 self.request_read(provider, Part::Header, range, 0)?;
             }
             LoadPhase::NeedTensor => {
+                if self.head.is_some() && self.advance_head(backend)? {
+                    return Ok(());
+                }
                 if let Some(&index) = self.sorted_indexes.get(self.next_tensor) {
                     let tensor = self
                         .parsed
@@ -754,9 +774,14 @@ where
                         .ok_or_else(|| {
                             at(LoaderStage::TensorRead)(ExecutorError::MissingRequiredTensor)
                         })?;
-                    let decoded = tensor
-                        .uploaded_byte_len()
-                        .map_err(at(LoaderStage::TensorDecode))?;
+                    let decoded = if matches!(self.head.as_deref(),Some(SafeHead::Collect {pair,..}) if index==pair.codes || index==pair.scales)
+                    {
+                        0
+                    } else {
+                        tensor
+                            .uploaded_byte_len()
+                            .map_err(at(LoaderStage::TensorDecode))?
+                    };
                     self.request_read(provider, Part::Tensor(index), tensor.bytes, decoded)?;
                 } else {
                     self.phase =
@@ -784,13 +809,98 @@ where
                     Part::Header => self
                         .accept_header(bytes.as_slice())
                         .map_err(at(LoaderStage::Inventory))?,
-                    Part::Tensor(index) => self.upload_tensor(backend, index, bytes.as_slice())?,
+                    Part::Tensor(index) => self.upload_tensor(backend, index, bytes)?,
                 }
             }
             LoadPhase::Publishing(_) | LoadPhase::Terminal => {
                 unreachable!("publication is polled separately")
             }
         }
+        Ok(())
+    }
+
+    fn advance_head<B: InferenceOps<Buffer = Buffer, Fence = Fence>>(
+        &mut self,
+        backend: &mut B,
+    ) -> core::result::Result<bool, LoaderError> {
+        let Some(mut head) = self.head.take() else {
+            return Ok(false);
+        };
+        let mut advanced = false;
+        *head = match *head {
+            SafeHead::Requested(request) => {
+                let Some(pair) = request
+                    .bind(backend, &self.publication)
+                    .map_err(at(LoaderStage::Inventory))?
+                else {
+                    return Ok(false);
+                };
+                SafeHead::Collect { pair, first: None }
+            }
+            SafeHead::Preparing(preparation) => {
+                let Some(next) = preparation
+                    .step(backend, &mut self.publication)
+                    .map_err(at(LoaderStage::Upload))?
+                else {
+                    self.report.retained_source_bytes = 0;
+                    self.report.decoded_f32_bytes = 0;
+                    return Ok(true);
+                };
+                next.report(&mut self.report);
+                advanced = true;
+                SafeHead::Preparing(next)
+            }
+            collecting @ SafeHead::Collect { .. } => collecting,
+        };
+        self.head = Some(head);
+        Ok(advanced)
+    }
+
+    fn collect_head(&mut self, index: usize, bytes: AssetBytes) -> Result<()> {
+        let Some(head) = self.head.as_deref_mut() else {
+            return Err(ExecutorError::MissingRequiredTensor);
+        };
+        let SafeHead::Collect { pair, first } = head else {
+            return Err(ExecutorError::MissingRequiredTensor);
+        };
+        let Some(previous) = first.take() else {
+            self.report.retained_source_bytes = bytes.len() as u64;
+            *first = Some(bytes);
+            return Ok(());
+        };
+        let (codes, raw) = if index == pair.codes {
+            (bytes, previous)
+        } else {
+            (previous, bytes)
+        };
+        let scales = &self
+            .parsed
+            .as_ref()
+            .ok_or(ExecutorError::MissingRequiredTensor)?
+            .tensors[pair.scales];
+        let budget =
+            self.request.limits.max_retained_host_bytes - self.report.retained_config_bytes;
+        let decoded = scales.uploaded_byte_len()?;
+        if (codes.len() as u64)
+            .checked_add(raw.len() as u64)
+            .and_then(|n| n.checked_add(decoded))
+            .is_none_or(|n| n > budget)
+        {
+            return Err(ExecutorError::ResourceLimit(
+                "INT8 source and scale decode exceed host limit",
+            ));
+        }
+        let (_, values) =
+            decode_tensor(raw.as_slice(), scales, self.publication.layout(pair.scales))?;
+        drop(raw);
+        let preparation = pair.prepare(
+            codes,
+            values,
+            minifield_engine_api::BitplaneScale::F16,
+            budget,
+        )?;
+        preparation.report(&mut self.report);
+        *head = SafeHead::Preparing(preparation);
         Ok(())
     }
 
@@ -809,7 +919,8 @@ where
         let retained = self
             .report
             .retained_config_bytes
-            .checked_add(range.len)
+            .checked_add(self.report.retained_source_bytes)
+            .and_then(|size| size.checked_add(range.len))
             .and_then(|size| size.checked_add(decoded))
             .ok_or_else(|| {
                 at(stage)(ExecutorError::Overflow(
@@ -896,15 +1007,24 @@ where
         &mut self,
         backend: &mut B,
         index: usize,
-        bytes: &[u8],
+        bytes: AssetBytes,
     ) -> core::result::Result<(), LoaderError> {
+        if matches!(self.head.as_deref(),Some(SafeHead::Collect {pair,..}) if index==pair.codes || index==pair.scales)
+        {
+            self.collect_head(index, bytes)
+                .map_err(at(LoaderStage::TensorDecode))?;
+            self.next_tensor += 1;
+            self.phase = LoadPhase::NeedTensor;
+            return Ok(());
+        }
+        let bytes = bytes.as_slice();
         let tensor = self
             .parsed
             .as_mut()
             .and_then(|parsed| parsed.tensors.get_mut(index))
             .ok_or_else(|| at(LoaderStage::TensorRead)(ExecutorError::MissingRequiredTensor))?;
         let layout = self.publication.layout(index);
-        self.report.retained_source_bytes = tensor.bytes.len;
+        self.report.retained_source_bytes += tensor.bytes.len;
         let (operator_shape, buffer) = if tensor.storage_dtype == StorageDType::U8 {
             if layout == WeightLayout::TernaryCodes
                 && bytes.iter().any(|&byte| (byte & (byte >> 1)) & 0x55 != 0)
@@ -953,7 +1073,7 @@ where
                 ),
             )
             .map_err(at(LoaderStage::Upload))?;
-        self.report.retained_source_bytes = 0;
+        self.report.retained_source_bytes -= tensor.bytes.len;
         self.report.decoded_f32_bytes = 0;
         self.next_tensor += 1;
         self.phase = LoadPhase::NeedTensor;

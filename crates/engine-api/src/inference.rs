@@ -3,9 +3,10 @@
 use std::rc::Rc;
 
 use crate::{
-    AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, Conv2dStride2Spec,
-    ExecutorError, FenceRetirement, GatedShortConvSpec, GqaSpec, InferenceCompletion,
-    PackedHeadSpec, RectCopy2d, ResourceReport, Result, RotarySpec, Shape, TokenId,
+    AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, BitplaneHeadRef,
+    BitplaneLayout, Conv2dStride2Spec, ExecutorError, FenceRetirement, GatedShortConvSpec, GqaSpec,
+    InferenceCompletion, PackedHeadSpec, RectCopy2d, ResourceReport, Result, RotarySpec, Shape,
+    TokenId,
 };
 
 /// Row selector source for gather operations.
@@ -198,6 +199,50 @@ pub trait InferenceOps {
         codes: &Self::Buffer,
         scales: &Self::Buffer,
     ) -> Result<()>;
+
+    /// Advertising a layout guarantees all three prepared-head operations,
+    /// including masked selection and both host and device row selectors.
+    fn bitplane_head_layout(&self) -> Option<BitplaneLayout> {
+        None
+    }
+
+    /// Exact native packed first maximum for F32 `[tokens,K]`, 1..=16 tokens.
+    /// Output is F32 `[tokens]`. Mask and poison follow `argmax_masked`.
+    /// Optional F32 `[tokens,3]` diagnostics receive eligible tile count,
+    /// verified tile count and the exact-fallback flag from device execution.
+    fn bitplane_argmax(
+        &self,
+        _output: &mut Self::Buffer,
+        _input: &Self::Buffer,
+        _head: BitplaneHeadRef<'_, Self::Buffer>,
+        _tokens: u64,
+        _mask: Option<&[u64]>,
+        _diagnostics: Option<&mut Self::Buffer>,
+    ) -> Result<()> {
+        Err(ExecutorError::Unsupported("bitplane selection unavailable"))
+    }
+
+    /// Full projection `[T,K]` to `[T,V]` with native packed arithmetic.
+    fn bitplane_linear(
+        &self,
+        _output: &mut Self::Buffer,
+        _input: &Self::Buffer,
+        _head: BitplaneHeadRef<'_, Self::Buffer>,
+    ) -> Result<()> {
+        Err(ExecutorError::Unsupported(
+            "bitplane projection unavailable",
+        ))
+    }
+
+    /// Gather complete F32 rows from a prepared tied embedding.
+    fn bitplane_gather_rows(
+        &self,
+        _output: &mut Self::Buffer,
+        _head: BitplaneHeadRef<'_, Self::Buffer>,
+        _ids: TokenIds<'_, Self>,
+    ) -> Result<()> {
+        Err(ExecutorError::Unsupported("bitplane gather unavailable"))
+    }
 
     /// Paired packed ternary linear over one shared input:
     /// `out_a[t, r] = sum_k input[t, k] * wa[r, k]` and

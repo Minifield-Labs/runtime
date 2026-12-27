@@ -3,8 +3,8 @@
 use super::{
     CompletionPoll, ExecutorError, FenceRetirement, InferenceCompletion, InferenceOps,
     ModelContext, PrefixStorage, Rc, Result, SequencePrefix, Tensor, TokenId, TokenIds,
-    allocate_branch_storage, allocate_empty, append_tokens, copy_branch_storage, publish,
-    sample_epilogue, scratch::Scratch, storage::overwrite_cache,
+    allocate_branch_storage, allocate_empty, append_tokens, bitplane::TokenOutput,
+    copy_branch_storage, publish, scratch::Scratch, storage::overwrite_cache,
 };
 
 enum Phase<B: InferenceOps> {
@@ -85,10 +85,8 @@ impl<B: InferenceOps> Submission<B> {
         }
         let mut backend = self.context.borrow_backend()?;
         let mut staged = allocate_branch_storage(&self.context, &mut *backend, &source.storage)?;
-        if matches!(copy, CopyState::Fork | CopyState::Resample)
-            && let Some(logits) = &source.storage.next_logits
-        {
-            staged.next_logits = Some(overwrite_cache(&mut *backend, logits.shape)?);
+        if matches!(copy, CopyState::Fork | CopyState::Resample) {
+            staged.next_logits = source.storage.next_logits.allocate_like(&mut *backend)?;
         }
         if matches!(copy, CopyState::Fork | CopyState::Argmax)
             && let Some(sampled) = &source.storage.sampled
@@ -396,24 +394,33 @@ impl<B: InferenceOps> PrefixTask<B> {
                     state,
                     tokens,
                     TokenIds::Host(tokens),
-                    scored,
+                    if scored {
+                        TokenOutput::Greedy
+                    } else {
+                        TokenOutput::Cache
+                    },
                     &mut task.scratch,
                 )?;
             }
             Action::Append(tokens) => {
                 if let Some(token) = tokens.get(self.next_token) {
                     let one = std::slice::from_ref(token);
+                    last = self.next_token + 1 == tokens.len();
+                    let output = if !last && task.context.weights.has_prepared_head() {
+                        TokenOutput::Cache
+                    } else {
+                        TokenOutput::Greedy
+                    };
                     append_tokens(
                         &task.context,
                         &mut *backend,
                         state,
                         one,
                         TokenIds::Host(one),
-                        true,
+                        output,
                         &mut task.scratch,
                     )?;
                     self.next_token += 1;
-                    last = self.next_token == tokens.len();
                 }
             }
             Action::Argmax => {
@@ -432,14 +439,15 @@ impl<B: InferenceOps> PrefixTask<B> {
                     state,
                     &[token],
                     TokenIds::Device(&sample.buffer),
-                    true,
+                    TokenOutput::Greedy,
                     &mut task.scratch,
                 )?;
             }
             Action::Fork | Action::Finished => return Err(ExecutorError::CompletionConsumed),
         }
         if last && scored {
-            sample_epilogue(&mut *backend, state, self.mask.as_deref())?;
+            task.context
+                .sample(&mut *backend, state, self.mask.as_deref())?;
         }
         drop(backend);
         if last {

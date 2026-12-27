@@ -1,6 +1,7 @@
 //! The shared layer recorder. Only sequence mixing differs between causal and
 //! complete passes. Activations are indices into the current submission's arena.
 
+use super::bitplane::{ScoreBoundary, TokenOutput};
 use super::{
     ExecutorError, InferenceOps, LayerCache, LayerKind, LayerWeightRole as Role, ModelContext,
     ModelTypedWeights, ModelWeightRole, NormStyle, PrefixStorage, RectCopy2d, ResolvedWeight,
@@ -178,18 +179,19 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
         let residual = match input {
             Input::Embeddings(values) => self.scratch.upload(self.backend, extent, values)?,
             Input::Tokens(ids) => {
-                let table = self.weights.resolve(ModelWeightRole::TokenEmbedding)?;
-                compute(
-                    self.backend,
-                    self.scratch,
-                    extent,
-                    |b, out, _| match table {
+                let weights = self.weights;
+                compute(self.backend, self.scratch, extent, |b, out, _| {
+                    let role = ModelWeightRole::TokenEmbedding;
+                    if let Some(head) = weights.prepared_head(b, role)? {
+                        return b.bitplane_gather_rows(out, head, ids);
+                    }
+                    match weights.resolve(role)? {
                         ResolvedWeight::Dense(table) => b.gather_rows(out, table, ids),
                         ResolvedWeight::Packed { codes, scales } => {
                             b.packed_gather_rows(out, codes, scales, ids)
                         }
-                    },
-                )?
+                    }
+                })?
             }
         };
         let normalized = self.normalize(
@@ -749,22 +751,27 @@ pub(super) fn score<B: InferenceOps>(
     } else {
         normalized
     };
-    if state.next_logits.is_none() {
-        state.next_logits = Some(overwrite_cache(
+    let role = context.weights.output_role();
+    if !matches!(state.next_logits, ScoreBoundary::Logits(_)) {
+        state.next_logits = ScoreBoundary::Logits(overwrite_cache(
             backend,
             shape(1, u64::from(context.weights.output_width()))?,
         )?);
     }
-    let logits = state
-        .next_logits
-        .as_mut()
-        .ok_or(ExecutorError::BackendFailure("missing score destination"))?;
-    linear(
-        backend,
-        &mut logits.buffer,
-        scratch.buffer(last)?,
-        &context.weights.resolve(context.weights.output_role())?,
-    )?;
+    let ScoreBoundary::Logits(logits) = &mut state.next_logits else {
+        return Err(ExecutorError::BackendFailure("missing score destination"));
+    };
+    let input = scratch.buffer(last)?;
+    if let Some(head) = context.weights.prepared_head(backend, role)? {
+        backend.bitplane_linear(&mut logits.buffer, input, head)?;
+    } else {
+        linear(
+            backend,
+            &mut logits.buffer,
+            input,
+            &context.weights.resolve(role)?,
+        )?;
+    }
     if rows > 1 {
         scratch.release(last)?;
     }
@@ -777,7 +784,7 @@ pub(super) fn append_tokens<B: InferenceOps>(
     state: &mut PrefixStorage<B>,
     tokens: &[TokenId],
     ids: TokenIds<'_, B>,
-    produce_logits: bool,
+    output: TokenOutput,
     scratch: &mut Scratch<B::Buffer>,
 ) -> Result<()> {
     let rows = tokens.len() as u64;
@@ -791,8 +798,18 @@ pub(super) fn append_tokens<B: InferenceOps>(
     let normalized = Recorder::causal(context, backend, scratch, state, &positions, rows)
         .advance(&mut None, Input::Tokens(ids), false, usize::MAX)?
         .ok_or(ExecutorError::BackendFailure("incomplete token pass"))?;
-    if produce_logits {
-        score(context, backend, state, scratch, normalized, 1)?;
+    match output {
+        TokenOutput::Cache => {}
+        TokenOutput::Greedy if context.weights.has_prepared_head() => {
+            state.next_logits.defer(
+                backend,
+                scratch.buffer(normalized)?,
+                u64::from(context.config().hidden_size),
+            )?;
+        }
+        TokenOutput::Greedy | TokenOutput::Scores => {
+            score(context, backend, state, scratch, normalized, 1)?;
+        }
     }
     scratch.release(normalized)?;
     state.history.extend_from_slice(tokens);
@@ -804,7 +821,7 @@ pub(super) fn append_tokens<B: InferenceOps>(
         Pass::Causal {
             base,
             all_rows: false,
-            scores: produce_logits.then(|| context.weights.output_width()),
+            scores: (output != TokenOutput::Cache).then(|| context.weights.output_width()),
         },
     );
     context.work.set(work);

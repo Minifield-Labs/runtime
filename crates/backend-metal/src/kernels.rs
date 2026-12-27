@@ -43,11 +43,19 @@ pub(crate) enum Kernel {
     CenteredConv,
     PackedLinearTile8,
     PackedPairTile8,
+    BitplanePrep,
+    BitplaneScreen,
+    BitplaneSeed,
+    BitplaneEmit,
+    BitplaneExact,
+    BitplaneFinal,
+    BitplaneLinear,
+    BitplaneGather,
 }
 
 impl Kernel {
     #[cfg(any(target_os = "macos", test))]
-    pub(crate) const ALL: [Self; 41] = [
+    pub(crate) const ALL: [Self; 49] = [
         Self::Elementwise,
         Self::RectCopy,
         Self::Gather,
@@ -89,6 +97,14 @@ impl Kernel {
         Self::CenteredConv,
         Self::PackedLinearTile8,
         Self::PackedPairTile8,
+        Self::BitplanePrep,
+        Self::BitplaneScreen,
+        Self::BitplaneSeed,
+        Self::BitplaneEmit,
+        Self::BitplaneExact,
+        Self::BitplaneFinal,
+        Self::BitplaneLinear,
+        Self::BitplaneGather,
     ];
 
     pub(crate) const fn name(self) -> &'static str {
@@ -134,6 +150,14 @@ impl Kernel {
             Self::CenteredConv => "centered_conv",
             Self::PackedLinearTile8 => "packed_linear_tile8",
             Self::PackedPairTile8 => "packed_pair_tile8",
+            Self::BitplanePrep => "bitplane_prep",
+            Self::BitplaneScreen => "bitplane_screen",
+            Self::BitplaneSeed => "bitplane_seed",
+            Self::BitplaneEmit => "bitplane_emit",
+            Self::BitplaneExact => "bitplane_exact",
+            Self::BitplaneFinal => "bitplane_final",
+            Self::BitplaneLinear => "bitplane_linear",
+            Self::BitplaneGather => "bitplane_gather",
         }
     }
 
@@ -153,6 +177,7 @@ pub(crate) fn library_source() -> String {
     let fused = include_str!("shaders/fused_ops.metal");
     let gemv = include_str!("shaders/packed_gemv.metal");
     let mma = include_str!("shaders/mma_gemm.metal");
+    let bitplane = include_str!("shaders/bitplane.metal");
     let mut source = String::with_capacity(
         baseline.len()
             + tiled.len()
@@ -161,7 +186,8 @@ pub(crate) fn library_source() -> String {
             + fused.len()
             + gemv.len()
             + mma.len()
-            + 6,
+            + bitplane.len()
+            + 7,
     );
     source.push_str(baseline);
     source.push('\n');
@@ -176,6 +202,10 @@ pub(crate) fn library_source() -> String {
     source.push_str(gemv);
     source.push('\n');
     source.push_str(mma);
+    source.push('\n');
+    #[cfg(test)]
+    source.push_str("#define BITPLANE_INTERVALS 1\n");
+    source.push_str(bitplane);
     source
 }
 
@@ -242,6 +272,14 @@ mod tests {
         assert!(names.contains("packed_pair_mma"));
         assert!(names.contains("dense_linear_mma"));
         let additional = [
+            "bitplane_prep",
+            "bitplane_screen",
+            "bitplane_seed",
+            "bitplane_emit",
+            "bitplane_exact",
+            "bitplane_final",
+            "bitplane_linear",
+            "bitplane_gather",
             "rms_norm_add",
             "rms_norm_add_simd32",
             "sigmoid_gate_heads",

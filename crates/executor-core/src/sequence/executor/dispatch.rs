@@ -66,7 +66,7 @@ impl<B: InferenceOps> TokenExecutor for SequenceExecutor<B> {
         self.context.require_generation()?;
         self.context.validate_sample_mask(&mask)?;
         let tokens = self.accepted_tokens(input, prefix.storage.length)?;
-        if tokens.is_empty() && prefix.storage.next_logits.is_none() {
+        if tokens.is_empty() && prefix.storage.next_logits.is_empty() {
             return Err(ExecutorError::InvalidArgument(
                 "masked empty append requires a prefix with logits",
             ));
@@ -115,7 +115,7 @@ impl<B: InferenceOps> TokenExecutor for SequenceExecutor<B> {
     }
     fn next_logits(&mut self, prefix: &Self::Prefix) -> Result<Self::Logits> {
         self.context.validate_prefix(prefix)?;
-        if prefix.storage.next_logits.is_none() {
+        if prefix.storage.next_logits.is_empty() {
             return Err(ExecutorError::InvalidArgument(
                 "empty prefix has no next-token logits",
             ));
@@ -134,7 +134,7 @@ impl<B: InferenceOps> TokenExecutor for SequenceExecutor<B> {
             .try_reserve_exact(candidates.len())
             .map_err(|_| ExecutorError::ResourceLimit("candidate list allocation failed"))?;
         for candidate in candidates {
-            if !candidate.is_empty() && prefix.storage.next_logits.is_none() {
+            if !candidate.is_empty() && prefix.storage.next_logits.is_empty() {
                 return Err(ExecutorError::InvalidArgument(
                     "nonempty candidate requires an anchored prefix logits row",
                 ));
@@ -186,11 +186,11 @@ impl<B: InferenceOps> TokenChoiceExecutor for SequenceExecutor<B> {
         token_ids: &[TokenId],
     ) -> Result<Self::ChoiceLogits> {
         self.context.validate_prefix(prefix)?;
-        let Some(logits) = prefix.storage.next_logits.as_ref() else {
+        if prefix.storage.next_logits.is_empty() {
             return Err(ExecutorError::InvalidArgument(
                 "empty prefix has no next-token logits",
             ));
-        };
+        }
         if token_ids.is_empty() {
             return Err(ExecutorError::InvalidArgument(
                 "choice selector list is empty",
@@ -203,26 +203,19 @@ impl<B: InferenceOps> TokenChoiceExecutor for SequenceExecutor<B> {
                 ));
             }
         }
-        let count = u64::try_from(token_ids.len())
-            .map_err(|_| ExecutorError::Overflow("choice token count exceeds u64"))?;
-        let mut backend = self.context.borrow_backend()?;
-        let mut gathered = allocate(&mut *backend, shape(1, count)?, AllocationClass::Scratch)?;
-        let recorded = backend
-            .gather_columns(&mut gathered.buffer, &logits.buffer, token_ids)
-            .and_then(|()| backend.read_f32_async(&gathered.buffer));
-        drop(backend);
-        let readback = match recorded {
-            Ok(readback) => readback,
-            Err(error) => {
-                self.context
-                    .quarantine_unfenced(vec![gathered.buffer], vec![prefix.clone()]);
-                return Err(error);
-            }
-        };
+        let mut projected = None;
+        let mut gathered = None;
+        let readback =
+            self.context
+                .read_scores(prefix, Some(token_ids), &mut projected, &mut gathered)?;
+        let gathered = gathered.ok_or(ExecutorError::BackendFailure(
+            "choice readback requires a gathered row",
+        ))?;
         Ok(ChoiceLogitsTask::new(
             Rc::clone(&self.context),
             prefix.clone(),
             gathered,
+            projected,
             readback,
         ))
     }
@@ -287,7 +280,7 @@ impl<B: InferenceOps> TokenChoiceExecutor for SequenceExecutor<B> {
                 &mut staged,
                 &tokens,
                 TokenIds::Host(&tokens),
-                true,
+                super::bitplane::TokenOutput::Scores,
                 &mut scratch,
             )?;
             let Some(logits) = staged.next_logits.as_ref() else {

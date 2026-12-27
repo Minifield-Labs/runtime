@@ -7,11 +7,13 @@
 #![allow(clippy::missing_errors_doc)]
 
 pub mod audio;
+mod bitplane;
 pub mod codec;
 pub mod loaders;
 pub mod sequence;
 pub mod session;
 
+pub use bitplane::{BitplaneHeadPolicy, PreparedInt8Head};
 pub use loaders::{
     LoadRequest, LoaderError, LoaderLimits, LoaderPoll, LoaderResourceReport, LoaderStage,
     ParsedAsset, ParsedTensor, StorageDType, TypedWeights, WeightLayout, WeightLoadTask,

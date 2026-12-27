@@ -5,9 +5,10 @@ use crate::{
     encode_words, kernels::Kernel, p, product,
 };
 use minifield_engine_api::{
-    AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, Conv2dStride2Spec, DType,
-    ExecutorError, FenceRetirement, GatedShortConvSpec, GqaSpec, InferenceOps, PackedHeadSpec,
-    RectCopy2d, ResourceReport, Result, RotarySpec, Shape, TokenId, TokenIds,
+    AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, BitplaneHeadRef,
+    BitplaneLayout, Conv2dStride2Spec, DType, ExecutorError, FenceRetirement, GatedShortConvSpec,
+    GqaSpec, InferenceOps, PackedHeadSpec, RectCopy2d, ResourceReport, Result, RotarySpec, Shape,
+    TokenId, TokenIds,
 };
 use std::rc::Rc;
 
@@ -42,13 +43,13 @@ impl Format {
     }
 }
 
-enum CudaIds<'a> {
+pub(super) enum CudaIds<'a> {
     Staged(CudaBuffer),
     Borrowed(&'a CudaBuffer),
 }
 
 impl CudaIds<'_> {
-    fn buffer(&self) -> &CudaBuffer {
+    pub(super) fn buffer(&self) -> &CudaBuffer {
         match self {
             Self::Staged(b) => b,
             Self::Borrowed(b) => b,
@@ -57,7 +58,7 @@ impl CudaIds<'_> {
 }
 
 impl CudaBackend {
-    fn shape(b: &CudaBuffer) -> Shape {
+    pub(super) fn shape(b: &CudaBuffer) -> Shape {
         b.descriptor.layout.shape()
     }
 
@@ -112,7 +113,12 @@ impl CudaBackend {
     }
 
     #[allow(clippy::float_cmp)]
-    fn ids<'a>(&self, ids: &TokenIds<'a, Self>, count: u64, rows: u64) -> Result<CudaIds<'a>> {
+    pub(super) fn ids<'a>(
+        &self,
+        ids: &TokenIds<'a, Self>,
+        count: u64,
+        rows: u64,
+    ) -> Result<CudaIds<'a>> {
         match ids {
             TokenIds::Host(ids) => {
                 if u64::try_from(ids.len())
@@ -482,7 +488,16 @@ impl CudaBackend {
         let width = s.dim(1)?;
         self.output(output, Shape::new(&[rows])?)?;
         Self::distinct(output, &[input])?;
-        let staged_mask = if let Some(mask) = mask {
+        let staged_mask = self.stage_mask(mask, width)?;
+        self.reduce_argmax(output, input, staged_mask.as_ref(), rows, width)
+    }
+
+    pub(super) fn stage_mask(
+        &self,
+        mask: Option<&[u64]>,
+        width: u64,
+    ) -> Result<Option<CudaBuffer>> {
+        if let Some(mask) = mask {
             if u64::try_from(mask.len())
                 .map_err(|_| ExecutorError::Overflow("CUDA mask count overflows"))?
                 != width.div_ceil(64)
@@ -500,14 +515,24 @@ impl CudaBackend {
                     ]
                 })
                 .collect();
-            Some(self.stage_u32(&words)?)
+            self.stage_u32(&words).map(Some)
         } else {
-            None
-        };
+            Ok(None)
+        }
+    }
+
+    fn reduce_argmax(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        mask: Option<&CudaBuffer>,
+        rows: u64,
+        width: u64,
+    ) -> Result<()> {
         if rows == 0 {
             return Ok(());
         }
-        let mask_buf = staged_mask.as_ref().unwrap_or(input);
+        let mask_buf = mask.unwrap_or(input);
         let masked_flag = u32::from(mask.is_some());
         if width >= 4096 {
             let num_blocks = width.div_ceil(1024);
@@ -809,6 +834,40 @@ impl InferenceOps for CudaBackend {
             &[p(s.dim(0)?)?, p(count)?, p(s.dim(1)?)?],
             product(s.dim(0)?, count)?,
         )
+    }
+
+    fn bitplane_head_layout(&self) -> Option<BitplaneLayout> {
+        crate::bitplane::layout(self.device_info().compute_major)
+    }
+
+    fn bitplane_argmax(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        head: BitplaneHeadRef<'_, CudaBuffer>,
+        tokens: u64,
+        mask: Option<&[u64]>,
+        diagnostics: Option<&mut CudaBuffer>,
+    ) -> Result<()> {
+        self.screen_head(output, input, head, tokens, mask, diagnostics.as_deref())
+    }
+
+    fn bitplane_linear(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        head: BitplaneHeadRef<'_, CudaBuffer>,
+    ) -> Result<()> {
+        self.project_head(output, input, head)
+    }
+
+    fn bitplane_gather_rows(
+        &self,
+        output: &mut CudaBuffer,
+        head: BitplaneHeadRef<'_, CudaBuffer>,
+        ids: TokenIds<'_, Self>,
+    ) -> Result<()> {
+        self.gather_head(output, head, &ids)
     }
 
     fn packed_gather_rows(

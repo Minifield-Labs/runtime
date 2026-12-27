@@ -10,6 +10,7 @@ use minifield_engine_api::{
     InferenceCompletion, InferenceOps, Result, Shape, TensorBinding,
 };
 
+use super::bitplane::HeadPart;
 use super::{
     LoaderError, LoaderPoll, LoaderStage, StorageDType, WeightLayout, WeightPlan, WeightRequirement,
 };
@@ -21,6 +22,7 @@ pub struct LoadedTensor<Buffer> {
     pub source_dtype: StorageDType,
     pub source_shape: Shape,
     pub operator_shape: Shape,
+    pub(crate) head: Option<HeadPart>,
     buffer: Buffer,
 }
 
@@ -37,6 +39,7 @@ impl<Buffer> LoadedTensor<Buffer> {
             source_dtype,
             source_shape,
             operator_shape,
+            head: None,
             buffer,
         }
     }
@@ -47,6 +50,9 @@ impl<Buffer> LoadedTensor<Buffer> {
     }
 
     fn uploaded_bytes(&self) -> Result<u64> {
+        if let Some(part) = &self.head {
+            return Ok(part.bytes());
+        }
         self.operator_shape
             .element_count()?
             .checked_mul(self.source_dtype.uploaded_byte_width())
@@ -374,6 +380,35 @@ impl<Fence: InferenceCompletion<Output = ()>, Buffer> Publication<Fence, Buffer>
             .map(|item| item.cloned().ok_or(ExecutorError::MissingRequiredTensor))
             .collect::<Result<_>>()?;
         Ok(())
+    }
+
+    pub(super) fn role_index(&self, role: &str) -> Result<usize> {
+        self.roles
+            .get(role)
+            .map(|binding| binding.index)
+            .ok_or(ExecutorError::MissingRequiredTensor)
+    }
+
+    pub(super) fn requirement(&self, index: usize) -> &WeightRequirement {
+        &self.expected[index]
+    }
+
+    pub(super) fn stage_head(
+        &mut self,
+        index: usize,
+        buffer: Buffer,
+        part: HeadPart,
+    ) -> Result<()> {
+        let expected = &self.expected[index];
+        let mut tensor = LoadedTensor::new(
+            expected.tensor_name.clone(),
+            expected.storage_dtype,
+            expected.source_shape,
+            expected.layout.output_shape(expected.source_shape)?,
+            buffer,
+        );
+        tensor.head = Some(part);
+        self.stage(index, tensor)
     }
 
     pub(super) fn layout(&self, index: usize) -> WeightLayout {

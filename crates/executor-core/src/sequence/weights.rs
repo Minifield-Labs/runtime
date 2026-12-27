@@ -1,5 +1,10 @@
 //! Configuration-derived inventories and prebound sequence weight operands.
 
+use crate::{
+    BitplaneHeadPolicy,
+    loaders::bitplane::{HeadPart, HeadRequest},
+};
+use minifield_engine_api::{BitplaneHeadRef, BitplaneSpec, Shape};
 use std::collections::HashMap;
 
 use minifield_engine_api::{
@@ -263,6 +268,27 @@ impl Inventory<'_> {
 }
 
 impl ModelWeightPlan {
+    pub(crate) fn bitplane_request(&self, policy: BitplaneHeadPolicy) -> Option<HeadRequest> {
+        if policy != BitplaneHeadPolicy::Auto
+            || !BitplaneSpec::eligible(
+                u64::from(self.config.vocab_size),
+                u64::from(self.config.hidden_size),
+            )
+        {
+            return None;
+        }
+        let role = ModelWeightRole::lm_head(self.config.tie_embedding).0;
+        let binding = self.roles.get(&role)?;
+        if self.role_quant(role) != WeightFormat::Int8V1 {
+            return None;
+        }
+        let requirements = &self.plan.requirements;
+        Some(HeadRequest([
+            requirements[binding.first].role.clone(),
+            requirements[binding.first + 1].role.clone(),
+        ]))
+    }
+
     pub fn from_config(config: SequenceModelConfig) -> Result<Self> {
         Self::from_config_with_format(config, WeightFormat::Dense)
     }
@@ -876,8 +902,17 @@ where
     Fence: InferenceCompletion<Output = ()>,
 {
     pub fn begin(request: ModelLoadRequest) -> core::result::Result<Self, LoaderError> {
+        Self::begin_with_bitplane_head(request, BitplaneHeadPolicy::Disabled)
+    }
+
+    /// Opt into a checked split INT8 vocabulary head on a supporting backend.
+    pub fn begin_with_bitplane_head(
+        request: ModelLoadRequest,
+        policy: BitplaneHeadPolicy,
+    ) -> core::result::Result<Self, LoaderError> {
         let plan = request.plan;
-        let task = WeightLoadTask::begin_checked(request.request, request.checked_header)?;
+        let mut task = WeightLoadTask::begin_checked(request.request, request.checked_header)?;
+        task.select_head(plan.bitplane_request(policy));
         Ok(Self { task, plan })
     }
 
@@ -988,12 +1023,95 @@ impl<Buffer> ModelTypedWeights<Buffer> {
         self.has_packed
     }
 
+    /// Used only after constructor admission. Prefix storage may be validated
+    /// while the caller already holds the backend's mutable recording borrow.
+    pub(crate) fn has_prepared_head(&self) -> bool {
+        self.roles
+            .get(&self.output_role())
+            .is_some_and(|binding| self.inner.tensors()[binding.first].head.is_some())
+    }
+
+    pub(crate) fn prepared_head<B: InferenceOps<Buffer = Buffer>>(
+        &self,
+        backend: &B,
+        role: ModelWeightRole,
+    ) -> Result<Option<BitplaneHeadRef<'_, Buffer>>> {
+        let binding = self
+            .roles
+            .get(&role)
+            .ok_or(ExecutorError::MissingRequiredTensor)?;
+        let tensors = self.inner.tensors();
+        let first = &tensors[binding.first];
+        let second = binding.scales.map(|index| &tensors[index]);
+        let (planes, metadata) = match (&first.head, second.and_then(|s| s.head.as_ref())) {
+            (None, None) => return Ok(None),
+            (Some(HeadPart::Planes(planes)), Some(HeadPart::Metadata(metadata))) => {
+                (planes, metadata)
+            }
+            _ => {
+                return Err(ExecutorError::InvalidLayout(
+                    "incomplete prepared INT8 vocabulary pair",
+                ));
+            }
+        };
+        let spec = **planes;
+        let output = self.output_role();
+        let same_binding = |other| {
+            self.roles.get(&other).is_some_and(|alias| {
+                alias.first == binding.first
+                    && alias.scales == binding.scales
+                    && alias.format == WeightFormat::Int8V1
+            })
+        };
+        if !std::rc::Rc::ptr_eq(planes, metadata)
+            || binding.format != WeightFormat::Int8V1
+            || !matches!(
+                output,
+                ModelWeightRole::TiedLmHead | ModelWeightRole::UntiedLmHead
+            )
+            || !(role == output
+                || (role == ModelWeightRole::TokenEmbedding
+                    && output == ModelWeightRole::TiedLmHead))
+            || !same_binding(output)
+            || (output == ModelWeightRole::TiedLmHead
+                && !same_binding(ModelWeightRole::TokenEmbedding))
+            || spec.vocab() != u64::from(self.config.vocab_size)
+            || spec.width() != u64::from(self.config.hidden_size)
+            || Some(spec.layout()) != backend.bitplane_head_layout()
+            || first.operator_shape != Shape::new(&[spec.vocab(), spec.width()])?
+        {
+            return Err(ExecutorError::InvalidLayout(
+                "incompatible prepared INT8 vocabulary binding",
+            ));
+        }
+        let scales = second.ok_or(ExecutorError::MissingRequiredTensor)?;
+        if scales.operator_shape != Shape::new(&[spec.vocab(), spec.width() / 128])? {
+            return Err(ExecutorError::InvalidShape(
+                "prepared vocabulary scale extent",
+            ));
+        }
+        Ok(Some(BitplaneHeadRef::new(
+            spec,
+            first.buffer(),
+            scales.buffer(),
+        )))
+    }
+
     pub fn resolve(&self, role: ModelWeightRole) -> Result<ResolvedWeight<'_, Buffer>> {
         let binding = self
             .roles
             .get(&role)
             .ok_or(ExecutorError::MissingRequiredTensor)?;
         let tensors = self.inner.tensors();
+        if tensors[binding.first].head.is_some()
+            || binding
+                .scales
+                .is_some_and(|index| tensors[index].head.is_some())
+        {
+            return Err(ExecutorError::InvalidLayout(
+                "prepared INT8 bytes are not canonical packed operands",
+            ));
+        }
         let first = tensors[binding.first].buffer();
         Ok(match binding.scales {
             None => ResolvedWeight::Dense(first),

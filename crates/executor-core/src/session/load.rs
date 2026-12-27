@@ -4,6 +4,7 @@ use super::{
     BundleInventory, BundleOptions, BundleSource, ResidentModel,
     schema::{BundlePlan, RootPlan},
 };
+use crate::BitplaneHeadPolicy;
 use crate::{
     LoadRequest, LoaderError, LoaderLimits, LoaderPoll, StorageDType, TypedWeights, WeightFormat,
     WeightLoadTask, WeightPlan,
@@ -86,6 +87,16 @@ struct Publication<Buffer> {
 }
 
 impl<Buffer> Publication<Buffer> {
+    fn head_request(
+        &self,
+        policy: BitplaneHeadPolicy,
+    ) -> Option<crate::loaders::bitplane::HeadRequest> {
+        match &self.bundle.root {
+            RootPlan::Sequence(plan) => plan.bitplane_request(policy),
+            RootPlan::Pointer(_) => None,
+        }
+    }
+
     fn prepare(mut bundle: BundlePlan) -> Result<(Box<Self>, WeightPlan)> {
         let merged = bundle.merged()?;
         let inventory = BundleInventory::collect(&bundle, &merged)?;
@@ -225,6 +236,16 @@ impl<B: EncoderOps> BundleLoadTask<B> {
         source: BundleSource,
         options: BundleOptions,
     ) -> Result<Self> {
+        Self::new_with_bitplane_head(backend, source, options, BitplaneHeadPolicy::Disabled)
+    }
+
+    /// Choose the physical vocabulary representation before any weight upload.
+    pub fn new_with_bitplane_head(
+        backend: Rc<RefCell<B>>,
+        source: BundleSource,
+        options: BundleOptions,
+        policy: BitplaneHeadPolicy,
+    ) -> Result<Self> {
         options.loader.validate()?;
         if options.max_tokens == 0 {
             return Err(ExecutorError::InvalidArgument(
@@ -235,7 +256,13 @@ impl<B: EncoderOps> BundleLoadTask<B> {
             .try_borrow()
             .map_err(|_| ExecutorError::BackendFailure("bundle backend is busy"))?
             .poll_retired_fences()?;
-        let (reader, publication) = Reader::begin(source, options.loader)?;
+        let (mut reader, publication) = Reader::begin(source, options.loader)?;
+        if let Some(head) = publication.head_request(policy) {
+            match &mut reader {
+                Reader::Safe { task, .. } => task.select_head(Some(head)),
+                Reader::Gguf(task) => task.select_head(head)?,
+            }
+        }
         Ok(Self {
             backend,
             options,

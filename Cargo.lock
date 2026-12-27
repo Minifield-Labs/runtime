@@ -592,6 +592,8 @@ name = "minifield-executor-core"
 version = "0.1.0"
 dependencies = [
  "minifield-backend-cpu",
+ "minifield-backend-cuda",
+ "minifield-backend-metal",
  "minifield-engine-api",
  "serde",
  "serde_json",

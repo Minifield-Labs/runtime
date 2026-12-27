@@ -250,7 +250,7 @@ impl<B: InferenceOps> SequenceExecutor<B> {
                 &mut staged,
                 &tokens,
                 TokenIds::Host(&tokens),
-                true,
+                super::bitplane::TokenOutput::Scores,
                 &mut scratch,
             )?;
             let Some(logits) = staged.next_logits.as_ref() else {
@@ -456,7 +456,11 @@ pub(in crate::sequence) fn validate_backbone<B: InferenceOps>(
     let kernels = Requirements { caps, weights };
     kernels.require(Op::RowRmsNorm)?;
     weights.buffer_for(ModelWeightRole::EmbeddingNorm)?;
-    if config.vocab_size > 0 {
+    if config.vocab_size > 0
+        && weights
+            .prepared_head(backend, ModelWeightRole::TokenEmbedding)?
+            .is_none()
+    {
         kernels.require(match weights.resolve(ModelWeightRole::TokenEmbedding)? {
             ResolvedWeight::Dense(_) => Op::GatherRows,
             ResolvedWeight::Packed { .. } => Op::PackedGatherRows,
@@ -480,7 +484,12 @@ pub(in crate::sequence) fn validate_backbone<B: InferenceOps>(
             }
             kernels.require(Op::Argmax)?;
         }
-        kernels.project(weights.output_role())?;
+        if weights
+            .prepared_head(backend, weights.output_role())?
+            .is_none()
+        {
+            kernels.project(weights.output_role())?;
+        }
     }
     for (index, &kind) in config.layers.iter().enumerate() {
         kernels.layer(index, kind, causal_capacity)?;

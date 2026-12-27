@@ -54,11 +54,19 @@ pub(crate) enum Kernel {
     PackedLinearMma = 47,
     PackedPairMma = 48,
     DenseLinearGemm = 49,
+    BitplanePrep = 50,
+    BitplaneScreen = 51,
+    BitplaneSeed = 52,
+    BitplaneEmit = 53,
+    BitplaneExact = 54,
+    BitplaneFinal = 55,
+    BitplaneLinear = 56,
+    BitplaneGather = 57,
 }
 
 impl Kernel {
     #[cfg(any(target_os = "linux", test))]
-    pub(crate) const ALL: [Self; 50] = [
+    pub(crate) const ALL: [Self; 58] = [
         Self::Elementwise,
         Self::RectCopy,
         Self::Gather,
@@ -109,6 +117,14 @@ impl Kernel {
         Self::PackedLinearMma,
         Self::PackedPairMma,
         Self::DenseLinearGemm,
+        Self::BitplanePrep,
+        Self::BitplaneScreen,
+        Self::BitplaneSeed,
+        Self::BitplaneEmit,
+        Self::BitplaneExact,
+        Self::BitplaneFinal,
+        Self::BitplaneLinear,
+        Self::BitplaneGather,
     ];
 
     pub(crate) const fn name(self) -> &'static str {
@@ -163,6 +179,14 @@ impl Kernel {
             Self::PackedLinearMma => "packed_linear_mma",
             Self::PackedPairMma => "packed_pair_mma",
             Self::DenseLinearGemm => "dense_linear_gemm",
+            Self::BitplanePrep => "bitplane_prep",
+            Self::BitplaneScreen => "bitplane_screen",
+            Self::BitplaneSeed => "bitplane_seed",
+            Self::BitplaneEmit => "bitplane_emit",
+            Self::BitplaneExact => "bitplane_exact",
+            Self::BitplaneFinal => "bitplane_final",
+            Self::BitplaneLinear => "bitplane_linear",
+            Self::BitplaneGather => "bitplane_gather",
         }
     }
 }
@@ -175,21 +199,23 @@ pub(crate) fn library_source() -> String {
     let fused = include_str!("shaders/fused_ops.cu");
     let gemv = include_str!("shaders/packed_gemv.cu");
     let mma = include_str!("shaders/mma_gemm.cu");
-    let mut source = String::with_capacity(
-        baseline.len() + flash.len() + argmax.len() + fused.len() + gemv.len() + mma.len() + 5,
-    );
-    source.push_str(baseline);
-    source.push('\n');
-    source.push_str(flash);
-    source.push('\n');
-    source.push_str(argmax);
-    source.push('\n');
-    source.push_str(fused);
-    source.push('\n');
-    source.push_str(gemv);
-    source.push('\n');
-    source.push_str(mma);
-    source
+    let bitplane = include_str!("shaders/bitplane.cu");
+    let diagnostics = if cfg!(test) {
+        "#define BITPLANE_INTERVAL_TEST"
+    } else {
+        ""
+    };
+    [
+        baseline,
+        flash,
+        argmax,
+        fused,
+        gemv,
+        mma,
+        diagnostics,
+        bitplane,
+    ]
+    .join("\n")
 }
 
 #[cfg(test)]

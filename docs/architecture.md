@@ -192,6 +192,31 @@ Backends own their dispatch and synchronization. WGPU uses WGSL and asynchronous
 
 Every buffer belongs to one backend instance and generation. Stale or foreign values reject. Abandoned work keeps storage charged until confirmed completion; an unconfirmed backend failure can quarantine the context. `resident_bytes()` counts distinct weight storage, admitted repacks and immutable device constants, not source bytes. The predictor's unit RMS gain counts once per resident graph, not once per session or frame. It isn't a learned parameter. Backend resource reports also cover live caches, scratch and retained work. WebGPU includes physical padding, pools, staging and uniform storage. `peak_accounted_bytes` isn't process RSS, driver memory or a measure of CPU mathematical temporaries.
 
+### Opt-in signed INT8 vocabulary heads
+
+`BitplaneHeadPolicy::Disabled` is the default. To request `Auto`, pass the policy at load time to `BundleLoadTask::new_with_bitplane_head(backend, source, options, policy)` or `ModelWeightLoadTask::begin_with_bitplane_head(request, policy)`. For a standalone matrix, use `PreparedInt8Head::upload(backend, vocab, width, codes, scales, policy)` with signed two's-complement bytes and the original decoded F32 group scales. `spec()` returns `None` for canonical storage. This isn't a switch on an already loaded model.
+
+Only the signed group-128 INT8 vocabulary output is eligible, including a tied embedding or an INT8 output in a mixed model. `Auto` requires a supported Metal 3 or CUDA `sm_80+` device, 16,384 through 16,777,216 vocabulary entries and a positive width divisible by 256. Other shapes and devices retain canonical storage. Invalid weights and allocation failures aren't permission to switch formats.
+
+For one through 16 input rows, greedy selection screens tiles using the high bits, then checks contenders with the native packed arithmetic for that batch. A shared optional allow mask uses one bit per vocabulary entry, least significant bit first. Unsafe bounds require exact evaluation, not exclusion. Blocked entries can't win or poison the result. An empty mask or a nonfinite allowed logit yields a NaN token marker; ties choose the lowest allowed index. Larger batches use a full projection. Full scores, probabilities and top-k still require all logits. A greedy prefix can defer that projection until scores are requested. Tied embedding lookup uses the same weights without another table.
+
+For vocabulary size `V` and width `K`, both layouts use `V*K` code bytes. Canonical scales take `4*V*K/128` bytes. Split storage adds `32*V` bytes for bounds and uses `2*V*K/128` scale bytes only if every scale round-trips exactly through F16, otherwise `4*V*K/128`. Storage can increase, especially at smaller widths. At `V=128000`, `K=2048` with losslessly compacted scales both heads use 270,336,000 bytes before transient storage.
+
+To compare completed native calls, set `DEVICE=metal` on macOS or `DEVICE=cuda:0` on Linux and `Q` to a directory outside Git. Use the same idle device and power settings for both orders.
+
+```sh
+cargo +1.89.0 build --locked --release -p minifield-executor-core --example bitplane_head
+for t in 1 8; do
+  for order in ab ba; do
+    "${CARGO_TARGET_DIR:-target}/release/examples/bitplane_head" --backend "$DEVICE" --vocab 128000 --width 2048 --tokens "$t" --warmups 5 --cycles 11 --order "$order" > "$Q/head-$DEVICE-$t-$order.json"
+  done
+done
+```
+
+Each warmed sample times the full head call through a completed device fence. Both arms then read and validate every token before starting another call. `inclusive_samples_us` includes that readback, including host staging, and `readback_us` reports its contribution. Cold and warmup totals include readback.
+
+A is Disabled and B is Auto. Each JSON record covers broad signed and separated correlated inputs. A failed comparison exits nonzero. Require exact winners, the intended dispatches, pruning on the separated input, no resident or peak regression and a median improvement larger than the combined median absolute deviations in both orders. Logical byte counts aren't measured memory bandwidth. Backend peaks include scratch pools, not driver memory or process RSS. Collect a separate native allocation trace for physical high-water evidence; a null physical peak isn't a passing measurement.
+
 ## Host and conversion boundaries
 
 [Text tokenization](../crates/text-tokenizer/README.md) accepts an ordered Unicode Split, ByteLevel, BPE and a BOS-only template, not arbitrary tokenizer JSON. IDs are contiguous from zero and below 64,402 in this profile. BOS ID 1 is inserted only on request. An unmapped generated ID fails decoding; a wider model head doesn't extend tokenizer coverage. Machine-only [CLI](../crates/infer-cli/README.md) paths require no tokenizer.

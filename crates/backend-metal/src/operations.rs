@@ -21,7 +21,7 @@ enum NormOffset<'a> {
 }
 
 impl MetalBackend {
-    fn shape(b: &MetalBuffer) -> Shape {
+    pub(crate) fn shape(b: &MetalBuffer) -> Shape {
         b.descriptor.layout.shape()
     }
     fn check_operands(
@@ -153,7 +153,12 @@ impl MetalBackend {
         Ok((tokens, rows, width, format))
     }
     #[allow(clippy::float_cmp)] // Integer selectors must round-trip exactly.
-    fn ids<'a>(&self, ids: &TokenIds<'a, Self>, count: u64, rows: u64) -> Result<MetalIds<'a>> {
+    pub(crate) fn ids<'a>(
+        &self,
+        ids: &TokenIds<'a, Self>,
+        count: u64,
+        rows: u64,
+    ) -> Result<MetalIds<'a>> {
         match ids {
             TokenIds::Host(ids) => {
                 if u64::try_from(ids.len())
@@ -257,7 +262,7 @@ impl MetalBackend {
         self.device
             .dispatch(Kernel::RmsNorm, &[output, input, weight], &words, rows)
     }
-    fn new_scratch(&self, shape: Shape) -> Result<MetalBuffer> {
+    pub(crate) fn new_scratch(&self, shape: Shape) -> Result<MetalBuffer> {
         self.allocate_uninit(shape, DType::F32, AllocationClass::Scratch)
     }
     fn attention_flash_geometry(
@@ -341,12 +346,12 @@ impl MetalBackend {
         )
     }
 }
-enum MetalIds<'a> {
+pub(crate) enum MetalIds<'a> {
     Staged(MetalBuffer),
     Borrowed(&'a MetalBuffer),
 }
 impl MetalIds<'_> {
-    fn buffer(&self) -> &MetalBuffer {
+    pub(crate) fn buffer(&self) -> &MetalBuffer {
         match self {
             Self::Staged(b) => b,
             Self::Borrowed(b) => b,
@@ -595,6 +600,36 @@ impl InferenceOps for MetalBackend {
             &[p(s.dim(0)?)?, p(count)?, p(s.dim(1)?)?],
             product(s.dim(0)?, count)?,
         )
+    }
+    fn bitplane_head_layout(&self) -> Option<minifield_engine_api::BitplaneLayout> {
+        self.split_layout()
+    }
+    fn bitplane_argmax(
+        &self,
+        output: &mut MetalBuffer,
+        input: &MetalBuffer,
+        head: minifield_engine_api::BitplaneHeadRef<'_, MetalBuffer>,
+        tokens: u64,
+        mask: Option<&[u64]>,
+        diagnostics: Option<&mut MetalBuffer>,
+    ) -> Result<()> {
+        self.split_argmax(output, input, head, tokens, mask, diagnostics)
+    }
+    fn bitplane_linear(
+        &self,
+        output: &mut MetalBuffer,
+        input: &MetalBuffer,
+        head: minifield_engine_api::BitplaneHeadRef<'_, MetalBuffer>,
+    ) -> Result<()> {
+        self.split_linear(output, input, head)
+    }
+    fn bitplane_gather_rows(
+        &self,
+        output: &mut MetalBuffer,
+        head: minifield_engine_api::BitplaneHeadRef<'_, MetalBuffer>,
+        ids: TokenIds<'_, Self>,
+    ) -> Result<()> {
+        self.split_gather(output, head, &ids)
     }
     fn packed_gather_rows(
         &self,
@@ -1333,6 +1368,31 @@ impl MetalBackend {
         }
         self.stage_f32(&table)
     }
+    pub(crate) fn stage_mask(
+        &self,
+        mask: Option<&[u64]>,
+        width: u64,
+    ) -> Result<Option<MetalBuffer>> {
+        let Some(mask) = mask else { return Ok(None) };
+        if u64::try_from(mask.len())
+            .map_err(|_| ExecutorError::Overflow("Metal mask count overflows"))?
+            != width.div_ceil(64)
+        {
+            return Err(ExecutorError::InvalidShape(
+                "Metal argmax mask length differs",
+            ));
+        }
+        let words: Vec<u32> = mask
+            .iter()
+            .flat_map(|v| {
+                [
+                    u32::try_from(v & 0xffff_ffff).unwrap_or(0),
+                    u32::try_from(v >> 32).unwrap_or(0),
+                ]
+            })
+            .collect();
+        self.stage_u32(&words).map(Some)
+    }
     fn argmax_impl(
         &self,
         output: &mut MetalBuffer,
@@ -1350,28 +1410,7 @@ impl MetalBackend {
         let width = s.dim(1)?;
         self.output(output, Shape::new(&[rows])?)?;
         Self::distinct(output, &[input])?;
-        let staged_mask = if let Some(mask) = mask {
-            if u64::try_from(mask.len())
-                .map_err(|_| ExecutorError::Overflow("Metal mask count overflows"))?
-                != width.div_ceil(64)
-            {
-                return Err(ExecutorError::InvalidShape(
-                    "Metal argmax mask length differs",
-                ));
-            }
-            let words: Vec<u32> = mask
-                .iter()
-                .flat_map(|v| {
-                    [
-                        u32::try_from(v & 0xffff_ffff).unwrap_or(0),
-                        u32::try_from(v >> 32).unwrap_or(0),
-                    ]
-                })
-                .collect();
-            Some(self.stage_u32(&words)?)
-        } else {
-            None
-        };
+        let staged_mask = self.stage_mask(mask, width)?;
         if rows == 0 {
             return Ok(());
         }

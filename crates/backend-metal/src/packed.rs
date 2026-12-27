@@ -207,12 +207,16 @@ pub(crate) enum Geometry {
     Simd32([usize; 3]),
     AttentionFlash { groups: [usize; 3], threads: usize },
     Argmax([usize; 3]),
+    Bitplane([usize; 3], usize),
 }
 
 impl Geometry {
     pub(crate) const fn matches_kernel(self, kernel: Kernel) -> bool {
         match self {
             Self::Tile8(_) => kernel.is_tile8(),
+            Self::Bitplane(_, threads) => {
+                threads != 0 && threads == crate::bitplane::threads(kernel)
+            }
             Self::Gemv(_) => matches!(
                 kernel,
                 Kernel::PackedLinearGemv | Kernel::PackedPairGemv | Kernel::DenseLinearGemv
@@ -236,6 +240,7 @@ impl Geometry {
             ),
             Self::Linear(_) => {
                 !kernel.is_tile8()
+                    && crate::bitplane::threads(kernel) == 0
                     && !matches!(
                         kernel,
                         Kernel::PackedLinearGemv

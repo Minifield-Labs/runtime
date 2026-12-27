@@ -622,6 +622,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "minifield-serve"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "minifield-backend-cpu",
+ "minifield-backend-cuda",
+ "minifield-backend-metal",
+ "minifield-backend-wgpu",
+ "minifield-engine-api",
+ "minifield-executor-core",
+ "serde",
+ "serde_json",
+ "sha2",
+ "wgpu-types",
+]
+
+[[package]]
 name = "minifield-text-generation"
 version = "0.1.0"
 dependencies = [

@@ -26,6 +26,25 @@ printf '%s\n' '[[0,1],[2,3]]' | minifield-infer --model-dir ./decoder \
 
 The CLI and browser bindings report content-free inference statistics by default. See [runtime telemetry](docs/runtime-telemetry.md) for the fields, endpoint and deployment opt-out (`MINIFIELD_TELEMETRY=0` for the CLI).
 
+## Serve resident models on Unix
+
+Run `minifield-serve` in the foreground on Linux or macOS. Use a new private directory (mode `0700`) and a short, unused socket path:
+
+```sh
+dir=$(mktemp -d /tmp/mfrt.XXXXXXXX) || exit 1
+printf 'Socket: %s/s\n' "$dir" >&2
+minifield-serve --socket "$dir/s" --memory-limit cpu=1073741824 \
+  --max-sessions 8 --max-sessions-per-model 4
+```
+
+Wait for `ready` on stdout. This example allows eight open sessions across all clients, at most four per model, and a 1 GiB CPU backend budget. Leave room for caches and working storage as well as weights. Device accounting isn't a limit on process RSS.
+
+A source build (`cargo build --locked --release -p minifield-serve`) includes CPU by default. Native Linux packages add `wgpu`, native macOS packages add `metal` and `wgpu`, and Linux CUDA packages add `cuda`. Enable each desired device with its own `--memory-limit DEVICE=BYTES` using `cpu`, `wgpu`, `metal` or a CUDA ordinal such as `cuda:0`. Only configured devices are available. An unavailable backend fails rather than switching to CPU.
+
+Use the [version 1 socket protocol](docs/serve-protocol.md) to `Load` a server-local bundle directory or GGUF file under a client-chosen ID. `Inspect` lists admitted models and their capabilities. `Open` creates independent state over shared weights. Send numeric inputs with `Prefill` and grant one credit per output chunk from `Generate`. Request IDs belong to a connection and snapshots to a session. `Close` or disconnect releases the session and its snapshots. Models remain shared across connections until `Unload` while idle or server exit.
+
+Only give trusted clients access to the `0600` socket: they can supply paths readable by the server and manage the shared registry. The server doesn't authorize application users. It never replaces an existing entry and removes its own socket on orderly return. After a signal or crash, confirm the server has stopped and the entry is its stale socket before removing it. Remove the empty private directory with `rmdir "$dir"`.
+
 ## Supported execution
 
 [Architecture and bundle schema](docs/architecture.md) describes validated layer geometry, tied and independent heads, optional media components and bounded cooperative sessions. Dense F32, BF16 and F16 SafeTensors expand to F32; ternary, NF4 and signed INT8 matrices use group-128 scales, including mixed per-role formats. GGUF v3 supports F32 and Q8_0, with an optional in-memory INT8 repack for eligible matrices. Neither container implies support for arbitrary operations or layouts.
@@ -45,7 +64,7 @@ scripts/check.sh wasm
 
 Tests use compact synthetic data. Run `scripts/check.sh gpu` on a real WGPU adapter, `scripts/check.sh gpu-metal` on macOS and `scripts/check.sh gpu-cuda` on Linux. Native WGPU through Metal, independent native Metal and browser WebGPU require separate evidence. Compilation and skipped tests don't establish hardware support. See the [development procedure](docs/procedure.md) for the Chrome/WebGPU gate, CUDA CLI comparison and release checks.
 
-Releases include six native CPU CLI archives, two Linux CUDA archives with both `minifield-infer` and `minifield-eval`, and one browser package with paired JavaScript and WASM. No trained weights are included.
+Releases include six native CPU CLI archives, two Linux CUDA archives with `minifield-infer` and `minifield-eval`, and one browser package with paired JavaScript and WASM. All six Linux and macOS archives also include `minifield-serve`; Windows and browser packages don't. No trained weights are included.
 
 ## Repository map
 
@@ -60,6 +79,7 @@ Releases include six native CPU CLI archives, two Linux CUDA archives with both 
 | `crates/text-tokenizer`, `crates/text-generation` | Bounded BPE, incremental decoding, generation and choice scoring |
 | `crates/json-grammar`, `crates/decoding-protocol` | Token constraints, schema validation, framing and teacher traces |
 | `crates/infer-cli`, `crates/evaluation-host` | One-off native prediction and repeatable native evaluation |
+| `crates/serve` | Unix socket host for resident models, independent sessions and credit-controlled streams |
 | `crates/runtime-telemetry` | Content-free records and work measurement |
 | `web` | WASM bindings and browser development harness |
 | `tools/converters` | Offline packaging, preparation and explicit quantization |

@@ -24,7 +24,8 @@ Repository tests use compact deterministic synthetic data, either checked in or 
 | WebGPU shader, ownership, dispatch | `gpu` on a real adapter, including representation and shape boundaries |
 | Native Metal shader, ownership, dispatch | `gpu-metal` on macOS, requiring native device construction and MSL compilation |
 | Native CUDA shader, ownership, dispatch | `gpu-cuda` on Linux, requiring native CUDA device construction and NVRTC compilation |
-| CUDA host or packaging | Locked CUDA-feature builds, real CPU/CUDA predictions and invalid-device rejection; inspect both Linux archives |
+| CUDA host or packaging | Locked CUDA-feature builds, real CPU/CUDA predictions and invalid-device rejection; inspect both CUDA archives |
+| Unix server or protocol | Schema and wire checks, synthetic CPU socket tests, feature checks and real-device parity for each advertised backend |
 | Loading/execution or visible output | Actual bundle qualification against matched expected results |
 | Browser bindings/host | `wasm`, actual browser execution, JavaScript tests |
 | Performance claim | Matched repeated benchmark, correctness pass, artifact/device identity, raw samples |
@@ -34,15 +35,46 @@ Repository tests use compact deterministic synthetic data, either checked in or 
 
 Hosted CI covers portable checks and WASM compilation. Hardware release evidence comes from a real supported host. Report missing prerequisites as blocked. A skipped GPU test, zero selected cases, native WGPU parity or a WASM build isn't a browser pass.
 
+## Unix server gate
+
+Review the [socket protocol](serve-protocol.md) against the [version 1 schema](serve-v1.schema.json), including header offsets, lengths, flags, operation tags and payloads. The schema bytes are immutable. Independently compare their SHA-256 with the reviewed literal in `crates/serve/tests/protocol.rs`; don't refresh the pin to clear a failure. An incompatible change needs a new version and a separate pin. The server schema is outside `contracts/`; don't change the existing contract lock for it.
+
+On Unix, run the server tests and feature checks in addition to `ci` and `wasm`:
+
+```sh
+python3 scripts/check_repository.py
+uv run --locked --project tools/qualification python -c 'import json,jsonschema; jsonschema.Draft202012Validator.check_schema(json.load(open("docs/serve-v1.schema.json")))'
+cargo +1.89.0 test --locked -p minifield-serve
+cargo +1.89.0 check --locked -p minifield-serve --all-features --all-targets
+cargo +1.89.0 check --locked -p minifield-serve --features wgpu
+# macOS
+cargo +1.89.0 check --locked -p minifield-serve --features metal
+```
+
+Require the protocol pin, golden frames and real CPU socket cases to run. Check concurrent residency, budget recovery, isolation across clients, exact snapshot replay, cancellation with no credit, atomic grants, priority and equal-tier rotation across models. Run the same public operations against the newly built binary before release, in a fresh private directory with a short socket path. Check that disabled devices fail explicitly.
+
+Run each applicable server gate on real hardware, alongside `scripts/check.sh gpu`, `gpu-metal` or `gpu-cuda` respectively:
+
+```sh
+# Unix with a WGPU adapter
+MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-serve --features wgpu --test devices -- --ignored --test-threads=1
+# macOS with native Metal
+MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-serve --features metal --test devices -- --ignored --test-threads=1
+# Linux with CUDA
+MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-serve --features cuda --test devices -- --ignored --test-threads=1
+```
+
+Record the OS, adapter, CUDA ordinal where applicable, actual device assignment, comparison with CPU, and nonzero test count for each gate. Require simultaneous CPU and selected-device execution without substitution. Report unavailable devices separately; compiling a feature on another OS doesn't qualify it.
+
 ## Native CUDA gate
 
-Check both feature-enabled packages with `cargo +1.89.0 check --locked -p minifield-evaluation -p minifield-infer --features cuda`. On Linux with a CUDA device, run `scripts/check.sh gpu-cuda` and the host comparison below. Set `Q` to an empty, canonical scratch directory outside Git. This uses a generated classifier, not an external checkpoint.
+Check all three hosts with `cargo +1.89.0 check --locked -p minifield-evaluation -p minifield-infer -p minifield-serve --features cuda`. On Linux with a CUDA device, run `scripts/check.sh gpu-cuda`, the CUDA server gate above and the host comparison below. Set `Q` to an empty, canonical scratch directory outside Git. This uses a generated classifier, not an external checkpoint.
 
 ```sh
 uv run --locked --project tools/converters minifield-convert fixture "$Q/classifier" --classes 8
 nvidia-smi --query-gpu=index,name,driver_version --format=csv
 cargo +1.89.0 test --locked -p minifield-infer --features cuda --test prediction -- --ignored --exact cuda_classifier_matches_cpu --nocapture
-cargo +1.89.0 build --locked --release -p minifield-infer --features cuda --bin minifield-infer
+cargo +1.89.0 build --locked --release -p minifield-evaluation -p minifield-infer -p minifield-serve --features cuda --bins
 for device in cpu cuda:0; do
   printf '%s\n' '[1,3,4]' | MINIFIELD_TELEMETRY=0 "${CARGO_TARGET_DIR:-target}/release/minifield-infer" \
     --backend "$device" --model-dir "$Q/classifier" --input tokens --output classes \
@@ -94,15 +126,17 @@ Require `passed` and `nativeComparison`, a real adapter, matching asset hashes, 
 
 ## Publication checklist
 
-The [runtime build workflow](../.github/workflows/build.yml) produces nine `.tar.gz` archives. Each includes `LICENSE`, `THIRD_PARTY.md` and `REVISION`.
+The [runtime build workflow](../.github/workflows/build.yml) produces nine `.tar.gz` archives. Each includes `LICENSE`, `THIRD_PARTY.md` and `REVISION`. Each native row covers x86_64 and aarch64. Six archives include `minifield-serve`.
 
-| Count | Package | Contents |
-| --- | --- | --- |
-| 6 | `minifield-infer-<target>` | CPU `minifield-infer` for x86_64 and aarch64 on Linux, macOS and Windows (`.exe`) |
-| 2 | `minifield-cuda-<target>` | CUDA-enabled `minifield-eval` and `minifield-infer` for x86_64 and aarch64 Linux |
-| 1 | `minifield-web-wasm32-unknown-unknown` | Paired JavaScript and WASM under `pkg/` |
+| Count | Platform and package | Other contents | `minifield-serve` backends |
+| --- | --- | --- | --- |
+| 2 | Linux `minifield-infer-<target>` | CPU `minifield-infer` | CPU, `wgpu` |
+| 2 | macOS `minifield-infer-<target>` | CPU `minifield-infer` | CPU, `metal`, `wgpu` |
+| 2 | Windows `minifield-infer-<target>` | CPU `minifield-infer.exe` | Not built or shipped |
+| 2 | Linux `minifield-cuda-<target>` | CUDA-enabled `minifield-eval` and `minifield-infer` | CPU, `cuda` |
+| 1 | Browser `minifield-web-wasm32-unknown-unknown` | Paired JS and WASM, type declarations and `assets.json` under `pkg/` | Not built or shipped |
 
-A pull request changing `build.yml` runs all nine target builds and uploads artifacts without publishing a release. Require all nine jobs to pass and inspect both CUDA tarballs for both binaries. A local `check` doesn't verify release packaging.
+A pull request changing `build.yml` runs **Build runtime**. Require all nine target jobs and exactly nine uploaded archives. Check the logged `tar -tzf` listings against the table and `REVISION` against the build SHA. Require executable servers in all six Unix packages, all three binaries in each CUDA package and no server in Windows or browser packages. Both publication jobs must be skipped for pull requests. A local `check` doesn't verify release packaging.
 
 Pushes and manual runs on `main` publish a Cloudflare R2 release and a dated GitHub Release (`vYYYY.MM.DD.<run_number>`) with the archives and `SHA256SUMS`. The nightly run at 03:17 America/Toronto publishes to Cloudflare R2 only.
 

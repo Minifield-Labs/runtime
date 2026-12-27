@@ -1,0 +1,39 @@
+[package]
+name = "minifield-serve"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "minifield-serve"
+path = "src/main.rs"
+
+[features]
+default = []
+cuda = ["dep:minifield-backend-cuda"]
+metal = ["dep:minifield-backend-metal"]
+wgpu = ["dep:minifield-backend-wgpu", "dep:wgpu-types"]
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.189"
+minifield-engine-api = { path = "../engine-api" }
+minifield-executor-core = { path = "../executor-core" }
+minifield-backend-cpu = { path = "../backend-cpu" }
+minifield-backend-wgpu = { path = "../backend-wgpu", optional = true }
+serde = { version = "=1.0.219", features = ["derive"] }
+serde_json = "=1.0.140"
+wgpu-types = { version = "=30.0.1", default-features = false, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+minifield-backend-cuda = { path = "../backend-cuda", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+minifield-backend-metal = { path = "../backend-metal", optional = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+sha2 = "=0.10.9"
+
+[lints]
+workspace = true

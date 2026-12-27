@@ -12,6 +12,7 @@ members = [
     "crates/infer-cli",
     "crates/runtime-telemetry",
     "crates/evaluation-host",
+    "crates/serve",
     "crates/json-grammar",
     "crates/decoding-protocol",
     "web",

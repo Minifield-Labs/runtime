@@ -44,6 +44,21 @@ enum Bucket {
     Pending,
 }
 
+impl Bucket {
+    fn allocation_bytes(self, logical: u64) -> Result<u64> {
+        if self == Self::Classified(AllocationClass::Scratch) {
+            logical
+                .max(256)
+                .checked_next_power_of_two()
+                .ok_or(ExecutorError::Overflow(
+                    "CUDA scratch bucket size overflows",
+                ))
+        } else {
+            Ok(logical.max(4))
+        }
+    }
+}
+
 #[derive(Default)]
 struct Accounting {
     report: ResourceReport,
@@ -61,51 +76,48 @@ impl Accounting {
         }
     }
 
-    fn add(
-        &mut self,
-        bucket: Bucket,
-        bytes: u64,
-        pool_bytes: u64,
-        limits: ResourceLimits,
-    ) -> Result<()> {
-        self.reserve_buffers(bucket, &[bytes], pool_bytes, limits)
-            .map(|_| ())
+    fn report_with_pool(&self, pool_bytes: u64) -> ResourceReport {
+        // Admission bounds the combined total; returning scratch to the pool
+        // transfers an existing charge rather than creating another one.
+        let mut report = self.report;
+        report.scratch_bytes += pool_bytes;
+        report
     }
 
     fn reserve_buffers(
         &mut self,
         bucket: Bucket,
         sizes: &[u64],
-        pool_bytes: u64,
+        pool: &mut ScratchPool,
         limits: ResourceLimits,
     ) -> Result<u64> {
-        let mut total = self.report.total_owned_bytes()?;
-        let mut reserved = 0_u64;
+        // Check the entire request against non-evictable storage first. A
+        // rejected multi-buffer reservation must not even disturb idle scratch.
+        let live = self.report.total_owned_bytes()?;
+        let mut total = live;
         for &bytes in sizes {
             limits.validate_allocation(bytes, total)?;
             total = total
                 .checked_add(bytes)
                 .ok_or(ExecutorError::Overflow("CUDA resource total overflows"))?;
-            reserved = reserved
-                .checked_add(bytes)
-                .ok_or(ExecutorError::Overflow("CUDA reservation total overflows"))?;
         }
-        let slot = self.slot(bucket);
-        *slot = slot
-            .checked_add(reserved)
-            .ok_or(ExecutorError::Overflow("CUDA accounting overflows"))?;
-        self.peak = self.peak.max(total.saturating_add(pool_bytes));
+        let reserved = total - live;
+        pool.evict_to_fit(limits.max_total_bytes - total);
+        let physical = total
+            .checked_add(pool.total_bytes)
+            .ok_or(ExecutorError::Overflow("CUDA resource total overflows"))?;
+        *self.slot(bucket) += reserved;
+        self.peak = self.peak.max(physical);
         Ok(reserved)
     }
 
     fn subtract(&mut self, bucket: Bucket, bytes: u64) {
-        let slot = self.slot(bucket);
-        *slot = slot.saturating_sub(bytes);
+        *self.slot(bucket) -= bytes;
     }
 }
 
 struct ScratchPool {
-    buckets: BTreeMap<usize, Vec<bridge::Buffer>>,
+    buckets: BTreeMap<u64, Vec<bridge::Buffer>>,
     total_bytes: u64,
     max_bytes: u64,
 }
@@ -119,48 +131,29 @@ impl ScratchPool {
         }
     }
 
-    fn bucket_size(bytes: usize) -> usize {
-        bytes.max(256).checked_next_power_of_two().unwrap_or(bytes)
-    }
-
-    fn take(&mut self, physical: usize) -> Option<bridge::Buffer> {
-        let bucket = Self::bucket_size(physical);
+    fn take(&mut self, bucket: u64) -> Option<bridge::Buffer> {
         let list = self.buckets.get_mut(&bucket)?;
         let buf = list.pop()?;
-        let len = u64::try_from(buf.byte_len()).unwrap_or(0);
-        self.total_bytes = self.total_bytes.saturating_sub(len);
+        self.total_bytes -= bucket;
         if list.is_empty() {
             self.buckets.remove(&bucket);
         }
         Some(buf)
     }
 
-    fn put(&mut self, buf: bridge::Buffer) {
-        let len = u64::try_from(buf.byte_len()).unwrap_or(u64::MAX);
-        if self.total_bytes.saturating_add(len) <= self.max_bytes {
-            self.total_bytes = self.total_bytes.saturating_add(len);
-            self.buckets.entry(buf.byte_len()).or_default().push(buf);
+    fn put(&mut self, buf: bridge::Buffer, bytes: u64) {
+        if bytes <= self.max_bytes - self.total_bytes {
+            self.total_bytes += bytes;
+            self.buckets.entry(bytes).or_default().push(buf);
         }
     }
 
-    fn evict_to_fit(&mut self, needed: u64, current_owned: u64, max_total: u64) {
-        while current_owned
-            .saturating_add(self.total_bytes)
-            .saturating_add(needed)
-            > max_total
-        {
-            let Some((&size, _)) = self.buckets.iter().next_back() else {
+    fn evict_to_fit(&mut self, available: u64) {
+        while self.total_bytes > available {
+            let Some((&size, _)) = self.buckets.last_key_value() else {
                 break;
             };
-            if let Some(list) = self.buckets.get_mut(&size) {
-                if let Some(buf) = list.pop() {
-                    let len = u64::try_from(buf.byte_len()).unwrap_or(0);
-                    self.total_bytes = self.total_bytes.saturating_sub(len);
-                }
-                if list.is_empty() {
-                    self.buckets.remove(&size);
-                }
-            }
+            drop(self.take(size));
         }
     }
 }
@@ -189,7 +182,7 @@ impl Drop for Allocation {
         if self.bucket == Bucket::Classified(AllocationClass::Scratch)
             && let Some(buf) = self.raw.take()
         {
-            self.pool.borrow_mut().put(buf);
+            self.pool.borrow_mut().put(buf, self.bytes);
         }
     }
 }
@@ -283,33 +276,28 @@ impl Device {
         zero_init: bool,
     ) -> Result<Rc<Allocation>> {
         self.reap();
-        let physical = bytes.max(4);
-        let length = usize::try_from(physical)
+        let requested = bucket.allocation_bytes(bytes)?;
+        let alloc_len = usize::try_from(requested)
             .map_err(|_| ExecutorError::ResourceLimit("CUDA allocation exceeds address space"))?;
-        let is_scratch = bucket == Bucket::Classified(AllocationClass::Scratch);
-        let alloc_len = if is_scratch {
-            ScratchPool::bucket_size(length)
-        } else {
-            length
-        };
-
-        let pooled = if is_scratch {
-            self.pool.borrow_mut().take(length)
+        let length = usize::try_from(bytes.max(4))
+            .map_err(|_| ExecutorError::ResourceLimit("CUDA allocation exceeds address space"))?;
+        let pooled = if bucket == Bucket::Classified(AllocationClass::Scratch) {
+            self.pool.borrow_mut().take(requested)
         } else {
             None
         };
-
-        if pooled.is_none() {
-            let owned = self.accounting.borrow().report.total_owned_bytes()?;
-            self.pool
-                .borrow_mut()
-                .evict_to_fit(physical, owned, self.limits.max_total_bytes);
-        }
-
-        let pool_bytes = self.pool.borrow().total_bytes;
-        self.accounting
-            .borrow_mut()
-            .add(bucket, physical, pool_bytes, self.limits)?;
+        let physical = if let Some(buf) = &pooled {
+            u64::try_from(buf.byte_len())
+                .map_err(|_| ExecutorError::Overflow("CUDA buffer length overflows"))?
+        } else {
+            requested
+        };
+        self.accounting.borrow_mut().reserve_buffers(
+            bucket,
+            &[physical],
+            &mut self.pool.borrow_mut(),
+            self.limits,
+        )?;
 
         let raw = if let Some(buf) = pooled {
             let init_res = if let Some(data) = initial {
@@ -323,7 +311,7 @@ impl Device {
                 Ok(()) => buf,
                 Err(err) => {
                     self.accounting.borrow_mut().subtract(bucket, physical);
-                    self.pool.borrow_mut().put(buf);
+                    self.pool.borrow_mut().put(buf, physical);
                     return Err(err);
                 }
             }
@@ -585,14 +573,18 @@ impl CudaBackend {
         self.device.counts.borrow_mut().clear();
     }
 
-    fn preflight_allocation(&self, shape: Shape, dtype: DType) -> Result<u64> {
+    fn preflight_allocation(
+        &self,
+        shape: Shape,
+        dtype: DType,
+        class: AllocationClass,
+    ) -> Result<()> {
         let layout = TensorLayout::contiguous(dtype, shape)?;
-        let bytes = layout.byte_extent();
-        let physical = bytes.max(4);
+        let physical = Bucket::Classified(class).allocation_bytes(layout.byte_extent())?;
         self.device.reap();
-        let owned = self.device.accounting.borrow().report.total_owned_bytes()?;
-        self.device.limits.validate_allocation(physical, owned)?;
-        Ok(bytes)
+        // Idle storage can be reused or evicted at admission, after encoding.
+        let live = self.device.accounting.borrow().report.total_owned_bytes()?;
+        self.device.limits.validate_allocation(physical, live)
     }
 
     fn allocate(
@@ -692,7 +684,7 @@ impl CudaBackend {
         let count = u64::try_from(values.len())
             .map_err(|_| ExecutorError::Overflow("CUDA staged f32 count overflows"))?;
         let shape = Shape::new(&[count])?;
-        self.preflight_allocation(shape, DType::F32)?;
+        self.preflight_allocation(shape, DType::F32, AllocationClass::Scratch)?;
         let bytes = encode_words(values.iter().map(|v| v.to_bits()))?;
         self.allocate(shape, DType::F32, AllocationClass::Scratch, Some(&bytes))
     }
@@ -702,7 +694,7 @@ impl CudaBackend {
             .map_err(|_| ExecutorError::Overflow("CUDA staged u32 count overflows"))?;
         let bytes_len = product(count, 4)?;
         let shape = Shape::new(&[bytes_len])?;
-        self.preflight_allocation(shape, DType::U8)?;
+        self.preflight_allocation(shape, DType::U8, AllocationClass::Scratch)?;
         let bytes = encode_words(values.iter().copied())?;
         self.allocate(shape, DType::U8, AllocationClass::Scratch, Some(&bytes))
     }
@@ -730,6 +722,121 @@ pub(crate) fn p(value: u64) -> Result<u32> {
 pub(crate) fn product(a: u64, b: u64) -> Result<u64> {
     a.checked_mul(b)
         .ok_or(ExecutorError::Overflow("CUDA extent product overflows u64"))
+}
+
+#[cfg(test)]
+mod accounting_tests {
+    use super::{Accounting, Bucket, ScratchPool};
+    use minifield_engine_api::{
+        AllocationClass, ExecutorError, ResourceLimits, ResourceReport, Result,
+    };
+
+    const LIMITS: ResourceLimits = ResourceLimits {
+        max_allocation_bytes: 512,
+        max_total_bytes: 1024,
+        max_pending_operations: 2,
+    };
+
+    #[test]
+    fn scratch_admission_checks_the_full_bucket_before_charging() -> Result<()> {
+        let scratch = Bucket::Classified(AllocationClass::Scratch);
+        let bytes = scratch.allocation_bytes(260)?;
+        assert_eq!(bytes, 512);
+        assert_eq!(scratch.allocation_bytes(1)?, 256);
+        assert!(matches!(
+            scratch.allocation_bytes(u64::MAX),
+            Err(ExecutorError::Overflow(_))
+        ));
+
+        let mut accounting = Accounting::default();
+        let mut pool = ScratchPool::new(LIMITS.max_total_bytes);
+        for tight in [
+            ResourceLimits {
+                max_allocation_bytes: 300,
+                ..LIMITS
+            },
+            ResourceLimits {
+                max_total_bytes: 300,
+                ..LIMITS
+            },
+        ] {
+            assert!(matches!(
+                accounting.reserve_buffers(scratch, &[bytes], &mut pool, tight),
+                Err(ExecutorError::ResourceLimit(_))
+            ));
+            assert_eq!(accounting.report, ResourceReport::default());
+            assert_eq!(accounting.peak, 0);
+        }
+        let charged = accounting.reserve_buffers(scratch, &[bytes], &mut pool, LIMITS)?;
+        assert_eq!(accounting.report.scratch_bytes, 512);
+        accounting.subtract(scratch, charged);
+        assert_eq!(accounting.report, ResourceReport::default());
+        assert_eq!(accounting.peak, 512);
+        Ok(())
+    }
+
+    #[test]
+    fn weight_charge_does_not_round_to_a_scratch_bucket() -> Result<()> {
+        let weight = Bucket::Classified(AllocationClass::Weight);
+        let mut accounting = Accounting::default();
+        let mut pool = ScratchPool::new(LIMITS.max_total_bytes);
+        let tight = ResourceLimits {
+            max_allocation_bytes: 260,
+            max_total_bytes: 260,
+            ..LIMITS
+        };
+        accounting.reserve_buffers(weight, &[weight.allocation_bytes(260)?], &mut pool, tight)?;
+        assert_eq!(accounting.report.resident_weight_bytes, 260);
+        assert_eq!(accounting.peak, 260);
+        Ok(())
+    }
+
+    #[test]
+    fn pending_reservation_counts_idle_storage_and_rolls_back_atomically() -> Result<()> {
+        let mut accounting = Accounting::default();
+        // This test only needs the idle byte count: rejected reservations must
+        // not touch the cache, and the accepted ones fit without eviction.
+        let mut pool = ScratchPool {
+            total_bytes: 256,
+            ..ScratchPool::new(LIMITS.max_total_bytes)
+        };
+        accounting.reserve_buffers(
+            Bucket::Classified(AllocationClass::Scratch),
+            &[256],
+            &mut pool,
+            LIMITS,
+        )?;
+        let reserved =
+            accounting.reserve_buffers(Bucket::Pending, &[256, 256], &mut pool, LIMITS)?;
+        assert_eq!(reserved, 512);
+        let full = accounting.report_with_pool(pool.total_bytes);
+        assert_eq!(full.scratch_bytes, 512);
+        assert_eq!(full.pending_operation_bytes, 512);
+        assert_eq!(full.total_owned_bytes()?, LIMITS.max_total_bytes);
+        assert_eq!(accounting.peak, LIMITS.max_total_bytes);
+
+        let unbounded = ResourceLimits {
+            max_allocation_bytes: u64::MAX,
+            max_total_bytes: u64::MAX,
+            ..LIMITS
+        };
+        assert!(matches!(
+            accounting.reserve_buffers(Bucket::Pending, &[u64::MAX - 768, 4], &mut pool, unbounded),
+            Err(ExecutorError::Overflow(_))
+        ));
+        assert!(matches!(
+            accounting.reserve_buffers(Bucket::Pending, &[128, 132], &mut pool, LIMITS),
+            Err(ExecutorError::ResourceLimit(_))
+        ));
+        assert_eq!(accounting.report_with_pool(pool.total_bytes), full);
+        assert_eq!(accounting.peak, LIMITS.max_total_bytes);
+        accounting.subtract(Bucket::Pending, reserved);
+        let released = accounting.report_with_pool(pool.total_bytes);
+        assert_eq!(released.total_owned_bytes()?, 512);
+        assert_eq!(released.pending_operation_bytes, 0);
+        assert_eq!(accounting.peak, LIMITS.max_total_bytes);
+        Ok(())
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

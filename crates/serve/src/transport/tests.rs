@@ -1,0 +1,313 @@
+use super::*;
+use crate::wire::Header;
+use std::{error::Error, os::unix::fs::DirBuilderExt, sync::mpsc::RecvTimeoutError};
+
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+const DEADLINE: Duration = Duration::from_secs(5);
+const INSPECT: &[u8] = b"MFRT\x01\x03\0\0\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x02\0\0\0{}";
+
+fn parse(command: &str) -> io::Result<Config> {
+    parse_args(command.split_ascii_whitespace().map(OsString::from))
+}
+
+#[test]
+fn requires_one_socket_both_caps_and_distinct_enabled_devices() -> TestResult {
+    let base = "--socket s --max-sessions 8 --max-sessions-per-model 4";
+    let command = format!("{base} --memory-limit cpu=1024");
+    let config = parse(&command)?;
+    assert_eq!(config.socket, Path::new("s"));
+    assert_eq!(config.limits, BTreeMap::from([(Device::Cpu, 1024)]));
+    assert_eq!((config.max_sessions, config.max_sessions_per_model), (8, 4));
+    for bad in [
+        "",
+        base,
+        "--max-sessions 1 --max-sessions-per-model 1 --memory-limit cpu=1",
+        "--socket s --max-sessions-per-model 1 --memory-limit cpu=1",
+        "--socket s --max-sessions 1 --memory-limit cpu=1",
+        "--socket s --max-sessions 0 --max-sessions-per-model 1 --memory-limit cpu=1",
+        "--socket s --max-sessions 1 --max-sessions-per-model -1 --memory-limit cpu=1",
+        "--socket s --max-sessions 18446744073709551616 --max-sessions-per-model 1 --memory-limit cpu=1",
+    ] {
+        assert!(parse(bad).is_err(), "accepted {bad}");
+    }
+    for extra in [
+        "--socket t",
+        "--max-sessions 2",
+        "--max-sessions-per-model 3",
+        "--memory-limit cpu=42",
+        "--memory-limit",
+        "--unknown 1",
+    ] {
+        assert!(
+            parse(&format!("{command} {extra}")).is_err(),
+            "accepted {extra}"
+        );
+    }
+    for limit in [
+        "cpu=0",
+        "cpu=+1",
+        "cpu=18446744073709551616",
+        "cpu",
+        "unknown=1",
+        "cuda=1",
+        "cuda:4294967296=1",
+    ] {
+        assert!(
+            matches!(parse(&format!("{base} --memory-limit {limit}")), Err(error) if error.kind() == io::ErrorKind::InvalidInput),
+            "accepted {limit}"
+        );
+    }
+    let aliases = format!("{command} --memory-limit cuda:01=8 --memory-limit cuda:1=16");
+    assert!(matches!(parse(&aliases), Err(error) if error.kind() == io::ErrorKind::InvalidInput));
+    Ok(())
+}
+
+#[test]
+fn device_budget_must_fit_the_retained_loader_limit() -> TestResult {
+    let command = "--socket s --max-sessions 8 --max-sessions-per-model 4 --memory-limit";
+    // The source (twice the budget plus 16 MiB) and a decoded tensor must fit together.
+    let largest = (u64::MAX - (16 << 20)) / 3;
+    let config = parse(&format!("{command} cpu={largest}"))?;
+    assert_eq!(config.limits.get(&Device::Cpu), Some(&largest));
+    for bytes in [largest + 1, u64::MAX / 3, u64::MAX] {
+        assert!(
+            matches!(parse(&format!("{command} cpu={bytes}")), Err(error) if error.kind() == io::ErrorKind::InvalidInput),
+            "accepted unusable budget {bytes}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn compiled_devices_can_be_selected_independently() -> TestResult {
+    let command = "--socket s --max-sessions 8 --max-sessions-per-model 4 --memory-limit cpu=1";
+    for (device, enabled) in [
+        ("cuda:01", cfg!(all(feature = "cuda", target_os = "linux"))),
+        ("metal", cfg!(all(feature = "metal", target_os = "macos"))),
+        ("wgpu", cfg!(feature = "wgpu")),
+    ] {
+        let result = parse(&format!("{command} --memory-limit {device}=24"));
+        if enabled {
+            let limits = result?.limits;
+            assert_eq!(limits.get(&Device::Cpu), Some(&1));
+            assert_eq!(
+                limits.get(&device.parse::<Device>().map_err(|_| "invalid device")?),
+                Some(&24)
+            );
+        } else {
+            assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Unsupported));
+        }
+    }
+    Ok(())
+}
+
+struct PrivateDir(PathBuf);
+
+impl PrivateDir {
+    fn new() -> io::Result<Self> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = PathBuf::from(format!(
+            "/tmp/mfrt-s4-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn bind_requires_privacy_and_never_replaces_or_unlinks_another_entry() -> TestResult {
+    let dir = PrivateDir::new()?;
+    let path = dir.0.join("s");
+    fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o755))?;
+    assert!(bind(&path).is_err());
+    assert!(!path.exists());
+    fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700))?;
+    fs::write(&path, b"keep")?;
+    assert!(bind(&path).is_err());
+    assert_eq!(fs::read(&path)?, b"keep");
+    fs::remove_file(&path)?;
+    let original = bind(&path)?;
+    assert_eq!(fs::symlink_metadata(&path)?.mode() & 0o777, 0o600);
+    assert!(bind(&path).is_err());
+    fs::remove_file(&path)?;
+    let replacement = bind(&path)?;
+    drop(original);
+    assert!(fs::symlink_metadata(&path)?.file_type().is_socket());
+    drop(replacement);
+    assert!(!path.exists());
+    Ok(())
+}
+
+struct Link {
+    id: u64,
+    client: UnixStream,
+    control: UnixStream,
+    writer: SyncSender<Frame>,
+}
+
+fn connect(clients: &mut Clients, events: &Receiver<Event>, saturated: bool) -> TestResult<Link> {
+    let (mut server, client) = UnixStream::pair()?;
+    client.set_read_timeout(Some(DEADLINE))?;
+    if saturated {
+        // Fill the actual socket before starting its writer, without depending on
+        // a particular kernel buffer size or on how fast either thread runs.
+        server.set_nonblocking(true)?;
+        for bytes in [&[0; 8192][..], &[0][..]] {
+            loop {
+                match server.write(bytes) {
+                    Ok(0) => return Err("socket closed while filling buffer".into()),
+                    Ok(_) => (),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        server.set_nonblocking(false)?;
+    }
+    clients.attach(server)?;
+    let Event::Connected {
+        client: id,
+        writer,
+        stream: control,
+    } = events.recv_timeout(DEADLINE)?
+    else {
+        return Err("missing connect event".into());
+    };
+    Ok(Link {
+        id,
+        client,
+        control,
+        writer,
+    })
+}
+
+fn inspect(link: &mut Link, events: &Receiver<Event>) -> TestResult<Header> {
+    for byte in INSPECT {
+        link.client.write_all(std::slice::from_ref(byte))?;
+    }
+    let Event::Request { client, request } = events.recv_timeout(DEADLINE)? else {
+        return Err("incomplete request".into());
+    };
+    assert_eq!(client, link.id);
+    assert_eq!(request.header.request_id, 1);
+    Ok(request.header)
+}
+
+#[test]
+fn short_socket_reads_preserve_frame_boundaries_and_isolate_truncation() -> TestResult {
+    let (tx, rx) = sync_channel(EVENT_CAPACITY);
+    let mut clients = Clients::new(tx);
+    let mut healthy = connect(&mut clients, &rx, false)?;
+    for end in [7, INSPECT.len() - 1] {
+        let mut bad = connect(&mut clients, &rx, false)?;
+        assert_ne!(healthy.id, bad.id);
+        bad.client.write_all(&INSPECT[..end])?;
+        bad.client.shutdown(Shutdown::Write)?;
+        assert!(
+            matches!(rx.recv_timeout(DEADLINE)?, Event::Disconnected { client } if client == bad.id)
+        );
+    }
+    inspect(&mut healthy, &rx)?;
+    healthy.client.write_all(INSPECT)?;
+    assert!(
+        matches!(rx.recv_timeout(DEADLINE)?, Event::Rejected { client, rejection } if client == healthy.id && rejection.fatal && rejection.code == Fault::InvalidRequest)
+    );
+    Ok(())
+}
+
+#[test]
+fn fatal_version_does_not_wait_for_an_absent_body() -> TestResult {
+    unsupported_version(&INSPECT[..28])
+}
+
+#[test]
+fn fatal_version_with_buffered_body_finishes_with_eof_not_reset() -> TestResult {
+    unsupported_version(INSPECT)
+}
+
+fn unsupported_version(request: &[u8]) -> TestResult {
+    let (tx, rx) = sync_channel(EVENT_CAPACITY);
+    let mut clients = Clients::new(tx);
+    let mut link = connect(&mut clients, &rx, false)?;
+    let mut invalid = request.to_vec();
+    invalid[4] = 2;
+    link.client.write_all(&invalid)?;
+    let Event::Rejected { client, rejection } = rx.recv_timeout(DEADLINE)? else {
+        return Err("version did not reach coordinator".into());
+    };
+    assert_eq!(client, link.id);
+    assert!(rejection.fatal);
+    assert_eq!(rejection.code, Fault::UnsupportedVersion);
+    assert!(
+        link.writer
+            .try_send(wire::error(rejection.header, rejection.code))
+            .is_ok()
+    );
+    link.control.shutdown(Shutdown::Read)?;
+    drop(link.writer);
+    let mut reply = Vec::new();
+    link.client.read_to_end(&mut reply)?;
+    assert_eq!(&reply[..8], b"MFRT\x01\x03\x05\0");
+    let payload: serde_json::Value = serde_json::from_slice(&reply[28..])?;
+    assert_eq!(payload["code"], "unsupported_version");
+    assert!(matches!(rx.recv_timeout(DEADLINE)?, Event::Written { client } if client == link.id));
+    assert!(
+        matches!(rx.recv_timeout(DEADLINE)?, Event::Disconnected { client } if client == link.id)
+    );
+    Ok(())
+}
+
+#[test]
+fn blocked_writer_does_not_block_reads_peers_or_teardown() -> TestResult {
+    let (tx, rx) = sync_channel(EVENT_CAPACITY);
+    let mut clients = Clients::new(tx);
+    let mut blocked = connect(&mut clients, &rx, true)?;
+    let mut healthy = connect(&mut clients, &rx, false)?;
+    let header = inspect(&mut blocked, &rx)?;
+    for _ in 0..WRITER_CAPACITY {
+        assert!(
+            blocked
+                .writer
+                .try_send(wire::error(header, Fault::InvalidRequest))
+                .is_ok()
+        );
+    }
+    let header = inspect(&mut healthy, &rx)?;
+    assert!(
+        healthy
+            .writer
+            .try_send(wire::error(header, Fault::InvalidRequest))
+            .is_ok()
+    );
+    assert!(
+        matches!(rx.recv_timeout(DEADLINE)?, Event::Written { client } if client == healthy.id)
+    );
+    let mut bytes = [0; 8];
+    healthy.client.read_exact(&mut bytes)?;
+    assert_eq!(&bytes, b"MFRT\x01\x03\x05\0");
+    blocked.control.shutdown(Shutdown::Both)?;
+    assert!(
+        matches!(rx.recv_timeout(DEADLINE)?, Event::Disconnected { client } if client == blocked.id)
+    );
+    drop(blocked);
+    healthy.control.shutdown(Shutdown::Both)?;
+    assert!(
+        matches!(rx.recv_timeout(DEADLINE)?, Event::Disconnected { client } if client == healthy.id)
+    );
+    drop(healthy);
+    drop(clients);
+    // Both workers for both links must release their references, with no second disconnect.
+    assert!(matches!(
+        rx.recv_timeout(DEADLINE),
+        Err(RecvTimeoutError::Disconnected)
+    ));
+    Ok(())
+}

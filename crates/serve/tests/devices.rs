@@ -1,0 +1,167 @@
+//! Explicit hardware gates: lack of the selected device is a failure, never a CPU skip.
+#![cfg(all(
+    unix,
+    any(
+        feature = "wgpu",
+        all(feature = "cuda", target_os = "linux"),
+        all(feature = "metal", target_os = "macos")
+    )
+))]
+
+mod support;
+
+use serde_json::json;
+use support::{Bundle, CREDIT, Result, Server, device, model, number};
+
+fn argmax(row: &[f32]) -> usize {
+    (1..row.len()).fold(0, |best, i| if row[i] > row[best] { i } else { best })
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+fn wgpu_qualification_requires_physical_adapter_evidence() {
+    let mut arena = json!({"device":"wgpu"});
+    assert!(physical_adapter(&arena).is_err());
+    for kind in ["cpu", "virtual_gpu", "other"] {
+        arena["adapter"] = json!({"device_type":kind,"vendor":1,"device":2});
+        assert!(physical_adapter(&arena).is_err());
+    }
+    arena["adapter"] = json!({"device_type":"discrete_gpu"});
+    assert!(physical_adapter(&arena).is_err());
+    for kind in ["integrated_gpu", "discrete_gpu"] {
+        // Some physical adapters report zero IDs.
+        arena["adapter"] = json!({"device_type":kind,"vendor":0,"device":0});
+        assert!(physical_adapter(&arena).is_ok());
+    }
+}
+
+#[cfg(feature = "wgpu")]
+fn physical_adapter(arena: &serde_json::Value) -> Result<&serde_json::Value> {
+    let adapter = &arena["adapter"];
+    if !matches!(
+        adapter["device_type"].as_str(),
+        Some("integrated_gpu" | "discrete_gpu")
+    ) {
+        return Err(format!("expected a physical WebGPU adapter, got {adapter}").into());
+    }
+    u32::try_from(number(&adapter["vendor"])?)?;
+    u32::try_from(number(&adapter["device"])?)?;
+    Ok(adapter)
+}
+
+fn parity(accelerator: &str) -> Result {
+    let server = Server::start(&[("cpu", 64 << 20), (accelerator, 512 << 20)], 4, 2)?;
+    let path = server.path("same-weights");
+    Bundle::new(true, true).save(&path)?;
+    let mut client = server.connect()?;
+    let mut sessions = Vec::new();
+    for name in ["cpu", accelerator] {
+        client.load(name, &path, name)?;
+        sessions.push(client.open(name)?);
+    }
+    let report = client.inspect()?;
+    assert_eq!(report["devices"].as_array().ok_or("devices")?.len(), 2);
+    for name in ["cpu", accelerator] {
+        let entry = model(&report, name)?;
+        assert_eq!(entry["device"], name);
+        assert_eq!(entry["active_sessions"], 1);
+        let weights = number(&entry["resident_bytes"])?;
+        let arena = device(&report, name)?;
+        assert!(weights > 0 && number(&arena["resident_bytes"])? >= weights);
+        assert!(number(&arena["peak_bytes"])? >= number(&arena["resident_bytes"])?);
+        #[cfg(feature = "wgpu")]
+        if name == "wgpu" {
+            use std::io::Write as _;
+            let adapter = physical_adapter(arena)?;
+            // Keep the serving lane's identity visible even when the test harness captures output.
+            writeln!(
+                std::io::stderr().lock(),
+                "WebGPU serving adapter: {adapter}"
+            )?;
+        }
+    }
+    for &session in &sessions {
+        client.prefill(session, &json!({"tokens":[1,5,2,9,4]}))?;
+    }
+    let cpu = client.park(sessions[0], 3, "Warmup")?;
+    let gpu = client.park(sessions[1], 3, "Live")?;
+    client.inspect()?;
+    client.reject(
+        CREDIT,
+        0,
+        &json!({"grants":[
+            {"request_id":cpu.id,"credits":1}, {"request_id":gpu.id,"credits":1},
+            {"request_id":99,"credits":1}
+        ]}),
+        "not_found",
+    )?;
+    client.inspect()?;
+    // Grant both lanes in one control. Their relative completion order is not specified.
+    let chunks = client.release(&[gpu, cpu])?;
+    let rows = |id| {
+        chunks
+            .iter()
+            .filter_map(move |(key, row)| (*key == id).then_some(row))
+    };
+    for (expected, actual) in rows(cpu.id).zip(rows(gpu.id)) {
+        assert_eq!(argmax(expected), argmax(actual));
+        for (&a, &b) in expected.iter().zip(actual) {
+            assert!(
+                (a - b).abs() <= 2e-5 + 2e-5 * a.abs(),
+                "{accelerator}: {b} vs {a}"
+            );
+        }
+    }
+    client.close(sessions[0])?;
+    client.unload("cpu")?;
+    let solo = client.park(sessions[1], 1, "Warmup")?;
+    client.release(&[solo])?;
+    client.close(sessions[1])?;
+    client.unload(accelerator)?;
+    Ok(())
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[test]
+#[ignore = "requires Linux with CUDA and NVRTC"]
+fn cuda_zero_and_unavailable_ordinal_do_not_fall_back() -> Result {
+    use support::{LOAD, Load};
+    parity("cuda:0")?;
+    let server = Server::start(&[("cpu", 64 << 20), ("cuda:9999", 512 << 20)], 2, 2)?;
+    let path = server.path("bundle");
+    Bundle::new(true, true).save(&path)?;
+    let mut client = server.connect()?;
+    client.reject(
+        LOAD,
+        0,
+        &Load {
+            model_id: "none",
+            path: &path,
+            device: "cuda:9999",
+        },
+        "invalid_request",
+    )?;
+    assert_eq!(client.inspect()?["models"], json!([]));
+    Ok(())
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[test]
+#[ignore = "requires a second CUDA device at ordinal 1"]
+fn non_default_cuda_ordinal_matches_cpu() -> Result {
+    parity("cuda:1")
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+#[ignore = "requires a native Metal device"]
+fn metal_matches_cpu() -> Result {
+    parity("metal")
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "requires a real WebGPU adapter"]
+fn wgpu_matches_cpu() -> Result {
+    parity("wgpu")
+}

@@ -61,24 +61,39 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.89.0
         with:
           targets: ${{ matrix.target }}
-      - name: Build runtime libraries and native CLI
+      - name: Build runtime libraries and native binaries
         env:
           BUILD_TARGET: ${{ matrix.target }}
-        run: >-
-          cargo build --locked --release --target "$BUILD_TARGET"
-          --workspace --exclude minifield-web-demo --exclude minifield-evaluation
-      - name: Package native CLI
+        run: |
+          case "$BUILD_TARGET" in
+            *-unknown-linux-gnu) server=(--features minifield-serve/wgpu) ;;
+            *-apple-darwin) server=(--features minifield-serve/wgpu --features minifield-serve/metal) ;;
+            *-pc-windows-msvc) server=(--exclude minifield-serve) ;;
+            *) exit 1 ;;
+          esac
+          cargo build --locked --release --target "$BUILD_TARGET" \
+            --workspace --exclude minifield-web-demo --exclude minifield-evaluation "${server[@]}"
+      - name: Package native binaries
         env:
           BUILD_TARGET: ${{ matrix.target }}
           EXECUTABLE_SUFFIX: ${{ matrix.executable-suffix }}
         run: |
           package="minifield-infer-$BUILD_TARGET"
           mkdir -p "dist/$package"
+          binaries=("$package/minifield-infer$EXECUTABLE_SUFFIX")
           cp "target/$BUILD_TARGET/release/minifield-infer$EXECUTABLE_SUFFIX" "dist/$package/"
+          if [[ "$BUILD_TARGET" != *-pc-windows-msvc ]]; then
+            binaries+=("$package/minifield-serve")
+            cp "target/$BUILD_TARGET/release/minifield-serve" "dist/$package/"
+            test -x "dist/$package/minifield-serve"
+          fi
           cp LICENSE THIRD_PARTY.md "dist/$package/"
           printf '%s\n' "$GITHUB_SHA" > "dist/$package/REVISION"
           tar -czf "dist/$package.tar.gz" -C dist "$package"
-      - name: Upload native CLI
+          tar -tzf "dist/$package.tar.gz" | LC_ALL=C sort | tee dist/contents
+          printf '%s\n' "$package"/{,LICENSE,REVISION,THIRD_PARTY.md} "${binaries[@]}" \
+            | LC_ALL=C sort | diff -u - dist/contents
+      - name: Upload native binaries
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: minifield-infer-${{ matrix.target }}
@@ -114,7 +129,9 @@ jobs:
           BUILD_TARGET: ${{ matrix.target }}
         run: >-
           cargo build --locked --release --target "$BUILD_TARGET"
-          -p minifield-evaluation -p minifield-infer --features cuda --bins
+          -p minifield-evaluation -p minifield-infer -p minifield-serve
+          --features minifield-evaluation/cuda --features minifield-infer/cuda
+          --features minifield-serve/cuda --bins
       - name: Package CUDA runtime binaries
         env:
           BUILD_TARGET: ${{ matrix.target }}
@@ -123,9 +140,14 @@ jobs:
           mkdir -p "dist/$package"
           cp "target/$BUILD_TARGET/release/minifield-eval" "dist/$package/"
           cp "target/$BUILD_TARGET/release/minifield-infer" "dist/$package/"
+          cp "target/$BUILD_TARGET/release/minifield-serve" "dist/$package/"
+          test -x "dist/$package/minifield-serve"
           cp LICENSE THIRD_PARTY.md "dist/$package/"
           printf '%s\n' "$GITHUB_SHA" > "dist/$package/REVISION"
           tar -czf "dist/$package.tar.gz" -C dist "$package"
+          tar -tzf "dist/$package.tar.gz" | LC_ALL=C sort | tee dist/contents
+          printf '%s\n' "$package"/{,LICENSE,REVISION,THIRD_PARTY.md} \
+            "$package"/minifield-{eval,infer,serve} | LC_ALL=C sort | diff -u - dist/contents
       - name: Upload CUDA runtime binaries
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
@@ -182,6 +204,12 @@ jobs:
           cp LICENSE THIRD_PARTY.md "dist/$package/"
           printf '%s\n' "$GITHUB_SHA" > "dist/$package/REVISION"
           tar -czf "dist/$package.tar.gz" -C dist "$package"
+          tar -tzf "dist/$package.tar.gz" | LC_ALL=C sort | tee dist/contents
+          printf '%s\n' "$package"/{,LICENSE,REVISION,THIRD_PARTY.md} \
+            "$package/pkg/" "$package/pkg/assets.json" \
+            "$package/pkg/minifield_web_demo."{js,d.ts} \
+            "$package/pkg/minifield_web_demo_bg.wasm"{,.d.ts} \
+            | LC_ALL=C sort | diff -u - dist/contents
       - name: Upload browser runtime
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:

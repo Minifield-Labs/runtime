@@ -145,6 +145,148 @@ fn abandoned_readback_does_not_corrupt_the_next_copy_or_leak_charges() {
 
 #[test]
 #[ignore = "requires real native CUDA device"]
+fn scratch_limit_rejects_the_bucket_but_not_an_exact_weight() {
+    let budget = ResourceLimits {
+        max_allocation_bytes: 300,
+        max_total_bytes: 1024,
+        max_pending_operations: 2,
+    };
+    let mut gpu = CudaBackend::new(80, budget).expect("device");
+    let shape = Shape::new(&[65]).expect("shape");
+    assert!(matches!(
+        gpu.allocate_f32(shape),
+        Err(ExecutorError::ResourceLimit(_))
+    ));
+    assert!(matches!(
+        gpu.upload_f32(shape, &[1.0; 65]),
+        Err(ExecutorError::ResourceLimit(_))
+    ));
+    assert_eq!(gpu.peak_accounted_bytes().expect("peak"), 0);
+    let weight = gpu
+        .upload_f32_classified(shape, &[1.0; 65], AllocationClass::Weight)
+        .expect("unrounded weight");
+    assert_eq!(gpu.resource_report().resident_weight_bytes, 260);
+    assert_eq!(read(&gpu, &weight), [1.0; 65]);
+    assert_eq!(gpu.peak_accounted_bytes().expect("peak"), 780);
+}
+
+#[test]
+#[ignore = "requires real native CUDA device"]
+fn scratch_reuse_and_eviction_charge_only_physical_storage() {
+    let budget = ResourceLimits {
+        max_allocation_bytes: 2048,
+        max_total_bytes: 2048,
+        max_pending_operations: 2,
+    };
+    let mut gpu = CudaBackend::new(81, budget).expect("device");
+    let first = gpu
+        .allocate_f32(Shape::new(&[65]).expect("shape"))
+        .expect("first bucket");
+    assert_eq!(first.descriptor().layout.byte_extent(), 260);
+    assert_eq!(gpu.resource_report().scratch_bytes, 512);
+    drop(first);
+    assert_eq!(gpu.resource_report().scratch_bytes, 512);
+
+    let shape = Shape::new(&[96]).expect("shape");
+    let values = synth(96, 17);
+    let reused = gpu.upload_f32(shape, &values).expect("same bucket");
+    assert_eq!(gpu.resource_report().scratch_bytes, 512);
+    assert_eq!(gpu.peak_accounted_bytes().expect("peak"), 512);
+    let mut output = gpu.allocate_f32(shape).expect("destination");
+    gpu.copy(&mut output, &reused).expect("copy");
+    drop(reused);
+    // The batch still owns both physical buffers. Neither can be evicted.
+    assert_eq!(gpu.resource_report().scratch_bytes, 1024);
+    assert!(matches!(
+        gpu.allocate_f32_classified(Shape::new(&[300]).expect("shape"), AllocationClass::Weight),
+        Err(ExecutorError::ResourceLimit(_))
+    ));
+    assert_eq!(read(&gpu, &output), values);
+    assert_eq!(gpu.peak_accounted_bytes().expect("peak"), 1024 + 2 * 384);
+    drop(output);
+    assert_eq!(gpu.resource_report().scratch_bytes, 512);
+
+    let weight = gpu
+        .allocate_f32_classified(Shape::new(&[225]).expect("shape"), AllocationClass::Weight)
+        .expect("weight");
+    assert_eq!(
+        gpu.resource_report().total_owned_bytes().expect("total"),
+        900 + 512
+    );
+    // The logical 516 bytes fit with the pool; its 1024-byte bucket does not.
+    let large = gpu
+        .allocate_f32(Shape::new(&[129]).expect("shape"))
+        .expect("evict idle bucket");
+    let live = gpu.resource_report();
+    assert_eq!(live.scratch_bytes, 1024);
+    assert_eq!(live.total_owned_bytes().expect("total"), 1924);
+    assert!(matches!(
+        gpu.allocate_f32(Shape::new(&[1]).expect("shape")),
+        Err(ExecutorError::ResourceLimit(_))
+    ));
+    assert_eq!(gpu.resource_report(), live);
+    assert_eq!(gpu.peak_accounted_bytes().expect("peak"), 1924);
+    drop(large);
+    drop(weight);
+    assert_eq!(gpu.resource_report().total_owned_bytes().expect("total"), 0);
+}
+
+#[test]
+#[ignore = "requires real native CUDA device"]
+fn readback_evicts_only_idle_scratch_and_releases_the_reservation() {
+    let budget = ResourceLimits {
+        max_allocation_bytes: 2048,
+        max_total_bytes: 2048,
+        max_pending_operations: 2,
+    };
+    let mut gpu = CudaBackend::new(82, budget).expect("device");
+    let values = synth(160, 31);
+    let source = gpu
+        .upload_f32_classified(
+            Shape::new(&[160]).expect("shape"),
+            &values,
+            AllocationClass::Weight,
+        )
+        .expect("source");
+    let scratch = gpu
+        .allocate_f32(Shape::new(&[65]).expect("shape"))
+        .expect("scratch");
+    assert!(matches!(
+        gpu.read_f32_async(&source),
+        Err(ExecutorError::ResourceLimit(_))
+    ));
+    drop(scratch);
+
+    // Even evicting all 512 idle bytes would not make this readback fit.
+    let guard = gpu
+        .allocate_f32_classified(Shape::new(&[64]).expect("shape"), AllocationClass::Cache)
+        .expect("cache");
+    let before = gpu.resource_report();
+    assert_eq!(before.scratch_bytes, 512);
+    assert!(matches!(
+        gpu.read_f32_async(&source),
+        Err(ExecutorError::ResourceLimit(_))
+    ));
+    assert_eq!(gpu.resource_report(), before);
+    drop(guard);
+
+    let reader = gpu.read_f32_async(&source).expect("evict idle scratch");
+    let reserved = gpu.resource_report();
+    assert_eq!(reserved.scratch_bytes, 0);
+    assert_eq!(reserved.pending_operation_bytes, 1280);
+    assert_eq!(reserved.total_owned_bytes().expect("total"), 1920);
+    assert_eq!(wait(reader), values);
+    let drained = gpu.resource_report();
+    assert_eq!(drained.pending_operations, 0);
+    assert_eq!(drained.pending_operation_bytes, 0);
+    assert_eq!(drained.total_owned_bytes().expect("total"), 640);
+    assert_eq!(read(&gpu, &source), values);
+    assert_eq!(gpu.resource_report(), drained);
+    assert_eq!(gpu.peak_accounted_bytes().expect("peak"), 1920);
+}
+
+#[test]
+#[ignore = "requires real native CUDA device"]
 fn dense_ops_match_cpu() {
     // Dense linear, RMSNorm, add_row_rms_norm, add, multiply, swiglu, gather_rows, gather_columns,
     // copy, copy_rect_2d, argmax, argmax_masked.

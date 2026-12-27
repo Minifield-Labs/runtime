@@ -582,7 +582,10 @@ impl InferenceOps for CudaBackend {
 
     fn resource_report(&self) -> ResourceReport {
         self.device.reap();
-        self.device.accounting.borrow().report
+        self.device
+            .accounting
+            .borrow()
+            .report_with_pool(self.device.pool.borrow().total_bytes)
     }
 
     fn peak_accounted_bytes(&self) -> Result<u64> {
@@ -623,7 +626,7 @@ impl InferenceOps for CudaBackend {
         {
             return Err(ExecutorError::InvalidShape("CUDA F32 upload count differs"));
         }
-        self.preflight_allocation(shape, DType::F32)?;
+        self.preflight_allocation(shape, DType::F32, class)?;
         let bytes = encode_words(values.iter().map(|value| value.to_bits()))?;
         self.allocate(shape, DType::F32, class, Some(&bytes))
     }
@@ -658,11 +661,10 @@ impl InferenceOps for CudaBackend {
             .map_err(|_| ExecutorError::ResourceLimit("CUDA readback exceeds address space"))?;
         let source = buffer.allocation.raw()?;
         let mut submission = self.device.prepare_submission()?;
-        let pool_bytes = self.device.pool.borrow().total_bytes;
         let reserved = self.device.accounting.borrow_mut().reserve_buffers(
             Bucket::Pending,
             &[bytes.max(4), bytes],
-            pool_bytes,
+            &mut self.device.pool.borrow_mut(),
             self.device.limits,
         )?;
         let pinned = match self.device.raw.alloc_pinned(copy_len.max(4)) {

@@ -1,4 +1,4 @@
-//! One immutable graph of checked operands and executors; cursor state lives in `Session`.
+//! Immutable execution views share checked operands; cursor state lives in `Session`.
 
 use super::{
     BundleInventory, BundleOptions, ModelCapabilities, Session, SessionLimits,
@@ -119,13 +119,13 @@ pub(crate) struct Graph<B: EncoderOps> {
     pub(super) decoder: Option<FsqWaveformDecoder<B>>,
     media: Option<Rc<MediaWeights<B>>>,
     shared_decoder: bool,
-    capabilities: ModelCapabilities,
+    capabilities: Rc<ModelCapabilities>,
 }
 
 impl<B: EncoderOps> Graph<B> {
     fn new(primary: Root<B>) -> Self {
         Self {
-            capabilities: primary.capabilities(),
+            capabilities: Rc::new(primary.capabilities()),
             primary,
             audio: None,
             predictor: None,
@@ -133,6 +133,39 @@ impl<B: EncoderOps> Graph<B> {
             media: None,
             shared_decoder: false,
         }
+    }
+
+    // Bind once per open: every append and checkpoint must use the same prefix
+    // owner and cache geometry. Complete pointer requests have no causal cache.
+    fn session_view(self: &Rc<Self>, max_tokens: u64) -> Result<Rc<Self>> {
+        let Some(root) = self
+            .root()
+            .filter(|_| max_tokens < self.capabilities.max_tokens)
+        else {
+            return Ok(Rc::clone(self));
+        };
+        let decoder = self
+            .decoder
+            .as_ref()
+            .map(|decoder| {
+                let rows = spectral_capacity(max_tokens, decoder.config().frame_stack)?;
+                decoder.limited_view(rows)
+            })
+            .transpose()?;
+        Ok(Rc::new(Self {
+            primary: Root::Sequence(root.limited_view(max_tokens)?),
+            audio: self
+                .audio
+                .as_ref()
+                .map(|encoder| encoder.limited_view(max_tokens))
+                .transpose()?,
+            // Each prediction still processes a complete segment of codebooks.
+            predictor: self.predictor.as_ref().map(MaskedCodePredictor::fork_view),
+            decoder,
+            media: self.media.clone(),
+            shared_decoder: self.shared_decoder,
+            capabilities: Rc::clone(&self.capabilities),
+        }))
     }
 
     pub(super) fn root(&self) -> Option<&SequenceExecutor<B>> {
@@ -268,7 +301,8 @@ impl<B: EncoderOps> Graph<B> {
             let lane = graph.primary.backend();
             let part = weights.take_plan(media.generic_plan())?;
             let operands = Rc::new(MediaWeights::bind(media, part, Rc::clone(&lane))?);
-            let max_tokens = graph.capabilities.max_tokens;
+            let capabilities = Rc::make_mut(&mut graph.capabilities);
+            let max_tokens = capabilities.max_tokens;
             let mut nested = |plan: &ModelWeightPlan, limit| {
                 sequence(
                     Rc::clone(&lane),
@@ -285,7 +319,7 @@ impl<B: EncoderOps> Graph<B> {
                     .map(|plan| nested(&plan, max_tokens))
                     .transpose()?;
                 graph.audio = Some(AudioEncoder::new(config, executor, Rc::clone(&operands))?);
-                graph.capabilities.inputs.push("mel");
+                capabilities.inputs.push("mel");
             }
             if let Some(config) = predictor {
                 // The predictor processes all books in one complete segment regardless
@@ -297,7 +331,7 @@ impl<B: EncoderOps> Graph<B> {
                     Rc::clone(&operands),
                     predictor_scale.ok_or(ExecutorError::MissingRequiredTensor)?,
                 )?);
-                graph.capabilities.outputs.push("codes");
+                capabilities.outputs.push("codes");
             }
             if let Some(mut config) = codec {
                 let executor = if let Some(plan) = config.sequence.take() {
@@ -308,9 +342,9 @@ impl<B: EncoderOps> Graph<B> {
                         "decoder needs a causal sequence",
                     ))?
                 };
-                graph.capabilities.inputs.push("codes");
-                graph.capabilities.outputs.push("pcm");
-                graph.capabilities.sample_rate = Some(config.sample_rate);
+                capabilities.inputs.push("codes");
+                capabilities.outputs.push("pcm");
+                capabilities.sample_rate = Some(config.sample_rate);
                 graph.decoder = Some(FsqWaveformDecoder::new(
                     config,
                     executor,
@@ -426,13 +460,14 @@ impl<B: EncoderOps> ResidentModel<B> {
             ));
         }
         self.graph.validate_live()?;
-        Session::new(Rc::clone(&self.graph), limits)
+        Session::new(self.graph.session_view(limits.max_tokens)?, limits)
     }
 }
 
 // Explicit host prefix operations are an alternative to stepped session state. In
 // particular the classifier's mutable shared-head cache belongs to just one open.
 enum View<B: EncoderOps> {
+    SteppedOnly,
     Executor(SequenceExecutor<B>),
     Classifier(SequenceClassifier<B>),
     Pointer(SequencePointerEncoder<B>),
@@ -444,8 +479,10 @@ pub(super) struct Views<B: EncoderOps> {
 }
 
 impl<B: EncoderOps> Views<B> {
-    pub(super) fn new(graph: &Graph<B>) -> Result<Self> {
+    pub(super) fn new(graph: &Graph<B>, limits: SessionLimits) -> Result<Self> {
         let view = match &graph.primary {
+            // A restricted session never needs explicit views or classifier selectors.
+            _ if limits.max_tokens < graph.capabilities.max_tokens => View::SteppedOnly,
             Root::Sequence(executor) if executor.config().num_labels.is_some() => {
                 View::Classifier(SequenceClassifier::from_executor(executor.fork_view())?)
             }

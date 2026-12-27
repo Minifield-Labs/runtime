@@ -16,6 +16,8 @@ use minifield_engine_api::{
 use serde_json::{Value, json};
 use std::rc::Rc;
 
+mod capacity;
+
 type Stream = Session<CpuBackend>;
 
 fn open(model: &ResidentModel<CpuBackend>) -> Stream {

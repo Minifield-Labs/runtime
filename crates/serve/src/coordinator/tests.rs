@@ -1,0 +1,1094 @@
+#![allow(clippy::expect_used)]
+
+use super::scheduler::DATA_CAPACITY;
+use super::*;
+use crate::api::Stats;
+use minifield_executor_core::session::{
+    GenerateParams, InputChunk, OutputChunk, OutputKind, Sampling,
+};
+use std::sync::mpsc::sync_channel;
+use std::time::Duration;
+
+pub(super) const CPU: Device = Device::Cpu;
+const OTHER: Device = Device::Cuda(1);
+
+fn coordinator(devices: &[Device]) -> Coordinator {
+    Coordinator::new(&Config {
+        socket: "unused".into(),
+        limits: devices.iter().map(|&device| (device, 1 << 20)).collect(),
+        max_sessions: 4,
+        max_sessions_per_model: 2,
+    })
+    .expect("valid baseline")
+}
+
+// Exercise the coordinator's two channel boundaries, controlling each yield explicitly.
+pub(super) struct Peer {
+    id: u64,
+    frames: Receiver<Frame>,
+    _socket: UnixStream,
+}
+
+impl Peer {
+    fn connect(host: &mut Coordinator, id: u64) -> Self {
+        let (writer, frames) = sync_channel(WRITER_CAPACITY);
+        let (stream, socket) = UnixStream::pair().expect("socket pair");
+        host.handle(Event::Connected {
+            client: id,
+            writer,
+            stream,
+        })
+        .expect("connect");
+        Self {
+            id,
+            frames,
+            _socket: socket,
+        }
+    }
+
+    pub(super) fn send(
+        &self,
+        host: &mut Coordinator,
+        op: u8,
+        request_id: u64,
+        session_id: u64,
+        body: Op,
+    ) {
+        let header = Header {
+            op,
+            request_id,
+            session_id,
+            flags: 0,
+            payload_len: 0,
+        };
+        host.handle(Event::Request {
+            client: self.id,
+            request: Request { header, body },
+        })
+        .expect("request");
+    }
+
+    fn receive(&self, request: u64, flags: u16) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        self.frames
+            .try_recv()
+            .expect("published frame")
+            .write_to(&mut bytes)
+            .expect("encode");
+        assert_eq!(bytes[6..8], flags.to_le_bytes());
+        assert_eq!(bytes[8..16], request.to_le_bytes());
+        bytes
+    }
+
+    pub(super) fn frame(&self, host: &mut Coordinator, request: u64, flags: u16) -> Vec<u8> {
+        let bytes = self.receive(request, flags);
+        host.handle(Event::Written { client: self.id })
+            .expect("return slot");
+        bytes
+    }
+
+    fn inspect(&self, host: &mut Coordinator, request: u64) -> serde_json::Value {
+        self.send(host, 3, request, 0, Op::Inspect);
+        let bytes = self.frame(host, request, 1);
+        serde_json::from_slice(&bytes[28..]).expect("inspection")
+    }
+
+    pub(super) fn error(&self, host: &mut Coordinator, request: u64, code: &str) {
+        let bytes = self.frame(host, request, 5);
+        let body: serde_json::Value = serde_json::from_slice(&bytes[28..]).expect("error object");
+        assert_eq!(body["code"], code);
+    }
+
+    fn request_load(&self, host: &mut Coordinator, request: u64, device: Device, name: &str) {
+        self.send(
+            host,
+            1,
+            request,
+            0,
+            Op::Load {
+                model_id: name.to_owned(),
+                device,
+                source: LoadSource {
+                    path: "bundle".into(),
+                    companion: None,
+                    companion_config: None,
+                    repack_int8: None,
+                },
+            },
+        );
+    }
+
+    fn start_load(&self, host: &mut Coordinator, request: u64, device: Device, name: &str) -> Work {
+        self.request_load(host, request, device, name);
+        let work = next(host, device);
+        assert!(matches!(&work.action, Action::Load { model_id, .. } if model_id == name));
+        work
+    }
+
+    fn load(&self, host: &mut Coordinator, request: u64, name: &str) {
+        let work = self.start_load(host, request, CPU, name);
+        reply(host, CPU, work.key, Ok(loaded()));
+        self.frame(host, request, 1);
+    }
+
+    fn request_open(&self, host: &mut Coordinator, request: u64, name: &str) {
+        self.send(
+            host,
+            4,
+            request,
+            0,
+            Op::Open {
+                model_id: name.to_owned(),
+                max_tokens: None,
+            },
+        );
+    }
+
+    fn open(&self, host: &mut Coordinator, request: u64, name: &str) -> u64 {
+        self.request_open(host, request, name);
+        let work = next(host, CPU);
+        assert!(matches!(
+            work.action,
+            Action::Open {
+                max_tokens: 128,
+                ..
+            }
+        ));
+        reply(host, CPU, work.key, Ok(Outcome::Ack));
+        let bytes = self.frame(host, request, 1);
+        assert_ne!(work.session, 0);
+        assert_eq!(bytes[16..24], work.session.to_le_bytes());
+        work.session
+    }
+
+    pub(super) fn generate(
+        &self,
+        host: &mut Coordinator,
+        request: u64,
+        session: u64,
+        priority: Priority,
+        credits: u32,
+    ) {
+        let params = GenerateParams {
+            output: OutputKind::Tokens,
+            max_steps: Some(20),
+            sampling: Sampling::default(),
+            advance: true,
+            finish: false,
+        };
+        self.send(
+            host,
+            6,
+            request,
+            session,
+            Op::Generate {
+                params,
+                priority,
+                credits,
+            },
+        );
+    }
+
+    pub(super) fn grant(&self, host: &mut Coordinator, request: u64, grants: &[(u64, u32)]) {
+        self.send(
+            host,
+            11,
+            request,
+            0,
+            Op::Credit {
+                grants: grants.to_vec(),
+            },
+        );
+    }
+}
+
+fn loaded() -> Outcome {
+    Outcome::Loaded {
+        inputs: vec!["tokens"],
+        outputs: vec!["tokens"],
+        max_tokens: 128,
+        sample_rate: Some(8000),
+        resident_bytes: 321,
+    }
+}
+
+fn poll(host: &mut Coordinator, device: Device) -> Option<Work> {
+    host.next_work(device, Instant::now() + Duration::from_secs(1), &mut None)
+}
+
+fn next(host: &mut Coordinator, device: Device) -> Work {
+    poll(host, device).expect("eligible work")
+}
+
+pub(super) fn reply(
+    host: &mut Coordinator,
+    device: Device,
+    key: Key,
+    result: Result<Outcome, Fault>,
+) {
+    reply_with_stats(
+        host,
+        device,
+        key,
+        result,
+        Stats {
+            resident_bytes: u64::MAX,
+            peak_bytes: u64::MAX,
+            adapter: None,
+        },
+    );
+}
+
+fn reply_with_stats(
+    host: &mut Coordinator,
+    device: Device,
+    key: Key,
+    result: Result<Outcome, Fault>,
+    stats: Stats,
+) {
+    host.handle(Event::Completed(Reply {
+        device,
+        key,
+        result,
+        stats,
+    }))
+    .expect("lane reply");
+}
+
+pub(super) fn step(done: bool) -> Outcome {
+    Outcome::Step(SessionStep::Generated {
+        chunk: Some(OutputChunk::Token(7)),
+        done,
+    })
+}
+
+pub(super) fn three_sessions() -> (Coordinator, Peer, [u64; 3]) {
+    let mut host = coordinator(&[CPU]);
+    let peer = Peer::connect(&mut host, 1);
+    peer.load(&mut host, 1, "A");
+    peer.load(&mut host, 2, "B");
+    let ids = [
+        peer.open(&mut host, 3, "A"),
+        peer.open(&mut host, 4, "A"),
+        peer.open(&mut host, 5, "B"),
+    ];
+    (host, peer, ids)
+}
+
+#[test]
+fn shutdown_and_listener_failure_retire_all_workers_even_with_a_full_reply_queue() {
+    use std::sync::mpsc::{RecvTimeoutError, TrySendError, channel};
+    use std::thread;
+
+    for listener_failed in [false, true] {
+        let mut host = coordinator(&[CPU, OTHER]);
+        let peer = Peer::connect(&mut host, 1);
+        if listener_failed {
+            host.handle(Event::Disconnected { client: peer.id })
+                .expect("client disconnect");
+        }
+        let (events, rx) = sync_channel(1);
+        let stop = if listener_failed {
+            Event::ListenerFailed(io::ErrorKind::ConnectionAborted.into())
+        } else {
+            Event::Shutdown
+        };
+        events.send(stop).expect("fill event queue");
+        let (retired, done) = channel();
+        for device in [CPU, OTHER] {
+            let lane = host.lanes.get_mut(&device).expect("configured lane");
+            let (sender, commands) = sync_channel(1);
+            let (ready, blocked) = sync_channel(0);
+            let events = events.clone();
+            let retired = retired.clone();
+            lane.sender = Some(sender);
+            lane.worker = Some(thread::spawn(move || {
+                let event = Event::Completed(Reply {
+                    device,
+                    key: Key {
+                        client: 1,
+                        request: 1,
+                    },
+                    result: Ok(Outcome::Ack),
+                    stats: Stats::default(),
+                });
+                let Err(TrySendError::Full(event)) = events.try_send(event) else {
+                    panic!("the shutdown event should own the only slot");
+                };
+                ready.send(()).expect("report backpressure");
+                let disconnected = events.send(event).is_err();
+                let stopped = matches!(
+                    commands.recv_timeout(Duration::from_secs(2)),
+                    Err(RecvTimeoutError::Disconnected)
+                );
+                retired
+                    .send((device, disconnected, stopped))
+                    .expect("retired");
+            }));
+            blocked.recv().expect("worker reached full queue");
+        }
+        drop(retired);
+        // The lane record can disappear while its worker is still posting.
+        host.handle(Event::LaneFailed(OTHER)).expect("lane failure");
+        let result = serve(Service {
+            channels: Channels { rx, events },
+            host,
+        });
+        if listener_failed {
+            assert_eq!(
+                result.expect_err("listener failure").kind(),
+                io::ErrorKind::ConnectionAborted
+            );
+        } else {
+            result.expect("signal shutdown");
+        }
+        let mut stopped = BTreeMap::new();
+        let mut saw_disconnect = false;
+        for (device, disconnected, closed) in done.try_iter() {
+            stopped.insert(device, closed);
+            saw_disconnect |= disconnected;
+        }
+        // Reading the stop event can free one slot, never both. The other
+        // writer must be released by receiver teardown before serve returns.
+        assert!(saw_disconnect);
+        assert_eq!(stopped, BTreeMap::from([(CPU, true), (OTHER, true)]));
+        assert!(peer.frames.try_recv().is_err());
+    }
+}
+
+#[test]
+fn simultaneous_release_rotates_streams_not_models_and_preserves_partial_turns() {
+    use Priority::{Live, Speculative, Warmup};
+    for (priorities, expected) in [
+        ([Live; 3], [10, 11, 12, 10, 11, 12, 10, 11, 12]),
+        (
+            [Warmup, Live, Speculative],
+            [11, 11, 11, 12, 12, 12, 10, 10, 10],
+        ),
+        (
+            [Speculative, Live, Speculative],
+            [11, 11, 11, 10, 12, 10, 12, 10, 12],
+        ),
+    ] {
+        let (mut host, peer, ids) = three_sessions();
+        for ((id, priority), request) in ids.into_iter().zip(priorities).zip(10..) {
+            peer.generate(&mut host, request, id, priority, 0);
+        }
+        assert!(poll(&mut host, CPU).is_none());
+        peer.grant(&mut host, 13, &[(10, 3), (11, 3), (12, 3)]);
+        peer.frame(&mut host, 13, 1);
+        let mut remaining = BTreeMap::from([(10, 3), (11, 3), (12, 3)]);
+        for request in expected {
+            let work = next(&mut host, CPU);
+            assert_eq!(work.key.request, request);
+            if request == 11 {
+                reply(&mut host, CPU, work.key, Ok(Outcome::Pending));
+                let resumed = next(&mut host, CPU);
+                assert!(matches!(resumed.action, Action::Poll));
+                assert_eq!(resumed.key.request, request);
+            }
+            let count = remaining.get_mut(&request).expect("stream");
+            *count -= 1;
+            reply(&mut host, CPU, work.key, Ok(step(*count == 0)));
+            peer.frame(&mut host, request, 2);
+            if *count == 0 {
+                peer.frame(&mut host, request, 1);
+            }
+        }
+        assert!(poll(&mut host, CPU).is_none());
+        assert!(peer.frames.try_recv().is_err());
+        assert_eq!(host.clients[&1].slots, 0);
+    }
+}
+
+#[test]
+fn parked_live_does_not_block_then_preempts_and_resumes_exact_partial_turn() {
+    let (mut host, peer, [a, b, c]) = three_sessions();
+    peer.generate(&mut host, 10, a, Priority::Warmup, 1);
+    peer.generate(&mut host, 11, b, Priority::Warmup, 1);
+    peer.generate(&mut host, 12, c, Priority::Live, 0);
+    let first = next(&mut host, CPU);
+    assert_eq!(first.session, a);
+    reply(&mut host, CPU, first.key, Ok(Outcome::Pending));
+    peer.grant(&mut host, 13, &[(12, 1)]);
+    peer.frame(&mut host, 13, 1);
+    let high = next(&mut host, CPU);
+    assert_eq!(high.session, c);
+    reply(&mut host, CPU, high.key, Ok(step(false)));
+    peer.frame(&mut host, 12, 2);
+    let resumed = next(&mut host, CPU);
+    assert_eq!(resumed.session, a);
+    assert!(matches!(resumed.action, Action::Poll));
+    reply(&mut host, CPU, resumed.key, Ok(step(false)));
+    peer.frame(&mut host, 10, 2);
+    assert_eq!(next(&mut host, CPU).session, b);
+}
+
+#[test]
+fn invalid_grants_are_atomic_including_reserved_credit_and_foreign_ids() {
+    let (mut host, peer, [a, b, _]) = three_sessions();
+    let other = Peer::connect(&mut host, 2);
+    let session = other.open(&mut host, 1, "B");
+    other.generate(&mut host, 10, session, Priority::Live, 0);
+    peer.generate(&mut host, 10, a, Priority::Live, 0);
+    peer.generate(&mut host, 11, b, Priority::Speculative, u32::MAX);
+    let work = next(&mut host, CPU);
+    reply(&mut host, CPU, work.key, Ok(Outcome::Pending));
+    for (id, grant, code) in [
+        (12, (11, 1), "resource_limit"),
+        (13, (89, 1), "not_found"),
+        (14, (10, 2), "invalid_request"),
+        (15, (11, 0), "invalid_request"),
+    ] {
+        peer.grant(&mut host, id, &[(10, 1), grant]);
+        peer.error(&mut host, id, code);
+    }
+    other.grant(&mut host, 11, &[(11, 1)]);
+    other.error(&mut host, 11, "not_found");
+    assert_eq!(next(&mut host, CPU).session, b);
+    reply(&mut host, CPU, work.key, Ok(step(false)));
+    peer.frame(&mut host, 11, 2);
+    peer.grant(&mut host, 16, &[(11, 1)]);
+    peer.frame(&mut host, 16, 1);
+    other.grant(&mut host, 12, &[(10, 1)]);
+    other.frame(&mut host, 12, 1);
+    assert_eq!(next(&mut host, CPU).session, session);
+}
+
+#[test]
+fn cancel_parked_pending_and_in_flight_settles_once_and_returns_reservations() {
+    let (mut host, peer, [session, _, _]) = three_sessions();
+    peer.generate(&mut host, 10, session, Priority::Live, 0);
+    peer.send(&mut host, 9, 11, 0, Op::Cancel { request_id: 10 });
+    peer.error(&mut host, 10, "cancelled");
+    peer.frame(&mut host, 11, 1);
+    assert!(poll(&mut host, CPU).is_none());
+    for (id, result) in [(12, Outcome::Pending), (14, step(false)), (16, step(true))] {
+        peer.generate(&mut host, id, session, Priority::Live, 1);
+        let work = next(&mut host, CPU);
+        assert!(matches!(work.action, Action::Generate(_)));
+        peer.send(&mut host, 9, id + 1, 0, Op::Cancel { request_id: id });
+        assert!(poll(&mut host, CPU).is_none());
+        reply(&mut host, CPU, work.key, Ok(result));
+        if id != 12 {
+            peer.frame(&mut host, id, 2);
+        }
+        if id == 16 {
+            peer.frame(&mut host, id, 1);
+            peer.error(&mut host, id + 1, "not_found");
+        } else {
+            let cancel = next(&mut host, CPU);
+            assert!(matches!(cancel.action, Action::Cancel));
+            reply(&mut host, CPU, cancel.key, Ok(Outcome::Ack));
+            peer.error(&mut host, id, "cancelled");
+            peer.frame(&mut host, id + 1, 1);
+        }
+        assert_eq!(host.clients[&1].slots, 0);
+        assert!(peer.frames.try_recv().is_err());
+    }
+    peer.send(&mut host, 9, 20, 0, Op::Cancel { request_id: 16 });
+    peer.error(&mut host, 20, "not_found");
+}
+
+#[test]
+fn cancelled_queued_id_can_move_sessions_before_written_notifications() {
+    let (mut host, peer, [a, b, _]) = three_sessions();
+    peer.send(&mut host, 5, 9, a, Op::Prefill(InputChunk::Tokens(vec![1])));
+    let prefill = next(&mut host, CPU);
+    peer.generate(&mut host, 10, a, Priority::Live, 1);
+    peer.send(&mut host, 9, 11, 0, Op::Cancel { request_id: 10 });
+    let error = peer.receive(10, 5);
+    let body: serde_json::Value = serde_json::from_slice(&error[28..]).expect("cancelled");
+    assert_eq!(body["code"], "cancelled");
+    peer.receive(11, 1);
+
+    // The writer has delivered both terminals, but its slot returns can race
+    // with the reader accepting another request with the same ID.
+    peer.generate(&mut host, 10, b, Priority::Live, 0);
+    for _ in 0..2 {
+        host.handle(Event::Written { client: peer.id })
+            .expect("late slot return");
+    }
+    reply(
+        &mut host,
+        CPU,
+        prefill.key,
+        Ok(Outcome::Step(SessionStep::Prefilled)),
+    );
+    peer.frame(&mut host, 9, 1);
+    peer.send(&mut host, 7, 12, a, Op::Snapshot);
+    let snapshot = next(&mut host, CPU);
+    assert_eq!(snapshot.session, a);
+    assert!(matches!(snapshot.action, Action::Snapshot));
+    reply(&mut host, CPU, snapshot.key, Ok(Outcome::Snapshot(1)));
+    peer.frame(&mut host, 12, 1);
+    peer.grant(&mut host, 11, &[(10, 1)]);
+    peer.frame(&mut host, 11, 1);
+    let generation = next(&mut host, CPU);
+    assert_eq!(generation.session, b);
+    reply(&mut host, CPU, generation.key, Ok(step(true)));
+    peer.frame(&mut host, 10, 2);
+    peer.frame(&mut host, 10, 1);
+    assert!(poll(&mut host, CPU).is_none());
+    assert_eq!(host.clients[&peer.id].slots, 0);
+}
+
+#[test]
+fn saturated_requests_leave_one_slot_for_credit_cancel_and_close() {
+    let mut host = coordinator(&[CPU]);
+    host.max_sessions = MAX_ACTIVE;
+    host.per_model = MAX_ACTIVE;
+    let peer = Peer::connect(&mut host, 1);
+    peer.load(&mut host, 1, "A");
+    let spare = peer.open(&mut host, 2, "A");
+    for i in 0..(MAX_ACTIVE - 1) as u64 {
+        let session = peer.open(&mut host, 3 + i, "A");
+        peer.generate(&mut host, 1000 + i, session, Priority::Live, 0);
+    }
+    assert!(poll(&mut host, CPU).is_none());
+    peer.generate(&mut host, 2000, spare, Priority::Live, 0);
+    peer.error(&mut host, 2000, "resource_limit");
+
+    peer.grant(&mut host, 2001, &[(1000, 1)]);
+    peer.frame(&mut host, 2001, 1);
+    let work = next(&mut host, CPU);
+    assert_eq!(work.key.request, 1000);
+    reply(&mut host, CPU, work.key, Ok(step(false)));
+    peer.frame(&mut host, 1000, 2);
+
+    peer.send(&mut host, 9, 2002, 0, Op::Cancel { request_id: 1000 });
+    let cancel = next(&mut host, CPU);
+    assert!(matches!(cancel.action, Action::Cancel));
+    // The asynchronous Cancel now occupies the last request slot.
+    peer.grant(&mut host, 2003, &[(1001, 1)]);
+    peer.error(&mut host, 2003, "resource_limit");
+    reply(&mut host, CPU, cancel.key, Ok(Outcome::Ack));
+    peer.error(&mut host, 1000, "cancelled");
+    peer.frame(&mut host, 2002, 1);
+
+    peer.generate(&mut host, 2004, spare, Priority::Live, 0);
+    peer.send(&mut host, 10, 2005, spare, Op::Close);
+    peer.error(&mut host, 2004, "cancelled");
+    let close = next(&mut host, CPU);
+    assert!(matches!(close.action, Action::Close));
+    reply(&mut host, CPU, close.key, Ok(Outcome::Ack));
+    peer.frame(&mut host, 2005, 1);
+    assert!(poll(&mut host, CPU).is_none());
+}
+
+#[test]
+fn one_writer_permit_at_a_time_rotates_equal_tier_streams() {
+    let (mut host, peer, [a, b, _]) = three_sessions();
+    peer.generate(&mut host, 10, a, Priority::Live, 20);
+    for _ in 1..DATA_CAPACITY {
+        let work = next(&mut host, CPU);
+        reply(&mut host, CPU, work.key, Ok(step(false)));
+    }
+    peer.generate(&mut host, 11, b, Priority::Live, 20);
+    for request in [10, 11, 10, 11, 10, 11] {
+        let work = next(&mut host, CPU);
+        assert_eq!(work.key.request, request);
+        reply(&mut host, CPU, work.key, Ok(step(false)));
+        assert!(poll(&mut host, CPU).is_none());
+        // Each Written returns just one slot from the original backlog.
+        peer.frame(&mut host, 10, 2);
+    }
+}
+
+#[test]
+fn writer_wakeup_restores_queue_order_behind_an_unfinished_turn() {
+    let (mut host, peer, [a, b, _]) = three_sessions();
+    let other = Peer::connect(&mut host, 2);
+    let c = other.open(&mut host, 1, "B");
+    peer.generate(&mut host, 10, a, Priority::Live, 20);
+    for _ in 1..DATA_CAPACITY {
+        let work = next(&mut host, CPU);
+        reply(&mut host, CPU, work.key, Ok(step(false)));
+    }
+    other.generate(&mut host, 2, c, Priority::Live, 1);
+    peer.generate(&mut host, 11, b, Priority::Live, 1);
+    // The grant reply fills the writer. Selection parks A, then starts C
+    // before reaching B, which shares A's writer.
+    peer.grant(&mut host, 12, &[(11, 1)]);
+    let work = next(&mut host, CPU);
+    assert_eq!(work.session, c);
+    reply(&mut host, CPU, work.key, Ok(Outcome::Pending));
+    peer.frame(&mut host, 10, 2);
+    assert_eq!(next(&mut host, CPU).session, c);
+    reply(&mut host, CPU, work.key, Ok(step(true)));
+    assert_eq!(next(&mut host, CPU).session, a);
+}
+
+#[test]
+fn writer_capacity_parks_only_that_client_and_preserves_terminal_room() {
+    let (mut host, peer, [session, _, _]) = three_sessions();
+    let other = Peer::connect(&mut host, 2);
+    let second = other.open(&mut host, 1, "B");
+    peer.generate(&mut host, 10, session, Priority::Live, 20);
+    for _ in 0..DATA_CAPACITY {
+        let work = next(&mut host, CPU);
+        reply(&mut host, CPU, work.key, Ok(step(false)));
+    }
+    assert!(poll(&mut host, CPU).is_none());
+    other.generate(&mut host, 10, second, Priority::Warmup, 1);
+    let work = next(&mut host, CPU);
+    assert_eq!(work.session, second);
+    reply(&mut host, CPU, work.key, Ok(step(true)));
+    other.frame(&mut host, 10, 2);
+    other.frame(&mut host, 10, 1);
+    peer.frame(&mut host, 10, 2);
+    let resumed = next(&mut host, CPU);
+    assert_eq!(resumed.session, session);
+    reply(&mut host, CPU, resumed.key, Ok(step(false)));
+    assert!(poll(&mut host, CPU).is_none());
+    peer.send(&mut host, 9, 11, 0, Op::Cancel { request_id: 10 });
+    let cancel = next(&mut host, CPU);
+    reply(&mut host, CPU, cancel.key, Ok(Outcome::Ack));
+    for _ in 0..DATA_CAPACITY {
+        peer.frame(&mut host, 10, 2);
+    }
+    peer.error(&mut host, 10, "cancelled");
+    peer.frame(&mut host, 11, 1);
+    assert_eq!(host.clients[&1].slots, 0);
+}
+
+#[test]
+fn unused_reservations_return_on_pending_cancel_empty_terminal_and_error() {
+    let (mut host, peer, [session, _, _]) = three_sessions();
+    peer.generate(&mut host, 10, session, Priority::Live, 1);
+    let started = next(&mut host, CPU);
+    reply(&mut host, CPU, started.key, Ok(Outcome::Pending));
+    assert_eq!(host.clients[&1].slots, 1);
+    peer.send(&mut host, 9, 11, 0, Op::Cancel { request_id: 10 });
+    peer.send(&mut host, 7, 12, session, Op::Snapshot);
+    let cancel = next(&mut host, CPU);
+    assert!(matches!(cancel.action, Action::Cancel));
+    assert_eq!(host.clients[&1].slots, 0);
+    reply(&mut host, CPU, cancel.key, Ok(Outcome::Ack));
+    peer.error(&mut host, 10, "cancelled");
+    peer.frame(&mut host, 11, 1);
+    let snapshot = next(&mut host, CPU);
+    assert!(matches!(snapshot.action, Action::Snapshot));
+    reply(&mut host, CPU, snapshot.key, Ok(Outcome::Snapshot(9)));
+    peer.frame(&mut host, 12, 1);
+    peer.generate(&mut host, 13, session, Priority::Live, 1);
+    let empty = next(&mut host, CPU);
+    reply(
+        &mut host,
+        CPU,
+        empty.key,
+        Ok(Outcome::Step(SessionStep::Generated {
+            chunk: None,
+            done: true,
+        })),
+    );
+    peer.frame(&mut host, 13, 1);
+    peer.generate(&mut host, 14, session, Priority::Live, 1);
+    let failed = next(&mut host, CPU);
+    reply(&mut host, CPU, failed.key, Err(Fault::ResourceLimit));
+    peer.error(&mut host, 14, "resource_limit");
+    assert_eq!(host.clients[&1].slots, 0);
+    assert!(poll(&mut host, CPU).is_none());
+}
+
+#[test]
+fn snapshots_are_bounded_owned_and_map_wire_ids_to_the_correct_lane_id() {
+    let (mut host, peer, [session, other, _]) = three_sessions();
+    let mut first = 0;
+    for id in 10..74 {
+        peer.send(&mut host, 7, id, session, Op::Snapshot);
+        let work = next(&mut host, CPU);
+        reply(&mut host, CPU, work.key, Ok(Outcome::Snapshot(700 + id)));
+        let frame = peer.frame(&mut host, id, 1);
+        let decoded: serde_json::Value = serde_json::from_slice(&frame[28..]).expect("snapshot");
+        let wire = decoded["snapshot_id"].as_u64().expect("id");
+        if id == 10 {
+            first = wire;
+        }
+        assert_ne!(wire, 0);
+    }
+    peer.send(&mut host, 7, 74, session, Op::Snapshot);
+    peer.error(&mut host, 74, "resource_limit");
+    peer.send(&mut host, 8, 75, other, Op::Restore { snapshot_id: first });
+    peer.error(&mut host, 75, "not_found");
+    peer.send(
+        &mut host,
+        8,
+        76,
+        session,
+        Op::Restore { snapshot_id: first },
+    );
+    let work = next(&mut host, CPU);
+    assert!(matches!(work.action, Action::Restore(710)));
+    reply(&mut host, CPU, work.key, Ok(Outcome::Ack));
+    peer.frame(&mut host, 76, 1);
+}
+
+#[test]
+fn pending_open_failure_disconnect_and_lane_loss_release_exact_capacity() {
+    let mut host = coordinator(&[CPU]);
+    let peer = Peer::connect(&mut host, 1);
+    let other = Peer::connect(&mut host, 2);
+    peer.load(&mut host, 1, "A");
+    peer.request_open(&mut host, 2, "A");
+    let first = next(&mut host, CPU);
+    peer.request_open(&mut host, 3, "A");
+    other.request_open(&mut host, 1, "A");
+    other.error(&mut host, 1, "resource_limit");
+    reply(&mut host, CPU, first.key, Err(Fault::ResourceLimit));
+    peer.error(&mut host, 2, "resource_limit");
+    let second = next(&mut host, CPU);
+    host.handle(Event::Disconnected { client: 1 })
+        .expect("disconnect");
+    reply(&mut host, CPU, second.key, Ok(Outcome::Ack));
+    let close = next(&mut host, CPU);
+    assert_eq!(close.session, second.session);
+    assert!(matches!(close.action, Action::Close));
+    reply(&mut host, CPU, close.key, Ok(Outcome::Ack));
+    let a = other.open(&mut host, 2, "A");
+    other.open(&mut host, 3, "A");
+    other.generate(&mut host, 4, a, Priority::Live, 1);
+    next(&mut host, CPU);
+    host.handle(Event::LaneFailed(CPU)).expect("lane failure");
+    other.error(&mut host, 4, "backend_failure");
+    assert!(host.sessions.is_empty());
+    assert_eq!(host.clients[&2].slots, 0);
+    let inspection = other.inspect(&mut host, 5);
+    assert!(inspection["models"].as_array().expect("models").is_empty());
+    assert_eq!(inspection["devices"][0]["resident_bytes"], 0);
+}
+
+#[test]
+fn disconnect_rolls_back_queued_open_but_settles_started_load_and_pending_turn() {
+    let mut host = coordinator(&[CPU]);
+    let peer = Peer::connect(&mut host, 1);
+    let other = Peer::connect(&mut host, 2);
+    let load = peer.start_load(&mut host, 1, CPU, "A");
+    peer.request_open(&mut host, 2, "A");
+    host.handle(Event::Disconnected { client: 1 })
+        .expect("disconnect");
+    reply(&mut host, CPU, load.key, Ok(loaded()));
+    assert!(poll(&mut host, CPU).is_none());
+    let id = other.open(&mut host, 1, "A");
+    other.generate(&mut host, 2, id, Priority::Live, 1);
+    let turn = next(&mut host, CPU);
+    reply(&mut host, CPU, turn.key, Ok(Outcome::Pending));
+    host.handle(Event::Disconnected { client: 2 })
+        .expect("disconnect");
+    let cancel = next(&mut host, CPU);
+    assert!(matches!(cancel.action, Action::Cancel));
+    reply(&mut host, CPU, cancel.key, Ok(Outcome::Ack));
+    let close = next(&mut host, CPU);
+    assert!(matches!(close.action, Action::Close));
+    reply(&mut host, CPU, close.key, Ok(Outcome::Ack));
+    assert!(other.frames.try_recv().is_err());
+    assert!(host.sessions.is_empty());
+    assert_eq!(host.models["A"].active, 0);
+}
+
+#[test]
+fn yielded_load_keeps_the_staging_slot_without_arming_a_retry() {
+    let mut host = coordinator(&[CPU]);
+    let peer = Peer::connect(&mut host, 1);
+    let first = peer.start_load(&mut host, 1, CPU, "A");
+    peer.request_load(&mut host, 2, CPU, "B");
+
+    // Eligibility must not depend on how much wall time the test consumes.
+    let now = Instant::now();
+    reply(&mut host, CPU, first.key, Ok(Outcome::Yielded));
+    let mut wake = None;
+    let continuation = host.next_work(CPU, now, &mut wake).expect("runnable load");
+    assert_eq!(continuation.key, first.key);
+    assert!(matches!(continuation.action, Action::Poll));
+    assert_eq!(wake, None);
+    assert!(peer.frames.try_recv().is_err());
+
+    reply(&mut host, CPU, first.key, Ok(loaded()));
+    peer.frame(&mut host, 1, 1);
+    let second = next(&mut host, CPU);
+    assert!(matches!(second.action, Action::Load { model_id, .. } if model_id == "B"));
+    reply(&mut host, CPU, second.key, Ok(loaded()));
+    peer.frame(&mut host, 2, 1);
+}
+
+#[test]
+fn yielded_prefill_runs_immediately_but_close_still_retires_the_started_operation() {
+    for close_in_flight in [false, true] {
+        let mut host = coordinator(&[CPU]);
+        let peer = Peer::connect(&mut host, 1);
+        peer.load(&mut host, 1, "A");
+        let session = peer.open(&mut host, 2, "A");
+        peer.send(
+            &mut host,
+            5,
+            3,
+            session,
+            Op::Prefill(InputChunk::Tokens(vec![1])),
+        );
+        let first = next(&mut host, CPU);
+        let now = Instant::now();
+        reply(&mut host, CPU, first.key, Ok(Outcome::Yielded));
+        let mut wake = None;
+        let continuation = host
+            .next_work(CPU, now, &mut wake)
+            .expect("runnable prefill");
+        assert_eq!(continuation.key, first.key);
+        assert!(matches!(continuation.action, Action::Poll));
+        assert_eq!(wake, None);
+        if close_in_flight {
+            peer.send(&mut host, 10, 4, session, Op::Close);
+        }
+        reply(&mut host, CPU, first.key, Ok(Outcome::Yielded));
+        if !close_in_flight {
+            peer.send(&mut host, 10, 4, session, Op::Close);
+        }
+        let cancel = next(&mut host, CPU);
+        assert!(matches!(cancel.action, Action::Cancel));
+        assert_eq!(cancel.session, session);
+        reply(&mut host, CPU, cancel.key, Ok(Outcome::Ack));
+        peer.error(&mut host, 3, "cancelled");
+        let close = next(&mut host, CPU);
+        assert!(matches!(close.action, Action::Close));
+        reply(&mut host, CPU, close.key, Ok(Outcome::Ack));
+        peer.frame(&mut host, 4, 1);
+        assert!(poll(&mut host, CPU).is_none());
+        assert!(peer.frames.try_recv().is_err());
+    }
+}
+
+#[test]
+fn inspect_does_not_wait_for_or_reorder_session_mutations() {
+    let mut host = coordinator(&[CPU]);
+    let peer = Peer::connect(&mut host, 1);
+    let load = peer.start_load(&mut host, 1, CPU, "A");
+    peer.request_open(&mut host, 2, "A");
+    reply(&mut host, CPU, load.key, Ok(loaded()));
+    peer.frame(&mut host, 1, 1);
+    let open = next(&mut host, CPU);
+    let opening = peer.inspect(&mut host, 8);
+    assert_eq!(opening["models"][0]["active_sessions"], 0);
+    reply(&mut host, CPU, open.key, Ok(Outcome::Ack));
+    peer.frame(&mut host, 2, 1);
+    peer.send(
+        &mut host,
+        5,
+        3,
+        open.session,
+        Op::Prefill(InputChunk::Tokens(vec![1])),
+    );
+    peer.send(&mut host, 7, 4, open.session, Op::Snapshot);
+    peer.generate(&mut host, 5, open.session, Priority::Live, 0);
+    let prefill = next(&mut host, CPU);
+    assert!(matches!(prefill.action, Action::Prefill(_)));
+    let body = peer.inspect(&mut host, 6);
+    assert_eq!(body["models"][0]["active_sessions"], 1);
+    peer.request_open(&mut host, 7, "A");
+    reply(&mut host, CPU, prefill.key, Ok(Outcome::Pending));
+    let second = next(&mut host, CPU);
+    assert!(matches!(second.action, Action::Open { .. }));
+    reply(&mut host, CPU, second.key, Ok(Outcome::Ack));
+    peer.frame(&mut host, 7, 1);
+    assert!(matches!(next(&mut host, CPU).action, Action::Poll));
+    reply(
+        &mut host,
+        CPU,
+        prefill.key,
+        Ok(Outcome::Step(SessionStep::Prefilled)),
+    );
+    peer.frame(&mut host, 3, 1);
+    let snapshot = next(&mut host, CPU);
+    assert!(matches!(snapshot.action, Action::Snapshot));
+    reply(&mut host, CPU, snapshot.key, Ok(Outcome::Snapshot(5)));
+    peer.frame(&mut host, 4, 1);
+    assert!(poll(&mut host, CPU).is_none());
+    peer.send(&mut host, 10, 9, second.session, Op::Close);
+    let close = next(&mut host, CPU);
+    assert!(matches!(close.action, Action::Close));
+    assert_eq!(
+        peer.inspect(&mut host, 10)["models"][0]["active_sessions"],
+        2
+    );
+    reply(&mut host, CPU, close.key, Ok(Outcome::Ack));
+    peer.frame(&mut host, 9, 1);
+    assert_eq!(
+        peer.inspect(&mut host, 11)["models"][0]["active_sessions"],
+        1
+    );
+}
+
+#[test]
+fn stalled_load_does_not_block_inspection_prefill_or_generation_on_another_lane() {
+    let mut host = coordinator(&[CPU, OTHER]);
+    let loader = Peer::connect(&mut host, 1);
+    let runner = Peer::connect(&mut host, 2);
+    runner.load(&mut host, 1, "A");
+    let session = runner.open(&mut host, 2, "A");
+    let load = loader.start_load(&mut host, 1, OTHER, "B");
+    loader.request_open(&mut host, 2, "B");
+
+    // Hold the first load reply indefinitely. No telemetry or control may
+    // require a yield from that device in order to serve a different one.
+    let body = loader.inspect(&mut host, 3);
+    assert_eq!(body["models"].as_array().expect("models").len(), 1);
+    assert_eq!(body["models"][0]["model_id"], "A");
+    assert_eq!(body["models"][0]["active_sessions"], 1);
+    assert_eq!(body["devices"][1]["resident_bytes"], 0);
+    runner.send(
+        &mut host,
+        5,
+        3,
+        session,
+        Op::Prefill(InputChunk::Tokens(vec![7])),
+    );
+    runner.generate(&mut host, 4, session, Priority::Live, 1);
+    let prefill = next(&mut host, CPU);
+    assert!(matches!(prefill.action, Action::Prefill(_)));
+    reply_with_stats(
+        &mut host,
+        CPU,
+        prefill.key,
+        Ok(Outcome::Pending),
+        Stats {
+            resident_bytes: 400,
+            peak_bytes: 456,
+            adapter: None,
+        },
+    );
+    let retry = next(&mut host, CPU);
+    assert!(matches!(retry.action, Action::Poll));
+    let body = runner.inspect(&mut host, 5);
+    assert_eq!(body["devices"][0]["resident_bytes"], 400);
+    assert_eq!(body["devices"][0]["peak_bytes"], 456);
+    reply(
+        &mut host,
+        CPU,
+        retry.key,
+        Ok(Outcome::Step(SessionStep::Prefilled)),
+    );
+    runner.frame(&mut host, 3, 1);
+    let generation = next(&mut host, CPU);
+    assert!(matches!(generation.action, Action::Generate(_)));
+    reply(&mut host, CPU, generation.key, Ok(step(true)));
+    runner.frame(&mut host, 4, 2);
+    runner.frame(&mut host, 4, 1);
+    assert!(poll(&mut host, CPU).is_none());
+
+    reply(&mut host, OTHER, load.key, Ok(Outcome::Pending));
+    let retry = next(&mut host, OTHER);
+    assert!(matches!(retry.action, Action::Poll));
+    let body = runner.inspect(&mut host, 6);
+    assert_eq!(body["models"].as_array().expect("models").len(), 1);
+    assert_eq!(body["devices"][1]["resident_bytes"], u64::MAX);
+    reply_with_stats(
+        &mut host,
+        OTHER,
+        retry.key,
+        Err(Fault::InvalidRequest),
+        Stats {
+            resident_bytes: 0,
+            peak_bytes: u64::MAX,
+            adapter: None,
+        },
+    );
+    loader.error(&mut host, 1, "invalid_request");
+    loader.error(&mut host, 2, "not_found");
+    let body = runner.inspect(&mut host, 7);
+    assert_eq!(body["models"].as_array().expect("models").len(), 1);
+    assert_eq!(body["devices"][1]["resident_bytes"], 0);
+    assert_eq!(body["devices"][1]["peak_bytes"], u64::MAX);
+}
+
+#[test]
+fn inspect_reserves_adapter_details_before_device_initialization() {
+    let device = Device::Wgpu;
+    let mut host = coordinator(&[device]);
+    let peer = Peer::connect(&mut host, 1);
+    let load = peer.start_load(&mut host, 1, device, "A");
+    reply_with_stats(
+        &mut host,
+        device,
+        load.key,
+        Ok(loaded()),
+        Stats {
+            resident_bytes: u64::MAX,
+            peak_bytes: u64::MAX,
+            adapter: Some(wire::Adapter {
+                device_type: wire::AdapterType::IntegratedGpu,
+                vendor: u32::MAX,
+                device: u32::MAX,
+            }),
+        },
+    );
+    peer.frame(&mut host, 1, 1);
+    peer.send(&mut host, 3, 2, 0, Op::Inspect);
+    let bytes = peer.frame(&mut host, 2, 1);
+    let body: serde_json::Value = serde_json::from_slice(&bytes[28..]).expect("inspection");
+    let adapter = &body["devices"][0]["adapter"];
+    assert_eq!(adapter["device_type"], "integrated_gpu");
+    assert_eq!(adapter["vendor"], u32::MAX);
+    assert_eq!(adapter["device"], u32::MAX);
+    assert_eq!(
+        bytes.len() - 28,
+        host.inspect_bytes - (usize::MAX.to_string().len() - 1)
+    );
+}
+
+#[test]
+fn concurrent_admission_reserves_worst_case_inspect_and_reclaims_exact_charge() {
+    let mut host = coordinator(&[CPU, OTHER]);
+    let peer = Peer::connect(&mut host, 1);
+    let first = "\"\n\\\u{1}é";
+    let entry = |name, device| {
+        wire::encoded_len(&ModelSummary {
+            model_id: name,
+            device,
+            inputs: &["tokens"],
+            outputs: &["tokens"],
+            resident_bytes: 321,
+            active_sessions: usize::MAX,
+            max_tokens: 128,
+            sample_rate: Some(8000),
+        })
+        .expect("entry charge")
+    };
+    let baseline = host.inspect_bytes;
+    let remaining = wire::MAX_PAYLOAD - baseline - entry(first, CPU) - entry("", OTHER) - 1;
+    let mut large = "a".repeat(remaining + 1);
+    let a = peer.start_load(&mut host, 1, CPU, first);
+    let b = peer.start_load(&mut host, 2, OTHER, &large);
+    let empty = peer.inspect(&mut host, 3);
+    assert!(empty["models"].as_array().expect("models").is_empty());
+    reply(&mut host, CPU, a.key, Ok(loaded()));
+    reply(&mut host, OTHER, b.key, Ok(loaded()));
+    peer.frame(&mut host, 1, 1);
+    assert!(peer.frames.try_recv().is_err());
+    assert!(poll(&mut host, CPU).is_none());
+    let cleanup = next(&mut host, OTHER);
+    assert!(matches!(cleanup.action, Action::Unload(id) if id == large));
+    peer.send(&mut host, 3, 8, 0, Op::Inspect);
+    let bytes = peer.frame(&mut host, 8, 1);
+    assert!(bytes.len() - 28 <= host.inspect_bytes);
+    let body: serde_json::Value = serde_json::from_slice(&bytes[28..]).expect("inspection");
+    assert_eq!(body["models"].as_array().expect("models").len(), 1);
+    assert_eq!(body["models"][0]["model_id"], first);
+    reply(&mut host, OTHER, cleanup.key, Ok(Outcome::Ack));
+    peer.error(&mut host, 2, "resource_limit");
+    assert_eq!(host.inspect_bytes, baseline + entry(first, CPU));
+    large.truncate(remaining);
+    let retry = peer.start_load(&mut host, 4, OTHER, &large);
+    reply(&mut host, OTHER, retry.key, Ok(loaded()));
+    peer.frame(&mut host, 4, 1);
+    assert_eq!(host.inspect_bytes, wire::MAX_PAYLOAD);
+    peer.open(&mut host, 5, first);
+    peer.send(&mut host, 3, 6, 0, Op::Inspect);
+    let bytes = peer.frame(&mut host, 6, 1);
+    assert_eq!(
+        bytes.len() - 28,
+        wire::MAX_PAYLOAD - 2 * (usize::MAX.to_string().len() - 1)
+    );
+    peer.send(&mut host, 2, 7, 0, Op::Unload { model_id: large });
+    let unload = next(&mut host, OTHER);
+    reply(&mut host, OTHER, unload.key, Ok(Outcome::Ack));
+    peer.frame(&mut host, 7, 1);
+    assert_eq!(host.inspect_bytes, baseline + entry(first, CPU));
+}

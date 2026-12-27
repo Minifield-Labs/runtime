@@ -497,6 +497,28 @@ fn positions(rows: &AudioRows<CpuBackend>) -> (u64, u64) {
 }
 
 #[test]
+fn narrower_audio_views_preserve_checkpoints_without_sharing_owners() {
+    let (audio, _) = fixture(Path::Nested { causal: true });
+    let narrow = audio.limited_view(2).expect("two encoded rows");
+    let partial = finish(narrow.begin(None, frames(9), 0).expect("partial"));
+    let source = partial.pre_edge.as_ref();
+    let other = narrow
+        .limited_view(5)
+        .expect("keep the smaller component cap");
+    assert!(matches!(
+        other.begin(None, frames(17), 0),
+        Err(ExecutorError::OutOfBounds(_))
+    ));
+    assert!(matches!(
+        other.begin(source, frames(16), 1),
+        Err(ExecutorError::WrongBackend)
+    ));
+    let appended = finish(narrow.begin(source, frames(16), 1).expect("own checkpoint"));
+    let full = finish(audio.begin(None, frames(16), 0).expect("resident"));
+    close(&appended.rows, &full.rows[4..]);
+}
+
+#[test]
 fn nested_causal_cache_excludes_halo_and_replaces_provisional_row() {
     let (audio, _) = fixture(Path::Nested { causal: true });
     let partial = finish(audio.begin(None, frames(9), 0).expect("partial"));

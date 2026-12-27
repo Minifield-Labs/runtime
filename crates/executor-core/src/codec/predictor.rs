@@ -112,6 +112,12 @@ impl<B: EncoderOps> MaskedCodePredictor<B> {
         })
     }
 
+    pub(crate) fn fork_view(&self) -> Self {
+        Self {
+            model: Rc::clone(&self.model),
+        }
+    }
+
     pub(crate) fn executor(&self) -> &SequenceExecutor<B> {
         &self.model.sequence
     }

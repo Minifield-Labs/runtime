@@ -55,11 +55,13 @@ impl<B: InferenceOps> Submission<B> {
         }
     }
 
-    pub(super) fn prepare(&mut self, copy: CopyState) -> Result<()> {
+    pub(super) fn prepare(&mut self, copy: CopyState, rows: u64) -> Result<()> {
         self.context.validate_backend()?;
         if self.context.retirement.has_unresolved()
             || !self.context.abandoned_prefixes.borrow().is_empty()
             || !self.context.abandoned_shared.borrow().is_empty()
+            || !self.context.retired_kv.borrow().is_empty()
+            || !self.context.trims.borrow().is_empty()
         {
             self.context.poll_retired()?;
         }
@@ -68,18 +70,28 @@ impl<B: InferenceOps> Submission<B> {
             self.staged = Some(allocate_empty(
                 &self.context,
                 &mut *self.context.borrow_backend()?,
+                rows,
             )?);
             return Ok(());
         };
         self.context.validate_prefix(&source)?;
-        if copy == CopyState::Argmax && source.storage.layers.iter().all(|layer| {
-            !matches!(layer, LayerCache::Conv { history } if Rc::strong_count(history) != 1)
-        }) {
+        if copy == CopyState::Argmax
+            && source.storage.layers.iter().all(|layer| match layer {
+                LayerCache::Conv { history } => Rc::strong_count(history) == 1,
+                LayerCache::Attention { .. } => true,
+                // A packed append must stage a fresh range reservation.
+                LayerCache::Packed(_) => false,
+            })
+        {
             // The owned greedy path alone may reuse storage, and only if no
             // snapshot, sibling task or other view can observe those writes.
             match Rc::try_unwrap(source.storage) {
                 Ok(mut state) => {
-                    if state.next_logits.as_ref().is_some_and(|logits| Rc::strong_count(logits) > 1) {
+                    if state
+                        .next_logits
+                        .as_ref()
+                        .is_some_and(|logits| Rc::strong_count(logits) > 1)
+                    {
                         state.next_logits = None;
                     }
                     self.staged = Some(state);
@@ -89,16 +101,22 @@ impl<B: InferenceOps> Submission<B> {
             }
         }
         let mut backend = self.context.borrow_backend()?;
-        let staged =
-            allocate_branch_storage(&mut *backend, &source.storage, copy == CopyState::Resample)?;
+        let staged = allocate_branch_storage(
+            &self.context,
+            &mut *backend,
+            &source.storage,
+            rows,
+            copy == CopyState::Resample,
+        )?;
         let original = self.source.insert(source);
         let destination = self.staged.insert(staged);
         if copy != CopyState::Resample
-            && self
-                .context
-                .config()
-                .conv_width
-                .is_some_and(|width| width > 1)
+            && (self.context.kv.precision == crate::KvPrecision::Int8G64
+                || self
+                    .context
+                    .config()
+                    .conv_width
+                    .is_some_and(|width| width > 1))
         {
             self.phase = Phase::Recording;
             copy_convolution(&*backend, &original.storage, destination)?;
@@ -185,7 +203,7 @@ impl<B: InferenceOps> Submission<B> {
             } else {
                 &self.context.unfenced_shared
             };
-            buffers.extend(staged.into_buffers(&mut retained.borrow_mut()));
+            buffers.extend(staged.into_buffers(&self.context, &mut retained.borrow_mut()));
         }
         if let Some(sample) = self.consumed_sample.take() {
             buffers.push(sample.buffer);
@@ -389,7 +407,14 @@ impl<B: InferenceOps> PrefixTask<B> {
             }
             _ => {}
         }
-        task.prepare(copy)?;
+        let rows = match &self.action {
+            Action::Append(tokens) | Action::Prefill(tokens) | Action::Base(tokens) => {
+                tokens.len() as u64
+            }
+            Action::Argmax => 1,
+            Action::Fork | Action::Finished => 0,
+        };
+        task.prepare(copy, rows)?;
         if matches!(&self.action, Action::Prefill(tokens) if tokens.is_empty()) {
             return task.publish().map(Some);
         }

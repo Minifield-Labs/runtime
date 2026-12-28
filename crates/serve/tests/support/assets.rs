@@ -4,7 +4,7 @@ use crate::support::{Bundle, CONTEXT, Result, VOCAB, WIDTH};
 use minifield_backend_cpu::CpuBackend;
 use minifield_engine_api::{CompletionPoll, InferenceCompletion, ResourceLimits};
 use minifield_executor_core::{
-    LoaderLimits, SequenceExecutionOptions,
+    KvOptions, LoaderLimits, SequenceExecutionOptions,
     session::{
         BundleLoadTask, BundleOptions, BundleSource, GenerateParams, InputChunk, OutputChunk,
         OutputKind, ResidentModel, Sampling, SessionLimits, SessionStep,
@@ -110,17 +110,25 @@ fn string(data: &mut Vec<u8>, value: &str) {
 
 /// Write a full-attention model under an arbitrary metadata scope, with no identity key.
 pub fn gguf(path: &Path) -> Result {
-    root_gguf(path, WIDTH)
+    root_gguf(path, WIDTH, false)
 }
 
 pub fn quantized_gguf(path: &Path) -> Result {
-    root_gguf(path, 128)
+    root_gguf(path, 128, false)
 }
 
-fn root_gguf(path: &Path, intermediate: usize) -> Result {
-    let bundle = Bundle::with_ffn(false, true, intermediate);
+pub fn kv_gguf(path: &Path) -> Result {
+    root_gguf(path, 128, true)
+}
+
+fn root_gguf(path: &Path, intermediate: usize, wide: bool) -> Result {
+    let bundle = if wide {
+        Bundle::wide_attention()
+    } else {
+        Bundle::with_ffn(false, true, intermediate)
+    };
     let width = u32::try_from(WIDTH)?;
-    let fields = [
+    let mut fields = vec![
         ("block_count", 4_u32, 1),
         ("context_length", 4, u32::try_from(CONTEXT)?),
         ("embedding_length", 4, width),
@@ -132,6 +140,9 @@ fn root_gguf(path: &Path, intermediate: usize) -> Result {
         ("rope.freq_base", 6, 10_000_f32.to_bits()),
         ("attention.layer_norm_rms_epsilon", 6, 1e-5_f32.to_bits()),
     ];
+    if wide {
+        fields.push(("attention.key_length", 4, 64));
+    }
     write_gguf(path, bundle, &fields)
 }
 
@@ -234,6 +245,10 @@ impl Cpu {
     }
 
     pub fn load(source: BundleSource) -> Result<Self> {
+        Self::with_kv(source, KvOptions::default())
+    }
+
+    pub fn with_kv(source: BundleSource, kv: KvOptions) -> Result<Self> {
         let backend = CpuBackend::new(
             23,
             ResourceLimits {
@@ -256,7 +271,12 @@ impl Cpu {
             tokenizer_hash: [0; 32],
             execution: SequenceExecutionOptions::default(),
         };
-        let mut task = BundleLoadTask::new(Rc::new(RefCell::new(backend)), source, options)?;
+        let mut task = BundleLoadTask::new_with_kv_options(
+            Rc::new(RefCell::new(backend)),
+            source,
+            options,
+            kv,
+        )?;
         for _ in 0..10_000 {
             if let CompletionPoll::Ready(model) = task.poll_step() {
                 return Ok(Self(model?));

@@ -10,7 +10,7 @@ use crate::{
 };
 use minifield_engine_api::TokenChunk;
 use minifield_executor_core::{
-    EncoderInput, EncoderLimits, SequenceClassifier, SequenceExecutionLimits,
+    EncoderInput, EncoderLimits, KvOptions, SequenceClassifier, SequenceExecutionLimits,
     SequenceExecutionOptions, SequenceLut2Mode, SequencePointerEncoder, SequencePrefix,
     session::{ResidentModel, Session, SessionLimits},
 };
@@ -123,7 +123,7 @@ impl<B: HostBackend> Classifier<B> {
         }
         let classes = request.classes.ok_or("classes missing")?;
         let weights = loading::classifier(asset, &mut backend, classes, limit)?;
-        let classifier = SequenceClassifier::new_with_options(
+        let classifier = SequenceClassifier::new_with_kv_options(
             backend,
             weights,
             SequenceExecutionLimits {
@@ -132,6 +132,10 @@ impl<B: HostBackend> Classifier<B> {
             SequenceExecutionOptions {
                 lut2_mode: lut2(&request.lut2_mode)?,
                 max_lut2_bytes: request.max_lut2_bytes,
+            },
+            KvOptions {
+                precision: request.kv_precision.unwrap_or_default(),
+                ..KvOptions::default()
             },
         )?;
         let resident = ResidentModel::from_classifier(classifier)?;

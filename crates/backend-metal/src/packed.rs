@@ -228,6 +228,10 @@ impl Geometry {
                     | Kernel::RmsNormAddSimd32
                     | Kernel::LayerNormSimd32
                     | Kernel::QkNormRopeSimd
+                    | Kernel::KvAppendInt8
+                    | Kernel::KvAppendInt8Indirect
+                    | Kernel::AttentionFlashInt8
+                    | Kernel::KvCopyRange
             ),
             Self::AttentionFlash { .. } => matches!(kernel, Kernel::AttentionFlashSimd),
             Self::Argmax(_) => matches!(
@@ -250,6 +254,10 @@ impl Geometry {
                             | Kernel::RmsNormAddSimd32
                             | Kernel::LayerNormSimd32
                             | Kernel::QkNormRopeSimd
+                            | Kernel::KvAppendInt8
+                            | Kernel::KvAppendInt8Indirect
+                            | Kernel::AttentionFlashInt8
+                            | Kernel::KvCopyRange
                             | Kernel::AttentionFlashSimd
                             | Kernel::ArgmaxRowsSimd
                             | Kernel::ArgmaxBlocksSimd

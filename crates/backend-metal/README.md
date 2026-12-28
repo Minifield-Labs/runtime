@@ -27,7 +27,7 @@ Allocations aren't pooled yet. Dropping an allocation releases its class charge 
 
 ## Math and stored encodings
 
-Dense arithmetic, activations, caches and accumulation use F32. Model loaders handle dense FP16 storage. Packed matrices execute directly from canonical U8 code streams and decoded F32 group-128 scales:
+Dense arithmetic, activations, default caches and accumulation use F32. Model loaders handle dense FP16 storage. Packed matrices execute directly from canonical U8 code streams and decoded F32 group-128 scales:
 
 - Ternary: 4 two-bit codes per byte, LSB first, `(code - 1) * scale`.
 - NF4: 2 four-bit codebook indices per byte, low nibble first.
@@ -38,6 +38,10 @@ The validated model loader rejects reserved codes and malformed artifacts. Backe
 The baseline gives each linear output a sequential reduction. Scalar attention uses a disjoint score row per query head. Admitted flash attention uses online softmax without a score buffer. Both paths apply the same window: causal attention includes the current token and up to `W - 1` previous keys; complete attention includes keys at distances less than `W` in either direction within the active segment. Without a window, the full causal prefix or active segment is visible. Padding queries produce zeros.
 
 Causal KV cache append and history update use ordered encoders. Centered convolution isolates contiguous segments. The 2D convolution maps `[channels, height, width]` to `[output_channels, ceil(height / 2), ceil(width / 2)]` using a 3×3 filter, stride two, one cell of zero padding, channel bias and optional SiLU. It supports regular and depthwise filters.
+
+`KvOptions` with `KvPrecision::Int8G64` opts causal attention into lossy signed INT8 storage. Each 64-channel group has a separate binary16 scale for K and V. Head width must be a multiple of 64 and the compiled pipelines must support SIMD32. Metal allocates a tracked pool of 64-row pages at the first nonzero resize and releases it at zero after queued uses retire. The full capacity must fit one allocation, the backend budget and 32-bit byte offsets. The CUDA reserve option doesn't change Metal allocation.
+
+`kv_append_int8` packs a contiguous batch. `kv_append_int8_indirect` accepts up to eight writes in one dispatch, with per-write source positions and destination bindings. `attention_flash_int8` reads only visible rows, decoding in registers for F32 online softmax. Branch copies use `kv_copy_range` without an intervening blit. All four names appear in `dispatch_counts()` when recorded.
 
 This branch implements one cooperative canonical packed family with an 8×32×32 tile and 256 complete-group threads. It stages F32 input and decoded/scaled weights, while each output retains ascending-K scalar accumulation.
 
@@ -69,6 +73,7 @@ Metal fast math is disabled. Rotary parameters reproduce the portable contract's
 | `kernels.metal` | Independent MSL kernels with parameter layouts |
 | `shaders/packed_tile8.metal` | Candidate cooperative packed single/pair bodies |
 | `shaders/attention_flash.metal` | Online softmax for causal and complete attention |
+| `kv.rs`, `shaders/kv.metal` | Optional packed causal slots, append, branch copy and online attention |
 | `shaders/fused_ops.metal` | Fused residual, normalization, rotary and short-convolution operations |
 
 Unsafe code is denied throughout the crate and allowed only in `bridge.rs`. The workspace policy remains unchanged.

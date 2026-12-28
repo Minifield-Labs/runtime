@@ -47,6 +47,7 @@ impl<B: EncoderOps> Root<B> {
         weights: &mut TypedWeights<B::Buffer>,
         options: BundleOptions,
         shared_stack: Option<u32>,
+        kv: crate::KvOptions,
     ) -> Result<(Self, Option<SequenceExecutor<B>>)> {
         match plan {
             RootPlan::Pointer(plan) => {
@@ -64,7 +65,7 @@ impl<B: EncoderOps> Root<B> {
                 // One context must cover both kinds of row. Do not let an explicit
                 // text-prefix view borrow the larger spectral allowance.
                 let rows = spectral_capacity(max_tokens, shared_stack.unwrap_or(1))?;
-                let executor = sequence(backend, weights, plan, rows, options.execution)?;
+                let executor = sequence(backend, weights, plan, rows, options.execution, kv)?;
                 let decoder = shared_stack.map(|_| executor.fork_view());
                 let root = if executor.limits().max_logical_tokens > max_tokens {
                     executor.limited_view(max_tokens)?
@@ -267,12 +268,13 @@ fn sequence<B: EncoderOps>(
     plan: &ModelWeightPlan,
     ceiling: u64,
     options: SequenceExecutionOptions,
+    kv: crate::KvOptions,
 ) -> Result<SequenceExecutor<B>> {
     let limits = SequenceExecutionLimits {
         max_logical_tokens: capacity(plan.config(), ceiling),
     };
     let part = weights.take_plan(plan.generic_plan())?;
-    SequenceExecutor::new_shared(backend, plan.bind(part)?, limits, options)
+    SequenceExecutor::shared_with_kv(backend, plan.bind(part)?, limits, options, kv)
 }
 
 impl<B: EncoderOps> Graph<B> {
@@ -282,6 +284,7 @@ impl<B: EncoderOps> Graph<B> {
         mut weights: TypedWeights<B::Buffer>,
         predictor_scale: Option<B::Buffer>,
         options: BundleOptions,
+        kv: crate::KvOptions,
     ) -> Result<Self> {
         let BundlePlan {
             root,
@@ -296,7 +299,7 @@ impl<B: EncoderOps> Graph<B> {
             .filter(|c| c.sequence.is_none())
             .map(|c| c.frame_stack);
         let (primary, shared_decoder) =
-            Root::bind(backend, &root, &mut weights, options, shared_stack)?;
+            Root::bind(backend, &root, &mut weights, options, shared_stack, kv)?;
         let mut graph = Self::new(primary);
         if audio.is_some() || predictor.is_some() || codec.is_some() {
             let lane = graph.primary.backend();
@@ -304,20 +307,25 @@ impl<B: EncoderOps> Graph<B> {
             let operands = Rc::new(MediaWeights::bind(media, part, Rc::clone(&lane))?);
             let capabilities = Rc::make_mut(&mut graph.capabilities);
             let max_tokens = capabilities.max_tokens;
-            let mut nested = |plan: &ModelWeightPlan, limit| {
+            let mut nested = |plan: &ModelWeightPlan, limit, causal| {
                 sequence(
                     Rc::clone(&lane),
                     &mut weights,
                     plan,
                     limit,
                     options.execution,
+                    if causal {
+                        kv
+                    } else {
+                        crate::KvOptions::default()
+                    },
                 )
             };
             if let Some(mut config) = audio {
                 let executor = config
                     .sequence
                     .take()
-                    .map(|plan| nested(&plan, max_tokens))
+                    .map(|plan| nested(&plan, max_tokens, config.causal))
                     .transpose()?;
                 graph.audio = Some(AudioEncoder::new(config, executor, Rc::clone(&operands))?);
                 capabilities.inputs.push("mel");
@@ -325,7 +333,7 @@ impl<B: EncoderOps> Graph<B> {
             if let Some(config) = predictor {
                 // The predictor processes all books in one complete segment regardless
                 // of the caller's limit on how many causal frames can be generated.
-                let executor = nested(&config.sequence, u64::from(config.codebook_count))?;
+                let executor = nested(&config.sequence, u64::from(config.codebook_count), false)?;
                 graph.predictor = Some(MaskedCodePredictor::new(
                     config,
                     executor,
@@ -336,7 +344,11 @@ impl<B: EncoderOps> Graph<B> {
             }
             if let Some(mut config) = codec {
                 let executor = if let Some(plan) = config.sequence.take() {
-                    nested(&plan, spectral_capacity(max_tokens, config.frame_stack)?)?
+                    nested(
+                        &plan,
+                        spectral_capacity(max_tokens, config.frame_stack)?,
+                        true,
+                    )?
                 } else {
                     graph.shared_decoder = true;
                     shared_decoder.ok_or(ExecutorError::InvalidArgument(
@@ -398,8 +410,9 @@ impl<B: EncoderOps> ResidentModel<B> {
         predictor_scale: Option<B::Buffer>,
         inventory: BundleInventory,
         options: BundleOptions,
+        kv: crate::KvOptions,
     ) -> Result<Self> {
-        let graph = Graph::bind(backend, bundle, weights, predictor_scale, options)?;
+        let graph = Graph::bind(backend, bundle, weights, predictor_scale, options, kv)?;
         Self::publish(graph, Some(inventory), options.tokenizer_hash)
     }
 
@@ -449,6 +462,16 @@ impl<B: EncoderOps> ResidentModel<B> {
     #[must_use]
     pub fn capabilities(&self) -> &ModelCapabilities {
         self.graph.capabilities()
+    }
+
+    /// Release abandoned sequence storage after the host polls the shared
+    /// backend's retired fences. Visit every resident on the lane, even if
+    /// its last session closed while a submission was in flight.
+    pub fn release_retired(&self) -> Result<()> {
+        for executor in self.graph.sequences() {
+            executor.release_retired()?;
+        }
+        Ok(())
     }
 
     /// Open an isolated cursor without consulting other sessions' prefills.

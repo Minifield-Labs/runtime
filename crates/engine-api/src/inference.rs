@@ -40,6 +40,12 @@ pub trait InferenceOps {
 
     /// Return this backend's non-forgeable actual-instance lease and current generation.
     fn lease(&self) -> BackendLease;
+
+    /// Optional packed causal cache operations. Absence isn't permission to change precision.
+    fn kv_ops(&self) -> Option<&dyn crate::KvOps<Self::Buffer>> {
+        None
+    }
+
     /// Return the backend-owned retirement queue for unresolved submission fences.
     fn fence_retirement(&self) -> Rc<Self::FenceRetirement>;
     /// Advance backend-owned abandoned fence retirement without a blocking synchronization.

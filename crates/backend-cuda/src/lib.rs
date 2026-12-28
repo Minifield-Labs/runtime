@@ -12,7 +12,9 @@ mod bridge;
 mod completion;
 mod encoder;
 mod kernels;
+mod kv;
 mod operations;
+mod vmm;
 
 pub use completion::{CudaFence, CudaFenceRetirement, CudaReadback};
 use kernels::Kernel;
@@ -160,6 +162,7 @@ impl ScratchPool {
 
 struct Allocation {
     raw: Option<bridge::Buffer>,
+    kv_table_bytes: Option<Rc<Cell<u64>>>,
     bytes: u64,
     bucket: Bucket,
     accounting: Rc<RefCell<Accounting>>,
@@ -176,6 +179,15 @@ impl Allocation {
 
 impl Drop for Allocation {
     fn drop(&mut self) {
+        if let Some(total) = &self.kv_table_bytes {
+            if let Some(raw) = &mut self.raw
+                && raw.free_table().is_err()
+            {
+                // Unconfirmed releases stay charged to the quarantined context.
+                return;
+            }
+            total.set(total.get() - self.bytes);
+        }
         self.accounting
             .borrow_mut()
             .subtract(self.bucket, self.bytes);
@@ -211,6 +223,7 @@ struct Submission {
     event: bridge::Event,
     result: SubmissionResult,
     retained: Vec<Rc<Allocation>>,
+    kv_pins: Vec<vmm::Pin>,
     readback: Option<(Rc<Allocation>, Rc<ReadbackStaging>)>,
 }
 
@@ -226,6 +239,7 @@ struct Device {
     allocation_id: Cell<u64>,
     serial: Cell<u64>,
     batch_retained: RefCell<Vec<Rc<Allocation>>>,
+    batch_kv: RefCell<Vec<vmm::Pin>>,
     pending: RefCell<Vec<Submission>>,
     counts: RefCell<BTreeMap<&'static str, u64>>,
 }
@@ -260,7 +274,9 @@ impl Device {
             if submission.result.get().is_some() {
                 // Quarantine failed batches without consuming a polling slot,
                 // so a subsequent fence can still prove completion.
-                return !submission.retained.is_empty() || submission.readback.is_some();
+                return !submission.retained.is_empty()
+                    || !submission.kv_pins.is_empty()
+                    || submission.readback.is_some();
             }
             active += 1;
             true
@@ -275,7 +291,6 @@ impl Device {
         initial: Option<&[u8]>,
         zero_init: bool,
     ) -> Result<Rc<Allocation>> {
-        self.reap();
         let requested = bucket.allocation_bytes(bytes)?;
         let alloc_len = usize::try_from(requested)
             .map_err(|_| ExecutorError::ResourceLimit("CUDA allocation exceeds address space"))?;
@@ -327,6 +342,7 @@ impl Device {
 
         Ok(Rc::new(Allocation {
             raw: Some(raw),
+            kv_table_bytes: None,
             bytes: physical,
             bucket,
             accounting: Rc::clone(&self.accounting),
@@ -362,12 +378,14 @@ impl Device {
             event: self.raw.create_event()?,
             result: Rc::new(OnceCell::new()),
             retained: Vec::new(),
+            kv_pins: Vec::new(),
             readback: None,
         })
     }
 
     fn submit(&self, mut submission: Submission) -> Result<SubmissionResult> {
         submission.retained = std::mem::take(&mut *self.batch_retained.borrow_mut());
+        submission.kv_pins = std::mem::take(&mut *self.batch_kv.borrow_mut());
         self.serial.set(submission.serial);
         if let Err(err) = submission.event.record() {
             let _ = submission.result.set(Err(err.clone()));
@@ -506,6 +524,7 @@ impl CudaBackend {
             allocation_id: Cell::new(0),
             serial: Cell::new(0),
             batch_retained: RefCell::new(Vec::new()),
+            batch_kv: RefCell::new(Vec::new()),
             pending: RefCell::new(Vec::new()),
             counts: RefCell::new(BTreeMap::new()),
         });
@@ -607,6 +626,20 @@ impl CudaBackend {
     }
 
     fn allocate_with_init(
+        &self,
+        shape: Shape,
+        dtype: DType,
+        class: AllocationClass,
+        initial: Option<&[u8]>,
+        zero_init: bool,
+    ) -> Result<CudaBuffer> {
+        self.device.reap();
+        self.allocate_after_reap(shape, dtype, class, initial, zero_init)
+    }
+
+    // Slot resize has already reaped before borrowing its state. Reaping
+    // here could retire a pin and recursively borrow that same slot.
+    fn allocate_after_reap(
         &self,
         shape: Shape,
         dtype: DType,

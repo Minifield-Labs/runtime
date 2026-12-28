@@ -12,6 +12,8 @@ pub mod loaders;
 pub mod sequence;
 pub mod session;
 
+pub use minifield_engine_api::{KvOptions, KvPrecision};
+
 pub use loaders::{
     LoadRequest, LoaderError, LoaderLimits, LoaderPoll, LoaderResourceReport, LoaderStage,
     ParsedAsset, ParsedTensor, StorageDType, TypedWeights, WeightLayout, WeightLoadTask,

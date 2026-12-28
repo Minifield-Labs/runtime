@@ -215,6 +215,7 @@ enum Phase<B: EncoderOps> {
 pub struct BundleLoadTask<B: EncoderOps> {
     // Drop the reader (including any unresolved submission) before the lane handle.
     phase: Phase<B>,
+    kv: crate::KvOptions,
     backend: Rc<RefCell<B>>,
     options: BundleOptions,
 }
@@ -224,6 +225,16 @@ impl<B: EncoderOps> BundleLoadTask<B> {
         backend: Rc<RefCell<B>>,
         source: BundleSource,
         options: BundleOptions,
+    ) -> Result<Self> {
+        Self::new_with_kv_options(backend, source, options, crate::KvOptions::default())
+    }
+
+    /// Apply the selected KV policy to every causal component in this bundle.
+    pub fn new_with_kv_options(
+        backend: Rc<RefCell<B>>,
+        source: BundleSource,
+        options: BundleOptions,
+        kv: crate::KvOptions,
     ) -> Result<Self> {
         options.loader.validate()?;
         if options.max_tokens == 0 {
@@ -240,6 +251,7 @@ impl<B: EncoderOps> BundleLoadTask<B> {
             backend,
             options,
             phase: Phase::Reading(reader, publication),
+            kv,
         })
     }
 }
@@ -279,6 +291,7 @@ impl<B: EncoderOps> InferenceCompletion for BundleLoadTask<B> {
             predictor_scale,
             inventory,
             self.options,
+            self.kv,
         ))
     }
 

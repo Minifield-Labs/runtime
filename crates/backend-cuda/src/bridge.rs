@@ -36,6 +36,11 @@ mod native {
     type NvrtcProgram = *mut c_void;
     type CublasHandle = *mut c_void;
 
+    mod virtual_memory {
+        include!("bridge/vmm.rs");
+    }
+    pub(crate) use virtual_memory::Memory;
+
     unsafe extern "C" {
         fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
@@ -113,6 +118,12 @@ mod native {
         cu_event_query: unsafe extern "C" fn(CuEvent) -> c_int,
         cu_mem_alloc: unsafe extern "C" fn(*mut CuDevicePtr, usize) -> c_int,
         cu_mem_free: unsafe extern "C" fn(CuDevicePtr) -> c_int,
+        cu_mem_get_info: unsafe extern "C" fn(*mut usize, *mut usize) -> c_int,
+        vmm: Option<virtual_memory::Functions>,
+        #[cfg(test)]
+        cu_memcpy_htod: unsafe extern "C" fn(CuDevicePtr, *const c_void, usize) -> c_int,
+        #[cfg(test)]
+        cu_memcpy_dtoh: unsafe extern "C" fn(*mut c_void, CuDevicePtr, usize) -> c_int,
         cu_memset_d8_async: unsafe extern "C" fn(CuDevicePtr, u8, usize, CuStream) -> c_int,
         cu_memcpy_htod_async:
             unsafe extern "C" fn(CuDevicePtr, *const c_void, usize, CuStream) -> c_int,
@@ -163,6 +174,12 @@ mod native {
                     cu_event_query: lib.sym(c"cuEventQuery")?,
                     cu_mem_alloc: lib.sym(c"cuMemAlloc_v2")?,
                     cu_mem_free: lib.sym(c"cuMemFree_v2")?,
+                    cu_mem_get_info: lib.sym(c"cuMemGetInfo_v2")?,
+                    vmm: virtual_memory::Functions::load(lib),
+                    #[cfg(test)]
+                    cu_memcpy_htod: lib.sym(c"cuMemcpyHtoD_v2")?,
+                    #[cfg(test)]
+                    cu_memcpy_dtoh: lib.sym(c"cuMemcpyDtoH_v2")?,
                     cu_memset_d8_async: lib.sym(c"cuMemsetD8Async")?,
                     cu_memcpy_htod_async: lib.sym(c"cuMemcpyHtoDAsync_v2")?,
                     cu_memcpy_dtoh_async: lib.sym(c"cuMemcpyDtoHAsync_v2")?,
@@ -248,6 +265,7 @@ mod native {
     /// Shared CUDA context ownership so buffers/events/staging dropped after
     /// `CudaBackend` still free cleanly before `cuCtxDestroy_v2`.
     struct ContextHandle {
+        device: CuDevice,
         _cuda_lib: DynLib,
         _nvrtc_lib: DynLib,
         _cublas_lib: Option<DynLib>,
@@ -303,6 +321,31 @@ mod native {
     }
 
     impl Buffer {
+        pub(crate) fn table_words(&self) -> Result<[u32; 2]> {
+            if !self.len.is_multiple_of(8) {
+                return Err(ExecutorError::InvalidShape("truncated CUDA KV page table"));
+            }
+            let bytes = self.ptr.to_le_bytes();
+            let (words, _) = bytes.as_chunks::<4>();
+            Ok([u32::from_le_bytes(words[0]), u32::from_le_bytes(words[1])])
+        }
+
+        pub(crate) fn free_table(&mut self) -> Result<()> {
+            self.ctx
+                .make_current()
+                .inspect_err(|_| self.ctx.defer_frees.set(true))?;
+            // SAFETY: the cache no longer has any pending pins, and this is
+            // the last reference to the table allocation.
+            if unsafe { (self.ctx.fns.cu_mem_free)(self.ptr) } != CUDA_SUCCESS {
+                self.ctx.defer_frees.set(true);
+                return Err(ExecutorError::BackendFailure(
+                    "CUDA KV page table free failed",
+                ));
+            }
+            self.ptr = 0;
+            Ok(())
+        }
+
         pub(crate) const fn device_ptr(&self) -> CuDevicePtr {
             self.ptr
         }
@@ -688,6 +731,7 @@ mod native {
                 _nvrtc_lib: nvrtc_lib,
                 _cublas_lib: cublas_lib,
                 cublas,
+                device: dev,
                 fns,
                 ctx,
                 stream,
@@ -973,6 +1017,10 @@ mod unsupported {
     }
 
     impl Buffer {
+        pub(crate) fn free_table(&mut self) -> Result<()> {
+            Err(ExecutorError::Unsupported("native CUDA requires Linux"))
+        }
+
         pub(crate) const fn byte_len(&self) -> usize {
             self.len
         }
@@ -1000,9 +1048,41 @@ mod unsupported {
         }
     }
 
+    pub(crate) struct Memory;
+
+    impl Memory {
+        pub(crate) fn is_virtual(&self) -> bool {
+            false
+        }
+        pub(crate) fn resize(&mut self, _bytes: u64) -> Result<()> {
+            Err(ExecutorError::Unsupported("native CUDA requires Linux"))
+        }
+        pub(crate) fn table(&self, _pages: u32, _stride: u64) -> Result<Vec<u8>> {
+            Err(ExecutorError::Unsupported("native CUDA requires Linux"))
+        }
+        pub(crate) fn quarantined(&self) -> bool {
+            true
+        }
+        pub(crate) fn copy_from(&self, _source: &Self, _offset: u64, _bytes: u64) -> Result<()> {
+            Err(ExecutorError::Unsupported("native CUDA requires Linux"))
+        }
+    }
+    impl Buffer {
+        pub(crate) fn table_words(&self) -> Result<[u32; 2]> {
+            Err(ExecutorError::Unsupported("native CUDA requires Linux"))
+        }
+    }
+
     pub(crate) struct Device;
 
     impl Device {
+        pub(crate) fn reserve_memory(&self, _bytes: u64, _enable: bool) -> Result<Memory> {
+            Err(ExecutorError::Unsupported("native CUDA requires Linux"))
+        }
+
+        pub(crate) fn memory_info(&self) -> Result<(u64, u64)> {
+            Err(ExecutorError::Unsupported("native CUDA requires Linux"))
+        }
         pub(crate) fn new(_ordinal: u32) -> Result<(Self, CudaDeviceInfo)> {
             Err(ExecutorError::Unsupported("native CUDA requires Linux"))
         }
@@ -1072,6 +1152,6 @@ mod unsupported {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use native::{Buffer, Device, Event, Params, PinnedHost};
+pub(crate) use native::{Buffer, Device, Event, Memory, Params, PinnedHost};
 #[cfg(not(target_os = "linux"))]
-pub(crate) use unsupported::{Buffer, Device, Event, Params, PinnedHost};
+pub(crate) use unsupported::{Buffer, Device, Event, Memory, Params, PinnedHost};

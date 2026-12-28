@@ -14,6 +14,7 @@ mod backend;
 mod encoder;
 mod error;
 mod inference;
+mod kv;
 mod resources;
 mod tensor;
 mod tokens;
@@ -31,6 +32,10 @@ pub use backend::{
 pub use encoder::{EncoderOps, EncoderSegments};
 pub use error::{ExecutorError, Result};
 pub use inference::{InferenceOps, TokenIds};
+pub use kv::{
+    KV_GROUP_SIZE, KV_PAGE_ROWS, KvBacking, KvLayout, KvOffsets, KvOps, KvOptions, KvPrecision,
+    KvRead, KvSlot, KvStats, KvWrite,
+};
 pub use resources::{
     AllocationClass, CompletionPoll, FenceRetirement, InferenceCompletion, ReadyCompletion,
     ResourceLimits, ResourceReport, RetirementRejection,

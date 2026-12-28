@@ -1,0 +1,460 @@
+//! Run the same packed device cases against VMM and forced-static allocations.
+#![allow(
+    clippy::cast_precision_loss,
+    clippy::expect_used,
+    clippy::float_cmp,
+    clippy::too_many_lines
+)]
+
+use super::{CudaBackend, KV_BACKING, cuda, reserve_for_test, wait};
+use minifield_engine_api::{
+    ExecutorError, GqaSpec, InferenceOps, KvBacking, KvLayout, KvOptions, KvPrecision, KvRead,
+    KvSlot, KvWrite, ResourceLimits, Result, Shape,
+};
+use std::collections::BTreeMap;
+
+fn slot(gpu: &CudaBackend, layout: KvLayout) -> Result<KvSlot> {
+    let options = KvOptions {
+        precision: KvPrecision::Int8G64,
+        ..KvOptions::default()
+    };
+    let slot = reserve_for_test(gpu, layout, options)?;
+    let ops = gpu.kv_ops().expect("packed CUDA");
+    ops.resize(&slot, layout.capacity())?;
+    assert_eq!(ops.stats(&slot)?.backing, KV_BACKING);
+    Ok(slot)
+}
+
+fn matrix(rows: u32, width: u32) -> Result<Shape> {
+    Shape::new(&[u64::from(rows), u64::from(width)])
+}
+
+// The signed extremum fixes each group's scale to an exactly representable
+// half. Other elements deliberately fall off-grid, including halfway cases.
+fn stream(groups: usize, seed: usize) -> (Vec<f32>, Vec<f32>) {
+    let mut dense = Vec::with_capacity(groups * 64);
+    let mut decoded = Vec::with_capacity(groups * 64);
+    for group in 0..groups {
+        let scale = (4 + (group * 3 + seed) % 5) as f32 / 1024.0;
+        for lane in 0..64 {
+            let code = match lane {
+                0 => 127.0,
+                1 => -127.0,
+                2 => -0.5,
+                3 => 0.5,
+                _ => ((group * 37 + lane * 17 + seed) % 181) as f32 - 90.31,
+            };
+            dense.push(code * scale);
+            decoded.push(code.round() * scale);
+        }
+    }
+    (dense, decoded)
+}
+
+fn winner(values: &[f32]) -> usize {
+    (1..values.len()).fold(0, |best, i| if values[i] > values[best] { i } else { best })
+}
+
+// Independent two-pass dense softmax. The device uses one online traversal.
+fn compare(
+    output: &[f32],
+    query: &[f32],
+    keys: &[f32],
+    values: &[f32],
+    dim: usize,
+    window: usize,
+    decoded: bool,
+) {
+    let mut scores = Vec::new();
+    for (i, (got, q)) in output
+        .chunks_exact(dim)
+        .zip(query.chunks_exact(dim))
+        .enumerate()
+    {
+        let end = i / 4 + 1;
+        let start = end.saturating_sub(window);
+        let head = i % 4 / 2;
+        let base = |t| (t * 2 + head) * dim;
+        scores.clear();
+        for t in start..end {
+            let k = &keys[base(t)..][..dim];
+            scores.push(q.iter().zip(k).map(|(x, y)| x * y).sum::<f32>() / (dim as f32).sqrt());
+        }
+        let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut expected = vec![0.0; dim];
+        let mut sum = 0.0;
+        for (t, score) in (start..end).zip(&scores) {
+            let weight = (score - max).exp();
+            sum += weight;
+            for (x, y) in expected.iter_mut().zip(&values[base(t)..][..dim]) {
+                *x += y * weight;
+            }
+        }
+        for (x, &y) in expected.iter_mut().zip(got) {
+            *x /= sum;
+            let tolerance = if decoded {
+                3e-4 + 3e-4 * x.abs()
+            } else {
+                0.01 + 0.005 * x.abs()
+            };
+            assert!(
+                y.is_finite() && (*x - y).abs() <= tolerance,
+                "head {i}: {x} vs {y}"
+            );
+        }
+        assert_eq!(winner(&expected), winner(got));
+    }
+}
+
+#[test]
+#[ignore = "requires real native CUDA device"]
+fn kv_prefill_and_incremental_warp_parity() -> Result<()> {
+    let mut gpu = cuda();
+    for (tokens, dim, window) in [
+        (1_u32, 64_u32, 1_u32),
+        (7, 128, 5),
+        (8, 192, 0),
+        (9, 64, 5),
+        (47, 128, 0),
+        (63, 64, 1),
+        (64, 128, 65),
+        (65, 192, 0),
+        (127, 64, 65),
+        (128, 128, 256),
+        (129, 192, 5),
+        (345, 64, 256),
+        (345, 128, 0),
+        (345, 192, 65),
+    ] {
+        let mut spec = GqaSpec::new(4, 2, dim)?;
+        if window != 0 {
+            spec = spec.with_window(window)?;
+        }
+        let groups = (tokens * 2 * dim / 64) as usize;
+        let (k, kd) = stream(groups, 19);
+        let (mut v, mut vd) = stream(groups, 42);
+        // Only lane zero of each head wins, not every group extremum.
+        for group in 0..groups {
+            if !group.is_multiple_of(dim as usize / 64) {
+                for lane in group * 64..(group + 1) * 64 {
+                    v[lane] *= 0.25;
+                    vd[lane] *= 0.25;
+                }
+            }
+        }
+        let q: Vec<_> = (0..tokens * 4 * dim)
+            .map(|i| ((i * 71 + i / dim) % 47) as f32 / 70.0 - 0.3)
+            .collect();
+        let keys = gpu.upload_f32(matrix(tokens, 2 * dim)?, &k)?;
+        let values = gpu.upload_f32(matrix(tokens, 2 * dim)?, &v)?;
+        let query = gpu.upload_f32(matrix(tokens, 4 * dim)?, &q)?;
+        for chunk in [tokens, 1] {
+            let layout = if chunk == 1 && window > 0 {
+                KvLayout::new(window.next_multiple_of(64), 2, 2, dim)?.with_circular()
+            } else {
+                KvLayout::new(tokens, 2, 2, dim)?
+            };
+            let cache = slot(&gpu, layout)?;
+            let mut output = gpu.allocate_f32(matrix(tokens, 4 * dim)?)?;
+            let ops = gpu.kv_ops().expect("packed CUDA");
+            gpu.reset_dispatch_counts();
+            for start in (0..tokens).step_by(chunk as usize) {
+                let write = KvWrite {
+                    slot: &cache,
+                    layer: 1,
+                    start,
+                    rows: chunk,
+                    input_offset: start,
+                };
+                ops.kv_append_int8(write, &keys, &values)?;
+                let read = KvRead {
+                    slot: &cache,
+                    layer: 1,
+                    first_visible: (start + 1)
+                        .saturating_sub(spec.window_size().unwrap_or(u32::MAX)),
+                    query_start: start,
+                    rows: chunk,
+                    query_offset: start,
+                    output_offset: start,
+                };
+                ops.causal_gqa_int8(&mut output, &query, read, spec)?;
+            }
+            let n = u64::from(tokens / chunk);
+            assert_eq!(
+                gpu.dispatch_counts(),
+                BTreeMap::from([("kv_append_int8", n), ("attention_flash_int8", n)])
+            );
+            let result = wait(gpu.read_f32_async(&output)?);
+            let visible = spec.window_size().unwrap_or(tokens) as usize;
+            compare(&result, &q, &kd, &vd, dim as usize, visible, true);
+            compare(&result, &q, &k, &v, dim as usize, visible, false);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires real native CUDA device"]
+fn kv_failed_staging_releases_only_new_pins() -> Result<()> {
+    let layout = KvLayout::new(1, 1, 1, 64)?;
+    let physical = if KV_BACKING == KvBacking::CudaVmm {
+        2 << 20
+    } else {
+        layout.capacity_bytes()
+    };
+    // Two one-page mappings, their tables and both inputs fit exactly.
+    // There is no room for the indirect descriptor allocation.
+    let per_slot = physical + 8;
+    let mut gpu = CudaBackend::new(
+        78,
+        ResourceLimits {
+            max_allocation_bytes: physical,
+            max_total_bytes: 2 * per_slot + 2 * 256,
+            max_pending_operations: 2,
+        },
+    )?;
+    let earlier = slot(&gpu, layout)?;
+    let rejected = slot(&gpu, layout)?;
+    let keys = gpu.allocate_f32(matrix(1, 64)?)?;
+    let values = gpu.allocate_f32(matrix(1, 64)?)?;
+    let ops = gpu.kv_ops().expect("packed CUDA");
+    let write = KvWrite {
+        slot: &earlier,
+        layer: 0,
+        start: 0,
+        rows: 1,
+        input_offset: 0,
+    };
+    ops.kv_append_int8(write, &keys, &values)?;
+    let writes = [
+        write,
+        KvWrite {
+            slot: &rejected,
+            ..write
+        },
+    ];
+    assert!(matches!(
+        ops.kv_append_int8_indirect(&writes, &keys, &values),
+        Err(ExecutorError::ResourceLimit(_))
+    ));
+    assert_eq!(
+        gpu.dispatch_counts(),
+        BTreeMap::from([("kv_append_int8", 1)])
+    );
+    ops.resize(&rejected, 0)?;
+    assert_eq!(ops.stats(&rejected)?.physical_bytes, 0);
+    assert_eq!(gpu.resource_report().cache_bytes, per_slot);
+    ops.resize(&earlier, 0)?;
+    assert_eq!(ops.stats(&earlier)?.physical_bytes, physical);
+    wait(gpu.fence()?);
+    assert_eq!(gpu.resource_report().cache_bytes, 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires real native CUDA device"]
+fn kv_indirect_distinct_positions_and_retention() -> Result<()> {
+    let mut gpu = cuda();
+    let other = cuda();
+    let layout = KvLayout::new(130, 2, 1, 64)?;
+    let a = slot(&gpu, layout)?;
+    let b = slot(&gpu, layout)?;
+    let foreign = slot(&other, layout)?;
+    let shape = matrix(3, 64)?;
+    let (v, vd) = stream(3, 8);
+    let keys = gpu.upload_f32(shape, &[0.0; 192])?;
+    let values = gpu.upload_f32(shape, &v)?;
+    let mut output = gpu.allocate_f32(shape)?;
+    let ops = gpu.kv_ops().expect("packed CUDA");
+    let writes = [
+        KvWrite {
+            slot: &b,
+            layer: 1,
+            start: 129,
+            rows: 1,
+            input_offset: 2,
+        },
+        KvWrite {
+            slot: &a,
+            layer: 0,
+            start: 63,
+            rows: 2,
+            input_offset: 0,
+        },
+    ];
+    gpu.reset_dispatch_counts();
+    assert!(ops.kv_append_int8(writes[0], &keys, &keys).is_err());
+    assert!(
+        ops.kv_append_int8_indirect(&writes, &values, &values)
+            .is_err()
+    );
+    assert!(
+        ops.kv_append_int8_indirect(
+            &[
+                writes[0],
+                KvWrite {
+                    slot: &foreign,
+                    ..writes[1]
+                }
+            ],
+            &keys,
+            &values
+        )
+        .is_err()
+    );
+    assert!(gpu.dispatch_counts().is_empty());
+    let spec = GqaSpec::new(1, 1, 64)?.with_window(1)?;
+    let request = KvRead {
+        slot: &b,
+        layer: 1,
+        first_visible: 129,
+        query_start: 129,
+        rows: 1,
+        query_offset: 0,
+        output_offset: 2,
+    };
+    assert!(
+        ops.causal_gqa_int8(&mut output, &keys, request, spec)
+            .is_err()
+    );
+    let first = KvRead {
+        slot: &a,
+        layer: 0,
+        first_visible: 63,
+        query_start: 63,
+        rows: 2,
+        output_offset: 0,
+        ..request
+    };
+    for write in writes {
+        ops.kv_append_int8(write, &keys, &values)?;
+    }
+    for read in [request, first] {
+        ops.causal_gqa_int8(&mut output, &keys, read, spec)?;
+    }
+    let direct = wait(gpu.read_f32_async(&output)?);
+    assert_eq!(direct, vd);
+    // Clear both destinations so a skipped indirect store cannot pass.
+    for write in writes {
+        ops.kv_append_int8(write, &values, &keys)?;
+    }
+    gpu.reset_dispatch_counts();
+    ops.kv_append_int8_indirect(&writes, &keys, &values)?;
+    ops.causal_gqa_int8(&mut output, &keys, request, spec)?;
+    ops.causal_gqa_int8(&mut output, &keys, first, spec)?;
+    assert_eq!(
+        gpu.dispatch_counts(),
+        BTreeMap::from([("kv_append_int8_indirect", 1), ("attention_flash_int8", 2)])
+    );
+    drop(a);
+    drop(b);
+    drop(gpu.fence()?);
+    assert_eq!(wait(gpu.read_f32_async(&output)?), direct);
+    assert_eq!(gpu.resource_report().cache_bytes, 0);
+    let stale = slot(&gpu, layout)?;
+    gpu.advance_generation()?;
+    assert!(gpu.kv_ops().expect("packed CUDA").stats(&stale).is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires real native CUDA device"]
+fn kv_rollback_poison_and_divergent_suffix() -> Result<()> {
+    let mut gpu = cuda();
+    let cache = slot(&gpu, KvLayout::new(65, 1, 1, 64)?)?;
+    let mut values = vec![0.0; 65 * 64];
+    values[0] = f32::NAN;
+    values[64] = 127.0;
+    values[65] = -0.5;
+    values[66] = 0.5;
+    // A tie between 1 and the next representable half rounds to 1.
+    values[128] = 127.0 * (1.0 + 1.0 / 2048.0);
+    values[192] = 127.0 * 2.0_f32.powi(-24);
+    values[256] = 127.0 * 2.0_f32.powi(-25);
+    values[320] = f32::MAX;
+    values[63 * 64] = -127.0;
+    values[64 * 64] = -63.5;
+    let keys = gpu.upload_f32(matrix(65, 64)?, &values)?;
+    let input = gpu.upload_f32(matrix(65, 64)?, &values)?;
+    let query = gpu.upload_f32(matrix(1, 64)?, &[0.0; 64])?;
+    let mut output = gpu.allocate_f32(matrix(1, 64)?)?;
+    let branch = slot(&gpu, cache.layout())?;
+    let ops = gpu.kv_ops().expect("packed CUDA");
+    let write = KvWrite {
+        slot: &cache,
+        layer: 0,
+        start: 0,
+        rows: 65,
+        input_offset: 0,
+    };
+    ops.kv_append_int8(write, &keys, &input)?;
+    ops.copy_range(&cache, &branch, 63, 2)?;
+    let spec = GqaSpec::new(1, 1, 64)?.with_window(1)?;
+    for start in 0..6 {
+        let request = KvRead {
+            slot: &cache,
+            layer: 0,
+            first_visible: start,
+            query_start: start,
+            rows: 1,
+            query_offset: 0,
+            output_offset: 0,
+        };
+        ops.causal_gqa_int8(&mut output, &query, request, spec)?;
+        let got = wait(gpu.read_f32_async(&output)?);
+        match start {
+            0 | 5 => assert!(got[0].is_nan()),
+            1 => assert_eq!(&got[..3], &[127.0, -1.0, 1.0]),
+            2 => assert_eq!(got[0], 127.0),
+            3 => assert_eq!(got[0], values[192]),
+            _ => assert_eq!(got[0], 0.0),
+        }
+    }
+    for start in [64, 63, 0] {
+        wait(gpu.fence()?);
+        ops.resize(&cache, start)?;
+        ops.resize(&cache, start + 1)?;
+        let request = KvRead {
+            slot: &cache,
+            layer: 0,
+            first_visible: start,
+            query_start: start,
+            rows: 1,
+            query_offset: 0,
+            output_offset: 0,
+        };
+        assert!(
+            ops.causal_gqa_int8(&mut output, &query, request, spec)
+                .is_err()
+        );
+        ops.kv_append_int8_indirect(
+            &[KvWrite {
+                start,
+                rows: 1,
+                input_offset: 1,
+                ..write
+            }],
+            &keys,
+            &input,
+        )?;
+        ops.causal_gqa_int8(&mut output, &query, request, spec)?;
+        let got = wait(gpu.read_f32_async(&output)?);
+        assert_eq!(&got[..3], &[127.0, -1.0, 1.0]);
+        assert!(got[3..].iter().all(|&x| x == 0.0));
+    }
+    for start in [63, 64] {
+        let request = KvRead {
+            slot: &branch,
+            layer: 0,
+            first_visible: start,
+            query_start: start,
+            rows: 1,
+            query_offset: 0,
+            output_offset: 0,
+        };
+        ops.causal_gqa_int8(&mut output, &query, request, spec)?;
+        let got = wait(gpu.read_f32_async(&output)?);
+        assert_eq!(got[0], values[start as usize * 64]);
+    }
+    Ok(())
+}

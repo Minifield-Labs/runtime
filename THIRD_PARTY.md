@@ -12,14 +12,20 @@ Kernel algorithms in `crates/backend-metal` and `crates/backend-wgpu` adapt tech
 
 Model weights, tokenizers, datasets, and external oracle assets aren't included under this repository's license. Synthetic fixtures created by this repository are identified as such. A converter records source identity and hashes; that record doesn't grant rights to redistribute a source model.
 
+## Shared checkpoints and paged KV
 
-## Shared checkpoints
+The runtime independently implements techniques described by [Strata](https://github.com/Niko1221/Strata) ([MIT license](https://github.com/Niko1221/Strata/blob/main/LICENSE), blob `6687a423dde6b7aff1b748c07f5ee93ff788089c`):
 
-The executor's immutable snapshot payloads, shared KV pages and tail copy-on-write are cleanroom implementations of techniques from [Strata](https://github.com/Niko1221/Strata). No upstream source was used.
+- Immutable snapshot payloads, shared KV pages and tail copy-on-write.
+- Group-64 paged KV, indirect append and fused attention.
 
-[MIT License](https://github.com/Niko1221/Strata/blob/main/LICENSE) (blob `6687a423dde6b7aff1b748c07f5ee93ff788089c`)
+CUDA virtual memory chunk arithmetic alone also draws on [perence](https://github.com/PcificLtd/perence/blob/main/LICENSE). The following MIT license applies to each project:
+
+```text
+MIT License
 
 Copyright (c) 2026 Niko1221 and the Strata contributors
+Copyright (c) 2026 Pcific Marketplaces Ltd
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -38,3 +44,4 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+```

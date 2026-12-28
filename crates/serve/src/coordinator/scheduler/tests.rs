@@ -1,7 +1,9 @@
 #![allow(clippy::expect_used)]
 
 use super::*;
-use crate::coordinator::tests::{CPU, reply, step, three_sessions};
+mod coalescing;
+
+use crate::coordinator::tests::{CPU, distinct_sessions, reply, step};
 use crate::wire::Op;
 use Priority::{Live, Speculative, Warmup};
 use minifield_executor_core::session::InputChunk;
@@ -28,7 +30,7 @@ fn cooperative_yields_preserve_priority_and_rotate_only_after_publication() {
         ([Warmup, Speculative, Live], [12, 12, 11, 11, 10, 10]),
         ([Live; 3], [10, 11, 12, 10, 11, 12]),
     ] {
-        let (mut host, peer, ids) = three_sessions();
+        let (mut host, peer, ids) = distinct_sessions();
         for (request, (id, tier)) in (10..).zip(ids.into_iter().zip(tiers)) {
             peer.generate(&mut host, request, id, tier, 0);
         }
@@ -58,7 +60,7 @@ fn cooperative_yields_preserve_priority_and_rotate_only_after_publication() {
 
 #[test]
 fn preemption_and_cancellation_at_a_cooperative_yield_return_each_reservation_once() {
-    let (mut host, peer, [a, b, _]) = three_sessions();
+    let (mut host, peer, [a, b, _]) = distinct_sessions();
     let now = Instant::now();
     peer.generate(&mut host, 10, a, Warmup, 1);
     let low = take(&mut host, now, 10);
@@ -88,7 +90,7 @@ fn preemption_and_cancellation_at_a_cooperative_yield_return_each_reservation_on
 
 #[test]
 fn sleeping_prefix_yields_to_peers_without_reversing_the_next_round() {
-    let (mut host, peer, ids) = three_sessions();
+    let (mut host, peer, ids) = distinct_sessions();
     for (request, id) in (10..).zip(ids) {
         peer.generate(&mut host, request, id, Live, 2);
     }
@@ -119,7 +121,7 @@ fn sleeping_prefix_yields_to_peers_without_reversing_the_next_round() {
 
 #[test]
 fn a_later_peer_can_retry_first_without_stealing_the_sleepers_place() {
-    let (mut host, peer, [a, b, _]) = three_sessions();
+    let (mut host, peer, [a, b, _]) = distinct_sessions();
     let now = Instant::now();
     peer.generate(&mut host, 10, a, Live, 1);
     peer.generate(&mut host, 11, b, Live, 1);
@@ -142,7 +144,7 @@ fn a_later_peer_can_retry_first_without_stealing_the_sleepers_place() {
 
 #[test]
 fn all_sleeping_uses_earliest_deadline_across_tiers_and_resumes_at_equality() {
-    let (mut host, peer, [a, b, c]) = three_sessions();
+    let (mut host, peer, [a, b, c]) = distinct_sessions();
     let now = Instant::now();
     peer.generate(&mut host, 10, a, Speculative, 1);
     let first = suspend(&mut host, now, 10);
@@ -172,7 +174,7 @@ fn all_sleeping_uses_earliest_deadline_across_tiers_and_resumes_at_equality() {
 
 #[test]
 fn writer_resume_preserves_multiple_sleepers_and_cancel_unlinks_before_reuse() {
-    let (mut host, peer, [a, b, c]) = three_sessions();
+    let (mut host, peer, [a, b, c]) = distinct_sessions();
     let now = Instant::now();
     peer.generate(&mut host, 10, a, Live, 1);
     peer.generate(&mut host, 11, b, Live, 1);
@@ -210,7 +212,7 @@ fn writer_resume_preserves_multiple_sleepers_and_cancel_unlinks_before_reuse() {
 
 #[test]
 fn ready_writer_and_waiting_cancellations_cannot_activate_reused_ids() {
-    let (mut host, peer, [a, b, c]) = three_sessions();
+    let (mut host, peer, [a, b, c]) = distinct_sessions();
     let now = Instant::now();
     peer.send(&mut host, 5, 9, a, Op::Prefill(InputChunk::Tokens(vec![1])));
     let prefill = take(&mut host, now, 9);

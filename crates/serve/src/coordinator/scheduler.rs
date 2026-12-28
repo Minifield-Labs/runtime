@@ -1,6 +1,7 @@
 //! A turn ends at publication, not at a lane yield. A reserved turn owns one
 //! writer slot and still includes its credit in the checked grant balance.
 
+mod decode;
 #[cfg(test)]
 mod tests;
 
@@ -8,8 +9,9 @@ use super::{
     Action, Client, Coordinator, Device, Fault, Key, Kind, Lane, Outcome, Priority, SessionStep,
     Ticket, Work, wire,
 };
-use minifield_executor_core::session::GenerateParams;
+use minifield_executor_core::session::{GenerateParams, OutputKind};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 pub(super) const DATA_CAPACITY: usize = super::WRITER_CAPACITY - 4;
@@ -32,12 +34,18 @@ enum Stop {
     Close,
 }
 
+type Membership = Rc<[(Key, u64)]>;
+
 pub(super) struct Stream {
     pub(super) device: Device,
     session: u64,
     priority: Priority,
     balance: u32,
     start: Option<GenerateParams>,
+    text: bool,
+    backbone: bool,
+    joined: Option<Membership>,
+    round: u64,
     turn: Turn,
     stop: Option<Stop>,
 }
@@ -50,12 +58,18 @@ impl Stream {
         balance: u32,
         params: GenerateParams,
     ) -> Self {
+        let text =
+            params.advance && matches!(params.output, OutputKind::Tokens | OutputKind::Logits);
         Self {
             device,
             session,
             priority,
             balance,
             start: Some(params),
+            text,
+            backbone: text,
+            joined: None,
+            round: 0,
             turn: Turn::Waiting,
             stop: None,
         }
@@ -103,15 +117,14 @@ impl Client {
 }
 
 #[derive(Default)]
-pub(super) struct Ready([VecDeque<Key>; 3]);
+pub(super) struct Ready {
+    queues: [VecDeque<Key>; 3],
+    rounds: [u64; 3],
+}
 
 impl Ready {
     fn tier(&mut self, priority: Priority) -> &mut VecDeque<Key> {
-        &mut self.0[match priority {
-            Priority::Live => 0,
-            Priority::Speculative => 1,
-            Priority::Warmup => 2,
-        }]
+        &mut self.queues[priority as usize]
     }
 
     fn select(
@@ -121,7 +134,7 @@ impl Ready {
         now: Instant,
         wake: &mut Option<Instant>,
     ) -> Option<Key> {
-        for tier in &mut self.0 {
+        for (tier, round) in self.queues.iter_mut().zip(&mut self.rounds) {
             // Leave unfinished turns in place, including the one in flight.
             // A later Pending reply must not jump ahead of sleeping peers.
             let mut index = 0;
@@ -143,7 +156,24 @@ impl Ready {
                         tier.remove(index);
                         client.block(stream, key);
                     }
-                    _ => return Some(key),
+                    _ => {
+                        // FIFO still chooses the primary. A new same-tier round
+                        // opens only when no older turn can run on this device.
+                        if stream.round > *round {
+                            let oldest = tier
+                                .iter()
+                                .filter_map(|peer| {
+                                    let stream = streams.get(peer)?;
+                                    let client = clients.get(&peer.client)?;
+                                    stream.runnable(client, now).then_some(stream.round)
+                                })
+                                .min();
+                            if let Some(oldest) = oldest {
+                                *round = (*round).max(oldest);
+                            }
+                        }
+                        return Some(key);
+                    }
                 }
             }
         }
@@ -246,10 +276,10 @@ impl Lane {
             };
         };
         let stream = streams.get_mut(&key)?;
-        if !stream.reserved() {
-            clients.get_mut(&key.client)?.slots += 1;
-        }
-        stream.turn = Turn::Polling;
+        stream.round = stream
+            .round
+            .max(self.ready.rounds[stream.priority as usize]);
+        let start = stream.reserve(clients.get_mut(&key.client)?);
         self.last = LastTurn::Stream;
         let ticket = Ticket {
             key,
@@ -258,7 +288,7 @@ impl Lane {
         };
         Some(Control::new(
             ticket,
-            stream.start.take().map_or(Action::Poll, Action::Generate),
+            start.map_or(Action::Poll, Action::Generate),
         ))
     }
 }
@@ -274,8 +304,17 @@ impl Coordinator {
         if lane.flight.is_some() || lane.failed {
             return None;
         }
-        let Control { ticket, action, .. } =
-            lane.choose(&mut self.clients, &mut self.streams, now, wake)?;
+        let mut job = lane.choose(&mut self.clients, &mut self.streams, now, wake)?;
+        if matches!(job.ticket.kind, Kind::Generate) {
+            lane.ready.coalesce(
+                &mut job,
+                &self.sessions,
+                &mut self.streams,
+                &mut self.clients,
+                now,
+            );
+        }
+        let Control { ticket, action, .. } = job;
         let work = Work {
             key: ticket.key,
             session: ticket.session,
@@ -293,6 +332,10 @@ impl Coordinator {
     }
 
     pub(super) fn activate(&mut self, key: Key) {
+        self.enqueue_turn(key, false);
+    }
+
+    fn enqueue_turn(&mut self, key: Key, continuing: bool) {
         let Some(stream) = self.streams.get_mut(&key) else {
             return;
         };
@@ -304,6 +347,11 @@ impl Coordinator {
         // the publisher taking the last slot parks ahead of its ready peers.
         stream.turn = Turn::Ready;
         if let Some(lane) = self.lanes.get_mut(&stream.device) {
+            stream.round = if continuing {
+                stream.round.saturating_add(1)
+            } else {
+                lane.ready.rounds[stream.priority as usize]
+            };
             lane.ready.tier(stream.priority).push_back(key);
         }
     }
@@ -410,16 +458,28 @@ impl Coordinator {
     }
 
     pub(super) fn generated(&mut self, key: Key, result: Result<Outcome, Fault>) {
+        self.settle_turn(key, result, None, &mut None);
+    }
+
+    fn settle_turn(
+        &mut self,
+        key: Key,
+        result: Result<Outcome, Fault>,
+        joined: Option<Membership>,
+        retry: &mut Option<Instant>,
+    ) {
         let Some(stream) = self.streams.get_mut(&key) else {
             return;
         };
+        stream.joined = joined;
+        stream.backbone = matches!(result, Ok(Outcome::Backbone));
         match result {
-            Ok(Outcome::Yielded) if !stream.stopping() => {
+            Ok(Outcome::Yielded | Outcome::Backbone) if !stream.stopping() => {
                 stream.turn = Turn::Yielded;
                 return;
             }
             Ok(Outcome::Pending) if !stream.stopping() => {
-                stream.turn = Turn::Pending(Instant::now() + RETRY);
+                stream.turn = Turn::Pending(*retry.get_or_insert_with(|| Instant::now() + RETRY));
                 return;
             }
             _ => {}
@@ -433,11 +493,12 @@ impl Coordinator {
             }
         }
         match result {
-            Ok(Outcome::Yielded | Outcome::Pending) => self.cancel_started(key),
+            Ok(Outcome::Yielded | Outcome::Pending | Outcome::Backbone) => self.cancel_started(key),
             Ok(Outcome::Step(SessionStep::Generated { chunk, done })) => {
                 let stopping = stream.stopping();
                 if let Some(chunk) = chunk {
                     stream.balance -= 1;
+                    stream.backbone = stream.text && !done;
                     // The reservation moves to the writer; only Written returns it.
                     stream.turn = Turn::Parked;
                     if let Some(header) = self.header(key) {
@@ -452,7 +513,7 @@ impl Coordinator {
                 } else if stopping {
                     self.cancel_started(key);
                 } else {
-                    self.activate(key);
+                    self.enqueue_turn(key, true);
                 }
             }
             Err(error) => self.end_stream(key, Err(error), false),

@@ -76,6 +76,8 @@ Wait for `Load` success before relying on `Inspect`: it lists published models a
 
 To try another continuation without replaying input, send `Fork` (op 12) on the idle parent session with `{}` for its current state or `{"snapshot_id":7}` for a snapshot it owns. Use the new session ID in the success header on the same connection. The child inherits the parent's context limit and committed input, not its snapshot IDs. Each branch counts toward both session caps and can continue after the other closes. Fork works with either prefix-sharing policy.
 
+The server can advance two to four ready sessions on the same resident model together. It never waits for a partner. Priority selects the first stream, so a compatible lower-priority stream can also publish in that turn. Track replies by request ID. Each stream still needs its own credit and can pause, finish or be cancelled independently.
+
 With `int8_g64`, diverging full-attention branches share complete 64-token pages. Budget for private tails, sliding windows and [device allocation granularity](docs/architecture.md#execution-policy-and-limits). A successful fork doesn't reserve memory for future appends.
 
 To stop, press Ctrl-C (`SIGINT`) or send `SIGTERM` and wait for exit. The server closes connections and removes its own socket, not a replacement entry. Startup never replaces an existing path. After a crash or `SIGKILL`, confirm the server has stopped and the entry is its stale socket before removing it. Remove the empty private directory with `rmdir "$dir"`.

@@ -960,19 +960,22 @@ fn session_admission_ownership_context_and_disconnect_cleanup_are_transactional(
 }
 
 #[test]
-fn a_nonreading_writer_cannot_stall_other_clients_or_eof_cleanup() -> Result {
+fn coalescing_nonreading_writer_cannot_stall_other_clients_or_eof_cleanup() -> Result {
     let (server, mut observer) = loaded()?;
     let path = server.path("a");
     observer.load(&"q".repeat(2 << 20), &path, "cpu")?;
     let mut blocked = server.connect()?;
-    // Queue a reply larger than a local socket buffer, then an ordered mutation on that connection.
+    let slow = blocked.start("a")?;
+    // Leave both a large reply and a credited stream unread. The trailing Open
+    // witnesses receipt of both requests, regardless of socket buffer size.
     blocked.send(INSPECT, 0, &json!({}))?;
+    blocked.send(GENERATE, slow, &advance("logits", 32))?;
     blocked.send(OPEN, 0, &json!({"model_id":"a","limits":{}}))?;
-    observer.wait_active("a", 1)?;
+    observer.wait_active("a", 2)?;
     let session = observer.start("a")?;
     same_rows(
-        &observer.scores(session, 1)?,
-        &Cpu::read(&path)?.scores(InputChunk::Tokens(PROMPT.to_vec()), 1)?,
+        &observer.scores(session, 3)?,
+        &Cpu::read(&path)?.scores(InputChunk::Tokens(PROMPT.to_vec()), 3)?,
     );
     drop(blocked);
     observer.wait_active("a", 1)?;
@@ -1100,9 +1103,39 @@ fn equal_priority_rotates_every_stream_once_per_round_across_two_models() -> Res
 }
 
 #[test]
-fn higher_tiers_preempt_at_a_yield_then_resume_the_lower_stream() -> Result {
+fn coalescing_compatible_lower_tiers_progress_in_each_live_cpu_round() -> Result {
     let (server, mut client) = loaded()?;
     client.load("b", &server.path("a"), "cpu")?;
+    let expected = Cpu::read(&server.path("a"))?.scores(InputChunk::Tokens(PROMPT.to_vec()), 3)?;
+    let mut streams = Vec::new();
+    for (name, tier) in [
+        ("a", "Warmup"),
+        ("b", "Speculative"),
+        ("a", "Live"),
+        ("b", "Live"),
+    ] {
+        let session = client.start(name)?;
+        streams.push(client.park(session, 3, tier)?);
+    }
+    client.inspect()?;
+    let chunks = client.release(&streams)?;
+    // Each Live primary publishes first, followed by its same-resident peer.
+    // The next primary is still the other Live stream, not another turn for a.
+    assert_rounds(
+        &chunks,
+        &[streams[2], streams[0], streams[3], streams[1]],
+        &expected,
+    );
+    Ok(())
+}
+
+#[test]
+fn higher_tiers_preempt_at_a_yield_then_resume_the_lower_stream() -> Result {
+    let (server, mut client) = loaded()?;
+    // Exercise strict primary selection without same-resident piggybacks.
+    for model in ["b", "c", "d"] {
+        client.load(model, &server.path("a"), "cpu")?;
+    }
     let expected = Cpu::read(&server.path("a"))?.scores(InputChunk::Tokens(PROMPT.to_vec()), 3)?;
     let low = client.start("a")?;
     let mut warmup = client.park(low, 3, "Warmup")?;
@@ -1111,8 +1144,8 @@ fn higher_tiers_preempt_at_a_yield_then_resume_the_lower_stream() -> Result {
     warmup.steps -= 1;
     let s = client.start("b")?;
     let speculative = client.park(s, 2, "Speculative")?;
-    let x = client.start("a")?;
-    let y = client.start("b")?;
+    let x = client.start("c")?;
+    let y = client.start("d")?;
     let live = [client.park(x, 2, "Live")?, client.park(y, 2, "Live")?];
     client.inspect()?;
     let chunks = client.release(&[warmup, speculative, live[0], live[1]])?;
@@ -1508,6 +1541,162 @@ fn sampled(output: &str, steps: u64, seed: Option<u64>) -> Value {
         request["sampling"]["seed"] = json!(seed);
     }
     request
+}
+
+fn park_request(
+    client: &mut Client,
+    session: u64,
+    mut request: Value,
+    tier: &str,
+) -> Result<Stream> {
+    let steps = usize::try_from(number(&request["max_steps"])?)?;
+    request["credits"] = json!(0);
+    request["priority"] = json!(tier);
+    let id = client.send(GENERATE, session, &request)?;
+    Ok(Stream { id, session, steps })
+}
+
+fn continuation(client: &mut Client, session: u64, output: &str) -> Result<Vec<Value>> {
+    let mut chunks = client.generate(session, &sampled(output, 1, None))?;
+    if output == "pcm" {
+        let mut finish = single("pcm");
+        finish["finish"] = json!(true);
+        chunks.extend(client.generate(session, &finish)?);
+    }
+    chunks.extend(client.generate(session, &sampled("logits", 2, None))?);
+    chunks.extend(client.generate(session, &sampled("tokens", 2, None))?);
+    Ok(chunks)
+}
+
+#[test]
+fn coalescing_divergent_forks_match_seeded_serial_steps_and_continuations() -> Result {
+    let (server, mut client) = cpu()?;
+    let path = server.path("composed");
+    Bundle::decoder(true).save(&path)?;
+    client.load("c", &path, "cpu")?;
+    for output in ["logits", "codes", "pcm"] {
+        let left = client.start("c")?;
+        let right = client.fork(left, None)?;
+        let mut streams = Vec::new();
+        let mut references = Vec::new();
+        for (session, suffix, kind, tier, seed) in [
+            (left, &[5][..], output, "Live", SEEDED.seed),
+            (right, &[8, 6, 14][..], "tokens", "Speculative", Some(991)),
+        ] {
+            let serial = client.start("c")?;
+            let input = json!({"tokens":suffix});
+            client.prefill(serial, &input)?;
+            client.prefill(session, &input)?;
+            let request = sampled(kind, 3, seed);
+            let expected = client.generate(serial, &request)?;
+            assert_eq!(expected.len(), 3);
+            references.push((kind, expected, continuation(&mut client, serial, kind)?));
+            client.close(serial)?;
+            streams.push(park_request(&mut client, session, request, tier)?);
+        }
+        client.inspect()?;
+        let chunks = client.release_with(&streams, Ok)?;
+        for (stream, (kind, expected, next)) in streams.into_iter().zip(references) {
+            let actual = chunks
+                .iter()
+                .filter(|(id, _)| *id == stream.id)
+                .map(|(_, body)| body);
+            assert!(
+                actual.eq(&expected),
+                "{kind} diverged from serial generation"
+            );
+            assert_eq!(continuation(&mut client, stream.session, kind)?, next);
+            client.close(stream.session)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn coalescing_one_credit_isolates_context_rejection_pause_and_cancel() -> Result {
+    let (_server, mut client) = loaded()?;
+    let reference = client.start("a")?;
+    let expected = client.scores(reference, 4)?;
+    let short = client.open_with("a", &json!({"max_tokens":PROMPT.len()+1}))?;
+    client.prefill(short, &json!({"tokens":PROMPT}))?;
+    let parent = client.start("a")?;
+    let child = client.fork(parent, None)?;
+    let rejected = client.park(short, 2, "Live")?;
+    let live = client.park(parent, 3, "Live")?;
+    let sibling = client.park(child, 3, "Speculative")?;
+    client.inspect()?;
+    let grants = [rejected, live, sibling].map(|s| json!({"request_id":s.id,"credits":1}));
+    let credit = client.send(CREDIT, 0, &json!({"grants":grants}))?;
+    let mut remaining = vec![credit, rejected.id, live.id, sibling.id];
+    while !remaining.is_empty() {
+        let frame = client.read()?;
+        let i = remaining
+            .iter()
+            .position(|id| *id == frame.id)
+            .ok_or("unexpected reply")?;
+        remaining.swap_remove(i);
+        if frame.id == credit {
+            frame.ack(CREDIT, credit, 0);
+        } else if frame.id == rejected.id {
+            frame.error(GENERATE, rejected.id, short, "resource_limit");
+        } else {
+            let stream = if frame.id == live.id { live } else { sibling };
+            frame.check(GENERATE, stream.id, stream.session, CHUNK);
+            same_bits(&logits(frame.body)?, &expected[0]);
+        }
+    }
+    client.inspect()?;
+    client.cancel(live)?;
+    same_rows(&client.scores(short, 1)?, &expected[..1]);
+    same_rows(&client.scores(parent, 3)?, &expected[1..]);
+    let rest = Stream {
+        steps: 2,
+        ..sibling
+    };
+    assert_rounds(&client.release(&[rest])?, &[rest], &expected[1..3]);
+    same_rows(&client.scores(child, 1)?, &expected[3..]);
+    Ok(())
+}
+
+#[test]
+fn coalescing_eos_commits_only_the_stopping_streams_last_token() -> Result {
+    let (server, mut client) = loaded()?;
+    let reference = Cpu::read(&server.path("a"))?;
+    let prompt = 0;
+    let eos = argmax(&reference.scores(InputChunk::Tokens(vec![prompt]), 1)?[0])?;
+    let mut sibling = None;
+    for token in 1..u32::try_from(VOCAB)? {
+        let scores = reference.scores(InputChunk::Tokens(vec![token]), 2)?;
+        let first = argmax(&scores[0])?;
+        if first != eos {
+            sibling = Some((token, first, argmax(&scores[1])?));
+            break;
+        }
+    }
+    let (other, first, second) = sibling.ok_or("no distinct sibling winner")?;
+    let mut bundle = Bundle::hybrid();
+    bundle.config["eos_token_id"] = json!(eos);
+    let path = server.path("stop");
+    bundle.save(&path)?;
+    client.load("stop", &path, "cpu")?;
+    let parent = client.open("stop")?;
+    let child = client.fork(parent, None)?;
+    client.prefill(parent, &json!({"tokens":[prompt]}))?;
+    client.prefill(child, &json!({"tokens":[other]}))?;
+    let mut stop = park_request(&mut client, parent, advance("tokens", 2), "Live")?;
+    stop.steps = 1;
+    let peer = park_request(&mut client, child, advance("tokens", 2), "Live")?;
+    client.inspect()?;
+    let chunks = client.release_with(&[stop, peer], |body| number(&body["token"]))?;
+    for (stream, expected) in [(stop, &[eos][..]), (peer, &[first, second][..])] {
+        let ids = chunks
+            .iter()
+            .filter(|(id, _)| *id == stream.id)
+            .map(|(_, token)| *token);
+        assert!(ids.eq(expected.iter().copied().map(u64::from)));
+    }
+    assert!(client.generate(parent, &advance("tokens", 1))?.is_empty());
+    Ok(())
 }
 
 fn codes(

@@ -86,6 +86,22 @@ Record the OS, adapter, CUDA ordinal where applicable, actual device assignment,
 
 On Metal, require both evaluation and serving to leave the supplied kernel cache path untouched. For CUDA cache changes, also [qualify cross-process PTX reuse](../crates/evaluation-host/README.md#qualify-cuda-cross-process-reuse).
 
+### Independent decode rows
+
+Run the CPU scheduler, real lane and socket cases. On both native Metal and Linux CUDA, also run the ignored executor cases directly. Require nonzero test counts, including the separate conditioned-source case on CUDA.
+
+```sh
+cargo +1.89.0 test --locked -p minifield-serve --bin minifield-serve coalesc
+cargo +1.89.0 test --locked -p minifield-serve --test socket coalesc
+# Native Metal or CUDA
+MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-executor-core --lib decode_rows -- --ignored --test-threads=1
+MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-executor-core --lib mixed_decode_native -- --ignored --test-threads=1
+```
+
+Compare two to four divergent sessions against serial runs on the same backend and precision, including the next continuation. Require exact tokens, codes, PCM, termination and positions, and check finite scores against the native parity bounds. Include a Live media stream with Speculative text, a credit pause, cancellation and a blocked writer. Check the lane's resident count for one shared append per actual group and zero for serial work. Socket arrival order alone doesn't prove dispatch.
+
+For performance comparisons, hold model, prompts, precision and sampling fixed. Alternate warmed runs of the primary alone, two streams taking separate steps and the same streams sharing steps. Record actual group widths, primary step latency, combined throughput, accounted and physical peak memory and pinned allocations relative to readbacks. Check dispatch traces: grouped steps are eager, and signed weight storage alone doesn't select activation quantization.
+
 ### Packed branch storage
 
 Run these focused checks in addition to the server and hardware gates above:

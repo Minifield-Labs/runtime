@@ -92,6 +92,22 @@ impl<B: InferenceOps> Submission<B> {
             // snapshot, sibling task or other view can observe those writes.
             match Rc::try_unwrap(source.storage) {
                 Ok(mut state) => {
+                    if self.context.kv.precision == crate::KvPrecision::Int8G64 {
+                        let backend = self.context.borrow_backend()?;
+                        let mut groups = super::kv::Groups::new();
+                        for (layer, &kind) in
+                            state.layers.iter_mut().zip(&self.context.config().layers)
+                        {
+                            if let LayerCache::Packed(prior) = layer {
+                                *prior = groups.stage_exclusive(
+                                    &self.context,
+                                    &*backend,
+                                    kind,
+                                    prior,
+                                )?;
+                            }
+                        }
+                    }
                     state.next_logits.discard_shared();
                     self.staged = Some(state);
                     return Ok(());

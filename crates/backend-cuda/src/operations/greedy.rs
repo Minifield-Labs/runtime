@@ -69,6 +69,7 @@ impl CudaBackend {
         offset: u64,
         spec: GqaSpec,
     ) -> Result<()> {
+        self.graph_require_dense()?;
         let window = spec.window_size().unwrap_or(0);
         let capacity = Self::shape(key_cache).dim(0)?;
         let width = spec.key_value_heads().packed_width()?;

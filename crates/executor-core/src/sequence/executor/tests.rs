@@ -100,7 +100,7 @@ fn configured_with_limits(
     )
 }
 
-fn stack(
+pub(super) fn stack(
     window: u32,
     repeats: usize,
     dim: u32,

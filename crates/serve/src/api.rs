@@ -49,6 +49,10 @@ pub(crate) enum Action {
         max_tokens: u64,
         sharing: PrefixSharing,
     },
+    Fork {
+        source: u64,
+        snapshot: Option<u64>,
+    },
     Prefill(InputChunk),
     Generate(GenerateParams),
     Poll,

@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use std::rc::Rc;
 
 mod capacity;
+mod fork;
 mod kv;
 mod shared_prefix;
 

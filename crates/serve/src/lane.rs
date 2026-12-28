@@ -50,6 +50,14 @@ impl From<ExecutorError> for Fault {
     }
 }
 
+fn snapshot_fault(error: ExecutorError) -> Fault {
+    // The coordinator dispatches saved-state operations only on idle cursors.
+    match error {
+        ExecutorError::InvalidArgument(_) => Fault::NotFound,
+        other => other.into(),
+    }
+}
+
 pub(crate) fn validate_budget(bytes: u64) -> Result<(), Fault> {
     assets::options(bytes, false).map(|_| ())
 }
@@ -309,6 +317,7 @@ impl<B: EncoderOps + 'static> Lane<B> {
                     state,
                 });
             }
+            Action::Fork { source, snapshot } => self.fork(session, source, snapshot)?,
             Action::Close => {
                 let cursor = self.sessions.remove(&session).ok_or(Fault::NotFound)?;
                 cursor.state.close()?;
@@ -321,11 +330,7 @@ impl<B: EncoderOps + 'static> Lane<B> {
                 self.cursor(session)?
                     .state
                     .restore(id)
-                    .map_err(|error| match error {
-                        // The coordinator only dispatches restores on an idle session.
-                        ExecutorError::InvalidArgument(_) => Fault::NotFound,
-                        other => other.into(),
-                    })?;
+                    .map_err(snapshot_fault)?;
             }
             Action::Prefill(input) => {
                 let cursor = self.cursor(session)?;
@@ -341,6 +346,29 @@ impl<B: EncoderOps + 'static> Lane<B> {
             Action::Poll => return self.cursor(session)?.poll(),
         }
         Ok(Outcome::Ack)
+    }
+
+    fn fork(&mut self, session: u64, source: u64, snapshot: Option<u64>) -> Result<(), Fault> {
+        self.sessions
+            .try_reserve(1)
+            .map_err(|_| Fault::ResourceLimit)?;
+        let parent = self.sessions.get(&source).ok_or(Fault::NotFound)?;
+        let state = match snapshot {
+            Some(id) => parent
+                .state
+                .fork_from_snapshot(id)
+                .map_err(snapshot_fault)?,
+            None => parent.state.fork()?,
+        };
+        let child = Cursor {
+            model: Rc::clone(&parent.model),
+            state,
+        };
+        let Entry::Vacant(entry) = self.sessions.entry(session) else {
+            return Err(Fault::AlreadyExists);
+        };
+        entry.insert(child);
+        Ok(())
     }
 
     fn cursor(&mut self, id: u64) -> Result<&mut Cursor<B>, Fault> {

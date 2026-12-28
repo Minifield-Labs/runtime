@@ -112,6 +112,7 @@ enum Kind {
     Reject(Rc<str>, Key),
     Unload(Rc<str>),
     Open,
+    Fork { source: u64 },
     Prefill,
     StopPrefill,
     Snapshot(u64),
@@ -125,8 +126,8 @@ struct Model {
     device: Device,
     // Absent until the real loaded capabilities fit an entire inspection.
     info: Option<Info>,
-    // Reservations include in-progress opens. Only successful opens are active
-    // in Inspect, until the lane acknowledges their close.
+    // Open and Fork reserve immediately. Inspect counts only acknowledged
+    // sessions, until the lane acknowledges their close.
     reserved: usize,
     active: usize,
     opening: VecDeque<Open>,
@@ -415,6 +416,7 @@ impl Coordinator {
 
     fn withdraw_open(&mut self, id: u64) {
         let session = &self.sessions[&id];
+        let mut source = None;
         if let Some(lane) = self.lanes.get_mut(&session.device) {
             if lane
                 .flight
@@ -424,12 +426,24 @@ impl Coordinator {
                 // A late success needs a real lane close, not just a refund.
                 return;
             }
-            lane.controls.retain(|job| job.ticket.session != id);
+            lane.controls.retain(|job| {
+                if job.ticket.session != id {
+                    return true;
+                }
+                if let Kind::Fork { source: parent } = job.ticket.kind {
+                    source = Some(parent);
+                }
+                false
+            });
         }
         if let Some(model) = self.models.get_mut(&session.model) {
             model.opening.retain(|open| open.session != id);
         }
         self.remove_session(id);
+        if let Some(source) = source {
+            // No reply will arrive to release the source's queued close.
+            self.session_done(source);
+        }
     }
 
     fn header(&self, key: Key) -> Option<Header> {
@@ -513,6 +527,7 @@ impl Coordinator {
                 Ok(())
             }
             Op::Cancel { request_id } => self.cancel(key, request_id),
+            Op::Fork { snapshot_id } => self.fork(key, header.session_id, snapshot_id),
             op => self.mutate(key, header.session_id, op),
         };
         if let Err(error) = result {
@@ -652,11 +667,8 @@ impl Coordinator {
         }
     }
 
-    fn open(&mut self, key: Key, model_id: String, limit: Option<u64>) -> Result<(), Fault> {
-        let (name, model) = self
-            .models
-            .get_key_value(model_id.as_str())
-            .ok_or(Fault::NotFound)?;
+    fn reserve_session(&mut self, key: Key, model_id: &str) -> Result<u64, Fault> {
+        let (name, model) = self.models.get_key_value(model_id).ok_or(Fault::NotFound)?;
         if model.unloading {
             return Err(Fault::Busy);
         }
@@ -684,18 +696,59 @@ impl Coordinator {
                 snapshots: BTreeMap::new(),
             },
         );
+        self.bind(key, device);
+        Ok(id)
+    }
+
+    fn open(&mut self, key: Key, model_id: String, limit: Option<u64>) -> Result<(), Fault> {
+        let session = self.reserve_session(key, &model_id)?;
         let open = Open {
             key,
-            session: id,
+            session,
             model_id,
             limit,
         };
-        if model.info.is_some() {
-            self.start_open(open);
-        } else {
+        if let Some(model) = self.models.get_mut(open.model_id.as_str())
+            && model.info.is_none()
+        {
             model.opening.push_back(open);
+        } else {
+            self.start_open(open);
         }
-        self.bind(key, device);
+        Ok(())
+    }
+
+    fn fork(&mut self, key: Key, source: u64, snapshot_id: Option<u64>) -> Result<(), Fault> {
+        let parent = self
+            .sessions
+            .get(&source)
+            .filter(|session| session.opened && session.client == key.client)
+            .ok_or(Fault::NotFound)?;
+        if parent.closing
+            || parent.current.is_some()
+            || parent.generation.is_some()
+            || !parent.queue.is_empty()
+        {
+            return Err(Fault::Busy);
+        }
+        let snapshot = snapshot_id
+            .map(|id| parent.snapshots.get(&id).copied().ok_or(Fault::NotFound))
+            .transpose()?;
+        let model = Rc::clone(&parent.model);
+        let device = parent.device;
+        let child = self.reserve_session(key, &model)?;
+        // The ticket addresses the destination, but later source mutations
+        // must wait for the same reply, including a priority close.
+        if let Some(parent) = self.sessions.get_mut(&source) {
+            parent.current = Some(key);
+        }
+        self.enqueue(
+            device,
+            key,
+            child,
+            Kind::Fork { source },
+            Action::Fork { source, snapshot },
+        );
         Ok(())
     }
 
@@ -942,6 +995,10 @@ impl Coordinator {
                 self.finish(key, result);
             }
             Kind::Open => self.opened(key, session, ack(result)),
+            Kind::Fork { source } => {
+                self.opened(key, session, ack(result));
+                self.session_done(source);
+            }
             Kind::Generate => self.generated(key, result),
             Kind::Cancel => self.end_stream(key, ack(result), true),
             Kind::Close => {

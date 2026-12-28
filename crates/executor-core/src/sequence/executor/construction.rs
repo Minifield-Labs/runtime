@@ -161,6 +161,11 @@ impl<B: InferenceOps> SequenceExecutor<B> {
         self.context.config()
     }
 
+    #[cfg(test)]
+    pub(crate) fn context_owners(&self) -> usize {
+        Rc::strong_count(&self.context)
+    }
+
     pub(crate) fn fork_view(&self) -> Self {
         Self {
             context: Rc::clone(&self.context),

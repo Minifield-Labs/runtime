@@ -45,7 +45,11 @@ impl Access<'_> {
         } else {
             0
         };
-        &self.backing.entries[first as usize..]
+        // A live branch can keep more pages protected than remain after a trim.
+        self.backing
+            .entries
+            .get(first as usize..)
+            .unwrap_or_default()
     }
 
     fn directory(&self) -> Result<&MetalBuffer> {

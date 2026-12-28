@@ -241,7 +241,7 @@ impl<B: EncoderOps> Session<B> {
         Ok(Self {
             graph: Rc::clone(&self.graph),
             domain: self.domain.clone(),
-            views: Views::new(&self.graph, self.limits)?,
+            views: Views::stepped_only(),
             limits: self.limits,
             state,
             pending: None,

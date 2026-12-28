@@ -81,6 +81,30 @@ fn live_saved_and_nested_branches_outlive_their_sources_without_replay() {
 }
 
 #[test]
+fn empty_forks_never_acquire_explicit_executor_or_classifier_views() {
+    for fixture in [Fixture::text(), Fixture::text().classifier()] {
+        let model = load(fixture.source()).expect("load");
+        let mut parent = open(&model);
+        let id = parent.snapshot().expect("empty");
+        let root = parent.graph.root().expect("sequence");
+        let owners = root.context_owners();
+        for mut child in [
+            parent.fork().expect("live"),
+            parent.fork_from_snapshot(id).expect("saved"),
+        ] {
+            assert_eq!(root.context_owners(), owners);
+            let saved = child.snapshot().expect("child");
+            prefill(&mut child, InputChunk::Tokens(vec![1]));
+            child.restore(saved).expect("restore empty");
+            assert!(child.executor_mut().is_err());
+            assert!(child.classifier().is_err());
+            assert!(child.classifier_mut().is_err());
+            assert_eq!(root.context_owners(), owners);
+        }
+    }
+}
+
+#[test]
 fn ownership_limits_and_idle_checks_are_local_to_each_cursor() {
     let lane = backend();
     let model = complete(

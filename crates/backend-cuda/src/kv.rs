@@ -30,11 +30,7 @@ impl CudaBackend {
             writes,
             keys.descriptor.layout.shape(),
             values.descriptor.layout.shape(),
-        )?;
-        for write in writes {
-            self.kv_storage(write.slot)?;
-        }
-        Ok(())
+        )
     }
 }
 
@@ -64,6 +60,27 @@ impl KvOps<CudaBuffer> for CudaBackend {
         self.validate_kv_inputs(std::slice::from_ref(&write), keys, values)?;
         let layout = write.slot.layout();
         let warps = append_warps(layout, write.rows)?;
+        if self.graph_control().is_some() {
+            // Recording only describes the write. The graph commits it after
+            // successful enqueue, both on capture and on every replay.
+            return self.graph_kv_append(write, |table, control| {
+                self.device.launch(
+                    Kernel::GreedyKvAppendInt8,
+                    &[keys, values, table, control],
+                    &[
+                        warps,
+                        layout.kv_heads(),
+                        layout.head_dim(),
+                        layout.capacity(),
+                        write.layer,
+                    ],
+                    [warps.div_ceil(4), 1, 1],
+                    [128, 1, 1],
+                    0,
+                )
+            });
+        }
+        let storage = self.kv_storage(write.slot)?;
         self.with_kv_pins(|| {
             let table = self.kv_table(write.slot, write.slot.backed_rows())?;
             self.device.launch(
@@ -83,7 +100,7 @@ impl KvOps<CudaBuffer> for CudaBackend {
                 0,
             )
         })?;
-        write.commit(self.kv_storage(write.slot)?);
+        write.commit(storage);
         Ok(())
     }
 
@@ -93,7 +110,18 @@ impl KvOps<CudaBuffer> for CudaBackend {
         keys: &CudaBuffer,
         values: &CudaBuffer,
     ) -> Result<()> {
+        if self.graph_control().is_some() {
+            let [write] = writes else {
+                return Err(ExecutorError::InvalidArgument(
+                    "CUDA graph requires one KV write",
+                ));
+            };
+            return self.kv_append_int8(*write, keys, values);
+        }
         self.validate_kv_inputs(writes, keys, values)?;
+        for write in writes {
+            self.kv_storage(write.slot)?;
+        }
         let layout = writes[0].slot.layout();
         let count = u32::try_from(writes.len())
             .map_err(|_| ExecutorError::ResourceLimit("CUDA KV write count exceeds u32"))?;
@@ -155,28 +183,50 @@ impl KvOps<CudaBuffer> for CudaBackend {
         let shape = out.descriptor.layout.shape();
         self.output(out, shape)?;
         Self::distinct(out, &[query])?;
-        read.validate(query.descriptor.layout.shape(), shape, spec)?;
+        let tracing = self.graph_control().is_some();
+        let query_shape = query.descriptor.layout.shape();
+        if tracing {
+            read.validate_pending_append(query_shape, shape, spec)?;
+        } else {
+            read.validate(query_shape, shape, spec)?;
+        }
         let layout = read.slot.layout();
         let heads = spec.query_heads().heads();
         let warps = p(u64::from(read.rows) * u64::from(heads))?;
+        let mut words = [
+            warps,
+            layout.kv_heads(),
+            layout.head_dim(),
+            layout.capacity(),
+            read.layer,
+            0,
+            heads,
+            spec.window_size().unwrap_or(0),
+            read.query_offset,
+            read.output_offset,
+            0,
+        ];
+        if tracing {
+            // The control position determines both ends of the visible range.
+            return self.graph_kv_attention(read, spec, |table, control| {
+                self.device.launch(
+                    Kernel::GreedyAttentionFlashInt8,
+                    &[out, query, table, control],
+                    &words,
+                    [warps.div_ceil(4), 1, 1],
+                    [128, 1, 1],
+                    0,
+                )
+            });
+        }
+        words[5] = read.query_start;
+        words[10] = read.first_visible;
         self.with_kv_pins(|| {
             let table = self.kv_table(read.slot, read.slot.backed_rows())?;
             self.device.launch(
                 Kernel::AttentionFlashInt8,
                 &[out, query, &table],
-                &[
-                    warps,
-                    layout.kv_heads(),
-                    layout.head_dim(),
-                    layout.capacity(),
-                    read.layer,
-                    read.query_start,
-                    heads,
-                    spec.window_size().unwrap_or(0),
-                    read.query_offset,
-                    read.output_offset,
-                    read.first_visible,
-                ],
+                &words,
                 [warps.div_ceil(4), 1, 1],
                 [128, 1, 1],
                 0,

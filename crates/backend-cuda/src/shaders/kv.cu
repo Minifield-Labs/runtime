@@ -83,6 +83,15 @@ extern "C" __global__ void kv_append_int8(
                     warp / groups, warp % groups);
 }
 
+extern "C" __global__ void greedy_kv_append_int8(
+    const float* keys, const float* values, const KvAddress* table,
+    const unsigned* control, Params p
+) {
+    unsigned warp = blockIdx.x * 4 + threadIdx.x / 32;
+    if (warp >= p.v[0]) return;
+    kv_append_group(keys, values, table, p.v[1], p.v[2], p.v[3], p.v[4], control[0], 0, 0, warp);
+}
+
 extern "C" __global__ void kv_append_int8_indirect(
     const float* keys, const float* values, const unsigned* records, Params p
 ) {
@@ -157,14 +166,29 @@ __device__ __forceinline__ void kv_attention(
     }
 }
 
-extern "C" __global__ void attention_flash_int8(
-    float* output, const float* query, const KvAddress* table, Params p
+__device__ __forceinline__ void kv_attention_dispatch(
+    float* output, const float* query, const KvAddress* table, Params p, unsigned warp
 ) {
-    unsigned warp = blockIdx.x * 4 + threadIdx.x / 32;
-    if (warp >= p.v[0]) return;
     switch (p.v[2]) {
         case 64: kv_attention<2>(output, query, table, p, warp); break;
         case 128: kv_attention<4>(output, query, table, p, warp); break;
         default: kv_attention<0>(output, query, table, p, warp); break;
     }
+}
+
+extern "C" __global__ void attention_flash_int8(
+    float* output, const float* query, const KvAddress* table, Params p
+) {
+    unsigned warp = blockIdx.x * 4 + threadIdx.x / 32;
+    if (warp >= p.v[0]) return;
+    kv_attention_dispatch(output, query, table, p, warp);
+}
+
+extern "C" __global__ void greedy_attention_flash_int8(
+    float* output, const float* query, const KvAddress* table, const unsigned* control, Params p
+) {
+    unsigned warp = blockIdx.x * 4 + threadIdx.x / 32;
+    if (warp >= p.v[0]) return;
+    p.v[5] = control[0];
+    kv_attention_dispatch(output, query, table, p, warp);
 }

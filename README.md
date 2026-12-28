@@ -137,4 +137,4 @@ Releases include six native CPU CLI archives, two Linux CUDA archives with `mini
 
 Applications own templates, authorization, tool execution, UI and product policy. Training owns optimization, evaluation datasets and model quality. Qualify the actual bundle and device before making deployment or performance claims.
 
-This is a standalone repository with no sibling source imports. Keep weights, customer data, generated reports and logs outside Git. See [contributing](CONTRIBUTING.md), [security reporting](SECURITY.md) and [third-party notices](THIRD_PARTY.md).
+This is a standalone repository with no sibling source imports. Keep weights, customer data, generated reports and logs outside Git. See [adding new model support](ADDING_MODELS.md), [kernel optimization principles](OPTIMIZE.md), [contributing](CONTRIBUTING.md), [security reporting](SECURITY.md) and [third-party notices](THIRD_PARTY.md).

@@ -21,6 +21,27 @@ use std::{
 mod assets;
 pub use assets::{Assets, finish};
 
+impl Assets {
+    pub const WINDOW: usize = 32;
+
+    pub fn packed() -> Self {
+        let config = serde_json::json!({
+            "hidden_size":128,"intermediate_size":256,"num_attention_heads":32,
+            "num_key_value_heads":16,"head_dim":64,"conv_L_cache":3,"vocab_size":128,
+            "num_hidden_layers":3,"layer_types":["conv","full_attention","sliding_attention"],
+            "sliding_window":Self::WINDOW,"rope_theta":10000.,"norm_eps":1e-5,
+            "block_norm_eps":1e-5,"dtype":"float32","tie_word_embeddings":false,
+            "max_position_embeddings":4096
+        });
+        Self::build(
+            128,
+            config.to_string().into_bytes(),
+            minifield_executor_core::WeightFormat::Int8V1,
+            None,
+        )
+    }
+}
+
 pub fn first(row: &[f32]) -> usize {
     assert!(!row.is_empty() && row.iter().all(|x| x.is_finite()));
     (1..row.len()).fold(0, |a, b| if row[b] > row[a] { b } else { a })
@@ -250,6 +271,20 @@ pub fn play<B: EncoderOps + 'static>(
     inspect: bool,
     mut boundary: impl FnMut(),
 ) -> Run {
+    play_observed(model, ids, steps, inspect, |step| {
+        if step == 0 || step == steps {
+            boundary();
+        }
+    })
+}
+
+pub fn play_observed<B: EncoderOps + 'static>(
+    model: &ResidentModel<B>,
+    ids: &[u32],
+    steps: usize,
+    inspect: bool,
+    mut observe: impl FnMut(usize),
+) -> Run {
     let mut session = model
         .open(SessionLimits {
             max_tokens: model.capabilities().max_tokens,
@@ -262,7 +297,7 @@ pub fn play<B: EncoderOps + 'static>(
     let start = Instant::now();
     let mut prefix = finish(exec.prefill(TokenChunk::all(ids)).expect("prefill"));
     let prompt = start.elapsed();
-    boundary();
+    observe(0);
     assert_eq!(prefix.token_history(), ids);
     let start = Instant::now();
     for i in 0..steps {
@@ -285,10 +320,13 @@ pub fn play<B: EncoderOps + 'static>(
                 prefix.token_history()[ids.len() + i] as usize,
                 first(&logits[i])
             );
+            if i + 1 < steps {
+                observe(i + 1);
+            }
         }
     }
     let decode = start.elapsed();
-    boundary();
+    observe(steps);
     if inspect {
         logits.push(finish(exec.next_logits(&prefix).expect("final scores")));
     }

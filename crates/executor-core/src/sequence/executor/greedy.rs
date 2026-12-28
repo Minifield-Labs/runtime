@@ -13,22 +13,40 @@ pub(super) fn try_step<B: InferenceOps>(
     state: &mut PrefixStorage<B>,
     scratch: &mut Scratch<B::Buffer>,
 ) -> Result<GreedyDecision> {
-    // A captured step binds addresses across appends. Both CoW pages and
-    // packed slots can change backing even with exclusive prefix ownership.
-    if !state
-        .layers
-        .iter()
-        .all(|layer| matches!(layer, LayerCache::Conv { .. }))
-        || state.next_logits.is_none()
-    {
+    if state.next_logits.is_none() {
         return Ok(GreedyDecision::Declined);
     }
+    let length = context.checked_length(state.length, 1)?;
+    // Loan only slot handles. The callback mutates layer cursors, and the
+    // staged prefix remains the sole owner of the range reservations.
+    let mut slots = [None, None];
+    for layer in &state.layers {
+        match layer {
+            LayerCache::Conv { .. } => {}
+            LayerCache::Packed(layer) if layer.staged(state.length, length) => {
+                let slot = layer.slot();
+                slots[usize::from(slot.layout().circular())].get_or_insert_with(|| slot.clone());
+            }
+            LayerCache::Attention { .. } | LayerCache::Packed(_) => {
+                return Ok(GreedyDecision::Declined);
+            }
+        }
+    }
+    let [full, sliding] = slots;
     let token = state
         .sampled_id
         .ok_or(ExecutorError::InvalidArgument("missing greedy token"))?;
-    let length = context.checked_length(state.length, 1)?;
     let config = context.config();
-    let step = GreedyStep::new(
+    let packed = full.is_some() || sliding.is_some();
+    let (dim, group) = if packed {
+        (
+            config.head_dim,
+            config.attention_heads / config.key_value_heads,
+        )
+    } else {
+        (0, 0)
+    };
+    let mut step = GreedyStep::new(
         &context.owner,
         context.weights.inner().config_sha256(),
         context.weights.inner().asset_sha256(),
@@ -36,11 +54,14 @@ pub(super) fn try_step<B: InferenceOps>(
         state.length,
         token,
         config.vocab_size,
-        None,
-        false,
-        0,
-        0,
+        sliding.as_ref().and(config.sliding_window),
+        full.is_some(),
+        dim,
+        group,
     )?;
+    if packed {
+        step = step.with_packed_kv(full.as_ref(), sliding.as_ref())?;
+    }
     state.reserve_tokens(1)?;
 
     // Restore the anchor even on failure: the staged submission owns all
@@ -92,6 +113,11 @@ fn replay<B: InferenceOps>(
     token: TokenId,
     length: u64,
 ) -> Result<()> {
+    for layer in &mut state.layers {
+        if let LayerCache::Packed(layer) = layer {
+            layer.replay();
+        }
+    }
     state.sampled_id = None;
     finish_append(context, state, &[token], length, true, false)
 }
@@ -101,10 +127,147 @@ fn replay<B: InferenceOps>(
 mod tests {
     use super::*;
     use crate::sequence::executor::{
-        Rc, TokenChunk, TokenExecutor,
+        Rc, SequenceExecutor, TokenChunk, TokenExecutor,
+        prefix_task::{CopyState, Submission},
         storage::{publish, validate_storage},
-        tests::{conv_only, hybrid, ready},
+        tests::{conv_only, hybrid, ready, stack},
     };
+    use minifield_backend_cpu::CpuBackend;
+    use minifield_engine_api::KvSlot;
+
+    fn packed(window: u32) -> SequenceExecutor<CpuBackend> {
+        stack(
+            window,
+            2,
+            64,
+            144,
+            crate::KvOptions {
+                precision: crate::KvPrecision::Int8G64,
+                ..crate::KvOptions::default()
+            },
+        )
+    }
+
+    fn slots(state: &PrefixStorage<CpuBackend>) -> [&KvSlot; 2] {
+        let slot = |i: usize| match &state.layers[i] {
+            LayerCache::Packed(layer) => layer.slot(),
+            _ => panic!("expected packed attention"),
+        };
+        assert!(slot(1).same_slot(slot(4)));
+        assert!(slot(2).same_slot(slot(5)));
+        [slot(1), slot(2)]
+    }
+
+    #[test]
+    fn greedy_graph_packed_owned_decline_matches_known_append_across_wrap() {
+        for (window, rows) in [(1, 64), (5, 128)] {
+            let mut exec = packed(window);
+            let mut reference = packed(window);
+            let ids: Vec<_> = (0..rows).map(|i| i % 61).collect();
+            let mut prefix = ready(exec.prefill(TokenChunk::all(&ids)).expect("prefill"));
+            let mut control = ready(reference.prefill(TokenChunk::all(&ids)).expect("prefill"));
+            let original = slots(&prefix.storage).map(Clone::clone);
+            for _ in 0..2 {
+                let token = control.storage.sampled_id.expect("winner");
+                let before = exec.inference_work();
+                let logits = Rc::as_ptr(prefix.storage.next_logits.as_ref().expect("scores"));
+                prefix = ready(exec.append_argmax(prefix).expect("owned append"));
+                control = ready(
+                    reference
+                        .append_known(&control, TokenChunk::all(&[token]))
+                        .expect("explicit append"),
+                );
+                assert_eq!(prefix.logical_length(), control.logical_length());
+                assert_eq!(prefix.token_history(), control.token_history());
+                assert_eq!(prefix.storage.sampled_id, control.storage.sampled_id);
+                assert_eq!(
+                    logits,
+                    Rc::as_ptr(prefix.storage.next_logits.as_ref().expect("reused scores"))
+                );
+                for (old, current) in original.iter().zip(slots(&prefix.storage)) {
+                    assert!(old.same_slot(current));
+                }
+                let delta = exec.inference_work().since(before);
+                assert_eq!(
+                    (delta.forward_passes, delta.token_positions_processed),
+                    (1, 1)
+                );
+                assert_eq!(
+                    ready(exec.next_logits(&prefix).expect("logits")),
+                    ready(reference.next_logits(&control).expect("control"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn greedy_graph_packed_replay_advances_each_reserved_layer_once() {
+        let mut exec = packed(5);
+        let prefix = ready(exec.prefill(TokenChunk::all(&[1, 2])).expect("prefill"));
+        let before = exec.inference_work();
+        let mut task = Submission::new(Rc::clone(&exec.context), Some(prefix));
+        task.prepare(CopyState::Argmax, 1).expect("reserve");
+        let state = task.staged.as_mut().expect("staged");
+        let token = state.sampled_id.expect("retained sample");
+        for slot in slots(state) {
+            assert_eq!(slot.backed_rows(), 3);
+        }
+        {
+            let mut backend = task.context.borrow_backend().expect("backend");
+            assert_eq!(
+                try_step(&task.context, &mut *backend, state, &mut task.scratch).expect("decline"),
+                GreedyDecision::Declined
+            );
+        }
+        assert_eq!(exec.inference_work(), before);
+        assert_eq!(state.sampled_id, Some(token));
+        assert!(state.sampled.is_some());
+        // Exercise only replay's host accounting. CPU hasn't written row 2.
+        replay(&task.context, state, token, 3).expect("metadata");
+        assert_eq!(state.sampled_id, None);
+        assert_eq!(state.history.as_slice(), &[1, 2, token]);
+        assert_eq!(state.length, 3);
+        for (layer, &kind) in state.layers.iter().zip(&task.context.config().layers) {
+            if let LayerCache::Packed(layer) = layer {
+                assert!(layer.valid(kind, 3));
+            }
+        }
+        let delta = exec.inference_work().since(before);
+        assert_eq!(
+            (delta.forward_passes, delta.token_positions_processed),
+            (1, 1)
+        );
+    }
+
+    #[test]
+    fn greedy_graph_packed_shared_and_compatible_siblings_keep_private_outputs() {
+        let mut exec = packed(5);
+        let base = ready(exec.prefill(TokenChunk::all(&[1, 2, 3])).expect("prefill"));
+        let scores = ready(exec.next_logits(&base).expect("snapshot"));
+        let first = ready(exec.append_argmax(base.clone()).expect("shared"));
+        // The next interval is free, but the old prefix still pins both pools.
+        let logits = Rc::as_ptr(first.storage.next_logits.as_ref().expect("first scores"));
+        let next = ready(exec.append_argmax(first).expect("compatible"));
+        assert_ne!(
+            logits,
+            Rc::as_ptr(next.storage.next_logits.as_ref().expect("private scores"))
+        );
+        for (old, current) in slots(&base.storage).into_iter().zip(slots(&next.storage)) {
+            assert!(old.same_slot(current));
+        }
+        let fork = ready(exec.append_argmax(base.clone()).expect("conflicting"));
+        for (old, current) in slots(&base.storage).into_iter().zip(slots(&fork.storage)) {
+            assert!(!old.same_slot(current));
+        }
+        let fork = ready(exec.append_argmax(fork).expect("continue fork"));
+        assert_eq!(fork.token_history(), next.token_history());
+        assert_eq!(
+            ready(exec.next_logits(&next).expect("next")),
+            ready(exec.next_logits(&fork).expect("fork"))
+        );
+        assert_eq!(base.token_history(), &[1, 2, 3]);
+        assert_eq!(ready(exec.next_logits(&base).expect("snapshot")), scores);
+    }
 
     #[test]
     fn greedy_graph_records_one_append_in_place_and_releases_scratch() {

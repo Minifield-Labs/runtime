@@ -1,7 +1,6 @@
 //! Matched, synchronized CUDA qualification. Run in release mode on Linux.
-//! This model has paged attention. Both graph-requested modes check the explicit
-//! eager fallback against the corresponding direct CUDA and CPU arms. These modes
-//! report correctness and dispatch only, not graph throughput.
+//! `packed` compares greedy replay with eager CUDA using the same `Int8G64` cache.
+//! `graph` and `combined` check F32 paged fallback, not graph throughput.
 //! Memory peaks are cumulative for each model backend and separately for each
 //! projection shape's fresh backend pair, including setup, readbacks and warmup.
 #![allow(
@@ -25,10 +24,12 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::fixture::{Assets, Bound, OPS, Op, Projection, Run, finish, first, play};
+    use super::fixture::{
+        Assets, Bound, OPS, Op, Projection, Run, finish, first, play, play_observed,
+    };
     use minifield_backend_cpu::CpuBackend;
-    use minifield_backend_cuda::{CudaBackend, CudaOptions};
-    use minifield_engine_api::{InferenceOps, ResourceLimits};
+    use minifield_backend_cuda::{CudaBackend, CudaGraphStats, CudaOptions};
+    use minifield_engine_api::{InferenceOps, KvOptions, KvPrecision, ResourceLimits};
     use minifield_executor_core::session::ResidentModel;
     use serde_json::{Value, json};
     use std::{cell::RefCell, collections::BTreeMap, rc::Rc, time::Instant};
@@ -45,6 +46,7 @@ mod linux {
         Mma,
         Graph,
         Combined,
+        Packed,
     }
     impl Case {
         fn name(self) -> &'static str {
@@ -53,20 +55,21 @@ mod linux {
                 Self::Mma => "mma",
                 Self::Graph => "graph",
                 Self::Combined => "combined",
+                Self::Packed => "packed",
             }
         }
         fn options(self) -> CudaOptions {
             CudaOptions {
                 int8_decode: matches!(self, Self::Dp4a | Self::Combined),
                 int8_prefill: matches!(self, Self::Mma | Self::Combined),
-                decode_graph: matches!(self, Self::Graph | Self::Combined),
+                decode_graph: matches!(self, Self::Graph | Self::Combined | Self::Packed),
             }
         }
         fn projections(self) -> &'static [usize] {
             match self {
                 Self::Dp4a => &[1, 4],
                 Self::Mma => &[16, 47, 128, 345],
-                Self::Graph | Self::Combined => &[],
+                Self::Graph | Self::Combined | Self::Packed => &[],
             }
         }
         fn math(self) -> &'static str {
@@ -74,6 +77,7 @@ mod linux {
                 Self::Dp4a => "group-128 signed INT8 DP4A dots, F32 group accumulation, T=1..4",
                 Self::Mma => "group-128 signed INT8 m16n8k32 dots, F32 group accumulation, T>=16",
                 Self::Graph => "F32 activations, graph requested, paged KV eager fallback",
+                Self::Packed => "F32 activations, Int8G64 full and sliding KV, greedy graph replay",
                 Self::Combined => {
                     "group-128 signed INT8 DP4A and m16n8k32, graph requested, paged KV eager fallback"
                 }
@@ -100,8 +104,10 @@ mod linux {
                 Some("mma") => Case::Mma,
                 Some("graph") => Case::Graph,
                 Some("combined") => Case::Combined,
-                _ => panic!("expected --compare dp4a, mma, graph or combined"),
+                Some("packed") => Case::Packed,
+                _ => panic!("expected --compare dp4a, mma, graph, combined or packed"),
             };
+            let auto_prompt = case == Case::Packed && !flags.contains_key("--prompt");
             let mut number = |key: &str, min, max| {
                 let n: usize = flags
                     .remove(key)
@@ -111,20 +117,26 @@ mod linux {
                 assert!((min..=max).contains(&n), "out of range: {key}");
                 n
             };
+            let steps = number(
+                "--steps",
+                if case.options().decode_graph { 7 } else { 2 },
+                4095,
+            );
+            let prompt = if case == Case::Packed {
+                packed_prompt((!auto_prompt).then(|| number("--prompt", 1, 4094)), steps)
+            } else {
+                number(
+                    "--prompt",
+                    if case.options().int8_prefill { 16 } else { 1 },
+                    4094,
+                )
+            };
             let result = Self {
                 case,
                 warmups: number("--warmups", 2, 100),
                 cycles: number("--cycles", 5, 200),
-                prompt: number(
-                    "--prompt",
-                    if case.options().int8_prefill { 16 } else { 1 },
-                    4094,
-                ),
-                steps: number(
-                    "--steps",
-                    if case.options().decode_graph { 7 } else { 2 },
-                    4095,
-                ),
+                prompt,
+                steps,
             };
             assert!(
                 flags.is_empty() && result.prompt + result.steps <= 4096,
@@ -132,6 +144,23 @@ mod linux {
             );
             result
         }
+    }
+
+    fn packed_prompt(requested: Option<usize>, steps: usize) -> usize {
+        // 15 and 31 complete 64-row pages fit in one and two 2 MiB mappings.
+        // Use these bounds to choose the workload, not to count physical growth.
+        let prompt = requested.unwrap_or_else(|| {
+            if steps >= 72 {
+                890
+            } else {
+                (975 - steps).min(958)
+            }
+        });
+        assert!(
+            prompt + 1 < 960 && (962..=1984).contains(&(prompt + steps)),
+            "packed needs one growth with replay before and after"
+        );
+        prompt
     }
 
     fn distribution(mut xs: Vec<f64>) -> Value {
@@ -216,6 +245,9 @@ mod linux {
     }
     impl Arm {
         fn new(assets: &Assets, options: CudaOptions, capacity: u64) -> Self {
+            Self::with_kv(assets, options, capacity, KvOptions::default())
+        }
+        fn with_kv(assets: &Assets, options: CudaOptions, capacity: u64, kv: KvOptions) -> Self {
             let start = Instant::now();
             let gpu = CudaBackend::new_on_device_with_options(
                 21 + u64::from(options.int8_decode)
@@ -229,7 +261,7 @@ mod linux {
             let info = gpu.device_info();
             assert!((info.compute_major, info.compute_minor) >= (8, 6));
             let backend = Rc::new(RefCell::new(gpu));
-            let model = assets.load(backend.clone(), capacity);
+            let model = assets.load_with_kv(backend.clone(), capacity, kv);
             Self {
                 options,
                 backend,
@@ -283,6 +315,177 @@ mod linux {
             });
             (run, phases, proof)
         }
+    }
+
+    #[derive(Default)]
+    struct Events {
+        capture_steps: Vec<usize>,
+        growth_steps: Vec<usize>,
+        growth_bytes: u64,
+    }
+
+    impl Events {
+        fn observe(&mut self, step: usize, prior: &CudaGraphStats, now: &CudaGraphStats) {
+            if now.captures != prior.captures {
+                assert_eq!(now.captures - prior.captures, 1);
+                self.capture_steps.push(step);
+            }
+            let [full, sliding] = now.packed_physical_bytes;
+            if step == 1 {
+                // The first launch establishes the session's mapping baseline.
+                assert_eq!([full, sliding], [2 << 20; 2]);
+                return;
+            }
+            let [old_full, old_sliding] = prior.packed_physical_bytes;
+            assert_eq!(sliding, old_sliding);
+            if full != old_full {
+                self.growth_bytes += full.checked_sub(old_full).expect("full KV shrank");
+                self.growth_steps.push(step);
+            }
+        }
+    }
+
+    fn packed_run(arm: &Arm, ids: &[u32], steps: usize, inspect: bool) -> (Run, Value, Events) {
+        let requested = arm.options.decode_graph;
+        let mut events = Events::default();
+        let mut before = CudaGraphStats::default();
+        let mut after = CudaGraphStats::default();
+        let run = play_observed(&arm.model, ids, steps, inspect, |step| {
+            let gpu = arm.backend.borrow();
+            if step == 0 {
+                before = gpu.graph_stats();
+                gpu.reset_dispatch_counts();
+            } else {
+                let now = gpu.graph_stats();
+                if inspect && requested {
+                    let prior = if step == 1 { &before } else { &after };
+                    assert_eq!(now.launches - prior.launches, 1);
+                    assert_eq!(now.control_updates - prior.control_updates, 1);
+                    events.observe(step, prior, &now);
+                }
+                after = now;
+            }
+        });
+        let gpu = arm.backend.borrow();
+        let end = gpu.graph_stats();
+        let counts = gpu.dispatch_counts();
+        let launches = after.launches - before.launches;
+        let captures = after.captures - before.captures;
+        let hits = after.hits - before.hits;
+        let updates = after.control_updates - before.control_updates;
+        let direct = after.direct_launches - before.direct_launches;
+        let n = steps as u64;
+        assert_eq!(end.live_executables, 0);
+        assert_eq!(end.destroyed - before.destroyed, captures);
+        assert_eq!(counts["argmax_rows"], n);
+        assert_eq!(counts["causal_conv_fused"], n);
+        assert!(!counts.keys().any(|k| k.starts_with("int8_")));
+        if requested {
+            assert_eq!(
+                (launches, updates, captures, hits, direct),
+                (n, n, 2, n - 2, 0)
+            );
+            assert_eq!(after.live_executables, 1);
+            assert_eq!(counts["greedy_packed_gather"], n);
+            assert_eq!(counts["greedy_kv_append_int8"], 2 * n);
+            assert_eq!(counts["greedy_attention_flash_int8"], 2 * n);
+        } else {
+            assert_eq!((launches, updates, captures, hits), (0, 0, 0, 0));
+            assert!(direct > 0);
+            assert_eq!(counts["packed_gather"], n);
+            assert_eq!(counts["kv_append_int8_indirect"], 2 * n);
+            assert_eq!(counts["attention_flash_int8"], 2 * n);
+        }
+        let proof = json!({
+            "requested":requested,"launches":launches,"captures":captures,"hits":hits,
+            "control_updates":updates,"direct_launches":direct,"live_after_drop":end.live_executables
+        });
+        (run, proof, events)
+    }
+
+    fn packed_bench(args: &Args, ids: &[u32], arms: &[Arm; 2]) -> Value {
+        let steps = args.steps;
+        let (base, eager, _) = packed_run(&arms[0], ids, steps, true);
+        let (candidate, graph, events) = packed_run(&arms[1], ids, steps, true);
+        let cursor = candidate.history.len();
+        assert_eq!(cursor, ids.len() + steps);
+        assert_eq!(base.history.len(), cursor);
+        let token_mismatches = base.history[ids.len()..]
+            .iter()
+            .zip(&candidate.history[ids.len()..])
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(token_mismatches, 0);
+        let mut compared = 0;
+        let mut logit_mismatches = 0;
+        let mut max_diff = 0_f32;
+        assert_eq!(base.logits.len(), steps + 1);
+        assert_eq!(candidate.logits.len(), steps + 1);
+        for (a, b) in base.logits.iter().zip(&candidate.logits) {
+            assert_eq!((a.len(), b.len()), (128, 128));
+            for (&x, &y) in a.iter().zip(b) {
+                assert!(x.is_finite() && y.is_finite());
+                compared += 1;
+                let diff = (x - y).abs();
+                logit_mismatches += usize::from(diff > 0.);
+                max_diff = max_diff.max(diff);
+            }
+        }
+        assert_eq!(logit_mismatches, 0);
+        let wraps: Vec<_> = (1..=steps)
+            .filter(|step| (ids.len() + step - 1) % Assets::WINDOW == 0)
+            .collect();
+        assert!(!wraps.is_empty());
+        assert_eq!(events.growth_bytes, 2 << 20);
+        assert_eq!(events.growth_steps.len(), 1);
+        let growth = events.growth_steps[0];
+        assert!((3..steps).contains(&growth));
+        assert_eq!(events.capture_steps, [1, growth]);
+        let evidence = json!({
+            "default":{"graph":eager},"packed":{"graph":graph},"decoded_steps":steps,
+            "token_mismatches":token_mismatches,"compared_logits":compared,
+            "logit_mismatches":logit_mismatches,"max_logit_diff":max_diff,
+            "vocab_size":128,"cursor":cursor,"window":Assets::WINDOW,"wrap_steps":wraps,
+            "capture_steps":events.capture_steps,"growth_steps":events.growth_steps,
+            "growth_bytes":events.growth_bytes
+        });
+
+        let (warm, samples) = paired(args, |arm| {
+            let (run, proof, _) = packed_run(&arms[arm], ids, steps, false);
+            assert_eq!(run.history, base.history);
+            let decode_s = run.decode.as_secs_f64();
+            // Exclude the same two completed steps on both sides for steady rates.
+            let steady_s = run
+                .completed
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !events.capture_steps.contains(&(i + 1)))
+                .map(|(_, elapsed)| elapsed.as_secs_f64())
+                .sum::<f64>();
+            json!({
+                "decode_s":decode_s,"decode_tok_s":steps as f64 / decode_s,"graph":proof,
+                "steady_steps":steps-2,"steady_decode_tok_s":(steps-2) as f64 / steady_s
+            })
+        });
+        let mut summary = summarize(
+            args.case,
+            &samples,
+            &["decode_s", "decode_tok_s", "steady_decode_tok_s"],
+        );
+        summary["paired_packed_over_default_tok_s"] = distribution(
+            samples
+                .iter()
+                .map(|pair| {
+                    pair["packed"]["decode_tok_s"]
+                        .as_f64()
+                        .expect("packed rate")
+                        / pair["default"]["decode_tok_s"]
+                            .as_f64()
+                            .expect("eager rate")
+                })
+                .collect(),
+        );
+        json!({"correctness":evidence,"timed":true,"warmup":warm,"pairs":samples,"summary":summary})
     }
 
     // Conv in/out, FFN pair/down, attention Q/KV/O, final FFN pair/down and LM.
@@ -533,18 +736,33 @@ mod linux {
             .map(|i| u32::try_from((i * 17 + 5) % 128).expect("selector"))
             .collect();
         let capacity = (args.prompt + args.steps) as u64;
-        let assets = Assets::new(1024, 3072, &["conv", "full_attention"]);
-        let cpu = assets.load(Rc::new(RefCell::new(CpuBackend::new(3, LIMITS))), capacity);
-        let reference = play(&cpu, &ids, args.steps, true, || {});
-        drop(cpu);
-        let arms = [CudaOptions::default(), args.case.options()]
-            .map(|options| Arm::new(&assets, options, capacity));
-        let model = model_bench(&args, &ids, &arms, &reference, &assets);
+        let options = [CudaOptions::default(), args.case.options()];
+        let (arms, model) = if args.case == Case::Packed {
+            let assets = Assets::packed();
+            let kv = KvOptions {
+                precision: KvPrecision::Int8G64,
+                ..KvOptions::default()
+            };
+            let arms = options.map(|opt| Arm::with_kv(&assets, opt, capacity.max(974), kv));
+            let model = packed_bench(&args, &ids, &arms);
+            (arms, model)
+        } else {
+            let assets = Assets::new(1024, 3072, &["conv", "full_attention"]);
+            let cpu = assets.load(Rc::new(RefCell::new(CpuBackend::new(3, LIMITS))), capacity);
+            let reference = play(&cpu, &ids, args.steps, true, || {});
+            drop(cpu);
+            let arms = options.map(|opt| Arm::new(&assets, opt, capacity));
+            let model = model_bench(&args, &ids, &arms, &reference, &assets);
+            (arms, model)
+        };
         let devices=arms.each_ref().map(|arm|{let b=arm.backend.borrow();let d=b.device_info();json!({"device":d.name,"ordinal":d.ordinal,"sm":[d.compute_major,d.compute_minor],"driver":d.driver_version,"initialization_s":arm.init,"model_cumulative_peak_accounted_bytes":b.peak_accounted_bytes().expect("accounting")})});
         let transition = (args.case == Case::Mma).then(|| prefill_transition(&arms));
         drop(arms);
         let (cases, peaks) = projections(&args);
         let mut math = json!({"default":"F32 activations, existing packed kernels"});
+        if args.case == Case::Packed {
+            math["default"] = json!("F32 activations, Int8G64 full and sliding KV, eager");
+        }
         math[args.case.name()] = json!(args.case.math());
         let mut report = json!({"compare":args.case.name(),"math":math,"prompt":args.prompt,"steps":args.steps,"warmups":args.warmups,"cycles":args.cycles,"limits":{"total_bytes":LIMITS.max_total_bytes,"allocation_bytes":LIMITS.max_allocation_bytes,"pending":LIMITS.max_pending_operations},"model":model,"projections":cases});
         report[format!("devices_default_then_{}", args.case.name())] = json!(devices);
@@ -553,5 +771,43 @@ mod linux {
             report["prefill_transition_untimed"] = json!(transition);
         }
         println!("{report}");
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn packed_prompt_leaves_replay_on_both_sides_of_growth() {
+            for steps in [7, 65, 80] {
+                let prompt = packed_prompt(None, steps);
+                assert!(prompt + 1 < 960 && prompt + steps > 961);
+                assert!((prompt..prompt + steps).any(|pos| pos % Assets::WINDOW == 0));
+            }
+            assert_eq!(packed_prompt(None, 65), 910);
+            assert_eq!(packed_prompt(None, 80), 890);
+        }
+
+        #[test]
+        #[should_panic(expected = "replay before and after")]
+        fn packed_prompt_rejects_growth_on_last_step() {
+            packed_prompt(Some(896), 65);
+        }
+
+        #[test]
+        fn packed_events_use_observed_mapping_and_capture_deltas() {
+            let mut events = Events::default();
+            let mut stats = CudaGraphStats::default();
+            let mut prior = stats.clone();
+            for step in 1..=6 {
+                stats.captures += u64::from(matches!(step, 1 | 4));
+                stats.packed_physical_bytes = [if step < 4 { 2 } else { 4 } << 20, 2 << 20];
+                events.observe(step, &prior, &stats);
+                prior.clone_from(&stats);
+            }
+            assert_eq!(events.capture_steps, [1, 4]);
+            assert_eq!(events.growth_steps, [4]);
+            assert_eq!(events.growth_bytes, 2 << 20);
+        }
     }
 }

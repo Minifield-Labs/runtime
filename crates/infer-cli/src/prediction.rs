@@ -26,6 +26,7 @@ use crate::{CliError, CliOptions, InputKind, MAX_PENDING_POLLS, OutputFormat};
 #[derive(Debug, PartialEq)]
 pub enum Prediction {
     Text(GenerationResult),
+    Tokens(Vec<u32>),
     Logits(Vec<f32>),
     Classes(Vec<f32>),
     Pcm { samples: Vec<i16>, sample_rate: u32 },
@@ -34,7 +35,7 @@ pub enum Prediction {
 impl CliOptions {
     pub(super) fn mode(&self) -> Mode {
         match self.output {
-            OutputFormat::Text => Mode::Autoregressive,
+            OutputFormat::Text | OutputFormat::Tokens => Mode::Autoregressive,
             OutputFormat::Pcm | OutputFormat::Wav if self.input != InputKind::Codes => {
                 Mode::Autoregressive
             }
@@ -44,7 +45,7 @@ impl CliOptions {
 
     fn params(&self) -> Result<GenerateParams, CliError> {
         let output = match self.output {
-            OutputFormat::Text => OutputKind::Tokens,
+            OutputFormat::Text | OutputFormat::Tokens => OutputKind::Tokens,
             OutputFormat::Logits => OutputKind::Logits,
             OutputFormat::Classes => OutputKind::Classes,
             OutputFormat::Pcm | OutputFormat::Wav => OutputKind::Pcm,
@@ -73,16 +74,19 @@ impl CliOptions {
         let capabilities = model.capabilities();
         let input = match self.input {
             InputKind::Text | InputKind::Tokens => "tokens",
-            InputKind::Mel => "mel",
+            InputKind::Mel | InputKind::MelTokens => "mel",
             InputKind::Codes => "codes",
         };
         let output = match self.output {
-            OutputFormat::Text => "tokens",
+            OutputFormat::Text | OutputFormat::Tokens => "tokens",
             OutputFormat::Logits => "logits",
             OutputFormat::Classes => "classes",
             OutputFormat::Pcm | OutputFormat::Wav => "pcm",
         };
-        if !capabilities.inputs.contains(&input) || !capabilities.outputs.contains(&output) {
+        if !capabilities.inputs.contains(&input)
+            || !capabilities.outputs.contains(&output)
+            || (self.input == InputKind::MelTokens && !capabilities.inputs.contains(&"tokens"))
+        {
             return Err(CliError::Prediction(
                 "model does not declare the requested input and output",
             ));
@@ -112,8 +116,8 @@ fn parse_input(
     text: Option<&Tokenizer>,
     input: &[u8],
     measurement: &mut Measurement,
-) -> Result<InputChunk, CliError> {
-    Ok(match options.input {
+) -> Result<(InputChunk, Option<Vec<u32>>), CliError> {
+    let chunk = match options.input {
         InputKind::Text => {
             let ids = tokenizer(text)?.encode(
                 prompt(input)?,
@@ -130,8 +134,17 @@ fn parse_input(
             InputChunk::Tokens(ids)
         }
         InputKind::Mel => InputChunk::Mel(serde_json::from_slice(input)?),
+        InputKind::MelTokens => {
+            let (frames, ids): (Vec<Vec<f32>>, Vec<u32>) = serde_json::from_slice(input)?;
+            if ids.is_empty() {
+                return Err(CliError::Prediction("empty decoder prompt"));
+            }
+            measurement.input_tokens = Some(ids.len());
+            return Ok((InputChunk::Mel(frames), Some(ids)));
+        }
         InputKind::Codes => InputChunk::Codes(serde_json::from_slice(input)?),
-    })
+    };
+    Ok((chunk, None))
 }
 
 pub(super) fn predict<B: EncoderOps>(
@@ -188,14 +201,22 @@ pub(super) fn predict<B: EncoderOps>(
         })?;
         Prediction::Text(generation)
     } else {
-        let chunk = parse_input(options, text, input, measurement)?;
+        let (chunk, prompt_ids) = parse_input(options, text, input, measurement)?;
+        if prompt_ids
+            .as_ref()
+            .is_some_and(|ids| ids.iter().any(|&id| id >= model.config().vocab_size))
+        {
+            return Err(CliError::Prediction("decoder prompt ID outside vocabulary"));
+        }
         let input_ids = match &chunk {
             // The session takes ownership of the input; only a text result also returns it.
             InputChunk::Tokens(ids) if options.output == OutputFormat::Text => ids.clone(),
+            _ if options.output == OutputFormat::Text => prompt_ids.clone().unwrap_or_default(),
             _ => Vec::new(),
         };
-        start_generation(session, chunk, options.params()?, measurement)?;
+        start_generation(session, chunk, prompt_ids, options.params()?, measurement)?;
         match options.output {
+            OutputFormat::Tokens => read_tokens(session, options, eos, measurement)?,
             OutputFormat::Text => decode_text(
                 session,
                 options,
@@ -230,6 +251,7 @@ pub(super) fn predict<B: EncoderOps>(
 fn start_generation<B: EncoderOps>(
     session: &mut Session<B>,
     input: InputChunk,
+    prompt_ids: Option<Vec<u32>>,
     params: GenerateParams,
     measurement: &mut Measurement,
 ) -> Result<(), CliError> {
@@ -242,6 +264,12 @@ fn start_generation<B: EncoderOps>(
     }
     if !matches!(poll(session)?, SessionStep::Prefilled) {
         return Err(CliError::Prediction("expected a completed prefill"));
+    }
+    if let Some(ids) = prompt_ids {
+        session.prefill(InputChunk::Tokens(ids))?;
+        if !matches!(poll(session)?, SessionStep::Prefilled) {
+            return Err(CliError::Prediction("expected a completed prompt"));
+        }
     }
     if params.advance {
         measurement.prefilled(session.inference_work());
@@ -277,6 +305,38 @@ fn drain<B: EncoderOps>(
             return Ok(());
         }
     }
+}
+
+fn read_tokens<B: EncoderOps>(
+    session: &mut Session<B>,
+    options: &CliOptions,
+    eos: Option<u32>,
+    measurement: &mut Measurement,
+) -> Result<Prediction, CliError> {
+    let mut ids = Vec::new();
+    if options.max_output_tokens > 0 {
+        drain(session, |chunk| {
+            let OutputChunk::Token(id) = chunk else {
+                return Err(CliError::Prediction("expected token ID"));
+            };
+            check_size(
+                ids.len()
+                    .checked_add(1)
+                    .and_then(|n| n.checked_mul(size_of::<u32>())),
+                options.max_runtime_bytes,
+            )?;
+            ids.try_reserve(1).map_err(|_| output_limit())?;
+            ids.push(id);
+            measurement.emitted();
+            Ok(())
+        })?;
+    }
+    measurement.stop_reason = if ids.last().copied().is_some_and(|id| Some(id) == eos) {
+        "end_token"
+    } else {
+        "output_limit"
+    };
+    Ok(Prediction::Tokens(ids))
 }
 
 fn decode_text<B: EncoderOps>(
@@ -448,6 +508,11 @@ impl Prediction {
             Self::Text(generation) => output
                 .write_all(generation.text.as_bytes())
                 .map_err(write_error)?,
+            Self::Tokens(ids) => {
+                let mut buffered = io::BufWriter::new(output);
+                serde_json::to_writer(&mut buffered, ids)?;
+                return buffered.flush().map_err(write_error);
+            }
             Self::Logits(scores) | Self::Classes(scores) => {
                 let mut buffered = io::BufWriter::new(output);
                 serde_json::to_writer(&mut buffered, scores)?;

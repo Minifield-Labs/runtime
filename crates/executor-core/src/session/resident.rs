@@ -93,11 +93,13 @@ impl<B: EncoderOps> Root<B> {
                 inputs.push("pointers");
                 outputs.push("pointers");
             }
-            Self::Sequence(_) => {
+            Self::Sequence(executor) => {
                 if config.vocab_size != 0 {
                     inputs.push("tokens");
                 }
-                inputs.push("embeddings");
+                if !executor.uses_source_memory() {
+                    inputs.push("embeddings");
+                }
                 if config.num_labels.is_some() {
                     outputs.push("classes");
                 } else if config.vocab_size != 0 {
@@ -528,6 +530,8 @@ impl<B: EncoderOps> Views<B> {
         let view = match &graph.primary {
             // A restricted session never needs explicit views or classifier selectors.
             _ if limits.max_tokens < graph.capabilities.max_tokens => View::SteppedOnly,
+            // Only a stepped session can bind encoder output to the first prompt.
+            Root::Sequence(executor) if executor.uses_source_memory() => View::SteppedOnly,
             Root::Sequence(executor) if executor.config().num_labels.is_some() => {
                 View::Classifier(SequenceClassifier::from_executor(executor.fork_view())?)
             }

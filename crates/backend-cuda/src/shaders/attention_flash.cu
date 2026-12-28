@@ -195,7 +195,7 @@ __device__ __forceinline__ void attention_flash_warp_impl(
     unsigned int heads = p.v[1];
     unsigned int dimension = p.v[2];
     unsigned int kv_heads = p.v[3];
-    bool bidirectional = p.v[6] != 0u;
+    bool bidirectional = p.v[6] == 1u;
 
     // Schedule heaviest causal query tokens first to eliminate tail imbalance.
     unsigned int token = (!bidirectional && tokens > 1u) ? (tokens - 1u - blockIdx.y) : blockIdx.y;

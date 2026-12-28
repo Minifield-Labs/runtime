@@ -1,6 +1,6 @@
 //! Finite operations for complete-sequence, segment-isolated encoders.
 
-use crate::{ExecutorError, GatedShortConvSpec, GqaSpec, InferenceOps, Result};
+use crate::{ExecutorError, GatedShortConvSpec, GqaSpec, InferenceOps, Result, Shape};
 
 /// A packed sequence's nonzero segment labels. Zero marks padding.
 ///
@@ -62,6 +62,35 @@ impl EncoderSegments {
         &self.positions
     }
 
+    /// Check the channel dimensions shared by the two GLU lanes and the
+    /// depthwise kernel. Return the unpadded time-major output shape.
+    pub fn glu_convolution_shape(
+        &self,
+        projection: Shape,
+        kernel: Shape,
+        parameters: Shape,
+        epsilon: f32,
+    ) -> Result<Shape> {
+        let channels = kernel.dim(0)?;
+        let lanes = channels
+            .checked_mul(2)
+            .ok_or(ExecutorError::Overflow("GLU width"))?;
+        let time = self.ids.len() as u64;
+        if kernel.rank() != 2
+            || channels == 0
+            || kernel.dim(1)? == 0
+            || !epsilon.is_finite()
+            || epsilon <= 0.0
+            || parameters != Shape::new(&[5, channels])?
+            || projection != Shape::new(&[time, lanes])?
+        {
+            return Err(ExecutorError::InvalidShape(
+                "invalid GLU convolution geometry",
+            ));
+        }
+        Shape::new(&[time, channels])
+    }
+
     pub fn validate_tokens(&self, tokens: u64) -> Result<()> {
         if u64::try_from(self.ids.len())
             .map_err(|_| ExecutorError::Overflow("encoder segment count exceeds u64"))?
@@ -90,6 +119,26 @@ pub trait EncoderOps: InferenceOps {
         segments: &EncoderSegments,
         spec: GqaSpec,
     ) -> Result<()>;
+
+    /// Centered depthwise convolution of a GLU projection `[T,2C]`. The left
+    /// half is gated by the sigmoid of the right half before convolution.
+    /// Kernel `[C,K]` is in increasing time order. Parameters `[5,C]` contain
+    /// convolution bias, running mean, running variance, gain and offset.
+    /// Apply inference batch normalization, then `SiLU`. Masked rows are zero.
+    fn centered_glu_convolution(
+        &self,
+        output: &mut Self::Buffer,
+        projection: &Self::Buffer,
+        kernel: &Self::Buffer,
+        parameters: &Self::Buffer,
+        segments: &EncoderSegments,
+        epsilon: f32,
+    ) -> Result<()> {
+        let _ = (output, projection, kernel, parameters, segments, epsilon);
+        Err(ExecutorError::Unsupported(
+            "centered GLU convolution is unsupported",
+        ))
+    }
 
     /// `C[t] * sum_j kernel[j] * B[t+j-width/2] * V[t+j-width/2]`.
     /// Padding and other segments contribute zero. Even-width kernels use

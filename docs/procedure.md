@@ -37,6 +37,16 @@ Hosted CI covers portable checks and WASM compilation. Hardware release evidence
 
 For signed INT8 vocabulary heads, also run `cargo +1.89.0 test --locked -p minifield-executor-core --test bitplane_head -- --ignored --test-threads=1` on both a supported native Metal device and a Linux CUDA device. Require tied and independent loads, masked selection, exact split scores against serial decoding, partial verified commits and CUDA graph fallback. Use the [head benchmark](architecture.md#opt-in-signed-int8-vocabulary-heads) for matched timings.
 
+## Complete encoder and decoder check
+
+For a conditioned bundle, freeze the valid mel rows and numeric prompt from an
+independent implementation. Run `minifield-infer --input mel-tokens --output tokens`
+with an explicit generation limit. Replay the same rows and IDs as two prefills over
+the Unix socket. Compare every token including EOS and check full finite logits for
+each step against the reference. Restore once before the prompt and once after it.
+Require identical replay and verify that changing the recording with a fixed prompt
+changes scores. Measure load, encoding, prompt and steady-state decoding separately.
+
 ## Unix server gate
 
 Review the [socket protocol](serve-protocol.md) against the [version 1 schema](serve-v1.schema.json), including header offsets, lengths, flags, operation tags and payloads. Independently compare the exact schema bytes' SHA-256 with the reviewed literal in `crates/serve/tests/protocol.rs`; don't refresh the pin to clear a failure. Check that optional GGUF fields leave existing v1 requests valid without changing framing. An incompatible change needs a new version and a separate pin. The server schema is outside `contracts/`; don't change the existing contract lock for it.

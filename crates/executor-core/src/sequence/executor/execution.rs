@@ -1,6 +1,7 @@
 //! The shared layer recorder. Only sequence mixing differs between causal and
 //! complete passes. Activations are indices into the current submission's arena.
 
+mod branches;
 use super::bitplane::TokenOutput;
 use super::verification::Saved;
 use super::{
@@ -12,6 +13,7 @@ use super::{
     shape,
     storage::overwrite_cache,
 };
+use crate::sequence::weights::Branches;
 use crate::sequence::work::Pass;
 use minifield_engine_api::{DecodeBatchOps, PackedHeadSpec, VerificationStatus};
 
@@ -66,12 +68,15 @@ pub(super) const PACKED_PREFILL_ROWS: u64 = 96;
 
 type CenteredConvolution<B, Buffer> =
     fn(&B, &mut Buffer, &Buffer, &Buffer, &EncoderSegments, GatedShortConvSpec) -> Result<()>;
+type GluConvolution<B, Buffer> =
+    fn(&B, &mut Buffer, &Buffer, &Buffer, &Buffer, &EncoderSegments, f32) -> Result<()>;
 type BidirectionalAttention<B, Buffer> =
     fn(&B, &mut Buffer, &Buffer, &Buffer, &Buffer, &EncoderSegments, GqaSpec) -> Result<()>;
 
-/// Only these two operations require an encoder-capable backend. Capture them
+/// Only these operations require an encoder-capable backend. Capture them
 /// when constructing a complete task; causal-only adapters need no dummy ops.
 pub(super) struct CompleteOps<B: InferenceOps> {
+    depthwise: GluConvolution<B, B::Buffer>,
     convolution: CenteredConvolution<B, B::Buffer>,
     attention: BidirectionalAttention<B, B::Buffer>,
 }
@@ -79,6 +84,7 @@ pub(super) struct CompleteOps<B: InferenceOps> {
 impl<B: EncoderOps> CompleteOps<B> {
     pub(super) fn new() -> Self {
         Self {
+            depthwise: B::centered_glu_convolution,
             convolution: B::centered_gated_convolution,
             attention: B::bidirectional_gqa,
         }
@@ -88,6 +94,7 @@ impl<B: EncoderOps> CompleteOps<B> {
 enum Mode<'a, B: InferenceOps> {
     Causal {
         layers: &'a mut [LayerCache<B>],
+        memory: &'a mut Vec<super::MemoryLayer<B>>,
         positions: &'a [u64],
     },
     Complete {
@@ -192,6 +199,7 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
             verification: None,
             mode: Mode::Causal {
                 layers: &mut state.layers,
+                memory: &mut state.memory,
                 positions,
             },
             rows,
@@ -333,7 +341,7 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
         let normalized = self.normalize(
             residual,
             extent,
-            layer_role(0, Role::OperatorNorm),
+            self.first_norm(0),
             config.block_norm_epsilon,
         )?;
         Ok(LayerCursor {
@@ -364,18 +372,54 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
             .min(current.next_layer.saturating_add(budget));
         while current.next_layer < end {
             let index = current.next_layer;
+            let extent = shape(self.rows, hidden)?;
+            if let Branches::Expanded { ffn_scale, .. } = self.weights.branches {
+                let down = self.feed_forward(index, current.normalized, self.rows, true)?;
+                self.scratch.release(current.normalized)?;
+                (current.residual, current.normalized) = self.scaled_residual_norm(
+                    [current.residual, down],
+                    extent,
+                    ffn_scale,
+                    layer_role(index, Role::OperatorNorm),
+                    config.block_norm_epsilon,
+                )?;
+            }
             let op = match config.layers[index] {
                 LayerKind::ShortConv => self.convolution(index, current.normalized)?,
                 kind => self.attention(index, current.normalized, kind)?,
             };
             self.scratch.release(current.normalized)?;
+            let next = match self.weights.branches {
+                Branches::Standard => Role::FfnNorm,
+                Branches::Expanded { .. } => Role::ConvNorm,
+                Branches::Cross { .. } => Role::CrossNorm,
+            };
             let (mut residual, mut operand) = self.residual_norm(
                 [current.residual, op],
-                shape(self.rows, hidden)?,
+                extent,
                 layer_role(index, Role::PostOperatorNorm),
-                layer_role(index, Role::FfnNorm),
+                layer_role(index, next),
                 config.block_norm_epsilon,
             )?;
+            let extra = match self.weights.branches {
+                Branches::Standard => None,
+                Branches::Expanded { epsilon, .. } => {
+                    Some(self.depthwise(index, operand, epsilon)?)
+                }
+                Branches::Cross { kv_heads, .. } => {
+                    Some(self.cross_attention(index, operand, kv_heads)?)
+                }
+            };
+            if let Some(branch) = extra {
+                self.scratch.release(operand)?;
+                (residual, operand) = self.residual_norm(
+                    [residual, branch],
+                    extent,
+                    layer_role(index, Role::PostOperatorNorm),
+                    layer_role(index, Role::FfnNorm),
+                    config.block_norm_epsilon,
+                )?;
+            }
             current.next_layer += 1;
             let last = current.next_layer == config.layers.len();
             let rows = if last && !all_rows { 1 } else { self.rows };
@@ -383,23 +427,32 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
                 residual = last_row(self.backend, self.scratch, residual, self.rows, hidden)?;
                 operand = last_row(self.backend, self.scratch, operand, self.rows, hidden)?;
             }
-            let down = self.feed_forward(index, operand, rows)?;
+            let down = self.feed_forward(index, operand, rows, false)?;
             self.scratch.release(operand)?;
             let (next, epsilon) = if last {
                 (ModelWeightRole::EmbeddingNorm, config.norm_epsilon)
             } else {
                 (
-                    layer_role(current.next_layer, Role::OperatorNorm),
+                    self.first_norm(current.next_layer),
                     config.block_norm_epsilon,
                 )
             };
-            (current.residual, current.normalized) = self.residual_norm(
-                [residual, down],
-                shape(rows, hidden)?,
-                layer_role(index, Role::PostFfnNorm),
-                next,
-                epsilon,
-            )?;
+            (current.residual, current.normalized) = match self.weights.branches {
+                Branches::Expanded { ffn_scale, .. } => self.scaled_residual_norm(
+                    [residual, down],
+                    shape(rows, hidden)?,
+                    ffn_scale,
+                    next,
+                    epsilon,
+                )?,
+                _ => self.residual_norm(
+                    [residual, down],
+                    shape(rows, hidden)?,
+                    layer_role(index, Role::PostFfnNorm),
+                    next,
+                    epsilon,
+                )?,
+            };
         }
         if current.next_layer < config.layers.len() {
             *cursor = Some(current);
@@ -661,13 +714,10 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
             self.scratch.release(attended)?;
             attended = gated;
         }
-        let output = self.project(
-            attended,
-            shape(self.rows, u64::from(config.hidden_size))?,
-            layer_role(index, Role::OutputProjection),
-        )?;
+        let extent = shape(self.rows, u64::from(config.hidden_size))?;
+        let output = self.project(attended, extent, layer_role(index, Role::OutputProjection))?;
         self.scratch.release(attended)?;
-        Ok(output)
+        self.bias(output, extent, index, Role::OutputBias)
     }
 
     fn rotate(
@@ -734,17 +784,18 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
         self.scratch.release(key)?;
         Ok(rotated)
     }
-    fn feed_forward(&mut self, index: usize, operand: usize, rows: u64) -> Result<usize> {
-        let config = self.weights.config();
-        let extent = shape(rows, u64::from(config.effective_intermediate_size))?;
-        let hidden = shape(rows, u64::from(config.hidden_size))?;
-        let gate = layer_role(index, Role::FfnW1);
-        let up = layer_role(index, Role::FfnW3);
-        let down = layer_role(index, Role::FfnW2);
+
+    fn packed_prefill(
+        &mut self,
+        operand: usize,
+        roles: [ModelWeightRole; 3],
+        extent: Shape,
+        hidden: Shape,
+    ) -> Result<Option<usize>> {
+        let [gate, up, down] = roles;
         // Packed tiled fusion avoids computing the activation in every down tile.
         // Short-row kernels instead consume the two projection outputs directly.
-        if rows >= PACKED_PREFILL_ROWS
-            && self.weights.role_quant(gate) == self.weights.role_quant(up)
+        if self.weights.role_quant(gate) == self.weights.role_quant(up)
             && let (
                 ResolvedWeight::Packed {
                     codes: gc,
@@ -781,9 +832,40 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
                 }
             })?;
             self.scratch.release(activated)?;
-            return Ok(output);
+            return Ok(Some(output));
+        }
+        Ok(None)
+    }
+
+    fn feed_forward(
+        &mut self,
+        index: usize,
+        operand: usize,
+        rows: u64,
+        leading: bool,
+    ) -> Result<usize> {
+        let config = self.weights.config();
+        let extent = shape(rows, u64::from(config.effective_intermediate_size))?;
+        let hidden = shape(rows, u64::from(config.hidden_size))?;
+        let [gate, up, down] = if leading {
+            [Role::LeadingW1, Role::LeadingW3, Role::LeadingW2]
+        } else {
+            [Role::FfnW1, Role::FfnW3, Role::FfnW2]
+        }
+        .map(|role| layer_role(index, role));
+        if rows >= PACKED_PREFILL_ROWS
+            && let Some(out) = self.packed_prefill(operand, [gate, up, down], extent, hidden)?
+        {
+            return Ok(out);
         }
         let (gate, up) = self.project_pair(operand, extent, [gate, up])?;
+        let [gate_bias, up_bias, down_bias] = if leading {
+            [Role::LeadingBias1, Role::LeadingBias3, Role::LeadingBias2]
+        } else {
+            [Role::FfnBias1, Role::FfnBias3, Role::FfnBias2]
+        };
+        let gate = self.bias(gate, extent, index, gate_bias)?;
+        let up = self.bias(up, extent, index, up_bias)?;
         let output = match self.weights.resolve(down)? {
             ResolvedWeight::Packed { codes, scales } => {
                 compute(self.backend, self.scratch, hidden, |b, out, s| {
@@ -826,7 +908,7 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
         };
         self.scratch.release(gate)?;
         self.scratch.release(up)?;
-        Ok(output)
+        self.bias(output, hidden, index, down_bias)
     }
 }
 
@@ -1005,10 +1087,11 @@ pub(super) fn finish_append<B: InferenceOps>(
     }
     let mut work = context.work.get();
     work.record(
-        context.config(),
+        &context.weights,
         rows,
         Pass::Causal {
             base,
+            source_rows: state.source_length()?,
             all_rows: false,
             scores: produce_logits.then(|| context.weights.output_width()),
         },

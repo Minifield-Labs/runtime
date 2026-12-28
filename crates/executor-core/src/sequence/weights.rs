@@ -24,6 +24,9 @@ use crate::{
 
 pub use crate::loaders::safetensors::{detect_weight_format, parse_tensor_quantization};
 
+mod branches;
+pub(crate) use branches::Branches;
+
 const CONFIG_NAME: &str = "sequence";
 const TOKEN_EMBEDDING: &str = "model.embed_tokens";
 
@@ -67,6 +70,7 @@ pub enum ModelWeightRole {
     UntiedLmHead,
     ClassificationHead,
     EmbeddingNorm,
+    MemoryProjection,
     Layer { index: usize, role: LayerWeightRole },
 }
 
@@ -89,6 +93,74 @@ pub enum LayerWeightRole {
     PostOperatorNorm,
     PostFfnNorm,
     AttentionGate,
+    LeadingNorm,
+    LeadingW1,
+    LeadingW2,
+    LeadingW3,
+    LeadingBias1,
+    LeadingBias2,
+    LeadingBias3,
+    FfnBias1,
+    FfnBias2,
+    FfnBias3,
+    OutputBias,
+    ConvNorm,
+    ConvInBias,
+    ConvOutBias,
+    ConvParameters,
+    CrossNorm,
+    CrossQueryNorm,
+    CrossKeyNorm,
+    CrossQuery,
+    CrossKey,
+    CrossValue,
+    CrossOutput,
+}
+
+impl LayerWeightRole {
+    fn suffix(self) -> &'static str {
+        match self {
+            LayerWeightRole::ConvKernel => "conv.kernel",
+            LayerWeightRole::ConvInProjection => "conv.in_projection",
+            LayerWeightRole::ConvOutProjection => "conv.out_projection",
+            LayerWeightRole::QueryNorm => "attention.q_norm",
+            LayerWeightRole::KeyNorm => "attention.k_norm",
+            LayerWeightRole::QueryProjection => "attention.q_projection",
+            LayerWeightRole::KeyProjection => "attention.k_projection",
+            LayerWeightRole::ValueProjection => "attention.v_projection",
+            LayerWeightRole::OutputProjection => "attention.out_projection",
+            LayerWeightRole::AttentionGate => "attention.gate_projection",
+            LayerWeightRole::LeadingNorm => "leading_norm.weight",
+            LayerWeightRole::LeadingW1 => "leading_ffn.w1.weight",
+            LayerWeightRole::LeadingW2 => "leading_ffn.w2.weight",
+            LayerWeightRole::LeadingW3 => "leading_ffn.w3.weight",
+            LayerWeightRole::LeadingBias1 => "leading_ffn.w1.bias",
+            LayerWeightRole::LeadingBias2 => "leading_ffn.w2.bias",
+            LayerWeightRole::LeadingBias3 => "leading_ffn.w3.bias",
+            LayerWeightRole::FfnBias1 => "feed_forward.w1.bias",
+            LayerWeightRole::FfnBias2 => "feed_forward.w2.bias",
+            LayerWeightRole::FfnBias3 => "feed_forward.w3.bias",
+            LayerWeightRole::OutputBias => "self_attn.out_proj.bias",
+            LayerWeightRole::ConvNorm => "conv_norm.weight",
+            LayerWeightRole::ConvInBias => "conv.in_proj.bias",
+            LayerWeightRole::ConvOutBias => "conv.out_proj.bias",
+            LayerWeightRole::ConvParameters => "conv.parameters",
+            LayerWeightRole::CrossNorm => "cross_norm.weight",
+            LayerWeightRole::CrossQueryNorm => "cross_attn.q_norm.weight",
+            LayerWeightRole::CrossKeyNorm => "cross_attn.k_norm.weight",
+            LayerWeightRole::CrossQuery => "cross_attn.q_proj.weight",
+            LayerWeightRole::CrossKey => "cross_attn.k_proj.weight",
+            LayerWeightRole::CrossValue => "cross_attn.v_proj.weight",
+            LayerWeightRole::CrossOutput => "cross_attn.out_proj.weight",
+            LayerWeightRole::FfnW1 => "ffn.w1",
+            LayerWeightRole::FfnW2 => "ffn.w2",
+            LayerWeightRole::FfnW3 => "ffn.w3",
+            LayerWeightRole::FfnNorm => "ffn_norm",
+            LayerWeightRole::OperatorNorm => "operator_norm",
+            LayerWeightRole::PostOperatorNorm => "post_operator_norm",
+            LayerWeightRole::PostFfnNorm => "post_ffn_norm",
+        }
+    }
 }
 
 impl ModelWeightRole {
@@ -108,26 +180,9 @@ impl ModelWeightRole {
             Self::UntiedLmHead => "untied_lm_head",
             Self::ClassificationHead => "classification_head",
             Self::EmbeddingNorm => "embedding_norm",
+            Self::MemoryProjection => "memory_projection",
             Self::Layer { index, role } => {
-                let suffix = match role {
-                    LayerWeightRole::ConvKernel => "conv.kernel",
-                    LayerWeightRole::ConvInProjection => "conv.in_projection",
-                    LayerWeightRole::ConvOutProjection => "conv.out_projection",
-                    LayerWeightRole::QueryNorm => "attention.q_norm",
-                    LayerWeightRole::KeyNorm => "attention.k_norm",
-                    LayerWeightRole::QueryProjection => "attention.q_projection",
-                    LayerWeightRole::KeyProjection => "attention.k_projection",
-                    LayerWeightRole::ValueProjection => "attention.v_projection",
-                    LayerWeightRole::OutputProjection => "attention.out_projection",
-                    LayerWeightRole::AttentionGate => "attention.gate_projection",
-                    LayerWeightRole::FfnW1 => "ffn.w1",
-                    LayerWeightRole::FfnW2 => "ffn.w2",
-                    LayerWeightRole::FfnW3 => "ffn.w3",
-                    LayerWeightRole::FfnNorm => "ffn_norm",
-                    LayerWeightRole::OperatorNorm => "operator_norm",
-                    LayerWeightRole::PostOperatorNorm => "post_operator_norm",
-                    LayerWeightRole::PostFfnNorm => "post_ffn_norm",
-                };
+                let suffix = role.suffix();
                 return format!("{prefix}layer.{index}.{suffix}");
             }
         };
@@ -154,6 +209,7 @@ struct PlannedRole {
 /// Exact physical inventory derived from one validated component.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelWeightPlan {
+    pub(crate) branches: Branches,
     config: SequenceModelConfig,
     format: WeightFormat,
     plan: WeightPlan,
@@ -322,17 +378,19 @@ impl ModelWeightPlan {
         format: WeightFormat,
         overrides: &HashMap<String, WeightFormat>,
     ) -> Result<Self> {
-        Self::build(config, prefix, format, overrides, true)
+        Self::build(config, prefix, format, overrides, true, Branches::Standard)
     }
 
-    fn build(
+    pub(crate) fn build(
         config: SequenceModelConfig,
         prefix: &str,
         format: WeightFormat,
         overrides: &HashMap<String, WeightFormat>,
         with_output: bool,
+        branches: Branches,
     ) -> Result<Self> {
         config.validate()?;
+        branches.validate(&config, format)?;
         if !prefix.is_empty() && !prefix.ends_with('.') {
             return Err(ExecutorError::InvalidArgument(
                 "component prefix must end with a dot",
@@ -364,6 +422,14 @@ impl ModelWeightPlan {
         )?;
         for (index, kind) in config.layers.iter().copied().enumerate() {
             inventory.layer(&config, index, kind)?;
+            inventory.branches(&config, index, branches)?;
+        }
+        if let Branches::Cross { source_width, .. } = branches {
+            inventory.add(
+                ModelWeightRole::MemoryProjection,
+                "model.memory_proj",
+                &[hidden, u64::from(source_width)],
+            )?;
         }
         if let Some(classes) = config.num_labels {
             inventory.add(
@@ -372,7 +438,14 @@ impl ModelWeightPlan {
                 &[u64::from(classes), hidden],
             )?;
         }
+        if branches != Branches::Standard && inventory.roles.values().any(|r| r.format.is_packed())
+        {
+            return Err(ExecutorError::Unsupported(
+                "additional branches require dense weights",
+            ));
+        }
         Ok(Self {
+            branches,
             config,
             format,
             plan: WeightPlan {
@@ -393,7 +466,7 @@ impl ModelWeightPlan {
                 "pointer backbone requires token embeddings and no classifier",
             ));
         }
-        Self::build(config, "", format, overrides, false)
+        Self::build(config, "", format, overrides, false, Branches::Standard)
     }
 
     pub(super) fn add_pointer_projection(&mut self, role: &str, width: u32) -> Result<()> {
@@ -520,6 +593,7 @@ impl ModelWeightPlan {
             );
         }
         Ok(ModelTypedWeights {
+            branches: self.branches,
             config: self.config.clone(),
             format: self.format,
             has_packed: self.has_packed(),
@@ -962,6 +1036,7 @@ struct BoundRole {
 
 #[derive(Debug)]
 pub struct ModelTypedWeights<Buffer> {
+    pub(crate) branches: Branches,
     config: SequenceModelConfig,
     format: WeightFormat,
     has_packed: bool,

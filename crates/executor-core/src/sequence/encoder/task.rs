@@ -245,7 +245,7 @@ impl<B: EncoderOps> PointerTask<B> {
             )?;
             let mut work = self.context.work.get();
             work.record(
-                &weights.config().backbone,
+                weights.backbone(),
                 input.token_ids.len() as u64,
                 Pass::Complete {
                     segments: &input.segments,

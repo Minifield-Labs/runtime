@@ -198,7 +198,7 @@ impl CpuBackend {
         )
     }
 
-    fn elementwise(
+    pub(super) fn elementwise(
         &self,
         output: &mut CpuBuffer,
         left: &CpuBuffer,

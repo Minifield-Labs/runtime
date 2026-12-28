@@ -139,6 +139,45 @@ For example, `{"audio":{"sequence":{"use_cache":false}}}` supplies only a missin
 
 Consecutive mel chunks continue one segment. A downsampler may revise its last incomplete stride; a complete encoder can revisit its segment. Changing modality or advancing generation seals that segment.
 
+### Conditioned generation
+
+A dense SafeTensors bundle can use a complete audio sequence as immutable source memory
+for a separate causal vocabulary decoder. CPU and native CUDA support these branches.
+Both stacks use pre-normalized attention layers. Existing bundles keep their original
+topology when the optional objects are absent.
+
+- Set `audio.sequence.use_cache` to `false`. Its optional `expanded_block` object requires
+  a positive integer `kernel_size` and positive finite `batch_norm_eps` and `ffn_residual_scale`.
+  Each block runs a leading SwiGLU, self-attention, a centered GLU convolution and the
+  usual SwiGLU, in that order. Each has a pre-norm and residual. Both feed-forward
+  residuals use the declared scale. Other residuals use unit scale.
+- Under each `audio.sequence.model.layers.i.` prefix, `leading_norm.weight` and
+  `conv_norm.weight` have encoder width `A`. `leading_ffn` has the same three weight
+  shapes as `feed_forward`. Both also have output-width biases for each projection.
+  `self_attn.out_proj` has a bias. `conv.in_proj` and `conv.out_proj` have weights
+  `[2A,A]` and `[A,A]` and biases. Split the first projection in half and multiply the
+  first half by the sigmoid of the second. `conv.conv.weight` is `[A,1,K]` in increasing
+  time order, with tap `floor(K/2)` at the current frame. Pad with zeros at segment
+  boundaries. `conv.parameters` is `[5,A]` in order of depthwise bias, running mean,
+  running variance, gain and offset. Apply evaluation batch norm then SiLU before the
+  output projection.
+- Set root `cross_attention.source_width` to the audio output width `S`, replacing `H`
+  as the target of the optional audio projector. `model.memory_proj.weight` is `[H,S]`.
+  The positive `cross_attention.num_key_value_heads` must divide the decoder query
+  head count. Let `Q` and `V` be the query and cross KV head counts times head width `D`.
+  Each `model.layers.i.` adds `cross_norm.weight` `[H]` and a `cross_attn.` group with
+  `q_proj.weight` `[Q,H]`, `k_proj.weight` and `v_proj.weight` `[V,H]`, `out_proj.weight`
+  `[H,Q]` and `q_norm.weight` and `k_norm.weight` `[D]`. After the self-attention
+  residual, normalize, attend over all source rows using per-head RMS-normalized
+  queries and keys without rotary positions, then add the result before the FFN.
+  Cross attention requires F32 caches and excludes prediction and codec components.
+
+Prefill mel, then a nonempty token prompt. Source rows count toward the session limit,
+while decoder positions start at zero. The first prompt builds each layer's source
+K/V once. Appends and snapshots share immutable K/V within that source. Prompt-only
+prefix sharing is disabled. Restore a pre-prompt snapshot or open a new session to
+change the recording. The host supplies waveform preprocessing and prompt conventions.
+
 ### Code prediction
 
 `predictor` declares `codebook_count` (`K`), its own `vocab_size` (`V`), `eos_code` (`E < V`), `reveal_schedule` and a complete `sequence` of width `U` and capacity at least `K`. Positive reveal counts must sum to `K`. The sequence is noncausal (`use_cache: false` if specified).

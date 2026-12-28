@@ -21,6 +21,52 @@ mod kv;
 mod shared_prefix;
 
 #[test]
+fn conditioned_prefix_keeps_source_private_through_cancel_and_restore() {
+    let fixture = Fixture::text().conditioned();
+    let mut invalid = fixture.clone();
+    invalid.config["audio"]["sequence"]["use_cache"] = json!(true);
+    assert!(load(invalid.source()).is_err());
+
+    let model = load(fixture.source()).expect("conditioned decoder");
+    let prompt = || InputChunk::Tokens(vec![1, 2]);
+    let a = vec![0.2, -0.3, 1.0, 0.5, 0.1, -0.8];
+    let b = vec![1.0, 0.5, 0.1, -0.8, 0.2, -0.3];
+    let mut stream = open(&model);
+    assert!(stream.executor_mut().is_err());
+    assert!(stream.prefill(prompt()).is_err());
+    prefill(&mut stream, InputChunk::Mel(vec![a.clone()]));
+    prefill(&mut stream, InputChunk::Mel(vec![b.clone()]));
+    let source = stream.snapshot().expect("source");
+    let target = stream.inference_work().forward_passes + 1;
+    stream.prefill(prompt()).expect("stage memory");
+    pending_until_pass(&mut stream, target);
+    stream.cancel().expect("discard prepared memory");
+    assert_eq!(stream.position(), 2);
+    prefill(&mut stream, prompt());
+    let cached = stream.snapshot().expect("cached source");
+    let first = peek(&mut stream);
+    assert_eq!(stream.position(), 4);
+    assert!(stream.prefill(InputChunk::Mel(vec![b.clone()])).is_err());
+    let sampled = token(&mut stream, Sampling::default());
+    let second = peek(&mut stream);
+
+    let mut other = open(&model);
+    prefill(&mut other, InputChunk::Mel(vec![b.clone(), b.clone()]));
+    prefill(&mut other, prompt());
+    assert_ne!(first, peek(&mut other));
+    let mut whole = open(&model);
+    prefill(&mut whole, InputChunk::Mel(vec![a, b]));
+    prefill(&mut whole, prompt());
+    assert_eq!(first, peek(&mut whole));
+    stream.restore(source).expect("restore before prompt");
+    prefill(&mut stream, prompt());
+    assert_eq!(first, peek(&mut stream));
+    stream.restore(cached).expect("restore projected memory");
+    assert_eq!(sampled, token(&mut stream, Sampling::default()));
+    assert_eq!(second, peek(&mut stream));
+}
+
+#[test]
 fn cow_checkpoint_last_hidden_row_views_the_owned_output() {
     let rows = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
     let last = rows[3..].as_ptr();

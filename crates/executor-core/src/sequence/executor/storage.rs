@@ -31,6 +31,27 @@ pub(super) fn validate_storage<B: InferenceOps>(
 ) -> Result<()> {
     let config = context.config();
     state.next_logits.validate(context)?;
+    if let crate::sequence::weights::Branches::Cross { kv_heads, .. } = context.weights.branches {
+        let width = u64::from(kv_heads) * u64::from(config.head_dim);
+        let rows = state
+            .memory
+            .first()
+            .ok_or(ExecutorError::InvalidShape("missing source memory"))?[0]
+            .shape
+            .dim(0)?;
+        let expected = shape(rows, width)?;
+        if rows == 0
+            || rows > context.limits.max_logical_tokens
+            || state.memory.len() != config.layers.len()
+            || state
+                .memory
+                .iter()
+                .flatten()
+                .any(|tensor| tensor.shape != expected)
+        {
+            return Err(ExecutorError::InvalidShape("invalid source memory"));
+        }
+    }
     let tokens = u64::try_from(state.history.len())
         .map_err(|_| ExecutorError::Overflow("prefix history exceeds u64"))?;
     if state.length > context.limits.max_logical_tokens
@@ -168,6 +189,7 @@ pub(super) fn allocate_empty<B: InferenceOps>(
         }
     }
     Ok(PrefixStorage {
+        memory: Vec::new(),
         length: 0,
         history: Rc::default(),
         continuous: false,
@@ -211,6 +233,7 @@ pub(super) fn allocate_branch_storage<B: InferenceOps>(
         });
     }
     Ok(PrefixStorage {
+        memory: source.memory.clone(),
         length: source.length,
         history: Rc::clone(&source.history),
         continuous: source.continuous,

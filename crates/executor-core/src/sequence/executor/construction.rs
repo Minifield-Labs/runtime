@@ -7,6 +7,7 @@ use super::{
     SequenceExecutionOptions, SequenceExecutor, SequenceLut2Mode, SequenceModelConfig,
     SequencePrefix, TokenChoiceExecutor, TokenChunk, TokenId, WeightFormat, layer_role,
 };
+use crate::sequence::weights::Branches;
 use minifield_engine_api::{BackendCapabilities, DType, OperationKind as Op};
 
 impl<B: minifield_engine_api::DecodeBatchOps> SequenceExecutor<B> {
@@ -14,16 +15,21 @@ impl<B: minifield_engine_api::DecodeBatchOps> SequenceExecutor<B> {
     /// row. Packed causal KV operations report only whole-batch failures.
     #[must_use]
     pub fn supports_batched_verification(&self) -> bool {
-        self.context.kv.precision == crate::KvPrecision::F32
-            || self
-                .config()
-                .layers
-                .iter()
-                .all(|kind| *kind == LayerKind::ShortConv)
+        !self.uses_source_memory()
+            && (self.context.kv.precision == crate::KvPrecision::F32
+                || self
+                    .config()
+                    .layers
+                    .iter()
+                    .all(|kind| *kind == LayerKind::ShortConv))
     }
 }
 
 impl<B: InferenceOps> SequenceExecutor<B> {
+    pub(crate) fn uses_source_memory(&self) -> bool {
+        matches!(self.context.weights.branches, Branches::Cross { .. })
+    }
+
     pub fn new(
         backend: B,
         weights: ModelTypedWeights<B::Buffer>,
@@ -520,6 +526,30 @@ fn validate_kernels<B: InferenceOps>(
         weights,
     };
     kernels.require(Op::RowRmsNorm)?;
+    match weights.branches {
+        Branches::Standard => {}
+        Branches::Cross { kv_heads, .. } => {
+            kernels.require(Op::CrossAttention)?;
+            kernels.project(ModelWeightRole::MemoryProjection)?;
+            if let Some(rows) = causal_capacity {
+                kernels.cache(
+                    Op::CrossAttention,
+                    rows,
+                    u64::from(kv_heads) * u64::from(config.head_dim),
+                )?;
+            }
+            if packed {
+                return Err(ExecutorError::Unsupported(
+                    "cross attention requires F32 caches",
+                ));
+            }
+        }
+        Branches::Expanded { .. } => {
+            for op in [Op::ScaledAdd, Op::CenteredGluConvolution, Op::AddBias] {
+                kernels.require(op)?;
+            }
+        }
+    }
     weights.buffer_for(ModelWeightRole::EmbeddingNorm)?;
     if config.vocab_size > 0
         && weights

@@ -166,6 +166,43 @@ impl Fixture {
         self
     }
 
+    pub fn conditioned(mut self) -> Self {
+        let mut encoder = self.sequence("audio.sequence.", 6, false);
+        encoder["use_cache"] = json!(false);
+        encoder["expanded_block"] = json!({
+            "kernel_size":3, "batch_norm_eps":1e-5, "ffn_residual_scale":0.5
+        });
+        self.config["audio"] = json!({"mel_bins":6, "sequence":encoder});
+        self.config["cross_attention"] = json!({"source_width":6,"num_key_value_heads":1});
+        self.tensor("model.memory_proj.weight", &[4, 6]);
+        for name in ["cross_norm", "cross_attn.q_norm", "cross_attn.k_norm"] {
+            self.tensor(&format!("model.layers.0.{name}.weight"), &[4]);
+        }
+        for name in ["q_proj", "k_proj", "v_proj", "out_proj"] {
+            self.tensor(&format!("model.layers.0.cross_attn.{name}.weight"), &[4, 4]);
+        }
+        let stem = "audio.sequence.model.layers.0";
+        for name in [
+            "leading_norm.weight",
+            "conv_norm.weight",
+            "self_attn.out_proj.bias",
+        ] {
+            self.tensor(&format!("{stem}.{name}"), &[6]);
+        }
+        for matrix in ["w1", "w2", "w3"] {
+            self.linear(&format!("{stem}.leading_ffn.{matrix}"), 6, 6);
+            self.tensor(&format!("{stem}.feed_forward.{matrix}.bias"), &[6]);
+        }
+        self.linear(&format!("{stem}.conv.in_proj"), 12, 6);
+        self.linear(&format!("{stem}.conv.out_proj"), 6, 6);
+        self.tensor(&format!("{stem}.conv.conv.weight"), &[6, 1, 3]);
+        self.tensors.insert(
+            format!("{stem}.conv.parameters"),
+            (vec![5, 6], vec![1.; 30]),
+        );
+        self
+    }
+
     pub fn audio(mut self) -> Self {
         let sequence = self.sequence("audio.sequence.", 4, true);
         self.config["audio"] = json!({

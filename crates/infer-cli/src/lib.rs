@@ -58,12 +58,14 @@ pub enum InputKind {
     Text,
     Tokens,
     Mel,
+    MelTokens,
     Codes,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OutputFormat {
     Text,
+    Tokens,
     Logits,
     Classes,
     Pcm,
@@ -353,9 +355,10 @@ fn parse_input_kind(value: &str) -> Result<InputKind, CliError> {
         "text" => Ok(InputKind::Text),
         "tokens" => Ok(InputKind::Tokens),
         "mel" => Ok(InputKind::Mel),
+        "mel-tokens" => Ok(InputKind::MelTokens),
         "codes" => Ok(InputKind::Codes),
         _ => Err(CliError::Usage(
-            "--input must be text, tokens, mel or codes".into(),
+            "--input must be text, tokens, mel, mel-tokens or codes".into(),
         )),
     }
 }
@@ -363,12 +366,13 @@ fn parse_input_kind(value: &str) -> Result<InputKind, CliError> {
 fn parse_output_format(value: &str) -> Result<OutputFormat, CliError> {
     match value {
         "text" => Ok(OutputFormat::Text),
+        "tokens" => Ok(OutputFormat::Tokens),
         "logits" => Ok(OutputFormat::Logits),
         "classes" => Ok(OutputFormat::Classes),
         "pcm" => Ok(OutputFormat::Pcm),
         "wav" => Ok(OutputFormat::Wav),
         _ => Err(CliError::Usage(
-            "--output must be text, logits, classes, pcm or wav".into(),
+            "--output must be text, tokens, logits, classes, pcm or wav".into(),
         )),
     }
 }
@@ -392,7 +396,7 @@ pub const fn help_text() -> &'static str {
     "Usage: minifield-infer (--model-dir DIR | --gguf FILE [--companion FILE [--companion-config FILE]])\n\
      [--backend cpu|cuda|cuda:N]\n\
      [--kernel-cache DIR [--kernel-cache-max-mb N]]\n\
-     [--repack-int8 true|false] [--input text|tokens|mel|codes] [--output text|logits|classes|pcm|wav]\n\
+     [--repack-int8 true|false] [--input text|tokens|mel|mel-tokens|codes] [--output text|tokens|logits|classes|pcm|wav]\n\
      [--bos true|false] [--max-output-tokens N] [--max-context-tokens N]\n\
      [--max-prompt-bytes N] [--max-asset-bytes N] [--max-runtime-bytes N]\n\n\
 Or: minifield-infer --clear-kernel-cache DIR\n\
@@ -402,7 +406,7 @@ Repacking is opt-in and GGUF-only. The asset limit covers both GGUF files plus o
 Text input or output requires tokenizer/tokenizer.json in DIR or beside the primary GGUF.\n\
 Default text to text requires explicit BOS and both token limits. Reads strict UTF-8 through EOF; no template or newline.\n\
 Other modes default to no BOS, one generated step and at most 512 context positions. BOS is text input only.\n\
-JSON stdin: tokens [id,...], mel [[feature,...],...], codes [[index,...],...] in time order.\n\
+JSON stdin: tokens [id,...], mel [[feature,...],...], mel-tokens [mel,tokens], codes [[index,...],...] in time order.\n\
 Logits/classes are raw last-position JSON score arrays. PCM is mono signed 16-bit little endian; WAV adds a header.\n\
 Output limits count generated tokens or predicted frames, not one-shot scores or directly supplied code frames.\n\
 Byte defaults: stdin 4 MiB, assets 512 MiB, runtime 2 GiB. Runtime must cover the asset limit.\n\

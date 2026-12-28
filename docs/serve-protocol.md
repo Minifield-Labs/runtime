@@ -146,6 +146,12 @@ Send exactly one of these fields. Arrays and rows are nonempty; matrices are rec
 | Codes | `{"codes":[[0,1],[2,3]]}` | u32 codebook IDs per frame |
 | Pointers | Example below | One complete segmented input |
 
+For [conditioned generation](architecture.md#conditioned-generation), send one or more
+`mel` prefills followed by a `tokens` prefill on the same session. Wait for each terminal.
+Tokens require a source, and generation requires the decoder prompt. Further mel is
+rejected once the prompt commits. The context limit counts both encoded frames and
+decoder tokens. A snapshot from before the prompt can be reused with a new prompt.
+
 ```json
 {"pointers":{
   "token_ids":[4,7,3,2,5,0],

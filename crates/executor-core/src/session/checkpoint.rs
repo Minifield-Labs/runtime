@@ -33,5 +33,7 @@ pub(super) struct FrozenStatePayload {
     pub pointer: Option<Arc<PointerOutput>>,
     pub history: Arc<Vec<Vec<u32>>>,
     pub queue: Arc<Vec<Vec<u32>>>,
+    // Complete source features persist until the first prompt commits its K/V memory.
+    pub source_rows: Option<Arc<Vec<f32>>>,
     pub mel_frames: Option<Arc<Vec<Vec<f32>>>>,
 }

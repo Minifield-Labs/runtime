@@ -37,7 +37,53 @@ impl EncoderOps for CudaBackend {
         Self::distinct(output, &[query, key, value])?;
         let staged = self.stage_u32(segments.ids())?;
         self.attention(
-            output, query, key, value, &staged, tokens, tokens, 0, spec, true,
+            output,
+            query,
+            key,
+            value,
+            &staged,
+            tokens,
+            tokens,
+            0,
+            spec,
+            crate::operations::AttentionMode::Segmented,
+        )
+    }
+
+    fn centered_glu_convolution(
+        &self,
+        output: &mut CudaBuffer,
+        projection: &CudaBuffer,
+        kernel: &CudaBuffer,
+        parameters: &CudaBuffer,
+        segments: &EncoderSegments,
+        epsilon: f32,
+    ) -> Result<()> {
+        for buf in [projection, kernel, parameters] {
+            self.check(buf, DType::F32)?;
+            p(buf.descriptor.layout.shape().element_count()?)?;
+        }
+        let filter = kernel.descriptor.layout.shape();
+        let shape = segments.glu_convolution_shape(
+            projection.descriptor.layout.shape(),
+            filter,
+            parameters.descriptor.layout.shape(),
+            epsilon,
+        )?;
+        let taps = filter.dim(1)?;
+        self.output(output, shape)?;
+        let time = shape.dim(0)?;
+        let h = shape.dim(1)?;
+        Self::distinct(output, &[projection, kernel, parameters])?;
+        if time == 0 {
+            return Ok(());
+        }
+        let staged = self.stage_u32(segments.ids())?;
+        self.device.dispatch(
+            Kernel::CenteredGluConv,
+            &[output, projection, kernel, parameters, &staged],
+            &[p(time)?, p(h)?, p(taps)?, epsilon.to_bits()],
+            product(time, h)?,
         )
     }
 

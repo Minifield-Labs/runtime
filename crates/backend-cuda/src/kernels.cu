@@ -20,6 +20,11 @@ __device__ __forceinline__ bool cuda_isfinite(float x) {
 __device__ __forceinline__ float silu_fn(float x) { return x / (1.0f + expf(-x)); }
 __device__ __forceinline__ float sigmoid_fn(float x) { return 1.0f / (1.0f + expf(-x)); }
 
+// Canonical matrices may span more than 4 GiB even when each dimension fits u32.
+__device__ constexpr unsigned long long row_offset(unsigned int row, unsigned int stride) {
+    return static_cast<unsigned long long>(row) * stride;
+}
+
 // Formats: 0 = 4 ternary codes/byte (LSB first), 1 = 2 NF4 codes/byte,
 // 2 = signed two's-complement INT8. All use one scale per 128 weights.
 __device__ __forceinline__ float decode_weight(
@@ -134,7 +139,7 @@ extern "C" __global__ void argmax_rows(
     bool masked = p.v[2] != 0u;
     for (unsigned int column = 0u; column < width; column++) {
         if (masked && !(mask[column / 32u] & (1u << (column % 32u)))) continue;
-        float value = in[row * width + column];
+        float value = in[row_offset(row, width) + column];
         if (!cuda_isfinite(value)) {
             out[row] = cuda_nan();
             return;
@@ -178,16 +183,16 @@ __device__ __forceinline__ void packed_gather_impl(
     const float* ids,
     Params p
 ) {
-    unsigned int index = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long index = row_offset(blockIdx.x, blockDim.x) + threadIdx.x;
     unsigned int width = p.v[1];
     unsigned int format = p.v[3];
     unsigned int per_byte = (format == 0u) ? 4u : ((format == 1u) ? 2u : 1u);
     unsigned int bytes_per_row = width / per_byte;
-    if (index >= p.v[0] * bytes_per_row) return;
+    if (index >= row_offset(p.v[0], bytes_per_row)) return;
     unsigned int out_row = index / bytes_per_row;
     unsigned int byte_col = index % bytes_per_row;
     unsigned int col_base = byte_col * per_byte;
-    float* dst = out + out_row * width + col_base;
+    float* dst = out + row_offset(out_row, width) + col_base;
 
     float raw = ids[out_row];
     if (!cuda_isfinite(raw) || raw < 0.0f || raw >= 4294967296.0f) {
@@ -199,8 +204,8 @@ __device__ __forceinline__ void packed_gather_impl(
         for (unsigned int c = 0u; c < per_byte; c++) dst[c] = cuda_nan();
         return;
     }
-    unsigned char packed = codes[src_row * bytes_per_row + byte_col];
-    float scale = scales[src_row * (width / 128u) + col_base / 128u];
+    unsigned char packed = codes[row_offset(src_row, bytes_per_row) + byte_col];
+    float scale = scales[row_offset(src_row, width / 128u) + col_base / 128u];
     if (format == 0u) {
         dst[0] = static_cast<float>(static_cast<int>(packed & 3u) - 1) * scale;
         dst[1] = static_cast<float>(static_cast<int>((packed >> 2u) & 3u) - 1) * scale;

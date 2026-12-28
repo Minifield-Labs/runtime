@@ -13,7 +13,9 @@ pub(super) fn try_step<B: InferenceOps>(
     state: &mut PrefixStorage<B>,
     scratch: &mut Scratch<B::Buffer>,
 ) -> Result<GreedyDecision> {
-    if state.next_logits.is_none() {
+    // Split projections and tied gathers don't support graph recording,
+    // including after a verified commit that materialized full logits.
+    if context.weights.has_prepared_head() || state.next_logits.as_ref().is_none() {
         return Ok(GreedyDecision::Declined);
     }
     let length = context.checked_length(state.length, 1)?;
@@ -95,7 +97,7 @@ fn record<B: InferenceOps>(
         state,
         &[token],
         TokenIds::Device(sampled),
-        true,
+        super::bitplane::TokenOutput::Greedy,
         scratch,
     )?;
     let logits = state
@@ -134,6 +136,7 @@ mod tests {
     };
     use minifield_backend_cpu::CpuBackend;
     use minifield_engine_api::KvSlot;
+    use std::ptr::from_ref;
 
     fn packed(window: u32) -> SequenceExecutor<CpuBackend> {
         stack(
@@ -170,7 +173,7 @@ mod tests {
             for _ in 0..2 {
                 let token = control.storage.sampled_id.expect("winner");
                 let before = exec.inference_work();
-                let logits = Rc::as_ptr(prefix.storage.next_logits.as_ref().expect("scores"));
+                let logits = from_ref(prefix.storage.next_logits.as_ref().expect("scores"));
                 prefix = ready(exec.append_argmax(prefix).expect("owned append"));
                 control = ready(
                     reference
@@ -182,7 +185,7 @@ mod tests {
                 assert_eq!(prefix.storage.sampled_id, control.storage.sampled_id);
                 assert_eq!(
                     logits,
-                    Rc::as_ptr(prefix.storage.next_logits.as_ref().expect("reused scores"))
+                    from_ref(prefix.storage.next_logits.as_ref().expect("reused scores"))
                 );
                 for (old, current) in original.iter().zip(slots(&prefix.storage)) {
                     assert!(old.same_slot(current));
@@ -203,6 +206,14 @@ mod tests {
     #[test]
     fn greedy_graph_packed_replay_advances_each_reserved_layer_once() {
         let mut exec = packed(5);
+        let mut reference = packed(5);
+        let control = ready(
+            reference
+                .prefill(TokenChunk::all(&[1, 2]))
+                .expect("prefill"),
+        );
+        let baseline = reference.inference_work();
+        let _control = ready(reference.append_argmax(control).expect("eager append"));
         let prefix = ready(exec.prefill(TokenChunk::all(&[1, 2])).expect("prefill"));
         let before = exec.inference_work();
         let mut task = Submission::new(Rc::clone(&exec.context), Some(prefix));
@@ -233,6 +244,7 @@ mod tests {
             }
         }
         let delta = exec.inference_work().since(before);
+        assert_eq!(delta, reference.inference_work().since(baseline));
         assert_eq!(
             (delta.forward_passes, delta.token_positions_processed),
             (1, 1)
@@ -246,11 +258,11 @@ mod tests {
         let scores = ready(exec.next_logits(&base).expect("snapshot"));
         let first = ready(exec.append_argmax(base.clone()).expect("shared"));
         // The next interval is free, but the old prefix still pins both pools.
-        let logits = Rc::as_ptr(first.storage.next_logits.as_ref().expect("first scores"));
+        let logits = from_ref(first.storage.next_logits.as_ref().expect("first scores"));
         let next = ready(exec.append_argmax(first).expect("compatible"));
         assert_ne!(
             logits,
-            Rc::as_ptr(next.storage.next_logits.as_ref().expect("private scores"))
+            from_ref(next.storage.next_logits.as_ref().expect("private scores"))
         );
         for (old, current) in slots(&base.storage).into_iter().zip(slots(&next.storage)) {
             assert!(old.same_slot(current));

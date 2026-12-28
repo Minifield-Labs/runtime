@@ -17,5 +17,7 @@ pub(crate) const fn library_source() -> &'static str {
         include_str!("shaders/mma_gemm.metal"),
         "\n",
         include_str!("shaders/kv.metal"),
+        "\n",
+        include_str!("shaders/bitplane.metal"),
     )
 }

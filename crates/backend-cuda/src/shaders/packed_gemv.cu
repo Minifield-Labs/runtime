@@ -121,21 +121,22 @@ __device__ __forceinline__ float decode_16_row(
     float4 a3,
     float nf4_lut
 ) {
+    static_assert(row_offset(1048576u, 4096u) == 4294967296ull, "wide packed row offset");
     if (format == 2u) {
         if (!valid) return 0.0f;
-        uint4 c = *reinterpret_cast<const uint4*>(codes + row * width + g * 128u + sub_lane * 16u);
-        float sc = scales[row * groups + g];
+        uint4 c = *reinterpret_cast<const uint4*>(codes + row_offset(row, width) + g * 128u + sub_lane * 16u);
+        float sc = scales[row_offset(row, groups) + g];
         return dot_int8_u4(c, a0, a1, a2, a3) * sc;
     } else if (format == 1u) {
         uint2 c = valid
-            ? *reinterpret_cast<const uint2*>(codes + row * (width >> 1) + g * 64u + sub_lane * 8u)
+            ? *reinterpret_cast<const uint2*>(codes + row_offset(row, width >> 1) + g * 64u + sub_lane * 8u)
             : make_uint2(0u, 0u);
-        float sc = valid ? scales[row * groups + g] : 0.0f;
+        float sc = valid ? scales[row_offset(row, groups) + g] : 0.0f;
         return dot_nf4_u2(c, a0, a1, a2, a3, nf4_lut) * sc;
     } else {
         if (!valid) return 0.0f;
-        unsigned int c = *reinterpret_cast<const unsigned int*>(codes + row * (width >> 2) + g * 32u + sub_lane * 4u);
-        float sc = scales[row * groups + g];
+        unsigned int c = *reinterpret_cast<const unsigned int*>(codes + row_offset(row, width >> 2) + g * 32u + sub_lane * 4u);
+        float sc = scales[row_offset(row, groups) + g];
         return dot_ternary_u32(c, a0, a1, a2, a3) * sc;
     }
 }
@@ -167,8 +168,8 @@ extern "C" __global__ void packed_linear_gemv(
     unsigned int r2 = (row_base + 2u < rows) ? (row_base + 2u) : r0;
     unsigned int r3 = (row_base + 3u < rows) ? (row_base + 3u) : r0;
 
-    const float* in_row = in + token * width;
-    const float* up_row = up + token * width;
+    const float* in_row = in + row_offset(token, width);
+    const float* up_row = up + row_offset(token, width);
     float nf4_lut = (lane < 16u) ? NF4[lane] : 0.0f;
 
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
@@ -185,14 +186,14 @@ extern "C" __global__ void packed_linear_gemv(
         if (format == 2u) {
             if (valid) {
                 unsigned int off = g * 128u + sub_lane * 16u;
-                uint4 c0 = *reinterpret_cast<const uint4*>(codes + r0 * width + off);
-                uint4 c1 = *reinterpret_cast<const uint4*>(codes + r1 * width + off);
-                uint4 c2 = *reinterpret_cast<const uint4*>(codes + r2 * width + off);
-                uint4 c3 = *reinterpret_cast<const uint4*>(codes + r3 * width + off);
-                float s0 = scales[r0 * groups + g];
-                float s1 = scales[r1 * groups + g];
-                float s2 = scales[r2 * groups + g];
-                float s3 = scales[r3 * groups + g];
+                uint4 c0 = *reinterpret_cast<const uint4*>(codes + row_offset(r0, width) + off);
+                uint4 c1 = *reinterpret_cast<const uint4*>(codes + row_offset(r1, width) + off);
+                uint4 c2 = *reinterpret_cast<const uint4*>(codes + row_offset(r2, width) + off);
+                uint4 c3 = *reinterpret_cast<const uint4*>(codes + row_offset(r3, width) + off);
+                float s0 = scales[row_offset(r0, groups) + g];
+                float s1 = scales[row_offset(r1, groups) + g];
+                float s2 = scales[row_offset(r2, groups) + g];
+                float s3 = scales[row_offset(r3, groups) + g];
                 acc0 += dot_int8_u4(c0, a0, a1, a2, a3) * s0;
                 acc1 += dot_int8_u4(c1, a0, a1, a2, a3) * s1;
                 acc2 += dot_int8_u4(c2, a0, a1, a2, a3) * s2;
@@ -201,14 +202,14 @@ extern "C" __global__ void packed_linear_gemv(
         } else if (format == 1u) {
             unsigned int row_bytes = width >> 1;
             unsigned int off = g * 64u + sub_lane * 8u;
-            uint2 c0 = valid ? *reinterpret_cast<const uint2*>(codes + r0 * row_bytes + off) : make_uint2(0u, 0u);
-            uint2 c1 = valid ? *reinterpret_cast<const uint2*>(codes + r1 * row_bytes + off) : make_uint2(0u, 0u);
-            uint2 c2 = valid ? *reinterpret_cast<const uint2*>(codes + r2 * row_bytes + off) : make_uint2(0u, 0u);
-            uint2 c3 = valid ? *reinterpret_cast<const uint2*>(codes + r3 * row_bytes + off) : make_uint2(0u, 0u);
-            float s0 = valid ? scales[r0 * groups + g] : 0.0f;
-            float s1 = valid ? scales[r1 * groups + g] : 0.0f;
-            float s2 = valid ? scales[r2 * groups + g] : 0.0f;
-            float s3 = valid ? scales[r3 * groups + g] : 0.0f;
+            uint2 c0 = valid ? *reinterpret_cast<const uint2*>(codes + row_offset(r0, row_bytes) + off) : make_uint2(0u, 0u);
+            uint2 c1 = valid ? *reinterpret_cast<const uint2*>(codes + row_offset(r1, row_bytes) + off) : make_uint2(0u, 0u);
+            uint2 c2 = valid ? *reinterpret_cast<const uint2*>(codes + row_offset(r2, row_bytes) + off) : make_uint2(0u, 0u);
+            uint2 c3 = valid ? *reinterpret_cast<const uint2*>(codes + row_offset(r3, row_bytes) + off) : make_uint2(0u, 0u);
+            float s0 = valid ? scales[row_offset(r0, groups) + g] : 0.0f;
+            float s1 = valid ? scales[row_offset(r1, groups) + g] : 0.0f;
+            float s2 = valid ? scales[row_offset(r2, groups) + g] : 0.0f;
+            float s3 = valid ? scales[row_offset(r3, groups) + g] : 0.0f;
             acc0 += dot_nf4_u2(c0, a0, a1, a2, a3, nf4_lut) * s0;
             acc1 += dot_nf4_u2(c1, a0, a1, a2, a3, nf4_lut) * s1;
             acc2 += dot_nf4_u2(c2, a0, a1, a2, a3, nf4_lut) * s2;
@@ -217,14 +218,14 @@ extern "C" __global__ void packed_linear_gemv(
             if (valid) {
                 unsigned int row_bytes = width >> 2;
                 unsigned int off = g * 32u + sub_lane * 4u;
-                unsigned int c0 = *reinterpret_cast<const unsigned int*>(codes + r0 * row_bytes + off);
-                unsigned int c1 = *reinterpret_cast<const unsigned int*>(codes + r1 * row_bytes + off);
-                unsigned int c2 = *reinterpret_cast<const unsigned int*>(codes + r2 * row_bytes + off);
-                unsigned int c3 = *reinterpret_cast<const unsigned int*>(codes + r3 * row_bytes + off);
-                float s0 = scales[r0 * groups + g];
-                float s1 = scales[r1 * groups + g];
-                float s2 = scales[r2 * groups + g];
-                float s3 = scales[r3 * groups + g];
+                unsigned int c0 = *reinterpret_cast<const unsigned int*>(codes + row_offset(r0, row_bytes) + off);
+                unsigned int c1 = *reinterpret_cast<const unsigned int*>(codes + row_offset(r1, row_bytes) + off);
+                unsigned int c2 = *reinterpret_cast<const unsigned int*>(codes + row_offset(r2, row_bytes) + off);
+                unsigned int c3 = *reinterpret_cast<const unsigned int*>(codes + row_offset(r3, row_bytes) + off);
+                float s0 = scales[row_offset(r0, groups) + g];
+                float s1 = scales[row_offset(r1, groups) + g];
+                float s2 = scales[row_offset(r2, groups) + g];
+                float s3 = scales[row_offset(r3, groups) + g];
                 acc0 += dot_ternary_u32(c0, a0, a1, a2, a3) * s0;
                 acc1 += dot_ternary_u32(c1, a0, a1, a2, a3) * s1;
                 acc2 += dot_ternary_u32(c2, a0, a1, a2, a3) * s2;
@@ -235,7 +236,7 @@ extern "C" __global__ void packed_linear_gemv(
 
     float val = reduce4_warp(acc0, acc1, acc2, acc3, lane);
     if (lane < 4u && row_base + lane < rows) {
-        out[token * rows + row_base + lane] = val;
+        out[row_offset(token, rows) + row_base + lane] = val;
     }
 }
 
@@ -329,8 +330,8 @@ extern "C" __global__ void packed_linear_gemv_k4(
     unsigned int token = blockIdx.y;
     unsigned int warp = threadIdx.x >> 5;
     unsigned int lane = threadIdx.x & 31u;
-    const float* in_row = in + token * width;
-    const float* up_row = up + token * width;
+    const float* in_row = in + row_offset(token, width);
+    const float* up_row = up + row_offset(token, width);
     float nf4_lut = (lane < 16u) ? NF4[lane] : 0.0f;
 
     unsigned int sub_group = lane >> 3;
@@ -351,7 +352,7 @@ extern "C" __global__ void packed_linear_gemv_k4(
     if (lane == 0u) partials[warp] = acc;
     __syncthreads();
     if (warp == 0u && lane == 0u) {
-        out[token * rows + row] = (partials[0] + partials[1]) + (partials[2] + partials[3]);
+        out[row_offset(token, rows) + row] = (partials[0] + partials[1]) + (partials[2] + partials[3]);
     }
 }
 

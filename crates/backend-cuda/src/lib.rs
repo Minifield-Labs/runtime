@@ -15,6 +15,9 @@
 //! when it spans multiple four-row tiles. Cache precision is selected independently;
 //! tensor interfaces and final accumulation stay F32;
 //! integer group dots are rescaled separately. Near ties can change greedy decisions.
+//! Canonical and split vocabulary heads use native packed arithmetic without
+//! activation quantization, including verification and canonical graph replay.
+//! Split heads run eagerly outside graph capture.
 //!
 //! [`CudaOptions::decode_graph`] captures an owned, unmasked single-token greedy
 //! append on its first use when storage bindings are stable. Exclusive packed
@@ -29,6 +32,7 @@
 #![deny(unsafe_code)]
 #![allow(clippy::missing_errors_doc)]
 
+mod bitplane;
 #[allow(unsafe_code)]
 mod bridge;
 #[cfg(test)]

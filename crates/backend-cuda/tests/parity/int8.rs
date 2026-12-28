@@ -403,19 +403,20 @@ fn session(options: CudaOptions, ids: &[u32]) {
         on.borrow().dispatch_counts()
     );
     let counts = on.borrow().dispatch_counts();
-    // Seven multirow projections; the final FFN pair/down and score prune to one row.
+    // Seven multirow projections. The final FFN pair/down use decode arithmetic;
+    // the prompt and six appends always score with native packed GEMV.
     let options = expected_options(&on.borrow(), options);
     let prefill = u64::from(options.int8_prefill);
     let decode = u64::from(options.int8_decode);
     for (name, expected) in [
-        ("int8_quantize", 7 * prefill + 63 * decode),
+        ("int8_quantize", 7 * prefill + 56 * decode),
         ("packed_linear_mma", 5 * (1 - prefill)),
         ("packed_pair_mma", 2 * (1 - prefill)),
-        ("packed_linear_gemv", 44 * (1 - decode)),
+        ("packed_linear_gemv", 7 + 37 * (1 - decode)),
         ("packed_pair_gemv", 19 * (1 - decode)),
         ("int8_linear_mma", 5 * prefill),
         ("int8_pair_mma", 2 * prefill),
-        ("int8_linear_dp4a", 44 * decode),
+        ("int8_linear_dp4a", 37 * decode),
         ("int8_pair_dp4a", 19 * decode),
     ] {
         assert_eq!(counts.get(name).copied().unwrap_or_default(), expected);

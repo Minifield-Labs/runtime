@@ -266,6 +266,15 @@ fn greedy_graph_state_and_topology() {
                 });
                 let eager = trajectory(&assets, device(options), None, prompt, paged);
                 let replay = trajectory(&assets, both.clone(), Some(&both), prompt, paged);
+                if !paged {
+                    let gpu = both.borrow();
+                    let info = gpu.device_info();
+                    if (info.compute_major, info.compute_minor) >= (8, 6) {
+                        let nodes = gpu.graph_stats().inventory;
+                        assert!(nodes.contains_key("int8_linear_dp4a"));
+                        assert_eq!(nodes.get("packed_linear_gemv"), Some(&1));
+                    }
+                }
                 compare(&eager, &replay, false);
                 compare(&a, &replay, true);
                 compare(&b, &replay, true);

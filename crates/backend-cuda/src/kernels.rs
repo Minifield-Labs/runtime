@@ -73,11 +73,19 @@ pub(crate) enum Kernel {
     AttentionFlashInt8 = 66,
     GreedyKvAppendInt8 = 67,
     GreedyAttentionFlashInt8 = 68,
+    BitplanePrep = 69,
+    BitplaneScreen = 70,
+    BitplaneSeed = 71,
+    BitplaneEmit = 72,
+    BitplaneExact = 73,
+    BitplaneFinal = 74,
+    BitplaneLinear = 75,
+    BitplaneGather = 76,
 }
 
 impl Kernel {
     #[cfg(any(target_os = "linux", test))]
-    pub(crate) const ALL: [Self; 69] = [
+    pub(crate) const ALL: [Self; 77] = [
         Self::Elementwise,
         Self::RectCopy,
         Self::Gather,
@@ -147,6 +155,14 @@ impl Kernel {
         Self::AttentionFlashInt8,
         Self::GreedyKvAppendInt8,
         Self::GreedyAttentionFlashInt8,
+        Self::BitplanePrep,
+        Self::BitplaneScreen,
+        Self::BitplaneSeed,
+        Self::BitplaneEmit,
+        Self::BitplaneExact,
+        Self::BitplaneFinal,
+        Self::BitplaneLinear,
+        Self::BitplaneGather,
     ];
 
     pub(crate) const fn name(self) -> &'static str {
@@ -220,6 +236,14 @@ impl Kernel {
             Self::AttentionFlashInt8 => "attention_flash_int8",
             Self::GreedyKvAppendInt8 => "greedy_kv_append_int8",
             Self::GreedyAttentionFlashInt8 => "greedy_attention_flash_int8",
+            Self::BitplanePrep => "bitplane_prep",
+            Self::BitplaneScreen => "bitplane_screen",
+            Self::BitplaneSeed => "bitplane_seed",
+            Self::BitplaneEmit => "bitplane_emit",
+            Self::BitplaneExact => "bitplane_exact",
+            Self::BitplaneFinal => "bitplane_final",
+            Self::BitplaneLinear => "bitplane_linear",
+            Self::BitplaneGather => "bitplane_gather",
         }
     }
 }
@@ -236,8 +260,25 @@ pub(crate) fn library_source() -> String {
     let int8 = include_str!("shaders/int8_gemv.cu");
     let int8_mma = include_str!("shaders/int8_mma.cu");
     let greedy = include_str!("shaders/greedy.cu");
+    let bitplane = include_str!("shaders/bitplane.cu");
+    let diagnostics = if cfg!(test) {
+        "#define BITPLANE_INTERVAL_TEST"
+    } else {
+        ""
+    };
     [
-        baseline, flash, argmax, fused, gemv, mma, int8, int8_mma, greedy, kv,
+        baseline,
+        flash,
+        argmax,
+        fused,
+        gemv,
+        mma,
+        int8,
+        int8_mma,
+        greedy,
+        kv,
+        diagnostics,
+        bitplane,
     ]
     .join("\n")
 }

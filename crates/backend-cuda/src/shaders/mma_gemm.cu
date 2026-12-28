@@ -53,7 +53,7 @@ __device__ __forceinline__ void decode_16_to_f16(
     bool valid = row < rows;
     if (format == 2u) {
         uint4 c = valid
-            ? *reinterpret_cast<const uint4*>(codes + row * width + k_col)
+            ? *reinterpret_cast<const uint4*>(codes + row_offset(row, width) + k_col)
             : make_uint4(0u, 0u, 0u, 0u);
         unsigned int words[4] = {c.x, c.y, c.z, c.w};
         #pragma unroll
@@ -66,7 +66,7 @@ __device__ __forceinline__ void decode_16_to_f16(
         }
     } else if (format == 1u) {
         uint2 c = valid
-            ? *reinterpret_cast<const uint2*>(codes + row * (width >> 1) + (k_col >> 1))
+            ? *reinterpret_cast<const uint2*>(codes + row_offset(row, width >> 1) + (k_col >> 1))
             : make_uint2(0u, 0u);
         unsigned int words[2] = {c.x, c.y};
         #pragma unroll
@@ -83,7 +83,7 @@ __device__ __forceinline__ void decode_16_to_f16(
         }
     } else {
         unsigned int c = valid
-            ? *reinterpret_cast<const unsigned int*>(codes + row * (width >> 2) + (k_col >> 2))
+            ? *reinterpret_cast<const unsigned int*>(codes + row_offset(row, width >> 2) + (k_col >> 2))
             : 0u;
         #pragma unroll
         for (int j = 0; j < 16; j++) {
@@ -109,8 +109,8 @@ __device__ __forceinline__ void load_a_tile_fp22(
     unsigned int m = tid >> 2;
     unsigned int k0 = (tid & 3u) * 8u;
     bool valid_m = (m_base + m) < tokens;
-    const float* in_ptr = in + (m_base + m) * width + k_base + k0;
-    const float* up_ptr = up + (m_base + m) * width + k_base + k0;
+    const float* in_ptr = in + row_offset(m_base + m, width) + k_base + k0;
+    const float* up_ptr = up + row_offset(m_base + m, width) + k_base + k0;
     #pragma unroll
     for (unsigned int j = 0u; j < 8u; j++) {
         float val = 0.0f;
@@ -226,8 +226,8 @@ extern "C" __global__ void packed_linear_mma(
         for (unsigned int ni = 0u; ni < 4u; ni++) {
             unsigned int c0 = n_base + warp_n * 32u + ni * 8u + t_in_group * 2u;
             unsigned int c1 = c0 + 1u;
-            float sc0 = (c0 < rows) ? scales[c0 * groups + g] : 0.0f;
-            float sc1 = (c1 < rows) ? scales[c1 * groups + g] : 0.0f;
+            float sc0 = (c0 < rows) ? scales[row_offset(c0, groups) + g] : 0.0f;
+            float sc1 = (c1 < rows) ? scales[row_offset(c1, groups) + g] : 0.0f;
             acc[ni][0] += grp[ni][0] * sc0;
             acc[ni][1] += grp[ni][1] * sc1;
             acc[ni][2] += grp[ni][2] * sc0;
@@ -242,12 +242,12 @@ extern "C" __global__ void packed_linear_mma(
         unsigned int c0 = n_base + warp_n * 32u + ni * 8u + t_in_group * 2u;
         unsigned int c1 = c0 + 1u;
         if (r0 < tokens) {
-            if (c0 < rows) out[r0 * rows + c0] = acc[ni][0];
-            if (c1 < rows) out[r0 * rows + c1] = acc[ni][1];
+            if (c0 < rows) out[row_offset(r0, rows) + c0] = acc[ni][0];
+            if (c1 < rows) out[row_offset(r0, rows) + c1] = acc[ni][1];
         }
         if (r1 < tokens) {
-            if (c0 < rows) out[r1 * rows + c0] = acc[ni][2];
-            if (c1 < rows) out[r1 * rows + c1] = acc[ni][3];
+            if (c0 < rows) out[row_offset(r1, rows) + c0] = acc[ni][2];
+            if (c1 < rows) out[row_offset(r1, rows) + c1] = acc[ni][3];
         }
     }
 }

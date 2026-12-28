@@ -11,7 +11,8 @@ type Gpu = ProtocolObject<dyn MTLDevice>;
 type Pipelines = BTreeMap<Kernel, Pipeline>;
 
 pub(super) fn load(gpu: &Gpu) -> Result<Pipelines> {
-    #[cfg(embedded_metallib)]
+    // Unit tests bind an extra interval output absent from the production library.
+    #[cfg(all(embedded_metallib, not(test)))]
     {
         let data = dispatch2::DispatchData::from_static_bytes(include_bytes!(concat!(
             env!("OUT_DIR"),
@@ -23,15 +24,18 @@ pub(super) fn load(gpu: &Gpu) -> Result<Pipelines> {
             return Ok(pipelines);
         }
     }
-    load_source(gpu)
+    let source = library_source();
+    #[cfg(test)]
+    let source = &format!("#define BITPLANE_INTERVALS 1\n{source}");
+    load_source(gpu, source)
 }
 
-fn load_source(gpu: &Gpu) -> Result<Pipelines> {
+fn load_source(gpu: &Gpu, source: &str) -> Result<Pipelines> {
     let options = MTLCompileOptions::new();
     #[allow(deprecated)]
     options.setFastMathEnabled(false);
     let library = gpu
-        .newLibraryWithSource_options_error(&NSString::from_str(library_source()), Some(&options))
+        .newLibraryWithSource_options_error(&NSString::from_str(source), Some(&options))
         .map_err(|error| {
             eprintln!("Metal shader compiler: {error}");
             ExecutorError::BackendFailure("Metal shader compilation failed")
@@ -67,7 +71,8 @@ fn compile(gpu: &Gpu, library: &ProtocolObject<dyn MTLLibrary>) -> Result<Pipeli
 #[allow(clippy::expect_used)]
 fn runtime_source_builds_every_registered_pipeline() {
     let gpu = objc2_metal::MTLCreateSystemDefaultDevice().expect("native Metal device");
-    let pipelines = load_source(&gpu).expect("compile built-in MSL and create pipelines");
+    let pipelines =
+        load_source(&gpu, library_source()).expect("compile built-in MSL and create pipelines");
     assert_eq!(pipelines.len(), Kernel::ALL.len());
     for kernel in Kernel::ALL {
         let caps = pipelines[&kernel].caps;

@@ -254,8 +254,8 @@ struct PrefixStorage<B: InferenceOps> {
     history: Rc<Vec<TokenId>>,
     continuous: bool,
     layers: Vec<LayerCache<B>>,
-    next_logits: Option<Rc<Tensor<B>>>,
-    /// Device-resident greedy argmax of `next_logits`, shape `[1]`. Feeding it
+    next_logits: bitplane::ScoreBoundary<B>,
+    /// Device-resident greedy selection, shape `[1]`. Feeding it
     /// to an embedding gather keeps token selection off the host. `sampled_id`
     /// is the same value resolved on the host during the publish readback.
     sampled: Option<Tensor<B>>,
@@ -276,7 +276,7 @@ impl<B: InferenceOps> PrefixStorage<B> {
                 LayerCache::Packed(layer) => layer.retain(context),
             }
         }
-        if let Some(logits) = self.next_logits {
+        if let Some(logits) = self.next_logits.into_tensor() {
             shared.retire_tensor(logits, &mut values);
         }
         if let Some(sampled) = self.sampled {
@@ -328,6 +328,7 @@ pub struct SequenceExecutor<B: InferenceOps> {
     context: Rc<ModelContext<B>>,
 }
 
+mod bitplane;
 mod classifier_cache;
 mod construction;
 mod dispatch;

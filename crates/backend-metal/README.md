@@ -39,6 +39,8 @@ Dense arithmetic, activations, default caches and accumulation use F32. Model lo
 - NF4: 2 four-bit codebook indices per byte, low nibble first.
 - INT8: signed two's-complement bytes multiplied by group scales.
 
+An [opt-in split INT8 vocabulary head](../../docs/architecture.md#opt-in-signed-int8-vocabulary-heads) can screen batches of 8 to 16 rows on supported devices. Other batch sizes use full projection from the same split weights. The allow mask applies to every row, and ties choose the lowest allowed index.
+
 The validated model loader rejects reserved codes and malformed artifacts. Backend methods check ownership, generation, dtype, shape products, output geometry and alias policy before encoding. Fused QK admission also validates the complete key rotary descriptor before allocating or recording work.
 
 The baseline gives each linear output a sequential reduction. Scalar attention uses a disjoint score row per query head. Admitted flash attention uses online softmax without a score buffer. Both paths apply the same window: causal attention includes the current token and up to `W - 1` previous keys; complete attention includes keys at distances less than `W` in either direction within the active segment. Without a window, the full causal prefix or active segment is visible. Padding queries produce zeros.

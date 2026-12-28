@@ -32,7 +32,9 @@ mod native {
             Geometry::Simd32(groups) => (groups, crate::packed::SIMD_WIDTH),
             Geometry::Tile8(grid) => (grid.groups(), crate::packed::THREADS),
             Geometry::Gemv(groups) | Geometry::Mma(groups) => (groups, crate::packed::GEMV_THREADS),
-            Geometry::AttentionFlash { groups, threads } => (groups, threads),
+            Geometry::AttentionFlash { groups, threads } | Geometry::Bitplane(groups, threads) => {
+                (groups, threads)
+            }
             Geometry::Argmax(groups) => (groups, crate::packed::THREADS),
         }
     }
@@ -109,6 +111,13 @@ mod native {
                 {
                     Err(ExecutorError::Unsupported(
                         "Metal flash attention group/pipeline is incompatible",
+                    ))
+                }
+                Geometry::Bitplane(groups, _)
+                    if groups.contains(&0) || !crate::bitplane::admitted(kernel, caps) =>
+                {
+                    Err(ExecutorError::Unsupported(
+                        "Metal bitplane group/pipeline is incompatible",
                     ))
                 }
                 Geometry::Argmax(groups) if groups.contains(&0) || !caps.admits_argmax() => Err(

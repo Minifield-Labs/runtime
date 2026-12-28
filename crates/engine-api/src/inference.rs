@@ -3,10 +3,10 @@
 use std::rc::Rc;
 
 use crate::{
-    AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, Conv2dStride2Spec,
-    ExecutorError, FenceRetirement, GatedShortConvSpec, GqaSpec, GreedyDecision, GreedyStep,
-    InferenceCompletion, PackedHeadSpec, RectCopy2d, ResourceReport, Result, RotarySpec, Shape,
-    TokenId,
+    AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, BitplaneHeadRef,
+    BitplaneLayout, Conv2dStride2Spec, ExecutorError, FenceRetirement, GatedShortConvSpec, GqaSpec,
+    GreedyDecision, GreedyStep, InferenceCompletion, PackedHeadSpec, RectCopy2d, ResourceReport,
+    Result, RotarySpec, Shape, TokenId,
 };
 
 /// Row selector source for gather operations.
@@ -230,6 +230,86 @@ pub trait InferenceOps {
         codes: &Self::Buffer,
         scales: &Self::Buffer,
     ) -> Result<()>;
+
+    /// Project a canonical packed vocabulary head with the same arithmetic as
+    /// [`InferenceOps::packed_argmax`], without optional activation quantization.
+    fn packed_head_linear(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        codes: &Self::Buffer,
+        scales: &Self::Buffer,
+    ) -> Result<()> {
+        self.packed_linear(output, input, codes, scales)
+    }
+
+    /// Canonical packed projection to `[tokens, vocab]` followed by first
+    /// maximum per row. Native backends validate the destination and stage
+    /// the optional allow mask before recording the projection.
+    fn packed_argmax(
+        &mut self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        codes: &Self::Buffer,
+        scales: &Self::Buffer,
+        logits: [u64; 2],
+        mask: Option<&[u64]>,
+    ) -> Result<()> {
+        let mut scores =
+            self.allocate_f32_uninit(Shape::new(&logits)?, AllocationClass::Scratch)?;
+        self.packed_head_linear(&mut scores, input, codes, scales)?;
+        match mask {
+            Some(words) => self.argmax_masked(output, &scores, words),
+            None => self.argmax(output, &scores),
+        }
+    }
+
+    /// Advertising a layout guarantees all three prepared-head operations,
+    /// including masked selection and both host and device row selectors.
+    fn bitplane_head_layout(&self) -> Option<BitplaneLayout> {
+        None
+    }
+
+    /// Exact native packed first maximum for F32 `[tokens,K]`.
+    /// Output is F32 `[tokens]`. Mask and poison follow `argmax_masked`.
+    /// Only batches admitted by [`BitplaneLayout::screens`] may screen tiles.
+    /// Those calls accept optional F32 `[tokens,3]` diagnostics for eligible
+    /// tile count, verified tile count and the exact-fallback flag. Other
+    /// batches use full projection and reduction, and reject diagnostics as
+    /// unsupported.
+    fn bitplane_argmax(
+        &self,
+        _output: &mut Self::Buffer,
+        _input: &Self::Buffer,
+        _head: BitplaneHeadRef<'_, Self::Buffer>,
+        _tokens: u64,
+        _mask: Option<&[u64]>,
+        _diagnostics: Option<&mut Self::Buffer>,
+    ) -> Result<()> {
+        Err(ExecutorError::Unsupported("bitplane selection unavailable"))
+    }
+
+    /// Full projection `[T,K]` to `[T,V]` with native packed arithmetic.
+    fn bitplane_linear(
+        &self,
+        _output: &mut Self::Buffer,
+        _input: &Self::Buffer,
+        _head: BitplaneHeadRef<'_, Self::Buffer>,
+    ) -> Result<()> {
+        Err(ExecutorError::Unsupported(
+            "bitplane projection unavailable",
+        ))
+    }
+
+    /// Gather complete F32 rows from a prepared tied embedding.
+    fn bitplane_gather_rows(
+        &self,
+        _output: &mut Self::Buffer,
+        _head: BitplaneHeadRef<'_, Self::Buffer>,
+        _ids: TokenIds<'_, Self>,
+    ) -> Result<()> {
+        Err(ExecutorError::Unsupported("bitplane gather unavailable"))
+    }
 
     /// Paired packed ternary linear over one shared input:
     /// `out_a[t, r] = sum_k input[t, k] * wa[r, k]` and

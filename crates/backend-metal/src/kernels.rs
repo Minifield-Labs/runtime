@@ -47,11 +47,19 @@ pub(crate) enum Kernel {
     CenteredConv,
     PackedLinearTile8,
     PackedPairTile8,
+    BitplanePrep,
+    BitplaneScreen,
+    BitplaneSeed,
+    BitplaneEmit,
+    BitplaneExact,
+    BitplaneFinal,
+    BitplaneLinear,
+    BitplaneGather,
 }
 
 impl Kernel {
     #[cfg(any(target_os = "macos", test))]
-    pub(crate) const ALL: [Self; 45] = [
+    pub(crate) const ALL: [Self; 53] = [
         Self::Elementwise,
         Self::RectCopy,
         Self::Gather,
@@ -97,6 +105,14 @@ impl Kernel {
         Self::CenteredConv,
         Self::PackedLinearTile8,
         Self::PackedPairTile8,
+        Self::BitplanePrep,
+        Self::BitplaneScreen,
+        Self::BitplaneSeed,
+        Self::BitplaneEmit,
+        Self::BitplaneExact,
+        Self::BitplaneFinal,
+        Self::BitplaneLinear,
+        Self::BitplaneGather,
     ];
 
     pub(crate) const fn name(self) -> &'static str {
@@ -146,6 +162,14 @@ impl Kernel {
             Self::CenteredConv => "centered_conv",
             Self::PackedLinearTile8 => "packed_linear_tile8",
             Self::PackedPairTile8 => "packed_pair_tile8",
+            Self::BitplanePrep => "bitplane_prep",
+            Self::BitplaneScreen => "bitplane_screen",
+            Self::BitplaneSeed => "bitplane_seed",
+            Self::BitplaneEmit => "bitplane_emit",
+            Self::BitplaneExact => "bitplane_exact",
+            Self::BitplaneFinal => "bitplane_final",
+            Self::BitplaneLinear => "bitplane_linear",
+            Self::BitplaneGather => "bitplane_gather",
         }
     }
 
@@ -222,6 +246,14 @@ mod tests {
             "kv_append_int8_indirect",
             "attention_flash_int8",
             "kv_copy_range",
+            "bitplane_prep",
+            "bitplane_screen",
+            "bitplane_seed",
+            "bitplane_emit",
+            "bitplane_exact",
+            "bitplane_final",
+            "bitplane_linear",
+            "bitplane_gather",
             "rms_norm_add",
             "rms_norm_add_simd32",
             "sigmoid_gate_heads",

@@ -12,7 +12,7 @@ Kernel algorithms in `crates/backend-metal` and `crates/backend-wgpu` adapt tech
 
 Model weights, tokenizers, datasets, and external oracle assets aren't included under this repository's license. Synthetic fixtures created by this repository are identified as such. A converter records source identity and hashes; that record doesn't grant rights to redistribute a source model.
 
-## Shared checkpoints, paged KV, CUDA decode, suffix verification and PTX caching
+## Shared checkpoints, paged KV, CUDA decode, suffix verification, PTX caching and split INT8 heads
 
 The runtime independently implements techniques described by [Strata](https://github.com/Niko1221/Strata) ([MIT license](https://github.com/Niko1221/Strata/blob/main/LICENSE), blob `6687a423dde6b7aff1b748c07f5ee93ff788089c`):
 
@@ -21,6 +21,7 @@ The runtime independently implements techniques described by [Strata](https://gi
 - Group-128 activation quantization, signed DP4A projection kernels, signed `m16n8k32` Tensor Core prefill kernels and device-indirect CUDA graph capture and replay for greedy decode.
 - CPU suffix index and copy cursor, continuation consensus, numeric progression, lazy JSON-escaped shadow suffix automaton and batched target verification.
 - Opt-in CUDA PTX disk caching and aggressive clearing.
+- Centered INT8 bitplanes, Cauchy-Schwarz screening and exact survivor verification. No upstream source was copied.
 
 CUDA virtual memory chunk arithmetic alone also draws on [perence](https://github.com/PcificLtd/perence/blob/main/LICENSE). The following MIT license applies to each project:
 

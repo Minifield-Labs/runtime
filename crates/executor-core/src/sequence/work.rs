@@ -68,6 +68,12 @@ impl InferenceWork {
         }
     }
 
+    // Reprojecting a retained hidden row runs no backbone and consumes no tokens.
+    pub(super) fn record_vocabulary_projection(&mut self, config: &SequenceModelConfig) {
+        let flops = 2 * u128::from(config.hidden_size) * u128::from(config.vocab_size);
+        self.estimated_flops = self.estimated_flops.saturating_add(flops);
+    }
+
     pub(super) fn record(&mut self, config: &SequenceModelConfig, rows: u64, pass: Pass<'_>) {
         let count = u128::from(rows);
         let hidden = u128::from(config.hidden_size);

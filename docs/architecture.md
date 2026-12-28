@@ -210,6 +210,37 @@ Count shared KV pages once in live cache bytes, not once per reference. A restor
 
 Every buffer belongs to one backend instance and generation. Stale or foreign values reject. Abandoned work keeps storage charged until confirmed completion; an unconfirmed backend failure can quarantine the context. `resident_bytes()` counts distinct weight storage, admitted repacks and immutable device constants, not source bytes. The predictor's unit RMS gain counts once per resident graph, not once per session or frame. It isn't a learned parameter. Backend resource reports also cover live caches, scratch and retained work. WebGPU includes physical padding, pools, staging and uniform storage. `peak_accounted_bytes` isn't process RSS, driver memory or a measure of CPU mathematical temporaries.
 
+### Opt-in signed INT8 vocabulary heads
+
+`BitplaneHeadPolicy::Disabled` is the default. To opt in, set `BitplaneHeadPolicy::Auto { expected_rows: 8 }` for a workload that projects eight rows together. Count the **rows entering the greedy head**, not prompt length, context capacity or generation steps. Ordinary sequence prefill and decode score only the last position. Use `expected_rows: 1` or leave the policy disabled for that workload. Both keep canonical INT8 and use standard packed matrix-vector multiplication and reduction without splitting or screening.
+
+Pass the policy to `BundleLoadTask::new_with_bitplane_head(backend, source, options, policy)` or `ModelWeightLoadTask::begin_with_bitplane_head(request, policy)`. For a standalone matrix, use `PreparedInt8Head::upload(backend, vocab, width, codes, scales, policy)` with signed two's-complement bytes and the original decoded F32 group scales. `spec()` returns `None` for canonical storage. For direct batched selection on a loaded sequence model, `SequenceExecutor::prepared_head()` borrows the split weights, if present, for `InferenceOps::bitplane_argmax` on the same backend. Supply normalized device rows and manage completion as for other backend calls.
+
+`Auto` selects split storage only for **4 through 16 expected rows on CUDA** (`sm_80+`) or **8 through 16 on Metal** (Metal 3). Only signed group-128 INT8 vocabulary outputs with 16,384 through 16,777,216 entries and a positive width divisible by 256 qualify, including tied embeddings and mixed models. Other batches, shapes and devices retain canonical storage. Invalid weights and allocation failures aren't permission to switch formats.
+
+The representation is fixed at upload. A canonical head stays canonical even for later wide batches. A split head screens actual batches in the device's range using high bits, then checks contenders with native packed arithmetic. Unsafe bounds require exact evaluation, not exclusion. Tile diagnostics are available only for screened batches. Outside the range, including single-row sequence calls sharing a split head, the backend projects the full vocabulary from the split weights and runs ordinary argmax. That fallback can be slower than canonical INT8. It doesn't keep a second weight copy.
+
+Use `BundleLoadTask::new_with_kv_and_bitplane_head(backend, source, options, kv, policy)` to choose both policies. Split vocabulary heads use ordinary device steps, not CUDA graph replay. Graph recording also excludes attention caches whose page addresses can change, including F32 copy-on-write pages. A split head doesn't prevent suffix verification when the cache supports it. Verification projects each normalized row in one-token reduction order, not with a wide matrix kernel or screened selection. Committing a shorter prefix keeps the exact scores for the last accepted input.
+
+The optional shared allow mask uses one bit per vocabulary entry, least significant bit first. Blocked entries can't win or poison the result. An all-zero mask or a nonfinite allowed logit yields a NaN token marker; ties choose the lowest allowed index. Full scores, probabilities and top-k still require all logits. With a split head, a greedy prefix retains its normalized row rather than temporary logits and projects it again if scores are requested. Tied embedding lookup uses the same weights without another table.
+
+For vocabulary size `V` and width `K`, both layouts use `V*K` code bytes. Canonical scales take `4*V*K/128` bytes. Split storage adds `32*V` bytes for bounds and uses `2*V*K/128` scale bytes only if every scale round-trips exactly through F16, otherwise `4*V*K/128`. Storage can increase, especially at smaller widths. At `V=128000`, `K=2048` with losslessly compacted scales both heads use 270,336,000 bytes before transient storage.
+
+To compare completed native calls, set `DEVICE=metal` on macOS or `DEVICE=cuda:0` on Linux and `Q` to a directory outside Git. Use the same idle device and power settings for both orders.
+
+```sh
+cargo +1.89.0 build --locked --release -p minifield-executor-core --example bitplane_head
+for t in 1 4 8; do
+  for order in ab ba; do
+    "${CARGO_TARGET_DIR:-target}/release/examples/bitplane_head" --backend "$DEVICE" --vocab 128000 --width 2048 --tokens "$t" --warmups 5 --cycles 15 --order "$order" > "$Q/head-$DEVICE-$t-$order.json"
+  done
+done
+```
+
+Each warmed sample times the full head call through a completed device fence. Both arms then read and validate every token before starting another call. `inclusive_samples_us` includes that readback, including host staging, and `readback_us` reports its contribution. Cold and warmup totals include readback.
+
+A is Disabled and B is Auto with `expected_rows` set to `--tokens`. Each JSON record covers broad signed and separated correlated inputs. A failed comparison exits nonzero. Require exact winners, the intended dispatches and no resident or peak regression. For screened batches require pruning on the separated input and a median improvement larger than the combined median absolute deviations in both orders. For narrower batches require the same canonical projection and reduction in both arms. Those timings don't measure the fallback on an already split head and aren't a speedup claim. Logical byte counts aren't measured memory bandwidth. Backend peaks include scratch pools, not driver memory or process RSS. Collect a separate native allocation trace for physical high-water evidence; a null physical peak isn't a passing measurement.
+
 ## Host and conversion boundaries
 
 [Text tokenization](../crates/text-tokenizer/README.md) accepts an ordered Unicode Split, ByteLevel, BPE and a BOS-only template, not arbitrary tokenizer JSON. IDs are contiguous from zero and below 64,402 in this profile. BOS ID 1 is inserted only on request. An unmapped generated ID fails decoding; a wider model head doesn't extend tokenizer coverage. Machine-only [CLI](../crates/infer-cli/README.md) paths require no tokenizer.

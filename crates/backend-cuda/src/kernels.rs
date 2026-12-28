@@ -71,19 +71,21 @@ pub(crate) enum Kernel {
     KvAppendInt8 = 64,
     KvAppendInt8Indirect = 65,
     AttentionFlashInt8 = 66,
-    BitplanePrep = 67,
-    BitplaneScreen = 68,
-    BitplaneSeed = 69,
-    BitplaneEmit = 70,
-    BitplaneExact = 71,
-    BitplaneFinal = 72,
-    BitplaneLinear = 73,
-    BitplaneGather = 74,
+    GreedyKvAppendInt8 = 67,
+    GreedyAttentionFlashInt8 = 68,
+    BitplanePrep = 69,
+    BitplaneScreen = 70,
+    BitplaneSeed = 71,
+    BitplaneEmit = 72,
+    BitplaneExact = 73,
+    BitplaneFinal = 74,
+    BitplaneLinear = 75,
+    BitplaneGather = 76,
 }
 
 impl Kernel {
     #[cfg(any(target_os = "linux", test))]
-    pub(crate) const ALL: [Self; 75] = [
+    pub(crate) const ALL: [Self; 77] = [
         Self::Elementwise,
         Self::RectCopy,
         Self::Gather,
@@ -151,6 +153,8 @@ impl Kernel {
         Self::KvAppendInt8,
         Self::KvAppendInt8Indirect,
         Self::AttentionFlashInt8,
+        Self::GreedyKvAppendInt8,
+        Self::GreedyAttentionFlashInt8,
         Self::BitplanePrep,
         Self::BitplaneScreen,
         Self::BitplaneSeed,
@@ -230,6 +234,8 @@ impl Kernel {
             Self::KvAppendInt8 => "kv_append_int8",
             Self::KvAppendInt8Indirect => "kv_append_int8_indirect",
             Self::AttentionFlashInt8 => "attention_flash_int8",
+            Self::GreedyKvAppendInt8 => "greedy_kv_append_int8",
+            Self::GreedyAttentionFlashInt8 => "greedy_attention_flash_int8",
             Self::BitplanePrep => "bitplane_prep",
             Self::BitplaneScreen => "bitplane_screen",
             Self::BitplaneSeed => "bitplane_seed",

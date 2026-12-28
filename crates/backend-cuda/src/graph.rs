@@ -3,9 +3,11 @@
 
 use crate::{
     Allocation, Bucket, CudaBackend, CudaBuffer, DType, Device, Kernel, ReadbackStaging, bridge, p,
+    vmm::{GraphBinding, GraphKey},
 };
 use minifield_engine_api::{
-    AllocationClass, ExecutorError, GreedyDecision, GreedyStep, Result, Shape,
+    AllocationClass, ExecutorError, GqaSpec, GreedyDecision, GreedyStep, KvRead, KvSlot, KvWrite,
+    Result, Shape,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -27,6 +29,9 @@ pub struct CudaGraphStats {
     pub destroyed: u64,
     /// Ordinary kernel or cuBLAS executions, never graph nodes.
     pub direct_launches: u64,
+    /// Mapped bytes `[full, sliding]` on the last successful graph launch;
+    /// absent packed groups contribute zero.
+    pub packed_physical_bytes: [u64; 2],
     pub inventory: BTreeMap<&'static str, u64>,
 }
 
@@ -96,12 +101,53 @@ struct Key {
     capacity: u32,
     topology: Topology,
     attention: (Option<u32>, bool, u32, u32),
+    packed: [Option<GraphKey>; 2],
     sample: u64,
     generation: u64,
     vocab: u32,
 }
 
 impl Key {
+    fn new(
+        step: GreedyStep<'_>,
+        sample: u64,
+        generation: u64,
+        packed: [Option<GraphKey>; 2],
+    ) -> Result<Self> {
+        // Packed kernels have fixed geometry. Neither compaction nor dense
+        // split-K transitions change their nodes or indirect table bindings.
+        let topology = if packed == [None; 2] {
+            topology(
+                p(step.position())?,
+                step.window_size(),
+                step.has_full_attention(),
+                matches!(step.head_dim(), 32 | 64 | 96 | 128) && step.group_size() <= 8,
+            )
+        } else {
+            Topology {
+                compact: false,
+                split: false,
+            }
+        };
+        Ok(Self {
+            owner: Rc::clone(step.owner()),
+            config: step.config_sha256(),
+            asset: step.asset_sha256(),
+            capacity: p(step.capacity())?,
+            topology,
+            attention: (
+                step.window_size(),
+                step.has_full_attention(),
+                step.head_dim(),
+                step.group_size(),
+            ),
+            packed,
+            sample,
+            generation,
+            vocab: step.vocab_size(),
+        })
+    }
+
     fn matches(&self, next: &Self, expected: u32, position: u32) -> bool {
         expected == position && Rc::ptr_eq(&self.owner, &next.owner) && self == next
     }
@@ -130,12 +176,61 @@ struct Node {
     shared: u32,
 }
 
+type Bindings<'a> = [Option<GraphBinding<'a>>; 2];
+
+struct Group {
+    slot: KvSlot,
+    table: Rc<CudaBuffer>,
+    window: Option<u32>,
+}
+
+impl Group {
+    fn new(binding: &GraphBinding<'_>, window: Option<u32>) -> Result<Self> {
+        Ok(Self {
+            slot: binding.slot.clone(),
+            table: Rc::new(binding.table()?),
+            window,
+        })
+    }
+}
+
+/// Each group has its own layer ordinal; only the just-appended layer may read.
+#[derive(Clone, Copy, Default)]
+struct Pairs {
+    next: [u32; 2],
+    pending: Option<usize>,
+}
+
+impl Pairs {
+    fn advance(mut self, group: usize, layer: u32, count: u32, read: bool) -> Result<Self> {
+        if layer >= count || self.next[group] != layer || self.pending != read.then_some(group) {
+            return Err(ExecutorError::InvalidArgument(
+                "unordered CUDA graph KV pair",
+            ));
+        }
+        if read {
+            self.next[group] += 1;
+            self.pending = None;
+        } else {
+            self.pending = Some(group);
+        }
+        Ok(self)
+    }
+
+    fn complete(self, counts: [u32; 2]) -> bool {
+        self.pending.is_none() && self.next == counts
+    }
+}
+
 pub(super) struct Trace {
     control: Rc<CudaBuffer>,
     capacity: u32,
     position: u32,
     sample: u64,
     tables: BTreeMap<TableKey, Rc<CudaBuffer>>,
+    groups: [Option<Group>; 2],
+    group_size: u32,
+    pairs: Pairs,
     nodes: Vec<Node>,
 }
 
@@ -262,17 +357,24 @@ impl Device {
 
     fn instantiate(&self, trace: &Trace, key: Key) -> Result<Rc<Executable>> {
         let control = &trace.control.allocation;
-        if !trace.nodes.iter().any(|node| {
-            matches!(
-                node.kernel,
-                Kernel::GreedyGather | Kernel::GreedyPackedGather
-            ) && node.allocations.iter().any(|a| Rc::ptr_eq(a, control))
-        }) || !trace.nodes.last().is_some_and(|n| {
-            matches!(
-                n.kernel,
-                Kernel::ArgmaxRows | Kernel::ArgmaxRowsWarp | Kernel::ArgmaxFinalWarp
-            )
-        }) {
+        let layers = trace
+            .groups
+            .each_ref()
+            .map(|g| g.as_ref().map_or(0, |group| group.slot.layout().layers()));
+        if !trace.pairs.complete(layers)
+            || !trace.nodes.iter().any(|node| {
+                matches!(
+                    node.kernel,
+                    Kernel::GreedyGather | Kernel::GreedyPackedGather
+                ) && node.allocations.iter().any(|a| Rc::ptr_eq(a, control))
+            })
+            || !trace.nodes.last().is_some_and(|n| {
+                matches!(
+                    n.kernel,
+                    Kernel::ArgmaxRows | Kernel::ArgmaxRowsWarp | Kernel::ArgmaxFinalWarp
+                )
+            })
+        {
             return Err(ExecutorError::InvalidArgument(
                 "incomplete CUDA greedy trace",
             ));
@@ -323,8 +425,13 @@ impl Device {
         }))
     }
 
-    fn enqueue_graph(&self, exec: &Rc<Executable>, bytes: &[u8], hit: bool) -> Result<()> {
-        retain_idle(&self.graphs.batch, exec)?;
+    fn enqueue_graph(
+        &self,
+        exec: &Executable,
+        bytes: &[u8],
+        hit: bool,
+        bindings: &Bindings<'_>,
+    ) -> Result<()> {
         self.raw.upload_control(
             exec.control.raw()?,
             &mut exec.staging.borrow_mut().pinned,
@@ -334,10 +441,18 @@ impl Device {
         self.graphs.fail_after(Fault::Upload)?;
         let mut stats = self.graphs.stats.borrow_mut();
         stats.control_updates += 1;
-        exec.raw.launch()?;
+        // A failed upload has not touched KV. Once launch is attempted, even
+        // an error may mean an older ring row was overwritten on some layers.
+        let launched = exec.raw.launch();
         #[cfg(all(test, target_os = "linux"))]
-        self.graphs.fail_after(Fault::Launch)?;
+        let launched = launched.and_then(|()| self.graphs.fail_after(Fault::Launch));
+        launched.inspect_err(|_| {
+            for binding in bindings.iter().flatten() {
+                binding.slot.invalidate_history(binding.storage);
+            }
+        })?;
         stats.launches += 1;
+        stats.packed_physical_bytes = exec.key.packed.map(|k| k.map_or(0, |v| v.physical));
         stats.hits += u64::from(hit);
         let mut counts = self.counts.borrow_mut();
         for (&name, &count) in &exec.inventory {
@@ -433,6 +548,133 @@ impl CudaBackend {
         Ok(table)
     }
 
+    /// Prevent dense attention from bypassing the declared packed pairs.
+    pub(crate) fn graph_require_dense(&self) -> Result<()> {
+        let trace = self.device.graphs.trace.borrow();
+        if trace
+            .as_ref()
+            .ok_or(OUTSIDE)?
+            .groups
+            .iter()
+            .any(Option::is_some)
+        {
+            return Err(ExecutorError::InvalidArgument(
+                "dense attention in packed CUDA graph",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Record a single pending append without publishing initialized rows.
+    pub(crate) fn graph_kv_append(
+        &self,
+        write: KvWrite<'_>,
+        launch: impl FnOnce(&CudaBuffer, &CudaBuffer) -> Result<()>,
+    ) -> Result<()> {
+        if write.rows != 1 || write.input_offset != 0 {
+            return Err(ExecutorError::InvalidArgument(
+                "invalid CUDA graph KV write",
+            ));
+        }
+        self.graph_kv_node(write.slot, write.layer, write.start, None, launch)
+    }
+
+    /// Record the attention node consuming the immediately preceding append.
+    pub(crate) fn graph_kv_attention(
+        &self,
+        read: KvRead<'_>,
+        spec: GqaSpec,
+        launch: impl FnOnce(&CudaBuffer, &CudaBuffer) -> Result<()>,
+    ) -> Result<()> {
+        if read.rows != 1 || read.query_offset != 0 || read.output_offset != 0 {
+            return Err(ExecutorError::InvalidArgument("invalid CUDA graph KV read"));
+        }
+        self.graph_kv_node(read.slot, read.layer, read.query_start, Some(spec), launch)
+    }
+
+    fn graph_kv_node(
+        &self,
+        slot: &KvSlot,
+        layer: u32,
+        position: u32,
+        attention: Option<GqaSpec>,
+        launch: impl FnOnce(&CudaBuffer, &CudaBuffer) -> Result<()>,
+    ) -> Result<()> {
+        let state = &self.device.graphs.trace;
+        // Device::launch needs a mutable trace borrow. Only update progress
+        // after it has successfully recorded the validated node.
+        let (table, control, pairs) = {
+            let trace = state.borrow();
+            let trace = trace.as_ref().ok_or(OUTSIDE)?;
+            let layout = slot.layout();
+            let index = usize::from(layout.circular());
+            let group = trace.groups[index]
+                .as_ref()
+                .ok_or(ExecutorError::InvalidArgument(
+                    "undeclared CUDA graph KV group",
+                ))?;
+            if !group.slot.same_slot(slot)
+                || trace.position != position
+                || attention.is_some_and(|spec| {
+                    spec.window_size() != group.window
+                        || spec.query_heads().heads() / layout.kv_heads() != trace.group_size
+                })
+            {
+                return Err(ExecutorError::InvalidArgument(
+                    "CUDA graph KV binding differs",
+                ));
+            }
+            let pairs = trace
+                .pairs
+                .advance(index, layer, layout.layers(), attention.is_some())?;
+            (Rc::clone(&group.table), Rc::clone(&trace.control), pairs)
+        };
+        launch(&table, &control)?;
+        state.borrow_mut().as_mut().ok_or(OUTSIDE)?.pairs = pairs;
+        Ok(())
+    }
+
+    fn record_graph(
+        &mut self,
+        key: Key,
+        position: u32,
+        bindings: &Bindings<'_>,
+        sampled: &mut CudaBuffer,
+        record: impl FnOnce(&mut Self, &mut CudaBuffer) -> Result<()>,
+    ) -> Result<Rc<Executable>> {
+        let control =
+            self.allocate_uninit(Shape::new(&[12])?, DType::U8, AllocationClass::Scratch)?;
+        let device = Rc::clone(&self.device);
+        let groups = [
+            bindings[0]
+                .as_ref()
+                .map(|b| Group::new(b, None))
+                .transpose()?,
+            bindings[1]
+                .as_ref()
+                .map(|b| Group::new(b, key.attention.0))
+                .transpose()?,
+        ];
+        device.int8_scratch.take();
+        device.graphs.trace.replace(Some(Trace {
+            control: Rc::new(control),
+            capacity: key.capacity,
+            position,
+            sample: key.sample,
+            tables: BTreeMap::new(),
+            groups,
+            group_size: key.attention.3,
+            pairs: Pairs::default(),
+            nodes: Vec::new(),
+        }));
+        let guard = Recording(&device);
+        record(self, sampled)?;
+        self.graph_sample(sampled)?;
+        let trace = device.graphs.trace.take().ok_or(OUTSIDE)?;
+        drop(guard);
+        device.instantiate(&trace, key)
+    }
+
     pub(crate) fn graph_step(
         &mut self,
         step: GreedyStep<'_>,
@@ -452,59 +694,70 @@ impl CudaBackend {
             step.token(),
         )?;
         let position = p(step.position())?;
-        let key = Key {
-            owner: Rc::clone(step.owner()),
-            config: step.config_sha256(),
-            asset: step.asset_sha256(),
-            capacity: p(step.capacity())?,
-            topology: topology(
-                position,
-                step.window_size(),
-                step.has_full_attention(),
-                matches!(step.head_dim(), 32 | 64 | 96 | 128) && step.group_size() <= 8,
-            ),
-            attention: (
-                step.window_size(),
-                step.has_full_attention(),
-                step.head_dim(),
-                step.group_size(),
-            ),
-            sample: sampled.descriptor.allocation,
-            generation: sampled.descriptor.backend.generation,
-            vocab: step.vocab_size(),
-        };
         device.reap();
+        let slots = [step.packed_full(), step.packed_sliding()];
+        let mut bindings = [None, None];
+        for (i, slot) in slots.into_iter().enumerate() {
+            if let Some(slot) = slot {
+                let first = if i == 0 {
+                    0
+                } else {
+                    position.saturating_sub(step.window_size().ok_or(OUTSIDE)? - 1)
+                };
+                bindings[i] = self.graph_binding(slot, first, position)?;
+            }
+        }
+        // Validate both loans before declining a mixed static/VMM submission.
+        if bindings.each_ref().map(Option::is_some) != slots.map(|s| s.is_some()) {
+            return Ok(GreedyDecision::Declined);
+        }
+        let key = Key::new(
+            step,
+            sampled.descriptor.allocation,
+            sampled.descriptor.backend.generation,
+            bindings.each_ref().map(|b| b.as_ref().map(|v| v.key)),
+        )?;
         // The owned prefix has not recorded or queued any work yet. A
         // retirement fence here would itself fail the same pending limit.
         if let Err(error) = device.accounting.borrow().admit_submission(device.limits) {
             return Ok(GreedyDecision::Rejected(error));
         }
-        let cached = sampled.graph.as_ref().and_then(|slot| slot.take());
-        device.invalidate_graph();
-        let (exec, decision) = if let Some(exec) =
-            cached.filter(|e| e.key.matches(&key, e.successor.get(), position))
-        {
-            (exec, GreedyDecision::Replayed)
-        } else {
-            let control =
-                self.allocate_uninit(Shape::new(&[12])?, DType::U8, AllocationClass::Scratch)?;
-            device.int8_scratch.take();
-            device.graphs.trace.replace(Some(Trace {
-                control: Rc::new(control),
-                capacity: key.capacity,
-                position,
-                sample: key.sample,
-                tables: BTreeMap::new(),
-                nodes: Vec::new(),
-            }));
-            let guard = Recording(&device);
-            record(self, sampled)?;
-            self.graph_sample(sampled)?;
-            let trace = device.graphs.trace.take().ok_or(OUTSIDE)?;
-            drop(guard);
-            (device.instantiate(&trace, key)?, GreedyDecision::Recorded)
-        };
-        device.enqueue_graph(&exec, &bytes, matches!(decision, GreedyDecision::Replayed))?;
+        let (exec, decision) = device.prepare_kv(|| {
+            for binding in bindings.iter().flatten() {
+                binding.pin(self)?;
+            }
+            let cached = sampled.graph.as_ref().and_then(|slot| slot.take());
+            device.invalidate_graph();
+            let (exec, decision) = if let Some(exec) =
+                cached.filter(|e| e.key.matches(&key, e.successor.get(), position))
+            {
+                (exec, GreedyDecision::Replayed)
+            } else {
+                let exec = self.record_graph(key, position, &bindings, sampled, record)?;
+                (exec, GreedyDecision::Recorded)
+            };
+            retain_idle(&device.graphs.batch, &exec)?;
+            Ok((exec, decision))
+        })?;
+        // Never roll back submission pins after starting asynchronous upload.
+        device.enqueue_graph(
+            &exec,
+            &bytes,
+            matches!(decision, GreedyDecision::Replayed),
+            &bindings,
+        )?;
+        for binding in bindings.iter().flatten() {
+            for layer in 0..binding.key.layout.layers() {
+                KvWrite {
+                    slot: binding.slot,
+                    layer,
+                    start: position,
+                    rows: 1,
+                    input_offset: 0,
+                }
+                .commit(binding.storage);
+            }
+        }
         exec.successor.set(position + 1);
         let slot = sampled.graph.get_or_insert_with(Slot::default);
         device.graphs.active.replace(Rc::downgrade(slot));
@@ -592,6 +845,7 @@ mod tests {
             capacity: 512,
             topology: topology(1, None, true, true),
             attention: (None, true, 32, 1),
+            packed: [None; 2],
             sample: 5,
             generation: 1,
             vocab: 128,
@@ -610,6 +864,9 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod packed_tests;
+
 #[cfg(all(test, target_os = "linux"))]
 mod hardware {
     use super::{CudaBackend, Fault, Rc, RefCell};
@@ -623,7 +880,7 @@ mod hardware {
     };
     use minifield_executor_core::session::SessionLimits;
 
-    fn backend() -> Result<Rc<RefCell<CudaBackend>>> {
+    pub(super) fn backend() -> Result<Rc<RefCell<CudaBackend>>> {
         let limits = ResourceLimits {
             max_total_bytes: 256 << 20,
             max_allocation_bytes: 64 << 20,

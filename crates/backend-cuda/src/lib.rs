@@ -20,8 +20,10 @@
 //! Split heads run eagerly outside graph capture.
 //!
 //! [`CudaOptions::decode_graph`] captures an owned, unmasked single-token greedy
-//! append on its first use when storage bindings are stable. Paged attention
-//! (F32 or INT8) runs eagerly because page bindings can change between steps.
+//! append on its first use when storage bindings are stable. Exclusive packed
+//! INT8 caches on CUDA virtual memory can replay across logical growth and ring
+//! wrap; a changed page table or mapping extent requires a new capture. Shared
+//! caches, static packed pools and paged F32 attention run eagerly.
 //! A consecutive step with the same storage and attention
 //! topology updates one device control block and launches the executable once.
 //! Changing lanes evicts the previous graph; pending work retains its bindings

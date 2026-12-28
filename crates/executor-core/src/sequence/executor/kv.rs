@@ -174,6 +174,30 @@ impl<B: InferenceOps> Groups<B> {
         prior: Option<&Layer<B>>,
         rows: u64,
     ) -> Result<Layer<B>> {
+        self.stage_inner(context, backend, kind, prior, rows, false)
+    }
+
+    // Only after all groups passed exclusive_append. No branch allocation
+    // is possible here: the old visible rows must stay in the same pool.
+    pub(super) fn stage_exclusive(
+        &mut self,
+        context: &ModelContext<B>,
+        backend: &B,
+        kind: LayerKind,
+        prior: &Layer<B>,
+    ) -> Result<Layer<B>> {
+        self.stage_inner(context, backend, kind, Some(prior), 1, true)
+    }
+
+    fn stage_inner(
+        &mut self,
+        context: &ModelContext<B>,
+        backend: &B,
+        kind: LayerKind,
+        prior: Option<&Layer<B>>,
+        rows: u64,
+        exclusive: bool,
+    ) -> Result<Layer<B>> {
         let sliding = kind == LayerKind::SlidingAttention;
         let entry = &mut self.0[usize::from(sliding)];
         let base = prior.map_or(0, |layer| layer.length);
@@ -183,7 +207,7 @@ impl<B: InferenceOps> Groups<B> {
             let end = index(context.checked_length(u64::from(base), rows)?)?;
             let ops = ops(backend)?;
             let pool = match prior {
-                Some(layer) if rows == 0 || layer.pin.pool.available(base, end) => {
+                Some(layer) if exclusive || rows == 0 || layer.pin.pool.available(base, end) => {
                     Rc::clone(&layer.pin.pool)
                 }
                 _ => {
@@ -230,6 +254,30 @@ fn visible(length: u32, window: Option<u32>) -> u32 {
 }
 
 impl<B: InferenceOps> Layer<B> {
+    pub(super) fn slot(&self) -> &KvSlot {
+        &self.pin.pool.slot
+    }
+
+    pub(super) fn exclusive_append(&self) -> bool {
+        // Each layer has a reference to its group's pin. A distinct sibling
+        // pin can allow this range but still shares the pool.
+        self.ordinal != 0
+            || (Rc::strong_count(&self.pin.pool) == 1
+                && Rc::strong_count(&self.pin) == self.slot().layout().layers() as usize
+                && self
+                    .length
+                    .checked_add(1)
+                    .is_some_and(|end| self.pin.pool.available(self.length, end)))
+    }
+
+    pub(super) fn staged(&self, base: u64, end: u64) -> bool {
+        u64::from(self.length) == base && u64::from(self.pin.end) == end
+    }
+
+    pub(super) fn replay(&mut self) {
+        self.length = self.pin.end;
+    }
+
     pub(super) fn valid(&self, kind: LayerKind, length: u64) -> bool {
         let slot = &self.pin.pool.slot;
         self.length == self.pin.end

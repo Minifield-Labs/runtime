@@ -109,7 +109,21 @@ cargo +1.89.0 test --locked -p minifield-backend-cuda --test parity greedy:: -- 
 
 `CudaOptions::int8_decode` selects DP4A for one to four rows on `sm_86` or newer. `int8_prefill` selects signed MMA for at least 16 rows on `sm_80` or newer. Both quantize activations for eligible group-128 INT8 projections and can change near ties. Inspect actual dispatches, not just the requested mode. These switches and `decode_graph` default off, independently of the server's KV precision.
 
-The example uses paged attention. Its graph modes must run eagerly, with no captures or replays. Use the `greedy::` hardware tests to check actual replay on stable storage, recapture at the split-K boundary and eager fallback across page changes and snapshot restores. Don't report fallback timing as graph throughput.
+`graph` and `combined` use F32 copy-on-write attention pages. Require eager fallback with no captures or replays and `model.timed=false`. Don't report fallback timing as graph throughput. Use the `greedy::` hardware tests to check replay on stable storage, recapture at the dense split-K boundary, eager fallback for static packed allocations and F32 page changes, and behavior across snapshot restores.
+
+For packed replay, use a Linux RTX A4000 with CUDA virtual memory support. Compare the same synthetic short convolution, full attention and sliding attention model with `Int8G64` KV in both arms. Only `decode_graph` changes.
+
+```sh
+for steps in 65 80; do
+  cargo +1.89.0 run --locked --release -p minifield-backend-cuda --example cuda_ampere -- \
+    --compare packed --warmups 2 --cycles 5 --steps "$steps" || exit 1
+done
+```
+
+Each invocation prints one JSON object. With automatic prompts of 910 and 890 tokens respectively, decode crosses a 32-token window boundary and one 2 MiB increase in full-cache backing. In `model.correctness`, check every generated token and every finite vocabulary score for exact equality. Step numbers start at one. Require captures on the first step and at the observed increase, one graph launch and control update per step, hits on all other steps and no direct launches in the replay arm. An eager fallback doesn't qualify.
+
+`model.warmup` and `model.pairs` alternate arm order with fresh sessions. `decode_s` measures completed decode only, including capture and growth but excluding prefill and score inspection. Report the median and spread of `steps / decode_s` and the median paired packed/default throughput ratio from `model.summary`. The separate steady rates omit the same two capture steps from both arms. No speed threshold applies.
+
 ## Four measurements
 
 **Encoding conformance:** known bytes, layout order, scale rounding, codebook values, reserved codes, dimensions, malformed headers. Use hand-defined fixtures and independently decoded values.

@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use crate::{ExecutorError, Result, TokenId};
+use crate::{ExecutorError, KvSlot, Result, TokenId};
 
 /// Outcome of [`crate::InferenceOps::try_greedy_step`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -35,6 +35,8 @@ pub struct GreedyStep<'a> {
     has_full_attention: bool,
     head_dim: u32,
     group_size: u32,
+    packed_full: Option<&'a KvSlot>,
+    packed_sliding: Option<&'a KvSlot>,
 }
 
 impl<'a> GreedyStep<'a> {
@@ -79,7 +81,68 @@ impl<'a> GreedyStep<'a> {
             has_full_attention,
             head_dim,
             group_size,
+            packed_full: None,
+            packed_sliding: None,
         })
+    }
+
+    /// Lend the pre-grown packed slots for exactly the declared attention groups.
+    /// The backend must check ownership and visible history on every submission,
+    /// including replay. The executor retains the exclusive append reservation.
+    pub fn with_packed_kv(
+        mut self,
+        full: Option<&'a KvSlot>,
+        sliding: Option<&'a KvSlot>,
+    ) -> Result<Self> {
+        if (full.is_none() && sliding.is_none())
+            || full.is_some() != self.has_full_attention
+            || sliding.is_some() != self.window_size.is_some()
+        {
+            return Err(ExecutorError::InvalidArgument(
+                "packed slots do not match attention groups",
+            ));
+        }
+        let next = u32::try_from(self.position)
+            .ok()
+            .and_then(|position| position.checked_add(1))
+            .ok_or(ExecutorError::Overflow("packed KV position exceeds u32"))?;
+        if let (Some(full), Some(sliding)) = (full, sliding)
+            && full.layout().kv_heads() != sliding.layout().kv_heads()
+        {
+            return Err(ExecutorError::InvalidShape("inconsistent packed KV heads"));
+        }
+        for (slot, window) in [(full, None), (sliding, self.window_size)] {
+            let Some(slot) = slot else { continue };
+            let layout = slot.layout();
+            let capacity = u64::from(layout.capacity());
+            if layout.head_dim() != self.head_dim
+                || layout.circular() != window.is_some()
+                || match window {
+                    None => capacity != self.capacity,
+                    Some(size) => capacity < self.capacity.min(u64::from(size)),
+                }
+            {
+                return Err(ExecutorError::InvalidShape("invalid packed KV layout"));
+            }
+            if slot.backed_rows() < next.min(layout.capacity()) {
+                return Err(ExecutorError::OutOfBounds("unbacked packed KV append"));
+            }
+        }
+        self.packed_full = full;
+        self.packed_sliding = sliding;
+        Ok(self)
+    }
+
+    /// Full-attention packed storage, absent for dense or convolution-only steps.
+    #[must_use]
+    pub fn packed_full(&self) -> Option<&'a KvSlot> {
+        self.packed_full
+    }
+
+    /// Circular packed storage for sliding layers, if supplied.
+    #[must_use]
+    pub fn packed_sliding(&self) -> Option<&'a KvSlot> {
+        self.packed_sliding
     }
 
     /// Compare by allocation identity, not value.

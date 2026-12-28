@@ -10,7 +10,9 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use crate::{BackendLease, ExecutorError, GqaSpec, PackedHeadSpec, Result, Shape};
+use crate::{
+    BackendLease, ExecutorError, GqaSpec, PackedHeadSpec, Result, Shape, VerificationStatus,
+};
 
 pub const KV_PAGE_ROWS: u32 = 64;
 pub const KV_GROUP_SIZE: u32 = 64;
@@ -778,6 +780,25 @@ pub trait KvOps<B> {
         read: KvRead<'_>,
         spec: GqaSpec,
     ) -> Result<()>;
+    /// Append and attend one private decode row. Eager arithmetic errors
+    /// belong to row zero of the caller's slot-local status, not the group.
+    fn decode_int8_row(
+        &self,
+        out: &mut B,
+        [query, key, value]: [&B; 3],
+        write: KvWrite<'_>,
+        read: KvRead<'_>,
+        spec: GqaSpec,
+        _status: &mut VerificationStatus,
+    ) -> Result<()> {
+        if write.start > 0 {
+            self.kv_append_int8_indirect(&[write], key, value)?;
+        } else {
+            self.kv_append_int8(write, key, value)?;
+        }
+        self.causal_gqa_int8(out, query, read, spec)
+    }
+
     fn stats(&self, slot: &KvSlot) -> Result<KvStats>;
 }
 

@@ -897,6 +897,124 @@ fn verification_dense_and_norm_preserve_first_error_per_token() -> minifield_eng
 }
 
 #[test]
+fn independent_rows_keep_serial_projection_and_cross_attention() -> minifield_engine_api::Result<()>
+{
+    let mut cpu = CpuBackend::new(2, limits());
+    let shape = Shape::new(&[3, 1])?;
+    let single = Shape::new(&[1, 1])?;
+    let input = cpu.upload_f32(shape, &[f32::MAX, 1.25, -f32::MAX])?;
+    let middle = cpu.upload_f32(single, &[1.25])?;
+    let weight = cpu.upload_f32(single, &[2.])?;
+    let mut out = cpu.allocate_f32(shape)?;
+    let mut serial = cpu.allocate_f32(single)?;
+    cpu.linear(&mut serial, &middle, &weight)?;
+    let error = cpu.linear(&mut out, &input, &weight).expect_err("overflow");
+    let mut rows = VerificationStatus::independent(3);
+    cpu.verify_linear(&mut out, &input, &weight, &mut rows)?;
+    assert_eq!(rows.check(0), Err(error.clone()));
+    rows.check(1)?;
+    assert_eq!(rows.check(2), Err(error.clone()));
+    let scores = cpu.read_f32(&out)?;
+    assert!(scores.iter().all(|score| score.is_finite()));
+    assert_close(&scores[1..2], serial.as_slice(), 0.);
+    let mut causal = VerificationStatus::default();
+    cpu.verify_linear(&mut out, &input, &weight, &mut causal)?;
+    assert_eq!(causal.check(1), Err(error.clone()));
+    assert_eq!(causal.check(2), Err(error.clone()));
+
+    let spec = GqaSpec::new(1, 1, 1)?;
+    let cross = cpu
+        .cross_gqa(&mut out, &input, &weight, &middle, spec)
+        .expect_err("score overflow");
+    let mut queries = VerificationStatus::independent(3);
+    cpu.verify_cross_gqa(&mut out, &input, &weight, &middle, spec, &mut queries)?;
+    assert_eq!(queries.check(0), Err(cross.clone()));
+    queries.check(1)?;
+    assert_eq!(queries.check(2), Err(cross.clone()));
+    assert_close(&cpu.read_f32(&out)?, &[0., 1.25, 0.], 0.);
+    rows.record(0, cross);
+    assert_eq!(rows.check(0), Err(error));
+    Ok(())
+}
+
+#[test]
+fn independent_rows_packed_faults_clear_scratch_not_shape_errors()
+-> minifield_engine_api::Result<()> {
+    use minifield_engine_api::{KvLayout, KvOps, KvOptions, KvPrecision, KvRead, KvWrite};
+    let mut cpu = CpuBackend::new(
+        2,
+        ResourceLimits {
+            max_allocation_bytes: 65536,
+            max_total_bytes: 65536,
+            ..limits()
+        },
+    );
+    let slot = cpu.reserve(
+        KvLayout::new(64, 1, 1, 64)?,
+        KvOptions {
+            precision: KvPrecision::Int8G64,
+            ..KvOptions::default()
+        },
+    )?;
+    cpu.resize(&slot, 64)?;
+    let write = KvWrite {
+        slot: &slot,
+        layer: 0,
+        start: 0,
+        rows: 1,
+        input_offset: 0,
+    };
+    let read = KvRead {
+        slot: &slot,
+        layer: 0,
+        first_visible: 0,
+        query_start: 0,
+        rows: 1,
+        query_offset: 0,
+        output_offset: 0,
+    };
+    let shape = Shape::new(&[1, 64])?;
+    let spec = GqaSpec::new(1, 1, 64)?;
+    let huge = cpu.upload_f32(shape, &[f32::MAX; 64])?;
+    let key = cpu.upload_f32(shape, &[2.; 64])?;
+    let value = cpu.upload_f32(shape, &[3.; 64])?;
+    let mut out = cpu.upload_f32(shape, &[7.; 64])?;
+    let mut status = VerificationStatus::default();
+    let qkv = [&key, &huge, &value];
+    let invalid = KvRead {
+        output_offset: 1,
+        ..read
+    };
+    assert!(
+        cpu.decode_int8_row(&mut out, qkv, write, invalid, spec, &mut status)
+            .is_err()
+    );
+    status.check(0)?;
+    let scale_error = cpu
+        .kv_append_int8(write, &huge, &value)
+        .expect_err("scale overflow");
+    cpu.decode_int8_row(&mut out, qkv, write, read, spec, &mut status)?;
+    assert_eq!(status.check(0), Err(scale_error));
+    assert_close(out.as_slice(), &[0.; 64], 0.);
+    assert!(read.validate(shape, shape, spec).is_err());
+    let mut status = VerificationStatus::default();
+    cpu.decode_int8_row(
+        &mut out,
+        [&huge, &key, &value],
+        write,
+        read,
+        spec,
+        &mut status,
+    )?;
+    assert!(matches!(
+        status.check(0),
+        Err(ExecutorError::BackendFailure(_))
+    ));
+    assert_close(out.as_slice(), &[0.; 64], 0.);
+    Ok(())
+}
+
+#[test]
 fn verification_packed_projection_pair_and_fused_activation() -> minifield_engine_api::Result<()> {
     let mut cpu = CpuBackend::new(2, limits());
     let shape = Shape::new(&[2, 128])?;

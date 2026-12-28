@@ -187,7 +187,15 @@ impl InferenceOps for CpuBackend {
         value: &CpuBuffer,
         spec: GqaSpec,
     ) -> Result<()> {
-        self.complete_attention(output, query, key, value, None, spec)
+        self.complete_attention(
+            output,
+            query,
+            key,
+            value,
+            None,
+            spec,
+            &mut RowErrors::eager(),
+        )
     }
 
     fn multiply(
@@ -431,9 +439,17 @@ impl RowErrors<'_> {
         Self(None)
     }
 
+    pub(super) fn qualified(status: &mut VerificationStatus) -> RowErrors<'_> {
+        RowErrors(Some(status))
+    }
+
     #[cold]
     pub(super) fn reject(&mut self, row: usize, reason: &'static str) -> Result<()> {
-        let error = ExecutorError::BackendFailure(reason);
+        self.reject_error(row, ExecutorError::BackendFailure(reason))
+    }
+
+    #[cold]
+    pub(super) fn reject_error(&mut self, row: usize, error: ExecutorError) -> Result<()> {
         if let Some(status) = &mut self.0 {
             status.record(row, error);
             Ok(())
@@ -548,6 +564,26 @@ impl DecodePackedOps for CpuBackend {
 }
 
 impl DecodeAttentionOps for CpuBackend {
+    fn verify_cross_gqa(
+        &self,
+        output: &mut CpuBuffer,
+        query: &CpuBuffer,
+        key: &CpuBuffer,
+        value: &CpuBuffer,
+        spec: GqaSpec,
+        status: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.complete_attention(
+            output,
+            query,
+            key,
+            value,
+            None,
+            spec,
+            &mut RowErrors(Some(status)),
+        )
+    }
+
     fn verify_causal_gqa(
         &self,
         output: &mut CpuBuffer,

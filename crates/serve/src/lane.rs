@@ -181,18 +181,20 @@ impl Worker {
                 }
             };
             let key = work.key;
-            // CPU fences and readbacks are immediately ready. An unfinished
-            // quantum there yields to the scheduler without a device wait.
-            let result = match lane.execute(work) {
-                Ok(Outcome::Pending) if self.device == Device::Cpu => Ok(Outcome::Yielded),
-                other => other,
-            };
+            let mut result = lane.execute(work);
             // Never acknowledge an operation with fabricated device counters. A
             // lost accounting arena invalidates the lane, not just one request.
-            let Ok(stats) = lane.stats() else {
+            let Ok((stats, pending_operations)) = lane.stats() else {
                 let _ = self.events.send(Event::LaneFailed(self.device));
                 break;
             };
+            // A quantum can end with more work but no completion to wait for.
+            // CPU completions are ready even before the caller consumes them.
+            if matches!(result, Ok(Outcome::Pending))
+                && (pending_operations == 0 || self.device == Device::Cpu)
+            {
+                result = Ok(Outcome::Yielded);
+            }
             if !self.reply(key, result, stats) {
                 break;
             }
@@ -241,14 +243,16 @@ impl<B: EncoderOps + 'static> Lane<B> {
         Ok(())
     }
 
-    fn stats(&self) -> Result<Stats, ExecutorError> {
+    fn stats(&self) -> Result<(Stats, u32), ExecutorError> {
         self.poll_retired()?;
         let backend = self.backend.borrow();
-        Ok(Stats {
-            resident_bytes: InferenceOps::resource_report(&*backend).total_owned_bytes()?,
+        let report = InferenceOps::resource_report(&*backend);
+        let stats = Stats {
+            resident_bytes: report.total_owned_bytes()?,
             peak_bytes: InferenceOps::peak_accounted_bytes(&*backend)?,
             adapter: self.adapter,
-        })
+        };
+        Ok((stats, report.pending_operations))
     }
 
     fn execute(&mut self, work: Work) -> Result<Outcome, Fault> {

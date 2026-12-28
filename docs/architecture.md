@@ -211,6 +211,8 @@ Under `a.gen.code.`, `embd.weight` and `out_embd.weight` split into contiguous b
 
 ## Sessions and completion
 
+The server returns to the scheduler after every load, prefill or generation quantum. Once the lane has polled retired fences, it uses the pending operation count in its regular resource report to decide whether to delay the next poll. A zero count permits an immediate retry. Publication and memory release still require the original completion checks.
+
 Poll `BundleLoadTask` with `InferenceCompletion::poll_step` and yield on `Pending`. A `ResidentModel` shares immutable weights across opens on its creating backend lane. Check `capabilities()` for admitted inputs, outputs, sample rate and maximum context. `open(SessionLimits { max_tokens })` starts fresh state within that maximum. The session limit bounds both logical appends and the size of each attention cache, including branches. The root and causal audio encoder use at most `max_tokens` rows after any downsampling. The waveform decoder uses at most `max_tokens * frame_stack` spectral rows. Each sequence's own position limit and sliding windows can reduce these bounds further. No backend borrow spans a yield.
 
 Ordinary opens use `session::PrefixSharing::Isolated`. With `open_with_prefix_sharing(limits, PrefixSharing::Resident)`, compatible sessions on the same resident model and lane can reuse a completed token prefill. Both opens must opt in, with equal limits, matching starting state and the same tokens and prefill boundaries. This doesn't share mutable cursors, sampling state or snapshot IDs. Use it only within one trust boundary: timing and memory use can reveal a match. The [Unix host](serve-protocol.md) selects the policy for all opens at startup.

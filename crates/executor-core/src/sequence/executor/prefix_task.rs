@@ -1,10 +1,10 @@
 //! Shared staged submission and causal prefix publication.
 
 use super::{
-    CompletionPoll, ExecutorError, FenceRetirement, InferenceCompletion, InferenceOps,
+    CompletionPoll, ExecutorError, FenceRetirement, InferenceCompletion, InferenceOps, LayerCache,
     ModelContext, PrefixStorage, Rc, Result, SequencePrefix, Tensor, TokenId, TokenIds,
-    allocate_branch_storage, allocate_empty, append_tokens, copy_branch_storage, publish,
-    sample_epilogue, scratch::Scratch, storage::overwrite_cache,
+    allocate_branch_storage, allocate_empty, append_tokens, copy_convolution, publish,
+    sample_epilogue, scratch::Scratch,
 };
 
 enum Phase<B: InferenceOps> {
@@ -27,7 +27,6 @@ pub(super) enum Boundary {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CopyState {
     Cache,
-    Fork,
     Argmax,
     Resample,
 }
@@ -60,6 +59,7 @@ impl<B: InferenceOps> Submission<B> {
         self.context.validate_backend()?;
         if self.context.retirement.has_unresolved()
             || !self.context.abandoned_prefixes.borrow().is_empty()
+            || !self.context.abandoned_shared.borrow().is_empty()
         {
             self.context.poll_retired()?;
         }
@@ -72,11 +72,16 @@ impl<B: InferenceOps> Submission<B> {
             return Ok(());
         };
         self.context.validate_prefix(&source)?;
-        if copy == CopyState::Argmax {
+        if copy == CopyState::Argmax && source.storage.layers.iter().all(|layer| {
+            !matches!(layer, LayerCache::Conv { history } if Rc::strong_count(history) != 1)
+        }) {
             // The owned greedy path alone may reuse storage, and only if no
             // snapshot, sibling task or other view can observe those writes.
             match Rc::try_unwrap(source.storage) {
-                Ok(state) => {
+                Ok(mut state) => {
+                    if state.next_logits.as_ref().is_some_and(|logits| Rc::strong_count(logits) > 1) {
+                        state.next_logits = None;
+                    }
                     self.staged = Some(state);
                     return Ok(());
                 }
@@ -84,25 +89,35 @@ impl<B: InferenceOps> Submission<B> {
             }
         }
         let mut backend = self.context.borrow_backend()?;
-        let mut staged = allocate_branch_storage(&self.context, &mut *backend, &source.storage)?;
-        if matches!(copy, CopyState::Fork | CopyState::Resample)
-            && let Some(logits) = &source.storage.next_logits
-        {
-            staged.next_logits = Some(overwrite_cache(&mut *backend, logits.shape)?);
-        }
-        if matches!(copy, CopyState::Fork | CopyState::Argmax)
-            && let Some(sampled) = &source.storage.sampled
-        {
-            staged.sampled = Some(overwrite_cache(&mut *backend, sampled.shape)?);
-            staged.sampled_id = source.storage.sampled_id;
-        }
-        self.phase = Phase::Recording;
+        let staged =
+            allocate_branch_storage(&mut *backend, &source.storage, copy == CopyState::Resample)?;
         let original = self.source.insert(source);
-        copy_branch_storage(&*backend, &original.storage, self.staged.insert(staged))
+        let destination = self.staged.insert(staged);
+        if copy != CopyState::Resample
+            && self
+                .context
+                .config()
+                .conv_width
+                .is_some_and(|width| width > 1)
+        {
+            self.phase = Phase::Recording;
+            copy_convolution(&*backend, &original.storage, destination)?;
+        }
+        Ok(())
     }
 
     pub(super) fn recording(&mut self) {
         self.phase = Phase::Recording;
+    }
+
+    pub(super) fn choice_completed(&mut self) {
+        self.phase = Phase::Staged;
+    }
+
+    pub(super) fn quarantine_recording(&mut self) {
+        if matches!(self.phase, Phase::Recording) {
+            self.quarantine();
+        }
     }
 
     pub(super) fn submit(&mut self) -> Result<()> {
@@ -162,10 +177,15 @@ impl<B: InferenceOps> Submission<B> {
         publish(&self.context, staged)
     }
 
-    fn buffers(&mut self) -> Vec<B::Buffer> {
+    fn buffers(&mut self, fenced: bool) -> Vec<B::Buffer> {
         let mut buffers = std::mem::take(&mut self.scratch).into_buffers();
         if let Some(staged) = self.staged.take() {
-            buffers.extend(staged.into_buffers());
+            let retained = if fenced {
+                &self.context.abandoned_shared
+            } else {
+                &self.context.unfenced_shared
+            };
+            buffers.extend(staged.into_buffers(&mut retained.borrow_mut()));
         }
         if let Some(sample) = self.consumed_sample.take() {
             buffers.push(sample.buffer);
@@ -174,14 +194,14 @@ impl<B: InferenceOps> Submission<B> {
     }
 
     fn quarantine(&mut self) {
-        let buffers = self.buffers();
+        let buffers = self.buffers(false);
         self.context
             .quarantine_unfenced(buffers, self.source.take().into_iter().collect());
         self.phase = Phase::Terminal;
     }
 
     fn retire(&mut self, fence: B::Fence) -> Result<()> {
-        let buffers = self.buffers();
+        let buffers = self.buffers(true);
         if let Some(source) = self.source.take() {
             self.context.abandoned_prefixes.borrow_mut().push(source);
         }
@@ -253,7 +273,7 @@ enum Action {
     Finished,
 }
 
-/// Nonblocking bulk prefill, one-model-token-per-step append, or deep cache fork.
+/// Nonblocking bulk prefill, one-model-token-per-step append, or immutable fork.
 pub struct PrefixTask<B: InferenceOps> {
     submission: Submission<B>,
     action: Action,
@@ -328,21 +348,20 @@ impl<B: InferenceOps> PrefixTask<B> {
 
     fn start(&mut self) -> Result<Option<SequencePrefix<B>>> {
         let task = &mut self.submission;
+        if matches!(self.action, Action::Fork)
+            || matches!(&self.action, Action::Append(tokens) if tokens.is_empty() && self.mask.is_none())
+        {
+            let prefix = task
+                .source
+                .take()
+                .ok_or(ExecutorError::CompletionConsumed)?;
+            task.context.validate_prefix(&prefix)?;
+            return Ok(Some(prefix));
+        }
         let copy = match &self.action {
             Action::Finished => return Err(ExecutorError::CompletionConsumed),
-            Action::Fork => CopyState::Fork,
             Action::Argmax => CopyState::Argmax,
-            Action::Append(tokens) if tokens.is_empty() => {
-                if self.mask.is_none() {
-                    let prefix = task
-                        .source
-                        .take()
-                        .ok_or(ExecutorError::CompletionConsumed)?;
-                    task.context.validate_prefix(&prefix)?;
-                    return Ok(Some(prefix));
-                }
-                CopyState::Resample
-            }
+            Action::Append(tokens) if tokens.is_empty() => CopyState::Resample,
             _ => CopyState::Cache,
         };
         match &self.action {
@@ -365,14 +384,14 @@ impl<B: InferenceOps> PrefixTask<B> {
                     .context
                     .checked_length(source.logical_length(), offset)?;
                 task.context.validate_rows(1, Some(base), false)?;
+                let end = task.context.checked_length(base, 1)?;
+                task.scratch.attention_rows = task.context.attention_rows(end, 1);
             }
             _ => {}
         }
         task.prepare(copy)?;
-        match &self.action {
-            Action::Prefill(tokens) if tokens.is_empty() => return task.publish().map(Some),
-            Action::Fork => task.submit()?,
-            _ => {}
+        if matches!(&self.action, Action::Prefill(tokens) if tokens.is_empty()) {
+            return task.publish().map(Some);
         }
         Ok(None)
     }
@@ -417,15 +436,15 @@ impl<B: InferenceOps> PrefixTask<B> {
                 }
             }
             Action::Argmax => {
-                let token = state
-                    .sampled_id
-                    .take()
-                    .ok_or(ExecutorError::InvalidArgument("missing greedy token"))?;
-                task.consumed_sample = state.sampled.take();
-                let sample = task
-                    .consumed_sample
-                    .as_ref()
-                    .ok_or(ExecutorError::InvalidArgument("missing device sample"))?;
+                let (token, sample) = if let Some(source) = &task.source {
+                    (source.storage.sampled_id, source.storage.sampled.as_ref())
+                } else {
+                    task.consumed_sample = state.sampled.take();
+                    (state.sampled_id.take(), task.consumed_sample.as_ref())
+                };
+                let token = token.ok_or(ExecutorError::InvalidArgument("missing greedy token"))?;
+                let sample =
+                    sample.ok_or(ExecutorError::InvalidArgument("missing device sample"))?;
                 append_tokens(
                     &task.context,
                     &mut *backend,
@@ -454,7 +473,7 @@ impl<B: InferenceOps> PrefixTask<B> {
             Boundary::Record => self.record()?,
             Boundary::Fenced => {
                 let task = &mut self.submission;
-                if matches!(self.action, Action::Base(_) | Action::Fork) {
+                if matches!(self.action, Action::Base(_)) {
                     return task.publish().map(Some);
                 }
                 let sampled = task

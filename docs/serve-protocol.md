@@ -23,6 +23,8 @@ Each device budget is a positive decimal byte count. The server rejects a budget
 
 Model IDs are nonempty opaque strings, unique in the server registry. A loaded model survives client disconnects until unloaded or the process stops. Each Open shares the model's weights but gets private mutable state owned by that connection. Closing or losing the connection invalidates all of its sessions and snapshots, not other clients' handles. IDs from another connection do not confer access.
 
+The operator can set `--prefix-sharing isolated|resident` once at startup. The default, `isolated`, keeps independent opens from reusing one another's prefills. With `resident`, sessions on the same loaded model with equal limits can reuse a committed token prefill from a matching starting state, including across connections. Send identical token IDs with matching prefill boundaries. Reuse is optional, not a latency guarantee. Enable it only when all clients trust each other: timing and device byte counts can reveal matching prompts. Clients can't select the policy in a frame.
+
 ## Frames
 
 Use a Unix stream. Read a fixed **28-byte** header and then exactly `payload_len` bytes. Both reads and writes may be short. All integers are unsigned little-endian, with no ABI padding (`<4sBBHQQI`).
@@ -105,6 +107,8 @@ Inspect returns a snapshot of the published registry without waiting for earlier
 
 Lists are deterministic and contain no paths. Every configured device has one entry, with zero counters before initialization. Model bytes count distinct uploaded weights and repacks, not source files or copies per session. Device counters report accounted allocations, including live state, scratch, retained work and pools; they are not process RSS or a sum to add to model bytes. Peak usage can survive Unload or a rejected load. `sample_rate` is omitted if unavailable.
 
+Shared KV pages count once, even when retained by several cursors or snapshots. Diverging cursors allocate private pages as needed. Closing a session need not reduce device bytes if another owner still uses those pages or the backend retains a pool.
+
 An initialized `wgpu` device also reports the adapter selected by the backend serving that device. For example:
 
 ```json
@@ -145,6 +149,8 @@ Send exactly one of these fields. Arrays and rows are nonempty; matrices are rec
 Omit `segments` to use a single active segment. Otherwise supply one u32 per token; zero is padding and every active label occupies one contiguous run. Token indices are zero-based. Each query, its distinct options, absence marker and selectable positions must be active and in the same segment. Choice and ordinal require options. Binary requires exactly two; `positive_option` is the position in that list. The extract mask begins at `source_start`, fits within the input and cannot select the absence marker. Its threshold is in [0,1]. Each of `token_ids`, `segments` and `questions` is bounded to 131,072 entries at the wire, with tighter pointer engine limits of 8,192 tokens and 4,096 questions. The projected response also has to fit.
 
 Snapshot and Restore operate on an idle session. A snapshot is reusable only on its originating session; up to 64 are retained per session. Restore replaces the full cursor, including rolling state, last scores, sampler history and RNG, pending input and waveform overlap. Close cancels outstanding work at a safe yield and releases the session and its snapshots. Closed handles are never reusable.
+
+Under either policy snapshots can share immutable backing with the live cursor. This doesn't allow another session to restore the ID, even with the same prompt. Snapshots aren't serialized and don't survive shutdown.
 
 ### Generate and chunks
 

@@ -17,6 +17,62 @@ use serde_json::{Value, json};
 use std::rc::Rc;
 
 mod capacity;
+mod shared_prefix;
+
+#[test]
+fn cow_checkpoint_last_hidden_row_views_the_owned_output() {
+    let rows = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let last = rows[3..].as_ptr();
+    let hidden = super::checkpoint::HiddenRow::last(rows, 3);
+    assert_eq!(hidden.as_ptr(), last);
+    assert_eq!(&*hidden, &[4.0, 5.0, 6.0]);
+}
+
+#[test]
+fn cow_checkpoint_preserves_owned_vectors_and_detaches_only_written_fields() {
+    use super::state::Transfer;
+    use std::sync::Arc;
+    let model = load(Fixture::text().codec().source()).expect("codec");
+    let mut s = open(&model);
+    let empty = s.snapshot().expect("empty");
+    prefill(&mut s, InputChunk::Tokens(vec![1, 2]));
+    let rows = vec![vec![1, 2]];
+    let data = rows.as_ptr();
+    prefill(&mut s, InputChunk::Codes(rows));
+    assert_eq!(data, s.state.payload.queue.as_ptr());
+    let work = s.inference_work();
+    let parked: Vec<_> = (0..64)
+        .map(|_| {
+            s.state
+                .checkpoint(&s.graph, Transfer::Save)
+                .expect("freeze")
+        })
+        .collect();
+    assert!(
+        parked
+            .iter()
+            .all(|p| Arc::ptr_eq(&s.state.payload, &p.payload))
+    );
+    prefill(&mut s, InputChunk::Codes(vec![vec![0, 0]]));
+    assert_eq!(s.state.payload.queue.len(), 2);
+    for p in parked {
+        assert_eq!(p.payload.queue.as_slice(), &[vec![1, 2]]);
+        assert_eq!(data, p.payload.queue.as_ptr());
+        assert!(Arc::ptr_eq(&p.payload.scores, &s.state.payload.scores));
+    }
+    s.restore(empty).expect("restore empty");
+    assert_eq!(s.position(), 0);
+    assert!(s.state.payload.queue.is_empty());
+    assert_eq!(s.inference_work(), work);
+}
+
+fn repeated_restore(s: &mut Stream, id: super::SnapshotId) {
+    let work = s.inference_work();
+    for _ in 0..1_000 {
+        s.restore(id).expect("reuse snapshot");
+    }
+    assert_eq!(s.inference_work(), work);
+}
 
 type Stream = Session<CpuBackend>;
 
@@ -190,7 +246,7 @@ fn direct_rows_match_reference_and_split_token_or_embedding_prefills() {
 }
 
 #[test]
-fn classes_and_segmented_pointers_are_raw_single_results() {
+fn cow_checkpoint_classes_and_segmented_pointers_are_raw_single_results() {
     let model = load(Fixture::text().classifier().source()).expect("classifier");
     let ids = [3, 2, 1, 4, 5, 0];
     let reference = complete(
@@ -234,6 +290,7 @@ fn classes_and_segmented_pointers_are_raw_single_results() {
     assert!(s.generate(request).is_err());
     prefill(&mut s, InputChunk::Pointer(input.clone()));
     let id = s.snapshot().expect("pointer snapshot");
+    repeated_restore(&mut s, id);
     let mut changed = input;
     changed.token_ids.reverse();
     prefill(&mut s, InputChunk::Pointer(changed));
@@ -487,6 +544,7 @@ fn match_fresh(s: &mut Stream, model: &ResidentModel<CpuBackend>, count: i16, po
     assert_eq!(full.position(), position);
     close_scores(&peek(s), &peek(&mut full));
     let boundary = s.snapshot().expect("boundary");
+    repeated_restore(s, boundary);
     assert_eq!(
         token(s, Sampling::default()),
         token(&mut full, Sampling::default())
@@ -495,7 +553,7 @@ fn match_fresh(s: &mut Stream, model: &ResidentModel<CpuBackend>, count: i16, po
 }
 
 #[test]
-fn learned_mel_replaces_only_provisional_edges_and_replays_after_divergence() {
+fn cow_checkpoint_learned_mel_replaces_only_provisional_edges_and_replays_after_divergence() {
     for complete in [false, true] {
         let mut fixture = Fixture::text().audio();
         fixture.config["audio"]["sequence"]["use_cache"] = json!(!complete);
@@ -504,6 +562,7 @@ fn learned_mel_replaces_only_provisional_edges_and_replays_after_divergence() {
         prefill(&mut s, mel(0, 9));
         match_fresh(&mut s, &model, 9, 2);
         let nine = s.snapshot().expect("9");
+        repeated_restore(&mut s, nine);
         let scores = peek(&mut s);
         s.prefill(mel(9, 16)).expect("append");
         assert!(matches!(s.poll(), CompletionPoll::Pending));
@@ -566,7 +625,7 @@ fn pcm(s: &mut Stream, request: GenerateParams, hz: u32) -> Vec<i16> {
 }
 
 #[test]
-fn queued_rows_and_overlap_survive_rollback_and_explicit_final_drain() {
+fn cow_checkpoint_queued_rows_and_overlap_survive_rollback_and_explicit_final_drain() {
     let mut fixture = Fixture::text().codec();
     fixture.config["codec"]["frame_stack"] = json!(1);
     let model = load(fixture.source()).expect("codec");
@@ -584,11 +643,13 @@ fn queued_rows_and_overlap_survive_rollback_and_explicit_final_drain() {
     let work = s.inference_work();
     prefill(&mut s, InputChunk::Codes(rows[..1].to_vec()));
     let queued = s.snapshot().expect("queued");
+    repeated_restore(&mut s, queued);
     prefill(&mut s, InputChunk::Codes(vec![vec![0, 0]]));
     assert_eq!(s.inference_work(), work);
     s.restore(queued).expect("discard queue tail");
     assert!(pcm(&mut s, pcm_request(None, false), 8000).is_empty());
     let overlap = s.snapshot().expect("trimmed overlap");
+    repeated_restore(&mut s, overlap);
     assert_eq!(pcm(&mut s, pcm_request(None, true), 8000).len(), 2);
     assert!(s.prefill(InputChunk::Codes(vec![vec![1, 1]])).is_err());
     assert!(s.generate(pcm_request(None, true)).is_err());
@@ -783,7 +844,10 @@ fn hybrid_predictor_and_polar_synthesis_replay_float_samples_bit_for_bit() {
         assert_eq!(samples.len(), 1920);
         assert_eq!(s.position(), 4);
         assert_eq!(peek(&mut s), scores);
-        assert_eq!(s.state.history.as_slice(), std::slice::from_ref(&codes));
+        assert_eq!(
+            s.state.payload.history.as_slice(),
+            std::slice::from_ref(&codes)
+        );
         let wav = write_wav_i16(&samples, 24000).expect("wav");
         assert_eq!(&wav[..4], b"RIFF");
         assert_eq!(wav.len(), 44 + 1920 * 2);
@@ -803,7 +867,7 @@ fn hybrid_predictor_and_polar_synthesis_replay_float_samples_bit_for_bit() {
 }
 
 #[test]
-fn partial_reveal_and_stochastic_continuation_with_overlap_are_transactional() {
+fn cow_checkpoint_partial_reveal_and_stochastic_continuation_with_overlap_are_transactional() {
     let model = load(Fixture::text().predictor().codec().source()).expect("predictor");
     let mut s = open(&model);
     let mut control = open(&model);
@@ -833,6 +897,7 @@ fn partial_reveal_and_stochastic_continuation_with_overlap_are_transactional() {
     assert_eq!(pcm(&mut s, start, 8000), pcm(&mut control, start, 8000));
     assert_eq!(s.position(), 4);
     let checkpoint = s.snapshot().expect("overlap");
+    repeated_restore(&mut s, checkpoint);
     let expected = pcm(&mut control, continuation, 8000);
     assert_eq!(expected.len(), 11);
     for _ in 0..2 {
@@ -859,7 +924,7 @@ fn partial_reveal_and_stochastic_continuation_with_overlap_are_transactional() {
         ));
         assert_eq!(actual, expected);
         assert_eq!(s.position(), 6);
-        assert_eq!(s.state.history, control.state.history);
+        assert_eq!(s.state.payload.history, control.state.payload.history);
         assert_eq!(peek(&mut s), peek(&mut control));
         // The resumed final step drained the tail. New root conditioning does
         // not reopen a finished decoder; branch again from the saved overlap.
@@ -891,13 +956,16 @@ fn eos_fixture() -> Fixture {
 }
 
 #[test]
-fn first_frame_pcm_eos_finalizes_until_an_earlier_snapshot_is_restored() {
+fn cow_checkpoint_first_frame_pcm_eos_finalizes_until_an_earlier_snapshot_is_restored() {
     let model = load(eos_fixture().source()).expect("eos");
     let mut s = open(&model);
     prefill(&mut s, InputChunk::Tokens(vec![2, 3]));
     let prompt = s.snapshot().expect("before prediction");
     let request = pcm_request(Some(1), false);
     assert!(pcm(&mut s, request, 8000).is_empty());
+    let end = s.snapshot().expect("EOS");
+    repeated_restore(&mut s, end);
+    assert!(s.state.frame_eos);
     assert_eq!(s.position(), 2);
     let input = InputChunk::Codes(vec![vec![0, 2]]);
     assert!(matches!(
@@ -980,6 +1048,6 @@ fn eos_flushes_existing_overlap_without_decoding_or_feeding_a_frame() {
     assert_eq!(pcm(&mut s, pcm_request(Some(3), false), 8000), tail);
     assert_eq!(s.position(), position);
     assert_eq!(peek(&mut s), logits);
-    assert!(s.state.history.is_empty());
+    assert!(s.state.payload.history.is_empty());
     assert!(s.generate(pcm_request(None, true)).is_err());
 }

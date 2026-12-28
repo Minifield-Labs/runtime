@@ -13,13 +13,36 @@ pub(super) const CPU: Device = Device::Cpu;
 const OTHER: Device = Device::Cuda(1);
 
 fn coordinator(devices: &[Device]) -> Coordinator {
+    configured(devices, PrefixSharing::Isolated)
+}
+
+fn configured(devices: &[Device], prefix_sharing: PrefixSharing) -> Coordinator {
     Coordinator::new(&Config {
         socket: "unused".into(),
         limits: devices.iter().map(|&device| (device, 1 << 20)).collect(),
         max_sessions: 4,
         max_sessions_per_model: 2,
+        prefix_sharing,
     })
     .expect("valid baseline")
+}
+
+#[test]
+fn open_delivers_the_operator_policy_to_each_device() {
+    for policy in [PrefixSharing::Isolated, PrefixSharing::Resident] {
+        let mut host = configured(&[CPU, OTHER], policy);
+        let peer = Peer::connect(&mut host, 1);
+        for (device, name) in [(CPU, "a"), (OTHER, "b")] {
+            let load = peer.start_load(&mut host, 1, device, name);
+            reply(&mut host, device, load.key, Ok(loaded()));
+            peer.frame(&mut host, 1, 1);
+            peer.request_open(&mut host, 2, name);
+            let open = next(&mut host, device);
+            assert!(matches!(open.action, Action::Open { sharing, .. } if sharing == policy));
+            reply(&mut host, device, open.key, Ok(Outcome::Ack));
+            peer.frame(&mut host, 2, 1);
+        }
+    }
 }
 
 // Exercise the coordinator's two channel boundaries, controlling each yield explicitly.

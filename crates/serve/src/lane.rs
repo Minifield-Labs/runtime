@@ -266,6 +266,7 @@ impl<B: EncoderOps + 'static> Lane<B> {
             Action::Open {
                 model_id,
                 max_tokens,
+                sharing,
             } => {
                 let model = self.models.get(&model_id).ok_or(Fault::NotFound)?;
                 self.sessions
@@ -274,7 +275,8 @@ impl<B: EncoderOps + 'static> Lane<B> {
                 let Entry::Vacant(entry) = self.sessions.entry(session) else {
                     return Err(Fault::AlreadyExists);
                 };
-                let state = model.open(SessionLimits { max_tokens })?;
+                let state =
+                    model.open_with_prefix_sharing(SessionLimits { max_tokens }, sharing)?;
                 entry.insert(Cursor {
                     model: Rc::clone(model),
                     state,

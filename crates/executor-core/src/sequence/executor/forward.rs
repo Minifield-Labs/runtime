@@ -72,6 +72,18 @@ pub struct ForwardTask<B: InferenceOps> {
 }
 
 impl<B: InferenceOps> ModelContext<B> {
+    // All causal layers use the same packed KV width. Size one scratch pair
+    // for the largest visible extent in this submission, never the session cap.
+    pub(super) fn attention_rows(&self, end: u64, rows: u64) -> u64 {
+        let config = self.config();
+        if config.layers.contains(&LayerKind::FullAttention) {
+            end
+        } else {
+            let history = u64::from(config.sliding_window.unwrap_or_default().saturating_sub(1));
+            (end - rows).min(history) + rows
+        }
+    }
+
     // Reject predictable per-buffer overflows before recording gathers or copies.
     // Aggregate/pool admission remains with the backend allocator.
     pub(super) fn validate_rows(&self, rows: u64, base: Option<u64>, all_rows: bool) -> Result<()> {
@@ -98,17 +110,17 @@ impl<B: InferenceOps> ModelContext<B> {
             .checked_mul(u64::from(config.effective_intermediate_size))
             .ok_or(ExecutorError::Overflow("feed-forward extent overflows u64"))?;
         elements = elements.max(ffn);
-        if let (Some(base), Some(window)) = (base, config.sliding_window)
-            && config.layers.contains(&LayerKind::SlidingAttention)
+        if let Some(base) = base
+            && attention
         {
-            let retained = base.min(u64::from(window - 1));
+            let end = self.checked_length(base, rows)?;
             let kv = u64::from(config.key_value_heads) * u64::from(config.head_dim);
-            let working = retained
-                .checked_add(rows)
-                .and_then(|total| total.checked_mul(kv))
-                .ok_or(ExecutorError::Overflow(
-                    "attention working extent overflows u64",
-                ))?;
+            let working =
+                self.attention_rows(end, rows)
+                    .checked_mul(kv)
+                    .ok_or(ExecutorError::Overflow(
+                        "attention working extent overflows u64",
+                    ))?;
             elements = elements.max(working);
         }
         let bytes = elements
@@ -265,6 +277,11 @@ impl<B: InferenceOps> SequenceExecutor<B> {
 }
 
 impl<B: InferenceOps> ForwardTask<B> {
+    /// Only rows from this unpublished token prefill may be repacked together.
+    pub(crate) fn set_prefill_start(&mut self, start: u64) {
+        self.submission.scratch.prefill_start = Some(start);
+    }
+
     fn record(&mut self) -> Result<()> {
         let task = &mut self.submission;
         task.context.validate_backend()?;
@@ -335,9 +352,9 @@ impl<B: InferenceOps> ForwardTask<B> {
                     }
                     match &mut request.source {
                         Source::Tokens(ids) if state.history.is_empty() => {
-                            state.history = std::mem::take(ids);
+                            state.history = Rc::new(std::mem::take(ids));
                         }
-                        Source::Tokens(ids) => state.history.append(ids),
+                        Source::Tokens(ids) => state.tokens_mut()?.append(ids),
                         Source::Embeddings(_) => state.continuous = true,
                     }
                     state.length = task.context.checked_length(base, self.rows)?;
@@ -452,9 +469,7 @@ impl<B: InferenceOps> ForwardTask<B> {
                         && let Some(state) = &mut self.submission.staged
                         && !state.history.is_empty()
                     {
-                        state.history.try_reserve(ids.len()).map_err(|_| {
-                            ExecutorError::ResourceLimit("token history allocation failed")
-                        })?;
+                        state.reserve_tokens(ids.len())?;
                     }
                 }
                 self.record()?;

@@ -1,4 +1,4 @@
-use super::{PredictTask, Stage};
+use super::{HiddenRow, PredictTask, Stage};
 use crate::session::{BundleLoadTask, BundleOptions, BundleSource, Sampling};
 use crate::{LoaderLimits, SequenceExecutionOptions};
 use minifield_backend_cpu::CpuBackend;
@@ -6,7 +6,7 @@ use minifield_engine_api::{
     CompletionPoll, ExecutorError, InferenceCompletion, InferenceOps, ResourceLimits, Result,
 };
 use serde_json::{Value, json};
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 const TABLES: [[[i8; 2]; 4]; 3] = [
     [[2, -8], [0, 0], [-1, 0], [0, -1]],
@@ -141,7 +141,7 @@ impl Asset {
     }
 }
 
-fn fixture(packed: bool, eos: u32) -> (BundleSource, Rc<[f32]>) {
+fn fixture(packed: bool, eos: u32) -> (BundleSource, HiddenRow) {
     let (root, width) = if packed { (128, 128) } else { (4, 2) };
     let mut asset = Asset {
         header: json!({}),
@@ -205,7 +205,7 @@ fn fixture(packed: bool, eos: u32) -> (BundleSource, Rc<[f32]>) {
             config: config.to_string().into_bytes(),
             weights: asset.finish(),
         },
-        hidden.into(),
+        HiddenRow::last(hidden, root),
     )
 }
 
@@ -264,7 +264,23 @@ fn begin(
         .predictor
         .as_ref()
         .ok_or(ExecutorError::MissingRequiredTensor)?;
-    predictor.begin(hidden, Rc::new(history), sampling, rng)
+    predictor.begin(hidden, Arc::new(history), sampling, rng)
+}
+
+#[test]
+fn cow_checkpoint_project_retains_the_original_conditioning_and_history() -> Result<()> {
+    let (source, hidden) = fixture(false, 3);
+    let model = complete(load(backend(), source)?)?;
+    let predictor = model
+        .graph
+        .predictor
+        .as_ref()
+        .ok_or(ExecutorError::MissingRequiredTensor)?;
+    let history = Arc::new(vec![vec![1, 2, 0]]);
+    let task = predictor.begin(hidden.clone(), Arc::clone(&history), Sampling::default(), 0)?;
+    assert!(Arc::ptr_eq(&history, &task.history));
+    assert!(matches!(&task.stage, Stage::Project(row) if row.as_ptr() == hidden.as_ptr()));
+    Ok(())
 }
 
 #[test]
@@ -290,8 +306,7 @@ fn predictor_gain_is_resident_across_frames_and_cancelled_scoring() -> Result<()
     );
 
     for cancel in [false, true, false] {
-        let mut task =
-            predictor.begin(Rc::clone(&hidden), Rc::default(), Sampling::default(), 0)?;
+        let mut task = predictor.begin(hidden.clone(), Arc::default(), Sampling::default(), 0)?;
         for _ in 0..256 {
             if matches!(task.stage, Stage::Logits(_)) {
                 break;

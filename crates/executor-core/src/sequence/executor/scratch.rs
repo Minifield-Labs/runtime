@@ -12,11 +12,19 @@ struct Slot<Buffer> {
 
 pub(crate) struct Scratch<Buffer> {
     slots: Vec<Slot<Buffer>>,
+    pub(super) attention_rows: u64,
+    pub(super) prefill_start: Option<u64>,
+    pub(super) discard_cache: bool,
 }
 
 impl<Buffer> Default for Scratch<Buffer> {
     fn default() -> Self {
-        Self { slots: Vec::new() }
+        Self {
+            slots: Vec::new(),
+            attention_rows: 0,
+            prefill_start: None,
+            discard_cache: false,
+        }
     }
 }
 
@@ -76,39 +84,84 @@ impl<Buffer> Scratch<Buffer> {
         self.slots.into_iter().filter_map(|s| s.buffer).collect()
     }
 
-    // Reserve each destination before the next one, hide it from inputs, and put
-    // it back before propagating errors. The callback must overwrite every row.
+    // Unlike ordinary outputs, the unused suffix of a bounded GQA working
+    // pair is not overwritten. Existing free slots were fully initialized by
+    // their last producer; initialize any missing slots before recording.
+    pub(super) fn reserve_initialized_pair<B: InferenceOps<Buffer = Buffer>>(
+        &mut self,
+        backend: &mut B,
+        shape: Shape,
+    ) -> Result<()> {
+        let available = self
+            .slots
+            .iter()
+            .filter(|slot| !slot.live && !slot.uploaded && slot.shape == shape)
+            .take(2)
+            .count();
+        for _ in available..2 {
+            self.reserve()?;
+            let buffer = backend.allocate_f32_classified(shape, AllocationClass::Scratch)?;
+            self.slots.push(Slot {
+                shape,
+                live: false,
+                uploaded: false,
+                buffer: Some(buffer),
+            });
+        }
+        Ok(())
+    }
+
+    // A reserved output stays live across intervening recordings. Its producer
+    // must overwrite every row before any consumer reads it.
+    pub(super) fn reserve_output<B: InferenceOps<Buffer = Buffer>>(
+        &mut self,
+        backend: &mut B,
+        shape: Shape,
+    ) -> Result<usize> {
+        if let Some(index) = self
+            .slots
+            .iter()
+            .position(|s| !s.live && !s.uploaded && s.shape == shape)
+        {
+            self.slots[index].live = true;
+            return Ok(index);
+        }
+        self.reserve()?;
+        let buffer = backend.allocate_f32_uninit(shape, AllocationClass::Scratch)?;
+        let index = self.slots.len();
+        self.slots.push(Slot {
+            shape,
+            live: true,
+            uploaded: false,
+            buffer: Some(buffer),
+        });
+        Ok(index)
+    }
+
+    pub(super) fn output_mut(&mut self, index: usize) -> Result<&mut Buffer> {
+        self.slots
+            .get_mut(index)
+            .filter(|s| s.live && !s.uploaded)
+            .and_then(|s| s.buffer.as_mut())
+            .ok_or(ExecutorError::BackendFailure(
+                "scratch output is unavailable",
+            ))
+    }
+
+    // Hide the destination from inputs and put it back before propagating errors.
     pub(super) fn record<B: InferenceOps<Buffer = Buffer>, T>(
         &mut self,
         backend: &mut B,
         shape: Shape,
         apply: impl FnOnce(&mut B, &mut Buffer, &mut Self) -> Result<T>,
     ) -> Result<(usize, T)> {
-        let (index, mut buffer) = if let Some(index) = self
-            .slots
-            .iter()
-            .position(|s| !s.live && !s.uploaded && s.shape == shape)
-        {
-            let slot = &mut self.slots[index];
-            slot.live = true;
-            (
-                index,
-                slot.buffer.take().ok_or(ExecutorError::BackendFailure(
-                    "scratch output is unavailable",
-                ))?,
-            )
-        } else {
-            self.reserve()?;
-            let buffer = backend.allocate_f32_uninit(shape, AllocationClass::Scratch)?;
-            let index = self.slots.len();
-            self.slots.push(Slot {
-                shape,
-                live: true,
-                uploaded: false,
-                buffer: None,
-            });
-            (index, buffer)
-        };
+        let index = self.reserve_output(backend, shape)?;
+        let mut buffer = self.slots[index]
+            .buffer
+            .take()
+            .ok_or(ExecutorError::BackendFailure(
+                "scratch output is unavailable",
+            ))?;
         let result = apply(backend, &mut buffer, self);
         self.slots[index].buffer = Some(buffer);
         Ok((index, result?))

@@ -112,10 +112,15 @@ struct SharedModel<B: InferenceOps> {
     // Source cache snapshots retained after an abandoned fenced task. They are released only
     // after the backend retirement queue reports no unresolved fence.
     abandoned_prefixes: RefCell<Vec<SequencePrefix<B>>>,
+    abandoned_shared: RefCell<pages::Retained<B>>,
+    unfenced_shared: RefCell<pages::Retained<B>>,
     // LUT2-repacked ternary code buffers for the FFN roles, present only on
     // backends that opted in at load. Raw codes remain the source of truth.
     lut2_codes: HashMap<ModelWeightRole, B::Buffer>,
     lut2_mode: Cell<SequenceLut2Mode>,
+    // Shared by full and limited views. Identity distinguishes even a mode
+    // change followed by a return to the original mode between two polls.
+    policy_epoch: RefCell<Rc<()>>,
     skipped_lut2_roles: Vec<ModelWeightRole>,
     weight_bytes: u64,
 }
@@ -218,6 +223,7 @@ impl<B: InferenceOps> ModelContext<B> {
         self.borrow_backend()?.poll_retired_fences()?;
         if !self.retirement.has_unresolved() {
             self.abandoned_prefixes.borrow_mut().clear();
+            self.abandoned_shared.borrow_mut().clear();
         }
         Ok(())
     }
@@ -229,22 +235,16 @@ struct Tensor<B: InferenceOps> {
 }
 
 enum LayerCache<B: InferenceOps> {
-    Conv {
-        history: Tensor<B>,
-    },
-    Attention {
-        key: Tensor<B>,
-        value: Tensor<B>,
-        length: u64,
-    },
+    Conv { history: Rc<Tensor<B>> },
+    Attention { pages: pages::Pages<B>, length: u64 },
 }
 
 struct PrefixStorage<B: InferenceOps> {
     length: u64,
-    history: Vec<TokenId>,
+    history: Rc<Vec<TokenId>>,
     continuous: bool,
     layers: Vec<LayerCache<B>>,
-    next_logits: Option<Tensor<B>>,
+    next_logits: Option<Rc<Tensor<B>>>,
     /// Device-resident greedy argmax of `next_logits`, shape `[1]`. Feeding it
     /// to an embedding gather keeps token selection off the host. `sampled_id`
     /// is the same value resolved on the host during the publish readback.
@@ -253,19 +253,16 @@ struct PrefixStorage<B: InferenceOps> {
 }
 
 impl<B: InferenceOps> PrefixStorage<B> {
-    fn into_buffers(self) -> Vec<B::Buffer> {
+    fn into_buffers(self, shared: &mut pages::Retained<B>) -> Vec<B::Buffer> {
         let mut values = Vec::new();
         for layer in self.layers {
             match layer {
-                LayerCache::Conv { history } => values.push(history.buffer),
-                LayerCache::Attention { key, value, .. } => {
-                    values.push(key.buffer);
-                    values.push(value.buffer);
-                }
+                LayerCache::Conv { history } => shared.retire_tensor(history, &mut values),
+                LayerCache::Attention { pages, .. } => pages.retire(shared, &mut values),
             }
         }
         if let Some(logits) = self.next_logits {
-            values.push(logits.buffer);
+            shared.retire_tensor(logits, &mut values);
         }
         if let Some(sampled) = self.sampled {
             values.push(sampled.buffer);
@@ -321,6 +318,11 @@ mod construction;
 mod dispatch;
 pub(super) mod execution;
 mod forward;
+mod paged_attention;
+mod pages;
+
+#[cfg(test)]
+pub(crate) use pages::counts as page_counts;
 mod prefix_task;
 mod readback;
 mod scoring;
@@ -336,7 +338,7 @@ pub use readback::{AppendChoiceTask, ChoiceLogitsTask, LogitsTask, PrefillChoice
 pub use scoring::ScoreTask;
 
 use execution::{append_tokens, sample_epilogue};
-use storage::{allocate, allocate_branch_storage, allocate_empty, copy_branch_storage, publish};
+use storage::{allocate, allocate_branch_storage, allocate_empty, copy_convolution, publish};
 
 #[cfg(test)]
 #[allow(clippy::expect_used)]

@@ -2,7 +2,7 @@
 
 use super::{
     AllocationClass, ExecutorError, InferenceOps, LayerCache, LayerKind, ModelContext,
-    PrefixStorage, Rc, RectCopy2d, Result, SequencePrefix, Shape, Tensor, shape,
+    PrefixStorage, Rc, Result, SequencePrefix, Shape, Tensor, TokenId, pages::Pages, shape,
 };
 
 pub(super) fn allocate<B: InferenceOps>(
@@ -37,6 +37,14 @@ pub(super) fn validate_storage<B: InferenceOps>(
         || state.continuous != (tokens != state.length)
         || state.layers.len() != config.layers.len()
         || state.sampled.is_some() != state.sampled_id.is_some()
+        || state.next_logits.as_ref().is_some_and(|logits| {
+            logits.shape.dim(0) != Ok(1)
+                || logits.shape.dim(1) != Ok(u64::from(context.weights.output_width()))
+        })
+        || state
+            .sampled
+            .as_ref()
+            .is_some_and(|sample| sample.shape.rank() != 1 || sample.shape.dim(0) != Ok(1))
         || state
             .sampled_id
             .is_some_and(|id| state.next_logits.is_none() || id >= config.vocab_size)
@@ -56,7 +64,7 @@ pub(super) fn validate_storage<B: InferenceOps>(
                     )?
             }
             (
-                LayerCache::Attention { key, value, length },
+                LayerCache::Attention { pages, length },
                 LayerKind::FullAttention | LayerKind::SlidingAttention,
             ) => {
                 let cap = attention_capacity(context, *kind);
@@ -67,7 +75,7 @@ pub(super) fn validate_storage<B: InferenceOps>(
                 } else {
                     state.length
                 };
-                *length == active && key.shape == shape(cap, width)? && key.shape == value.shape
+                *length == active && pages.valid(cap, width, state.length, active)
             }
             _ => false,
         };
@@ -93,9 +101,14 @@ fn attention_capacity<B: InferenceOps>(context: &ModelContext<B>, kind: LayerKin
 
 pub(super) fn publish<B: InferenceOps>(
     context: &ModelContext<B>,
-    storage: PrefixStorage<B>,
+    mut storage: PrefixStorage<B>,
 ) -> Result<SequencePrefix<B>> {
     context.validate_backend()?;
+    for layer in &mut storage.layers {
+        if let LayerCache::Attention { pages, .. } = layer {
+            pages.confirmed();
+        }
+    }
     validate_storage(context, &storage)?;
     Ok(SequencePrefix {
         owner: Rc::clone(&context.owner),
@@ -124,18 +137,16 @@ pub(super) fn allocate_empty<B: InferenceOps>(
                     .conv_width
                     .ok_or(ExecutorError::InvalidShape("missing convolution width"))?;
                 layers.push(LayerCache::Conv {
-                    history: allocate(
+                    history: Rc::new(allocate(
                         backend,
                         shape(u64::from(width - 1), u64::from(config.hidden_size))?,
                         AllocationClass::Cache,
-                    )?,
+                    )?),
                 });
             }
             LayerKind::FullAttention | LayerKind::SlidingAttention => {
-                let extent = shape(attention_capacity(context, kind), kv_width)?;
                 layers.push(LayerCache::Attention {
-                    key: allocate(backend, extent, AllocationClass::Cache)?,
-                    value: allocate(backend, extent, AllocationClass::Cache)?,
+                    pages: Pages::new(attention_capacity(context, kind), kv_width),
                     length: 0,
                 });
             }
@@ -143,7 +154,7 @@ pub(super) fn allocate_empty<B: InferenceOps>(
     }
     Ok(PrefixStorage {
         length: 0,
-        history: Vec::new(),
+        history: Rc::default(),
         continuous: false,
         layers,
         next_logits: None,
@@ -152,19 +163,13 @@ pub(super) fn allocate_empty<B: InferenceOps>(
     })
 }
 
-/// Allocate first so resource rejection cannot strand a partially recorded copy.
-/// Only an active token history is copied. Unused cache rows are never copied.
+/// Stage only mutable convolution state. A resample reads the original logits
+/// without touching any layer or detaching token history.
 pub(super) fn allocate_branch_storage<B: InferenceOps>(
-    context: &ModelContext<B>,
     backend: &mut B,
     source: &PrefixStorage<B>,
+    resample: bool,
 ) -> Result<PrefixStorage<B>> {
-    validate_storage(context, source)?;
-    let mut history = Vec::new();
-    history
-        .try_reserve_exact(source.history.len())
-        .map_err(|_| ExecutorError::ResourceLimit("branch token-history allocation failed"))?;
-    history.extend_from_slice(&source.history);
     let mut layers = Vec::new();
     layers
         .try_reserve_exact(source.layers.len())
@@ -172,73 +177,74 @@ pub(super) fn allocate_branch_storage<B: InferenceOps>(
     for layer in &source.layers {
         layers.push(match layer {
             LayerCache::Conv { history } => LayerCache::Conv {
-                history: overwrite_cache(backend, history.shape)?,
+                history: if resample {
+                    Rc::clone(history)
+                } else {
+                    Rc::new(overwrite_cache(backend, history.shape)?)
+                },
             },
-            LayerCache::Attention { key, value, length } => LayerCache::Attention {
-                key: allocate(backend, key.shape, AllocationClass::Cache)?,
-                value: allocate(backend, value.shape, AllocationClass::Cache)?,
+            LayerCache::Attention { pages, length } => LayerCache::Attention {
+                pages: pages.branch(),
                 length: *length,
             },
         });
     }
     Ok(PrefixStorage {
         length: source.length,
-        history,
+        history: Rc::clone(&source.history),
         continuous: source.continuous,
         layers,
-        next_logits: None,
+        next_logits: if resample {
+            source.next_logits.clone()
+        } else {
+            None
+        },
         sampled: None,
         sampled_id: None,
     })
 }
 
-/// Both source and target are already owned by the pending submission. Deep forks
-/// stage logits and sample too, while appends stage only operands they consume.
-pub(super) fn copy_branch_storage<B: InferenceOps>(
+pub(super) fn copy_convolution<B: InferenceOps>(
     backend: &B,
     source: &PrefixStorage<B>,
     destination: &mut PrefixStorage<B>,
 ) -> Result<()> {
-    if source.layers.len() != destination.layers.len() || source.length != destination.length {
-        return Err(ExecutorError::InvalidArgument(
-            "branch layout differs from source prefix",
-        ));
-    }
     for (layer, target) in source.layers.iter().zip(&mut destination.layers) {
-        match (layer, target) {
-            (LayerCache::Conv { history }, LayerCache::Conv { history: dest }) => {
-                if history.shape.dim(0)? != 0 {
-                    backend.copy(&mut dest.buffer, &history.buffer)?;
-                }
-            }
-            (
-                LayerCache::Attention { key, value, length },
-                LayerCache::Attention {
-                    key: dest_key,
-                    value: dest_value,
-                    ..
-                },
-            ) => {
-                if *length != 0 {
-                    let live = RectCopy2d::new(0, 0, 0, 0, *length, key.shape.dim(1)?);
-                    backend.copy_rect_2d(&mut dest_key.buffer, &key.buffer, live)?;
-                    backend.copy_rect_2d(&mut dest_value.buffer, &value.buffer, live)?;
-                }
-            }
-            _ => {
-                return Err(ExecutorError::InvalidArgument(
-                    "branch layer differs from source prefix",
-                ));
-            }
-        }
-    }
-    for (src, dest) in [
-        (&source.next_logits, &mut destination.next_logits),
-        (&source.sampled, &mut destination.sampled),
-    ] {
-        if let (Some(src), Some(dest)) = (src, dest) {
-            backend.copy(&mut dest.buffer, &src.buffer)?;
+        if let (LayerCache::Conv { history }, LayerCache::Conv { history: dest }) = (layer, target)
+            && history.shape.dim(0)? != 0
+        {
+            let dest = Rc::get_mut(dest).ok_or(ExecutorError::BackendFailure(
+                "shared convolution destination",
+            ))?;
+            backend.copy(&mut dest.buffer, &history.buffer)?;
         }
     }
     Ok(())
+}
+
+impl<B: InferenceOps> PrefixStorage<B> {
+    pub(super) fn reserve_tokens(&mut self, additional: usize) -> Result<()> {
+        let allocation = |_| ExecutorError::ResourceLimit("token history allocation failed");
+        if let Some(history) = Rc::get_mut(&mut self.history) {
+            history.try_reserve(additional).map_err(allocation)?;
+        } else {
+            let count = self
+                .history
+                .len()
+                .checked_add(additional)
+                .ok_or(ExecutorError::Overflow("token history exceeds usize"))?;
+            let mut history = Vec::new();
+            history.try_reserve_exact(count).map_err(allocation)?;
+            history.extend_from_slice(&self.history);
+            #[cfg(test)]
+            super::pages::detached_history();
+            self.history = Rc::new(history);
+        }
+        Ok(())
+    }
+
+    pub(super) fn tokens_mut(&mut self) -> Result<&mut Vec<TokenId>> {
+        Rc::get_mut(&mut self.history)
+            .ok_or(ExecutorError::BackendFailure("shared history destination"))
+    }
 }

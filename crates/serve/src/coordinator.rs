@@ -13,7 +13,7 @@ use crate::{
         Op, Priority, Request,
     },
 };
-use minifield_executor_core::session::{InputChunk, SessionStep};
+use minifield_executor_core::session::{InputChunk, PrefixSharing, SessionStep};
 use scheduler::{Control, LastTurn, Ready, Stream};
 use serde::Serialize;
 use std::{
@@ -190,6 +190,7 @@ struct Coordinator {
     sessions: BTreeMap<u64, Session>,
     max_sessions: usize,
     per_model: usize,
+    prefix_sharing: PrefixSharing,
     last_session: u64,
     last_snapshot: u64,
     streams: BTreeMap<Key, Stream>,
@@ -278,6 +279,7 @@ impl Coordinator {
             sessions: BTreeMap::new(),
             max_sessions: config.max_sessions,
             per_model: config.max_sessions_per_model,
+            prefix_sharing: config.prefix_sharing,
             last_session: 0,
             last_snapshot: 0,
             streams: BTreeMap::new(),
@@ -712,6 +714,7 @@ impl Coordinator {
         let action = Action::Open {
             model_id,
             max_tokens,
+            sharing: self.prefix_sharing,
         };
         self.enqueue(route.device, key, session, Kind::Open, action);
     }

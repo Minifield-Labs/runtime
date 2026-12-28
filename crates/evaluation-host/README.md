@@ -146,10 +146,122 @@ The decoder applies Neumaier compensation to softmax denominators and ordinal ex
 
 Dispatch counts are the difference between snapshots immediately after warmup and after the measured loops. Decreasing or disappearing counters and changed backend identity reject. GPU responses also include `gpu_dispatches`, the checked sum of measured raw-kernel deltas. This stable aggregate permits a frozen dispatch requirement while candidates introduce new kernel names. Raw names/counts remain recorded; CPU responses omit the aggregate. Resources report current and peak backend-accounted bytes. The peak spans initialization, warmup, and measured work; it isn't driver memory or process RSS. CPU internal mathematical vectors aren't included in this backend counter.
 
+## Snapshot benchmark
+
+`snapshot_bench` is a separate release example, not a v1 request. It creates a deterministic dense F32 bundle in memory with full and sliding attention, grouped heads and a short convolution. `branches` retains explicit forks and then writes different tokens. `sessions` keeps independent opens alive, completes the first prefill before the duplicates, snapshots each cursor, writes distinct tails and advances each once. Both restore before replaying, check score bits, sampled IDs and positions, then release the tails and the base. Explicit branches also check token histories.
+
+Omitting `--prefix-sharing` uses ordinary isolated opens. Only `--workload sessions` accepts `--prefix-sharing isolated` or `--prefix-sharing resident`. The latter opts all measured sessions into reuse on the same resident model. Use this only within one trust boundary. A hit means a completed duplicate without additional inference work, not just a selected policy.
+
+For a matched comparison, start in the candidate checkout with `BASE` set to a clean, disposable checkout of the pre-sharing revision and `Q` to an empty absolute scratch directory outside both trees. Use the same toolchain, feature set and power conditions on each host. The following Bash commands copy **only the example** to the old tree, replacing the typed open (unavailable there) with rejection of explicit policy selection. No product changes are needed on the baseline.
+
+```bash
+set -euo pipefail
+: "${BASE:?}" "${Q:?}"
+case $(uname -s) in
+  Darwin) F=metal,wgpu; devices=(cpu metal wgpu); sysctl -n machdep.cpu.brand_string ;;
+  Linux) F=cuda; devices=(cuda:0); nvidia-smi --query-gpu=index,name,driver_version,compute_cap --format=csv ;;
+  *) exit 1 ;;
+esac
+example=crates/evaluation-host/examples
+mkdir -p "$BASE/$example/snapshot_bench"
+cp "$example/snapshot_bench/fixture.rs" "$BASE/$example/snapshot_bench/"
+awk '
+  /^    if let Some\(policy\) = policy \{/ {
+    print "    if policy.is_some() { return Err(\"policy unavailable on baseline\".into()); }"
+    skip=1; next
+  }
+  skip && /^    }$/ { skip=0; next }
+  /^    \/\/ The remaining bounds require/ { print "}"; exit }
+  !skip { print }
+' "$example/snapshot_bench.rs" > "$BASE/$example/snapshot_bench.rs"
+build() (
+  cd "$1"
+  export CARGO_TARGET_DIR="$Q/target-$2"
+  cargo +1.89.0 build --locked --release -p minifield-evaluation --features "$F" \
+    --bin minifield-eval --example snapshot_bench
+  cp "$CARGO_TARGET_DIR/release/examples/snapshot_bench" "$Q/snapshot-$2"
+  cp "$CARGO_TARGET_DIR/release/minifield-eval" "$Q/eval-$2"
+)
+build "$BASE" before
+build "$PWD" after
+```
+
+Run CPU, native Metal 3 and WGPU Metal on Apple M1 Max, and native CUDA ordinal 0 on Linux with compute capability 8.6. Record the actual device name, driver and both revisions. The loop alternates branch order and rotates session order across six independent samples. Prefixes 96 and 97 cover aligned and partial pages; 257 also exercises long-context GPU decode.
+
+```bash
+for D in "${devices[@]}"; do
+  lengths=(96 97)
+  if [[ $D != cpu ]]; then lengths+=(257); fi
+  for N in "${lengths[@]}"; do
+    args=(--backend "$D" --prefix "$N" --slots 64 --warmups 2 --cycles 7)
+    for S in 1 2 3 4 5 6; do
+      pair=(before after)
+      if (( S % 2 == 0 )); then pair=(after before); fi
+      for rev in "${pair[@]}"; do
+        "$Q/snapshot-$rev" "${args[@]}" > "$Q/$rev-$D-$N-$S.json"
+      done
+      modes=(before isolated resident)
+      for i in 0 1 2; do
+        mode=${modes[$(( (S - 1 + i) % 3 ))]}
+        rev=after; policy=(--prefix-sharing "$mode")
+        if [[ $mode == before ]]; then rev=before; policy=(); fi
+        "$Q/snapshot-$rev" "${args[@]}" --workload sessions "${policy[@]}" \
+          > "$Q/sessions-$mode-$D-$N-$S.json"
+      done
+    done
+  done
+done
+```
+
+Compare matching device identities, input and asset hashes, cycle outputs and raw per-phase dispatches before interpreting median and spread. `write` and `replay` each measure 64 completed one-token appends; stepped `advance` and `replay_advance` are separate. Clone batches reuse reserved holders. Timing excludes diagnostics and uses cooperative yielding, not the evaluator's 1 ms sleep. Live `cache_bytes` counts shared backing once. `scratch_bytes` can include reusable pools; `peak_accounted_bytes` includes initialization and warmups and doesn't fall on release. Compare `released` with the retained base and `closed` with zero live cache, staged and pending bytes. Don't infer an improvement in historical peak from a smaller live delta.
+
+### Steady one-token decode
+
+Use the same two binaries built above. `--workload decode` opens one isolated session, prefills once and saves one checkpoint per process. Each warmup and measured cycle restores that checkpoint once, then advances the same cursor by 32 consecutive greedy one-token requests, starting at position 4096. `--prefix` accepts 1 to 4096 and `--steps` accepts 1 to 64; the defaults are 4096 and 32. Don't pass `--slots` or `--prefix-sharing`.
+
+```bash
+args=(--backend cuda:0 --workload decode --prefix 4096 --steps 32 --warmups 2 --cycles 7)
+for S in 1 2 3 4 5 6; do
+  pair=(before after)
+  if (( S % 2 == 0 )); then pair=(after before); fi
+  for rev in "${pair[@]}"; do
+    "$Q/snapshot-$rev" "${args[@]}" > "$Q/decode-$rev-$S.json"
+  done
+done
+```
+
+Compare `backend`, `artifacts`, `prefix`, `steps` and every cycle's `outputs` across each pair. `scores` contains all 160 logits at the starting position and after each append; `samples[i]` is the token chosen from `scores[i]`. Require matching `score_bits_sha256`, token IDs and final `position` (4128). Check `cycles[].phases.advance` for 32 forward passes and positions, with 32 launches each of `attention_flash_splitk`, `attention_flash_reduce`, `attention_flash_warp` and `causal_conv_fused` on CUDA.
+
+`summary.advance.median_ns` is the median of the seven cycle means in nanoseconds per completed token. Compare paired process medians and report spread, keeping the raw cycles. Only token generation through completion contributes to `advance.seconds`. Nonadvancing score reads, validation and reporting are outside the timer. Inspect `setup.prefill`, `setup.snapshot`, each cycle's `phases.restore` and `teardown.closed` separately. There's no snapshot or restore between tokens.
+
+### Classifier comparison
+
+For a separate classifier regression comparison, prepare the v1 `full` and `cached` requests above with frozen token IDs sharing a long nonempty head and distinct nonempty tails. Name them `$Q/request-$D-$mode-$phase.json` for each device and phase. Use identical assets, context and precision; set warmups and cycles to 0 and 1 for correctness, 2 and 7 for measurement. These runs don't measure 64-way forking.
+
+```bash
+for D in "${devices[@]}"; do
+  for mode in full cached; do
+    for phase in correctness measure; do
+      R="$Q/request-$D-$mode-$phase.json"
+      for S in 1 2 3 4 5 6; do
+        pair=(before after)
+        if (( S % 2 == 0 )); then pair=(after before); fi
+        for rev in "${pair[@]}"; do
+          "$Q/eval-$rev" --request "$R" > "$Q/eval-$rev-$D-$mode-$phase-$S.json"
+          if [[ $phase == measure ]]; then sleep 15; fi
+        done
+        if [[ $phase == correctness ]]; then break; fi
+      done
+    done
+  done
+done
+```
+
 ## Checks
 
 ```sh
 cargo test --locked -p minifield-evaluation
+cargo test --locked -p minifield-evaluation --example snapshot_bench
 cargo clippy --locked -p minifield-evaluation --all-targets --features wgpu -- -D warnings
 ```
 

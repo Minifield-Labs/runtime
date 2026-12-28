@@ -52,7 +52,7 @@ pub(super) fn token_log_probability(logits: &[f32], token: TokenId) -> Result<f6
     Ok((f64::from(token_value) - maximum) - sum.ln())
 }
 
-/// Serial complete-candidate scorer. Every candidate begins from a deep fork of the same parent.
+/// Serial complete-candidate scorer. Every candidate starts at the immutable parent.
 pub struct ScoreTask<B: InferenceOps> {
     context: Rc<ModelContext<B>>,
     parent: SequencePrefix<B>,
@@ -62,7 +62,6 @@ pub struct ScoreTask<B: InferenceOps> {
     token_index: usize,
     accumulated: f64,
     branch: Option<SequencePrefix<B>>,
-    fork: Option<PrefixTask<B>>,
     logits: Option<LogitsTask<B>>,
     append: Option<PrefixTask<B>>,
     terminal: bool,
@@ -83,7 +82,6 @@ impl<B: InferenceOps> ScoreTask<B> {
             token_index: 0,
             accumulated: 0.0,
             branch: None,
-            fork: None,
             logits: None,
             append: None,
             terminal: false,
@@ -93,7 +91,6 @@ impl<B: InferenceOps> ScoreTask<B> {
         &mut self,
         result: Result<Vec<CandidateScore>>,
     ) -> CompletionPoll<Vec<CandidateScore>> {
-        self.fork = None;
         self.logits = None;
         self.append = None;
         self.branch = None;
@@ -149,26 +146,7 @@ impl<B: InferenceOps> InferenceCompletion for ScoreTask<B> {
             };
         }
         if self.branch.is_none() {
-            if self.fork.is_none() {
-                self.fork = Some(PrefixTask::fork(
-                    Rc::clone(&self.context),
-                    self.parent.clone(),
-                ));
-            }
-            let Some(fork) = self.fork.as_mut() else {
-                return self.finish(Err(ExecutorError::BackendFailure(
-                    "fork task is unavailable",
-                )));
-            };
-            return match fork.poll_step() {
-                CompletionPoll::Pending => CompletionPoll::Pending,
-                CompletionPoll::Ready(Ok(branch)) => {
-                    self.branch = Some(branch);
-                    self.fork = None;
-                    CompletionPoll::Pending
-                }
-                CompletionPoll::Ready(Err(error)) => self.finish(Err(error)),
-            };
+            self.branch = Some(self.parent.clone());
         }
         if let Some(append) = self.append.as_mut() {
             return match append.poll_step() {
@@ -237,16 +215,12 @@ impl<B: InferenceOps> InferenceCompletion for ScoreTask<B> {
         if self.terminal {
             return Err(ExecutorError::CompletionConsumed);
         }
-        if let Some(task) = self.fork.as_mut() {
-            task.cancel()?;
-        }
         if let Some(task) = self.logits.as_mut() {
             task.cancel()?;
         }
         if let Some(task) = self.append.as_mut() {
             task.cancel()?;
         }
-        self.fork = None;
         self.logits = None;
         self.append = None;
         self.branch = None;

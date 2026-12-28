@@ -22,6 +22,14 @@ fn requires_one_socket_both_caps_and_distinct_enabled_devices() -> TestResult {
     assert_eq!(config.socket, Path::new("s"));
     assert_eq!(config.limits, BTreeMap::from([(Device::Cpu, 1024)]));
     assert_eq!((config.max_sessions, config.max_sessions_per_model), (8, 4));
+    assert_eq!(config.prefix_sharing, PrefixSharing::Isolated);
+    for (value, expected) in [
+        ("isolated", PrefixSharing::Isolated),
+        ("resident", PrefixSharing::Resident),
+    ] {
+        let selected = parse(&format!("{command} --prefix-sharing {value}"))?;
+        assert_eq!(selected.prefix_sharing, expected);
+    }
     for bad in [
         "",
         base,
@@ -40,6 +48,9 @@ fn requires_one_socket_both_caps_and_distinct_enabled_devices() -> TestResult {
         "--max-sessions-per-model 3",
         "--memory-limit cpu=42",
         "--memory-limit",
+        "--prefix-sharing",
+        "--prefix-sharing automatic",
+        "--prefix-sharing resident --prefix-sharing isolated",
         "--unknown 1",
     ] {
         assert!(

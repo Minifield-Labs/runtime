@@ -58,9 +58,18 @@ fn backend() -> CpuBackend {
 fn load_with_backend<B: InferenceOps<Buffer = CpuBuffer>>(
     config: &[u8],
     weights: Vec<u8>,
-    mut backend: B,
+    backend: B,
     limits: SequenceExecutionLimits,
 ) -> SequenceExecutor<B> {
+    let (backend, weights) = load_weights(config, weights, backend);
+    SequenceExecutor::new(backend, weights, limits).expect("executor")
+}
+
+fn load_weights<B: InferenceOps<Buffer = CpuBuffer>>(
+    config: &[u8],
+    weights: Vec<u8>,
+    mut backend: B,
+) -> (B, ModelTypedWeights<CpuBuffer>) {
     let config_hash = digest(config);
     let asset_hash = digest(&weights);
     let request = ModelLoadRequest::discover(
@@ -84,7 +93,7 @@ fn load_with_backend<B: InferenceOps<Buffer = CpuBuffer>>(
     };
     assert_eq!(weights.inner().config_sha256(), config_hash);
     assert_eq!(weights.inner().asset_sha256(), asset_hash);
-    SequenceExecutor::new(backend, weights, limits).expect("executor")
+    (backend, weights)
 }
 
 fn load(config: &[u8], weights: Vec<u8>) -> SequenceExecutor<CpuBackend> {
@@ -616,6 +625,7 @@ struct DeferredState {
     cancel_unsupported: Cell<bool>,
     reject_retirement: Cell<bool>,
     fail_after_n_copies: Cell<Option<u32>>,
+    reject_cache: Cell<Option<Shape>>,
     dropped_pending_fences: Cell<u32>,
     dropped_pending_readbacks: Cell<u32>,
     lut2_supported: Cell<bool>,
@@ -867,6 +877,13 @@ impl InferenceOps for DeferredBackend {
         shape: Shape,
         class: minifield_engine_api::AllocationClass,
     ) -> Result<Self::Buffer> {
+        if class == minifield_engine_api::AllocationClass::Cache
+            && self.state.reject_cache.get() == Some(shape)
+        {
+            return Err(ExecutorError::ResourceLimit(
+                "injected page allocation failure",
+            ));
+        }
         self.cpu.allocate_f32_classified(shape, class)
     }
 
@@ -1840,6 +1857,217 @@ fn deferred_fence_submission_failure_after_model_ops_quarantines_executor_withou
 }
 
 #[test]
+fn cow_checkpoint_fork_does_not_submit_a_fence_copy_or_readback() {
+    let state = Rc::new(DeferredState::default());
+    let mut executor = load_with_backend(
+        CONFIG,
+        WEIGHTS.to_vec(),
+        DeferredBackend::new(Rc::clone(&state)),
+        SequenceExecutionLimits {
+            max_logical_tokens: 96,
+        },
+    );
+    let ids: Vec<_> = BASE.into_iter().cycle().take(65).collect();
+    let source = prefix_for(&mut executor, &ids);
+    let before = state.readback_count.get();
+    state.fail_after_n_copies.set(Some(0));
+    state.fail_fence.set(true);
+    let saved = executor.snapshot_state(&source).expect("snapshot");
+    let fork = ready(&mut executor.fork(&saved).expect("fork"));
+    let restored = executor.restore_state(&fork).expect("restore");
+    assert_eq!(state.readback_count.get(), before);
+    assert_eq!(restored.token_history(), ids);
+    assert_eq!(
+        executor.sampled_token(&source).expect("original"),
+        executor.sampled_token(&restored).expect("restored")
+    );
+    state.fail_after_n_copies.set(None);
+    state.fail_fence.set(false);
+    assert_identical(
+        &logits_for(&mut executor, &source),
+        &logits_for(&mut executor, &restored),
+    );
+}
+
+#[test]
+fn cow_unconfirmed_writes_remain_charged_after_all_callers_drop_their_prefixes() {
+    for fail_copy in [false, true] {
+        let state = Rc::new(DeferredState::default());
+        let (device, weights) = load_weights(
+            CONFIG,
+            WEIGHTS.to_vec(),
+            DeferredBackend::new(Rc::clone(&state)),
+        );
+        let backend = Rc::new(RefCell::new(device));
+        let mut executor = SequenceExecutor::new_shared(
+            Rc::clone(&backend),
+            weights,
+            SequenceExecutionLimits {
+                max_logical_tokens: 96,
+            },
+            SequenceExecutionOptions::default(),
+        )
+        .expect("executor");
+        let ids: Vec<_> = BASE.into_iter().cycle().take(65).collect();
+        let base = prefix_for(&mut executor, &ids);
+        let retained = backend.borrow().resource_report().cache_bytes;
+        if fail_copy {
+            state.fail_after_n_copies.set(Some(1));
+            assert!(matches!(
+                executor.append_choice_logits(&base, TokenChunk::all(&[1]), &[2, 1]),
+                Err(ExecutorError::BackendFailure(_))
+            ));
+        } else {
+            state.fail_fence.set(true);
+            let mut child = executor
+                .forward_tokens(Some(&base), vec![1], SequenceOutput::Scores)
+                .expect("child");
+            assert!(matches!(
+                child.poll_step(),
+                CompletionPoll::Ready(Err(ExecutorError::BackendFailure(_)))
+            ));
+        }
+        assert!(executor.restore_state(&base).is_err());
+        drop(base);
+        assert!(executor.resource_report().is_err());
+        let report = backend.borrow().resource_report();
+        assert!(report.cache_bytes >= retained);
+        assert!(report.scratch_bytes > 0);
+        if !fail_copy {
+            assert!(report.cache_bytes > retained);
+        }
+    }
+}
+
+#[test]
+fn cow_page_allocation_failure_and_abandonment_preserve_the_only_owner() {
+    let state = Rc::new(DeferredState::default());
+    let mut executor = load_with_backend(
+        CONFIG,
+        WEIGHTS.to_vec(),
+        DeferredBackend::new(Rc::clone(&state)),
+        SequenceExecutionLimits {
+            max_logical_tokens: 96,
+        },
+    );
+    let ids: Vec<_> = BASE.into_iter().cycle().take(65).collect();
+    let base = prefix_for(&mut executor, &ids);
+    let baseline = executor.resource_report().expect("base").cache_bytes;
+    let expected = logits_for(&mut executor, &base);
+    state
+        .reject_cache
+        .set(Some(Shape::new(&[32, 8]).expect("KV page")));
+    let mut failed = executor
+        .append_known(&base, TokenChunk::all(&[7]))
+        .expect("admit");
+    let mut result = failed.poll_step();
+    for _ in 0..8 {
+        if !matches!(result, CompletionPoll::Pending) {
+            break;
+        }
+        result = failed.poll_step();
+    }
+    assert!(matches!(
+        result,
+        CompletionPoll::Ready(Err(ExecutorError::ResourceLimit(
+            "injected page allocation failure"
+        )))
+    ));
+    drop(failed);
+    state.reject_cache.set(None);
+    executor
+        .poll_retired()
+        .expect("confirm recorded operations");
+    assert_eq!(
+        executor.resource_report().expect("rollback").cache_bytes,
+        baseline
+    );
+    assert_identical(&logits_for(&mut executor, &base), &expected);
+
+    let mut before = executor
+        .append_known(&base, TokenChunk::all(&[1]))
+        .expect("before");
+    before.cancel().expect("cancel before staging");
+    drop(before);
+    assert_eq!(
+        executor.resource_report().expect("unstaged").cache_bytes,
+        baseline
+    );
+    state.fence_polls.set(3);
+    state.cancel_unsupported.set(true);
+    state.reject_retirement.set(true);
+    let mut pending = executor
+        .forward_tokens(Some(&base), vec![3], SequenceOutput::Scores)
+        .expect("branch");
+    assert!(matches!(pending.poll_step(), CompletionPoll::Pending));
+    drop(base);
+    assert_eq!(pending.cancel(), Err(ExecutorError::WrongBackend));
+    drop(pending);
+    assert!(executor.resource_report().expect("unconfirmed").cache_bytes > baseline);
+    assert_eq!(state.dropped_pending_fences.get(), 0);
+    for _ in 0..4 {
+        executor.poll_retired().expect("retire");
+    }
+    let report = executor.resource_report().expect("released");
+    assert_eq!(report.cache_bytes, 0);
+    assert_eq!(report.staged_branch_bytes, 0);
+    assert_eq!(report.pending_operations, 0);
+    assert_eq!(report.pending_operation_bytes, 0);
+}
+
+#[test]
+fn cow_candidate_scores_and_masked_padding_replay_across_page_boundary() {
+    let mut executor = load(CONFIG, WEIGHTS.to_vec());
+    let ids: Vec<_> = BASE.into_iter().cycle().take(31).collect();
+    let base = prefix_for(&mut executor, &ids);
+    let retained = executor.resource_report().expect("base").cache_bytes;
+    let saved = executor.snapshot_state(&base).expect("snapshot");
+    let candidates: [&[u32]; 4] = [&[7, 8, 9], &[1, 4], &[], &[7, 8, 9]];
+    let expected = ready(
+        &mut executor
+            .score_candidates(&base, &candidates)
+            .expect("control"),
+    );
+    let branch = ready(
+        &mut executor
+            .append_known(
+                &base,
+                TokenChunk::masked(&[7, u32::MAX, 8, 9], &[true, false, true, true]),
+            )
+            .expect("masked branch"),
+    );
+    let mut unpadded = ids.clone();
+    unpadded.extend([7, 8, 9]);
+    assert_eq!(branch.token_history(), unpadded);
+    let reference = prefix_for(&mut executor, &unpadded);
+    assert_close(
+        &logits_for(&mut executor, &branch),
+        &logits_for(&mut executor, &reference),
+    );
+    drop((branch, reference));
+    let restored = executor.restore_state(&saved).expect("restore");
+    let actual = ready(
+        &mut executor
+            .score_candidates(&restored, &candidates)
+            .expect("replay"),
+    );
+    assert_eq!(actual.len(), candidates.len());
+    for (index, (a, b)) in actual.iter().zip(&expected).enumerate() {
+        assert_eq!(a.candidate_index, index);
+        assert_eq!(a.token_count, candidates[index].len());
+        assert_eq!(a.log_probability.to_bits(), b.log_probability.to_bits());
+    }
+    assert_eq!(
+        actual[0].log_probability.to_bits(),
+        actual[3].log_probability.to_bits()
+    );
+    assert_eq!(
+        executor.resource_report().expect("after").cache_bytes,
+        retained
+    );
+}
+
+#[test]
 fn deferred_branch_copy_failure_quarantines_recorded_work_and_retains_base() {
     let (config, weights) = (CONFIG, WEIGHTS.to_vec());
     let state = Rc::new(DeferredState::default());
@@ -1855,9 +2083,7 @@ fn deferred_branch_copy_failure_quarantines_recorded_work_and_retains_base() {
         .prefill_choice_base(TokenChunk::all(&[1, 3]))
         .expect("choice base prefill");
     let base = ready(&mut base_task);
-    // One branch copy is recorded before the injected failure, so the failing
-    // call leaves destination buffers referenced by work with no completion
-    // boundary.
+    // A partial gather with no completion boundary must retain both sides.
     state.fail_after_n_copies.set(Some(1));
     assert!(matches!(
         executor.append_choice_logits(&base, TokenChunk::all(&[7]), &[2, 5]),

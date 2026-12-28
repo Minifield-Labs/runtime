@@ -3,6 +3,7 @@
 
 use super::{
     GenerateParams, Graph, InputChunk, OutputChunk, OutputKind, Session, SessionStep,
+    shared_prefix::{Domain, Record},
     state::{MelSegment, State, Transfer},
 };
 use crate::{
@@ -16,7 +17,7 @@ use crate::{
 use minifield_engine_api::{
     CompletionPoll, EncoderOps, ExecutorError, InferenceCompletion, Result,
 };
-use std::{rc::Rc, vec::IntoIter};
+use std::{rc::Rc, sync::Arc, vec::IntoIter};
 
 const QUANTUM: usize = 32;
 const CAPACITY: ExecutorError = ExecutorError::ResourceLimit("session context capacity exceeded");
@@ -92,9 +93,18 @@ fn poll_once<C: InferenceCompletion>(task: &mut C) -> Result<Option<C::Output>> 
 
 enum Source<B: EncoderOps> {
     Tokens(IntoIter<u32>),
+    Shared {
+        domain: Rc<Domain<B>>,
+        ids: Vec<u32>,
+        epoch: Rc<()>,
+        offset: usize,
+    },
     Rows(IntoIter<Vec<f32>>),
     Embeddings(IntoIter<f32>),
-    Mel { frames: Vec<Vec<f32>>, skip: usize },
+    Mel {
+        frames: Vec<Vec<f32>>,
+        skip: usize,
+    },
     Encoding(Box<AudioTask<B>>),
 }
 
@@ -103,6 +113,7 @@ struct Prefill<B: EncoderOps> {
     prefix: Option<SequencePrefix<B>>,
     position: u64,
     mel: Option<MelSegment<B>>,
+    retained_frames: Option<Arc<Vec<Vec<f32>>>>,
     stable: usize,
     save_edge: bool,
     task: Option<ForwardTask<B>>,
@@ -115,6 +126,7 @@ impl<B: EncoderOps> Prefill<B> {
             prefix,
             position,
             mel: None,
+            retained_frames: None,
             stable: 0,
             save_edge: false,
             task: None,
@@ -149,12 +161,12 @@ impl<B: EncoderOps> Prefill<B> {
         let skip = usize::from(!complete && stride > 1 && old >= stride);
         // Retain a single aligned left stride and the unresolved right edge.
         // Complete attention instead invalidates the whole contiguous segment.
-        let frames = if let Some(prior) = previous.filter(|p| !p.frames.is_empty()) {
+        let frames = if let Some(prior) = &state.payload.mel_frames {
             let mut joined = Vec::new();
             joined
-                .try_reserve_exact(prior.frames.len() + frames.len())
+                .try_reserve_exact(prior.len() + frames.len())
                 .map_err(|_| CAPACITY)?;
-            joined.extend(prior.frames.iter().cloned());
+            joined.extend(prior.iter().cloned());
             joined.extend(frames);
             joined
         } else {
@@ -168,8 +180,8 @@ impl<B: EncoderOps> Prefill<B> {
             total.min(stride + total % stride)
         };
         let prefix = previous.map_or_else(|| state.prefix.clone(), |p| p.root_edge.clone());
+        let retained = (keep > 0).then(|| Arc::new(frames[frames.len() - keep..].to_vec()));
         let segment = MelSegment {
-            frames: Rc::new(frames[frames.len() - keep..].to_vec()),
             total,
             root_edge: prefix.clone(),
             audio_edge: previous.and_then(|p| p.audio_edge.clone()),
@@ -177,6 +189,7 @@ impl<B: EncoderOps> Prefill<B> {
         };
         let mut prefill = Self::new(Source::Mel { frames, skip }, prefix, position);
         prefill.mel = Some(segment);
+        prefill.retained_frames = retained;
         Ok(prefill)
     }
 
@@ -223,6 +236,18 @@ impl<B: EncoderOps> Prefill<B> {
                 let output = select(ids.len());
                 self.task = Some(root.forward_tokens(source, take(ids, bound), output)?);
             }
+            Source::Shared { ids, offset, .. } => {
+                // Keep the admitted allocation for exact matching. The executor
+                // owns only this bounded quantum, as on an isolated prefill.
+                let remaining = &ids[*offset..];
+                let count = remaining.len().min(bound);
+                self.task = Some(root.forward_tokens(
+                    source,
+                    remaining[..count].to_vec(),
+                    select(remaining.len()),
+                )?);
+                *offset += count;
+            }
             Source::Rows(rows) => {
                 let output = select(rows.len());
                 let count = bound.min(rows.len());
@@ -251,6 +276,16 @@ impl<B: EncoderOps> Prefill<B> {
         let root = graph.root().ok_or(UNAVAILABLE)?;
         let Some(task) = &mut self.task else {
             self.issue(graph, root)?;
+            if matches!(self.source, Source::Tokens(_) | Source::Shared { .. })
+                && let Some(task) = &mut self.task
+            {
+                // Queued code frames advance the session but not the root KV cursor.
+                let start = state
+                    .prefix
+                    .as_ref()
+                    .map_or(0, SequencePrefix::logical_length);
+                task.set_prefill_start(start);
+            }
             return Ok(None);
         };
         let Some(result) = poll_once(task)? else {
@@ -259,6 +294,7 @@ impl<B: EncoderOps> Prefill<B> {
         self.task = None;
         let remaining = match &self.source {
             Source::Tokens(ids) => ids.len(),
+            Source::Shared { ids, offset, .. } => ids.len() - offset,
             Source::Rows(rows) => rows.len(),
             Source::Embeddings(values) => values.len(),
             _ => return Err(UNAVAILABLE),
@@ -272,9 +308,22 @@ impl<B: EncoderOps> Prefill<B> {
             self.prefix = result.prefix;
             return Ok(None);
         }
-        state.set_root(result, root.config().hidden_size as usize);
-        state.position = self.position;
-        state.mel = self.mel.take();
+        // A request spanning a policy change still commits privately, but its
+        // intermediate work may have used different kernels across quanta.
+        if let Source::Shared {
+            domain, ids, epoch, ..
+        } = &mut self.source
+            && Rc::ptr_eq(epoch, &root.policy_epoch())
+        {
+            domain.publish(state, root, std::mem::take(ids), self.position, result)?;
+        } else {
+            state.set_root(result, root.config().hidden_size as usize);
+            state.position = self.position;
+            state.mel = self.mel.take();
+            if let Some(frames) = self.retained_frames.take() {
+                Arc::make_mut(&mut state.payload).mel_frames = Some(frames);
+            }
+        }
         Ok(Some(SessionStep::Prefilled))
     }
 
@@ -346,21 +395,21 @@ impl<B: EncoderOps> Generate<B> {
                     return Err(PARAMETERS);
                 }
                 if (output == OutputKind::Classes
-                    && (!outputs.contains(&"classes") || state.scores.is_empty()))
-                    || (output == OutputKind::Pointers && state.pointer.is_none())
+                    && (!outputs.contains(&"classes") || state.payload.scores.is_empty()))
+                    || (output == OutputKind::Pointers && state.payload.pointer.is_none())
                 {
                     return Err(CONDITIONING);
                 }
                 1
             }
             OutputKind::Tokens | OutputKind::Logits => {
-                if !outputs.contains(&"logits") || state.scores.is_empty() {
+                if !outputs.contains(&"logits") || state.payload.scores.is_empty() {
                     return Err(CONDITIONING);
                 }
                 if steps == 0 || (!advance && (output != OutputKind::Logits || steps != 1)) {
                     return Err(PARAMETERS);
                 }
-                sampling.validate(state.scores.len(), max)?;
+                sampling.validate(state.payload.scores.len(), max)?;
                 if advance && !state.token_eos {
                     checked_end(state.position, steps, max)?;
                 }
@@ -368,7 +417,7 @@ impl<B: EncoderOps> Generate<B> {
             }
             OutputKind::Pcm if max_steps.is_none() => {
                 let decoder = graph.decoder.as_ref().ok_or(UNAVAILABLE)?;
-                let queued = (state.queue.len() - state.cursor) as u64;
+                let queued = (state.payload.queue.len() - state.cursor) as u64;
                 if queued == 0 && (!finish || state.decoder.is_none()) {
                     return Err(CONDITIONING);
                 }
@@ -380,7 +429,7 @@ impl<B: EncoderOps> Generate<B> {
                 if steps == 0 || !advance {
                     return Err(PARAMETERS);
                 }
-                if state.hidden.is_empty() {
+                if state.payload.hidden.is_empty() {
                     return Err(CONDITIONING);
                 }
                 sampling.validate(predictor.vocab_size(), max)?;
@@ -388,7 +437,7 @@ impl<B: EncoderOps> Generate<B> {
                     checked_end(state.position, steps, max)?;
                 }
                 if output == OutputKind::Pcm {
-                    if state.cursor != state.queue.len() {
+                    if state.cursor != state.payload.queue.len() {
                         return Err(ExecutorError::InvalidArgument(
                             "drain queued codes before prediction",
                         ));
@@ -423,11 +472,20 @@ impl<B: EncoderOps> Generate<B> {
         match &mut self.child {
             Child::Immediate => {
                 let chunk = match self.request.output {
-                    OutputKind::Classes => OutputChunk::Classes(state.scores.as_ref().clone()),
-                    OutputKind::Pointers => {
-                        OutputChunk::Pointers(state.pointer.as_deref().ok_or(CONDITIONING)?.clone())
+                    OutputKind::Classes => {
+                        OutputChunk::Classes(state.payload.scores.as_ref().clone())
                     }
-                    OutputKind::Logits => OutputChunk::Logits(state.scores.as_ref().clone()),
+                    OutputKind::Pointers => OutputChunk::Pointers(
+                        state
+                            .payload
+                            .pointer
+                            .as_deref()
+                            .ok_or(CONDITIONING)?
+                            .clone(),
+                    ),
+                    OutputKind::Logits => {
+                        OutputChunk::Logits(state.payload.scores.as_ref().clone())
+                    }
                     _ => return Err(PARAMETERS),
                 };
                 return Ok(Some(generated(Some(chunk), true)));
@@ -439,7 +497,7 @@ impl<B: EncoderOps> Generate<B> {
                 let root = graph.root().ok_or(UNAVAILABLE)?;
                 let prefix = state.prefix.as_ref().ok_or(CONDITIONING)?;
                 let id = sampling.sample(
-                    &state.scores,
+                    &state.payload.scores,
                     prefix.token_history().iter().copied(),
                     &mut self.rng,
                 )?;
@@ -451,7 +509,7 @@ impl<B: EncoderOps> Generate<B> {
                 if self.remaining == 0 {
                     return finish_stream(state, decoder);
                 }
-                let codes = state.queue.get(state.cursor).ok_or(CONDITIONING)?;
+                let codes = state.payload.queue.get(state.cursor).ok_or(CONDITIONING)?;
                 **slot = Some(match &state.decoder {
                     Some(previous) => decoder.begin(previous, codes),
                     None => decoder.begin(&decoder.initial_state(), codes),
@@ -463,8 +521,8 @@ impl<B: EncoderOps> Generate<B> {
                 }
                 let predictor = graph.predictor.as_ref().ok_or(UNAVAILABLE)?;
                 let task = predictor.begin(
-                    Rc::clone(&state.hidden),
-                    Rc::clone(&state.history),
+                    state.payload.hidden.clone(),
+                    Arc::clone(&state.payload.history),
                     sampling,
                     self.rng,
                 )?;
@@ -488,15 +546,15 @@ impl<B: EncoderOps> Generate<B> {
                 let id = *id;
                 let root = graph.root().ok_or(UNAVAILABLE)?;
                 **slot = None;
-                let previous =
-                    (self.request.output == OutputKind::Logits).then(|| Rc::clone(&state.scores));
+                let previous = (self.request.output == OutputKind::Logits)
+                    .then(|| Arc::clone(&state.payload.scores));
                 state.set_root(result, root.config().hidden_size as usize);
                 state.position += 1;
                 state.rng = self.rng;
                 state.token_eos = Some(id) == root.config().eos_token_id;
                 self.remaining -= 1;
                 let chunk = match previous {
-                    Some(scores) => OutputChunk::Logits(Rc::unwrap_or_clone(scores)),
+                    Some(scores) => OutputChunk::Logits(Arc::unwrap_or_clone(scores)),
                     None => OutputChunk::Token(id),
                 };
                 Some(generated(
@@ -537,7 +595,9 @@ impl<B: EncoderOps> Generate<B> {
                         };
                         state.frame_eos = true;
                         state.rng = frame.prediction.rng;
+                        state.record = None;
                         state.mel = None;
+                        Arc::make_mut(&mut state.payload).mel_frames = None;
                         terminal
                     } else {
                         let waveform = frame.decoded.take();
@@ -602,13 +662,14 @@ impl<B: EncoderOps> Generate<B> {
             target.position += 1;
             self.rng = prediction.rng;
             target.rng = self.rng;
-            Rc::make_mut(&mut target.history).push(prediction.codes);
+            Arc::make_mut(&mut Arc::make_mut(&mut target.payload).history).push(prediction.codes);
         } else {
             target.mel = None;
+            Arc::make_mut(&mut target.payload).mel_frames = None;
             target.cursor += 1;
-            if target.cursor == target.queue.len() {
+            if target.cursor == target.payload.queue.len() {
                 target.cursor = 0;
-                target.queue = Rc::default();
+                Arc::make_mut(&mut target.payload).queue = Arc::default();
             }
         }
         if let Some(next) = synthesis {
@@ -654,6 +715,11 @@ fn finish_stream<B: EncoderOps>(
 
 enum Job<B: EncoderOps> {
     Root(Box<Prefill<B>>),
+    Hit {
+        record: Rc<Record<B>>,
+        ids: Vec<u32>,
+        end: u64,
+    },
     Pointer(Box<PointerTask<B>>),
     Codes(Vec<Vec<u32>>),
     Generate(Generate<B>),
@@ -667,13 +733,25 @@ impl<B: EncoderOps> Operation<B> {
             Job::Root(task) => task.cancel(),
             Job::Pointer(task) => task.cancel(),
             Job::Generate(task) => task.cancel(),
-            Job::Codes(_) => Ok(()),
+            Job::Codes(_) | Job::Hit { .. } => Ok(()),
         }
     }
 
     fn step(&mut self, graph: &Graph<B>, state: &mut State<B>) -> Result<Option<SessionStep>> {
         graph.validate_live()?;
         match &mut self.0 {
+            Job::Hit { record, ids, end } => {
+                let root = graph.root().ok_or(UNAVAILABLE)?;
+                if record.matches_policy(&root.policy_epoch()) {
+                    record.install(state, root)?;
+                    return Ok(Some(SessionStep::Prefilled));
+                }
+                // The dispatch policy changed since admission. Execute the
+                // admitted input normally without reusing the stale result.
+                let source = Source::Tokens(std::mem::take(ids).into_iter());
+                self.0 = Job::Root(Box::new(Prefill::new(source, state.prefix.clone(), *end)));
+                Ok(None)
+            }
             Job::Root(task) => task.step(graph, state),
             Job::Generate(task) => task.step(graph, state),
             Job::Pointer(task) => {
@@ -681,16 +759,19 @@ impl<B: EncoderOps> Operation<B> {
                     return Ok(None);
                 };
                 state.position = output.tokens as u64;
-                state.pointer = Some(Rc::new(output));
+                Arc::make_mut(&mut state.payload).pointer = Some(Arc::new(output));
                 Ok(Some(SessionStep::Prefilled))
             }
             Job::Codes(rows) => {
                 state.position += rows.len() as u64;
+                state.record = None;
                 state.mel = None;
-                if state.queue.is_empty() {
-                    state.queue = Rc::new(std::mem::take(rows));
+                let payload = Arc::make_mut(&mut state.payload);
+                payload.mel_frames = None;
+                if payload.queue.is_empty() {
+                    payload.queue = Arc::new(std::mem::take(rows));
                 } else {
-                    Rc::make_mut(&mut state.queue).append(rows);
+                    Arc::make_mut(&mut payload.queue).append(rows);
                 }
                 Ok(Some(SessionStep::Prefilled))
             }
@@ -716,11 +797,39 @@ impl<B: EncoderOps> Session<B> {
                 if ids.iter().any(|&id| id >= vocab) {
                     return Err(ExecutorError::OutOfBounds("token outside vocabulary"));
                 }
-                Job::Root(Box::new(Prefill::new(
-                    Source::Tokens(ids.into_iter()),
-                    self.state.prefix.clone(),
-                    end,
-                )))
+                let sharing = self.domain.as_ref().and_then(|domain| {
+                    let epoch = root.policy_epoch();
+                    let eligible = position == 0
+                        || self
+                            .state
+                            .record
+                            .as_ref()
+                            .is_some_and(|r| r.matches_policy(&epoch));
+                    eligible.then_some((domain, epoch))
+                });
+                if let Some((domain, epoch)) = sharing {
+                    if let Some(record) = domain.lookup(&self.state, &ids, &epoch) {
+                        Job::Hit { record, ids, end }
+                    } else {
+                        let source = Source::Shared {
+                            domain: Rc::clone(domain),
+                            ids,
+                            epoch,
+                            offset: 0,
+                        };
+                        Job::Root(Box::new(Prefill::new(
+                            source,
+                            self.state.prefix.clone(),
+                            end,
+                        )))
+                    }
+                } else {
+                    Job::Root(Box::new(Prefill::new(
+                        Source::Tokens(ids.into_iter()),
+                        self.state.prefix.clone(),
+                        end,
+                    )))
+                }
             }
             InputChunk::Embeddings(rows) => {
                 let root = graph.root().ok_or(UNAVAILABLE)?;
@@ -759,7 +868,7 @@ impl<B: EncoderOps> Session<B> {
                     return Err(ExecutorError::OutOfBounds("code outside codebook"));
                 }
                 checked_end(position, rows.len() as u64, max)?;
-                let queued = self.state.queue.len() - self.state.cursor;
+                let queued = self.state.payload.queue.len() - self.state.cursor;
                 decoder_capacity(decoder, &self.state, (queued + rows.len()) as u64)?;
                 Job::Codes(rows)
             }

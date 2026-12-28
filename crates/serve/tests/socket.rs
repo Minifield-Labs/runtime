@@ -24,16 +24,18 @@ use std::{
     time::Instant,
 };
 use support::{
-    Bundle, CHUNK, CLOSE, CONTEXT, CREDIT, Client, Directory, GENERATE, INSPECT, LIMIT, LOAD, Load,
-    OK, OPEN, PREFILL, Process, Result, Server, Stream, UNLOAD, VOCAB, WAIT, WIDTH, command,
-    device, header, logits, model, number,
+    Bundle, CANCEL, CHUNK, CLOSE, CONTEXT, CREDIT, Client, Directory, GENERATE, INSPECT, LIMIT,
+    LOAD, Load, OK, OPEN, PREFILL, Process, RESTORE, Result, SNAPSHOT, Server, Stream, UNLOAD,
+    VOCAB, WAIT, WIDTH, advance, command, device, header, logits, model, number, pcm,
 };
 
-const SNAPSHOT: u8 = 7;
-const RESTORE: u8 = 8;
-const CANCEL: u8 = 9;
 const CPU_BYTES: u64 = 64 << 20;
 const PROMPT: [u32; 7] = [2, 4, 7, 1, 9, 6, 3];
+
+#[test]
+fn cow_shared_socket() -> Result {
+    support::shared_socket("cpu")
+}
 
 fn cpu() -> Result<(Server, Client)> {
     let server = Server::start(&[("cpu", CPU_BYTES)], 12, 8)?;
@@ -49,10 +51,6 @@ fn loaded() -> Result<(Server, Client)> {
     Ok((server, client))
 }
 
-fn advance(output: &str, steps: u64) -> Value {
-    json!({"output":output,"max_steps":steps,"priority":"Live","credits":steps})
-}
-
 fn single(output: &str) -> Value {
     json!({"output":output,"priority":"Live","credits":1})
 }
@@ -64,107 +62,12 @@ impl Client {
         Ok(session)
     }
 
-    fn snapshot(&mut self, session: u64) -> Result<u64> {
-        let id = self.send(SNAPSHOT, session, &json!({}))?;
-        let reply = self.read()?;
-        reply.check(SNAPSHOT, id, session, OK);
-        let snapshot = number(&reply.body["snapshot_id"])?;
-        assert_ne!(snapshot, 0);
-        Ok(snapshot)
-    }
-
-    fn restore(&mut self, session: u64, snapshot: u64) -> Result {
-        self.ack(RESTORE, session, &json!({"snapshot_id":snapshot}))
-    }
-
-    fn generate(&mut self, session: u64, request: &Value) -> Result<Vec<Value>> {
-        let id = self.send(GENERATE, session, request)?;
-        let mut chunks = Vec::new();
-        for _ in 0..=number(&request["credits"])? {
-            let frame = self.read()?;
-            if frame.flags == CHUNK {
-                frame.check(GENERATE, id, session, CHUNK);
-                chunks.push(frame.body);
-            } else {
-                frame.ack(GENERATE, id, session);
-                return Ok(chunks);
-            }
-        }
-        Err("generation exceeded its credit budget".into())
-    }
-
     fn one(&mut self, session: u64, output: &str) -> Result<Value> {
         let [chunk]: [Value; 1] = self
             .generate(session, &single(output))?
             .try_into()
             .map_err(|_| "expected one result")?;
         Ok(chunk)
-    }
-
-    fn scores(&mut self, session: u64, steps: usize) -> Result<Vec<Vec<f32>>> {
-        let chunks = self.generate(session, &advance("logits", u64::try_from(steps)?))?;
-        assert_eq!(chunks.len(), steps);
-        chunks.into_iter().map(logits).collect()
-    }
-
-    fn tokens(&mut self, session: u64, steps: usize) -> Result<Vec<u32>> {
-        let chunks = self.generate(session, &advance("tokens", u64::try_from(steps)?))?;
-        assert_eq!(chunks.len(), steps);
-        chunks
-            .into_iter()
-            .map(|c| Ok(u32::try_from(number(&c["token"])?)?))
-            .collect()
-    }
-
-    fn one_credit(&mut self, stream: Stream) -> Result<Vec<f32>> {
-        let grant = self.send(
-            CREDIT,
-            0,
-            &json!({"grants":[{"request_id":stream.id,"credits":1}]}),
-        )?;
-        let first = self.read()?;
-        let second = self.read()?;
-        let (control, chunk) = if first.id == grant {
-            (first, second)
-        } else {
-            (second, first)
-        };
-        control.ack(CREDIT, grant, 0);
-        chunk.check(GENERATE, stream.id, stream.session, CHUNK);
-        self.inspect()?;
-        logits(chunk.body)
-    }
-
-    fn cancel(&mut self, stream: Stream) -> Result {
-        let id = self.send(CANCEL, 0, &json!({"request_id":stream.id}))?;
-        let first = self.read()?;
-        let second = self.read()?;
-        let (control, target) = if first.id == id {
-            (first, second)
-        } else {
-            (second, first)
-        };
-        target.error(GENERATE, stream.id, stream.session, "cancelled");
-        control.ack(CANCEL, id, 0);
-        self.send_as(stream.id, CANCEL, 0, &json!({"request_id":stream.id}))?;
-        self.read()?.error(CANCEL, stream.id, 0, "not_found");
-        self.inspect()?;
-        Ok(())
-    }
-
-    fn wait_active(&mut self, name: &str, expected: usize) -> Result {
-        // There is no cross-client ordering before the reader reports EOF or a control.
-        let deadline = Instant::now() + WAIT;
-        loop {
-            let report = self.inspect()?;
-            if model(&report, name)?["active_sessions"] == expected {
-                return Ok(());
-            }
-            assert!(
-                Instant::now() < deadline,
-                "session count never reached {expected}"
-            );
-        }
     }
 }
 
@@ -195,10 +98,23 @@ fn startup_requires_valid_limits_and_never_replaces_an_existing_path() -> Result
     let vacant = dir.0.join("vacant");
     // The numeric limit fits u64 but the loader's retained host budget does not.
     let excessive = format!("cpu={}", u64::MAX / 3);
-    for (path, limit) in [
-        (&existing, "cpu=1048576"),
-        (&vacant, "cpu=0"),
-        (&vacant, excessive.as_str()),
+    let valid = "cpu=1048576";
+    for (path, limit, extra) in [
+        (&existing, valid, &[][..]),
+        (&vacant, "cpu=0", &[]),
+        (&vacant, excessive.as_str(), &[]),
+        (&vacant, valid, &["--prefix-sharing"]),
+        (&vacant, valid, &["--prefix-sharing", "auto"]),
+        (
+            &vacant,
+            valid,
+            &[
+                "--prefix-sharing",
+                "isolated",
+                "--prefix-sharing",
+                "resident",
+            ],
+        ),
     ] {
         let mut child = Process(
             command(path)
@@ -210,6 +126,7 @@ fn startup_requires_valid_limits_and_never_replaces_an_existing_path() -> Result
                     "--max-sessions-per-model",
                     "1",
                 ])
+                .args(extra)
                 .stderr(Stdio::null())
                 .spawn()?,
         );
@@ -250,11 +167,11 @@ fn signals_release_the_socket_for_restart_with_idle_or_blocked_clients() -> Resu
     let bundle = dir.0.join("bundle");
     Bundle::hybrid().save(&bundle)?;
     for signal in ["TERM", "INT"] {
-        let mut idle = Process::start(&socket, &[("cpu", CPU_BYTES)], 2, 2)?;
+        let mut idle = Process::start(&socket, &[("cpu", CPU_BYTES)], 2, 2, None)?;
         idle.stop(signal)?;
         assert!(!socket.try_exists()?);
 
-        let mut server = Process::start(&socket, &[("cpu", CPU_BYTES)], 2, 2)?;
+        let mut server = Process::start(&socket, &[("cpu", CPU_BYTES)], 2, 2, None)?;
         let mut client = Client::connect(&socket, WAIT)?;
         client.load("a", &bundle, "cpu")?;
         let session = client.start("a")?;
@@ -280,7 +197,7 @@ fn signals_release_the_socket_for_restart_with_idle_or_blocked_clients() -> Resu
 fn signal_cleanup_preserves_another_listener_at_the_original_path() -> Result {
     let dir = Directory::new()?;
     let socket = dir.0.join("s");
-    let mut server = Process::start(&socket, &[("cpu", CPU_BYTES)], 2, 2)?;
+    let mut server = Process::start(&socket, &[("cpu", CPU_BYTES)], 2, 2, None)?;
     fs::rename(&socket, dir.0.join("moved"))?;
     let _replacement = UnixListener::bind(&socket)?;
     let before = fs::symlink_metadata(&socket)?;
@@ -1174,18 +1091,6 @@ fn segmented_pointer_scores_and_typed_answers_match_independent_cpu_execution() 
     Ok(())
 }
 
-fn pcm(client: &mut Client, session: u64, request: &Value) -> Result<Vec<i16>> {
-    let mut samples = Vec::new();
-    for mut chunk in client.generate(session, request)? {
-        assert_eq!(chunk["sample_rate"], 8000);
-        let data: Vec<i16> = serde_json::from_value(chunk["pcm"].take())?;
-        assert!(!data.is_empty());
-        samples.extend(data);
-    }
-    assert!(!samples.is_empty());
-    Ok(samples)
-}
-
 fn reference_pcm(chunks: Vec<OutputChunk>, frames: usize, frame_stack: usize) -> Result<Vec<i16>> {
     let mut samples = Vec::new();
     for chunk in chunks {
@@ -1207,40 +1112,8 @@ fn reference_pcm(chunks: Vec<OutputChunk>, frames: usize, frame_stack: usize) ->
 fn default_pcm_drain_accepts_more_codes_and_replays_the_same_continuation() -> Result {
     let (server, mut client) = cpu()?;
     let path = server.path("single-book");
-    let mut bundle = Bundle::new(true, false);
-    bundle.config["codec"] = json!({
-        "codebook_count":1,"codebook_size":4,"fsq_dim":2,"levels":[2,2],
-        "frame_stack":1,"n_fft":8,"hop_length":2,"sample_rate":8000
-    });
-    bundle.tensor("codec.input_proj.weight", &[WIDTH, 2]);
-    bundle.tensor("codec.output_proj.weight", &[10, WIDTH]);
-    bundle.save(&path)?;
-    client.load("stream", &path, "cpu")?;
-    let session = client.open("stream")?;
+    let actual = support::replay_pcm(&mut client, &path, "cpu")?;
     let rows: Vec<_> = (0..32_u32).map(|i| vec![i % 4]).collect();
-    let batch = json!({"codes":&rows[..16]});
-    let drain = json!({"output":"pcm","priority":"Live","credits":16});
-    let finish = json!({"output":"pcm","priority":"Live","credits":1,"finish":true});
-
-    client.prefill(session, &batch)?;
-    let mut actual = pcm(&mut client, session, &drain)?;
-    let checkpoint = client.snapshot(session)?;
-    client.prefill(session, &batch)?;
-    let continuation = pcm(&mut client, session, &drain)?;
-    let tail = pcm(&mut client, session, &finish)?;
-    // The first hop starts inside the (FFT - hop) / 2 left trim. Later drains
-    // emit full hops, and only the explicit finish releases the matching tail.
-    assert_eq!(actual.len(), 29);
-    assert_eq!(continuation.len(), 32);
-    assert_eq!(tail.len(), 3);
-    client.restore(session, checkpoint)?;
-    client.prefill(session, &batch)?;
-    assert_eq!(pcm(&mut client, session, &drain)?, continuation);
-    assert_eq!(pcm(&mut client, session, &finish)?, tail);
-    client.reject(GENERATE, session, &finish, "invalid_request")?;
-
-    actual.extend(continuation);
-    actual.extend(tail);
     let expected = reference_pcm(
         Cpu::read(&path)?.run(
             InputChunk::Codes(rows),

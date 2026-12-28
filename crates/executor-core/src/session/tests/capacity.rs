@@ -92,6 +92,91 @@ fn independent_open_limits_bound_live_and_snapshotted_kv_over_one_weight_set() {
 }
 
 #[test]
+fn cow_full_pages_charge_only_touched_rows_and_clip_the_final_page() {
+    let (model, lane) = constrained(Fixture::text(), 8192);
+    let mut s = model.open(SessionLimits { max_tokens: 35 }).expect("short");
+    prefill(&mut s, InputChunk::Tokens(vec![1; 32]));
+    let first = lane.borrow().resource_report().cache_bytes;
+    assert!((32 * 32..=prefix_budget(32, 4)).contains(&first));
+    let boundary = s.snapshot().expect("full page");
+    prefill(&mut s, InputChunk::Tokens(vec![2; 3]));
+    let extra = lane.borrow().resource_report().cache_bytes - first;
+    assert!((3 * 32..=prefix_budget(3, 4)).contains(&extra));
+    s.restore(boundary).expect("release tail");
+    assert_eq!(lane.borrow().resource_report().cache_bytes, first);
+}
+
+#[test]
+fn cow_stepped_prefill_reduces_decode_copies_without_repacking_saved_prefixes() {
+    use crate::sequence::executor::page_counts;
+
+    let (model, lane) = constrained(Fixture::text(), 8192);
+    let limits = SessionLimits { max_tokens: 548 };
+    let ids: Vec<_> = (0..545).map(|i| (i * 5 + 1) % 6).collect();
+    let decode = |s: &mut super::Stream| {
+        let before = page_counts().1;
+        let id = token(s, Sampling::default());
+        let copies = page_counts().1 - before;
+        (copies, id, peek(s))
+    };
+
+    let mut stepped = model.open(limits).expect("one request");
+    prefill(&mut stepped, InputChunk::Tokens(ids.clone()));
+    let prompt = stepped.snapshot().expect("partial tail");
+    let live = lane.borrow().resource_report().cache_bytes;
+    assert!(live <= prefix_budget(limits.max_tokens, 4));
+    let expected = decode(&mut stepped);
+    assert!(lane.borrow().resource_report().cache_bytes <= live + prefix_budget(32, 4));
+    stepped.restore(prompt).expect("restore partial tail");
+    assert_eq!(lane.borrow().resource_report().cache_bytes, live);
+    assert_eq!(decode(&mut stepped), expected);
+    let (packed, token_id, scores) = expected;
+    stepped.close().expect("release prompt");
+
+    let mut independent = model.open(limits).expect("separate requests");
+    for chunk in ids.chunks(32) {
+        prefill(&mut independent, InputChunk::Tokens(chunk.to_vec()));
+    }
+    let (separate, id, actual) = decode(&mut independent);
+    assert_eq!(id, token_id);
+    assert_eq!(actual, scores);
+    assert!(packed < separate, "{packed} vs {separate} copies");
+    independent.close().expect("release separate requests");
+
+    let mut resumed = model.open(limits).expect("unaligned prefix");
+    prefill(&mut resumed, InputChunk::Tokens(ids[..17].to_vec()));
+    let saved = resumed.snapshot().expect("unaligned snapshot");
+    let baseline = lane.borrow().resource_report().cache_bytes;
+    prefill(&mut resumed, InputChunk::Tokens(ids[17..].to_vec()));
+    let (copies, id, actual) = decode(&mut resumed);
+    assert_eq!(copies, separate);
+    assert_eq!(id, token_id);
+    super::close_scores(&scores, &actual);
+    resumed.restore(saved).expect("restore unaligned prefix");
+    assert_eq!(lane.borrow().resource_report().cache_bytes, baseline);
+    resumed.close().expect("release snapshot");
+    assert_eq!(lane.borrow().resource_report().cache_bytes, 0);
+}
+
+#[test]
+fn queued_codes_do_not_shift_the_root_prefill_slab_boundary() {
+    use crate::sequence::executor::page_counts;
+
+    let (model, _) = constrained(Fixture::text().codec(), 8192);
+    let decode = |codes| {
+        let mut session = model.open(SessionLimits { max_tokens: 514 }).expect("open");
+        if codes {
+            prefill(&mut session, InputChunk::Codes(vec![vec![1, 3]]));
+        }
+        prefill(&mut session, InputChunk::Tokens(vec![1; 512]));
+        let before = page_counts().1;
+        let id = token(&mut session, Sampling::default());
+        (page_counts().1 - before, id, peek(&mut session))
+    };
+    assert_eq!(decode(true), decode(false));
+}
+
+#[test]
 fn sliding_cache_is_bounded_by_both_open_limit_and_window() {
     let mut fixture = Fixture::text();
     fixture.config["layer_types"] = json!(["sliding_attention"]);

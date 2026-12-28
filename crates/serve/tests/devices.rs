@@ -120,7 +120,8 @@ fn parity(accelerator: &str) -> Result {
     client.unload(accelerator)?;
     // Unload releases weights, not the backend. Exercise device-lane teardown
     // and require a clean process exit before the test directory disappears.
-    server.terminate()
+    server.terminate()?;
+    support::shared_socket(accelerator)
 }
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]

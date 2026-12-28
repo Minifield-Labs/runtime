@@ -15,6 +15,8 @@ use minifield_engine_api::{MemoryAssetProvider, ResourceLimits};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
+mod cow;
+
 #[test]
 fn token_log_probability_keeps_normalization_when_equal_finite_logits_are_large() {
     let large = f32::from_bits(0x62b5_02e8);
@@ -61,6 +63,38 @@ fn hybrid(window: u32) -> SequenceExecutor<CpuBackend> {
 }
 
 fn with_stack(window: u32, repeats: usize) -> SequenceExecutor<CpuBackend> {
+    configured(window, repeats, 64, 3, 4)
+}
+
+fn configured(
+    window: u32,
+    repeats: usize,
+    capacity: u64,
+    conv_width: u32,
+    heads: u32,
+) -> SequenceExecutor<CpuBackend> {
+    configured_with_limits(
+        window,
+        repeats,
+        capacity,
+        conv_width,
+        heads,
+        ResourceLimits {
+            max_allocation_bytes: 16 << 20,
+            max_total_bytes: 64 << 20,
+            max_pending_operations: 16,
+        },
+    )
+}
+
+fn configured_with_limits(
+    window: u32,
+    repeats: usize,
+    capacity: u64,
+    conv_width: u32,
+    heads: u32,
+    resources: ResourceLimits,
+) -> SequenceExecutor<CpuBackend> {
     let kinds: Vec<_> = ["short_conv", "full_attention", "sliding_attention"]
         .into_iter()
         .cycle()
@@ -68,13 +102,13 @@ fn with_stack(window: u32, repeats: usize) -> SequenceExecutor<CpuBackend> {
         .collect();
     let config = serde_json::to_vec(&serde_json::json!({
         "hidden_size":16, "intermediate_size":32, "block_auto_adjust_ff_dim":false,
-        "vocab_size":64, "tie_word_embeddings":true, "num_attention_heads":4,
-        "num_key_value_heads":2, "head_dim":4, "conv_width":3,
+        "vocab_size":64, "tie_word_embeddings":true, "num_attention_heads":heads,
+        "num_key_value_heads":2, "head_dim":4, "conv_width":conv_width,
         "sliding_window":window, "rope_theta":1_000_000.0, "rope_dim":2,
         "sliding_rope_theta":10000.0, "sliding_rope_dim":4, "norm_eps":0.00001,
         "norm_style":"sandwich_norm", "attention_gate":true, "qk_norm":true,
         "num_hidden_layers":kinds.len(), "layer_types":kinds,
-        "max_position_embeddings":64, "dtype":"float32"
+        "max_position_embeddings":capacity, "dtype":"float32"
     }))
     .expect("configuration");
     let plan = ModelWeightPlan::from_config_with_quantization(
@@ -106,21 +140,14 @@ fn with_stack(window: u32, repeats: usize) -> SequenceExecutor<CpuBackend> {
     .expect("request");
     let mut loader = ModelWeightLoadTask::begin(request).expect("begin");
     let mut source = MemoryAssetProvider::new(bytes, size);
-    let mut backend = CpuBackend::new(
-        1,
-        ResourceLimits {
-            max_allocation_bytes: 16 << 20,
-            max_total_bytes: 64 << 20,
-            max_pending_operations: 1,
-        },
-    );
+    let mut backend = CpuBackend::new(1, resources);
     for _ in 0..1000 {
         if let LoaderPoll::Ready(result) = loader.poll_step(&mut source, &mut backend) {
             return SequenceExecutor::new_shared(
                 Rc::new(RefCell::new(backend)),
                 result.expect("loaded"),
                 SequenceExecutionLimits {
-                    max_logical_tokens: 64,
+                    max_logical_tokens: capacity,
                 },
                 SequenceExecutionOptions::default(),
             )
@@ -288,8 +315,8 @@ fn hybrid_cached_matches_stateless_forward_and_snapshot_rollback() {
         assert_eq!(mixed.token_history(), &[1, 5]);
         assert!(exec.prefix_tokens(&mixed).is_err());
         let mut view = branch.fork_view();
-        let fork = ready(view.fork(&mixed).expect("deep fork"));
-        assert!(!Rc::ptr_eq(&mixed.storage, &fork.storage));
+        let fork = ready(view.fork(&mixed).expect("fork"));
+        assert!(Rc::ptr_eq(&mixed.storage, &fork.storage));
         let tail = run(&view, Some(&fork), &[5]);
         close(
             &run(&exec, None, &[1, 5, 12, 3, 5]).hidden[64..],
@@ -314,15 +341,7 @@ fn rolling_cache_keeps_only_active_rows_and_absolute_positions() {
                 let state = output.prefix.expect("causal");
                 let length = state.logical_length();
                 assert_eq!(length, (got.len() / 16) as u64);
-                for (i, active) in [(1, length), (2, length.min(u64::from(window - 1)))] {
-                    let LayerCache::Attention { length, key, .. } = &state.storage.layers[i] else {
-                        panic!("attention cache")
-                    };
-                    assert_eq!(*length, active);
-                    if i == 2 {
-                        assert!(key.shape.dim(0).expect("rows") <= u64::from(window));
-                    }
-                }
+                cow::assert_layout(&state, 64, window);
                 prefix = Some(state);
             }
             close(&want.hidden, &got);

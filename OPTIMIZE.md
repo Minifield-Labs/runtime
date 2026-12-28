@@ -1,6 +1,6 @@
 # Kernel Optimization Principles
 
-Start with an operation, shape and device, then measure one change at a time. Apply the principles below as hypotheses, not as universal dispatch rules. Read [architecture](docs/architecture.md) and [the development procedure](docs/procedure.md) alongside this guide.
+Start with an operation, shape and device, then measure one change at a time. Apply the principles below as hypotheses, not as universal dispatch rules. Read [architecture](docs/architecture.md), [the development procedure](docs/procedure.md), and [the hill-climbing loop](HILL_CLIMB.md) alongside this guide.
 
 ## 1. Five first principles
 

@@ -45,7 +45,9 @@ pub(super) struct Stream {
     text: bool,
     backbone: bool,
     joined: Option<Membership>,
-    round: u64,
+    // New and long-parked turns join the round selected by the FIFO head.
+    // An immediate regrant retains the next round earned at publication.
+    round: Option<u64>,
     turn: Turn,
     stop: Option<Stop>,
 }
@@ -69,7 +71,7 @@ impl Stream {
             text,
             backbone: text,
             joined: None,
-            round: 0,
+            round: None,
             turn: Turn::Waiting,
             stop: None,
         }
@@ -159,13 +161,14 @@ impl Ready {
                     _ => {
                         // FIFO still chooses the primary. A new same-tier round
                         // opens only when no older turn can run on this device.
-                        if stream.round > *round {
+                        if stream.round.is_some_and(|due| due > *round) {
                             let oldest = tier
                                 .iter()
                                 .filter_map(|peer| {
                                     let stream = streams.get(peer)?;
                                     let client = clients.get(&peer.client)?;
-                                    stream.runnable(client, now).then_some(stream.round)
+                                    let due = stream.round?;
+                                    stream.runnable(client, now).then_some(due)
                                 })
                                 .min();
                             if let Some(oldest) = oldest {
@@ -278,7 +281,7 @@ impl Lane {
         let stream = streams.get_mut(&key)?;
         stream.round = stream
             .round
-            .max(self.ready.rounds[stream.priority as usize]);
+            .max(Some(self.ready.rounds[stream.priority as usize]));
         let start = stream.reserve(clients.get_mut(&key.client)?);
         self.last = LastTurn::Stream;
         let ticket = Ticket {
@@ -332,10 +335,6 @@ impl Coordinator {
     }
 
     pub(super) fn activate(&mut self, key: Key) {
-        self.enqueue_turn(key, false);
-    }
-
-    fn enqueue_turn(&mut self, key: Key, continuing: bool) {
         let Some(stream) = self.streams.get_mut(&key) else {
             return;
         };
@@ -347,11 +346,8 @@ impl Coordinator {
         // the publisher taking the last slot parks ahead of its ready peers.
         stream.turn = Turn::Ready;
         if let Some(lane) = self.lanes.get_mut(&stream.device) {
-            stream.round = if continuing {
-                stream.round.saturating_add(1)
-            } else {
-                lane.ready.rounds[stream.priority as usize]
-            };
+            let current = lane.ready.rounds[stream.priority as usize];
+            stream.round = stream.round.filter(|&due| due > current);
             lane.ready.tier(stream.priority).push_back(key);
         }
     }
@@ -499,6 +495,7 @@ impl Coordinator {
                 if let Some(chunk) = chunk {
                     stream.balance -= 1;
                     stream.backbone = stream.text && !done;
+                    stream.round = stream.round.map(|served| served.saturating_add(1));
                     // The reservation moves to the writer; only Written returns it.
                     stream.turn = Turn::Parked;
                     if let Some(header) = self.header(key) {
@@ -513,7 +510,7 @@ impl Coordinator {
                 } else if stopping {
                     self.cancel_started(key);
                 } else {
-                    self.enqueue_turn(key, true);
+                    self.activate(key);
                 }
             }
             Err(error) => self.end_stream(key, Err(error), false),

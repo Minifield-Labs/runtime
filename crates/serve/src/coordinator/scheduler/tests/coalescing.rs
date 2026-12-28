@@ -46,6 +46,68 @@ fn triple() -> (Coordinator, Peer, [u64; 3], u64) {
 }
 
 #[test]
+fn regrants_and_late_arrivals_cannot_reopen_an_exhausted_round() {
+    for (initial, resume) in [(1, 1), (0, 1), (1, 3)] {
+        let (mut host, peer, sessions, _) = triple();
+        host.max_sessions = 5;
+        host.per_model = 4;
+        let fourth = peer.open(&mut host, 7, "A");
+        let now = Instant::now();
+        for (id, session) in (10..).zip(sessions) {
+            peer.generate(&mut host, id, session, Live, 6);
+        }
+        peer.generate(&mut host, 13, fourth, Live, initial);
+        for turn in 0..6 {
+            if turn >= resume {
+                peer.grant(&mut host, 20, &[(13, 1)]);
+                peer.frame(&mut host, 20, 1);
+            }
+            let expected: &[u64] = if (turn == 0 && initial != 0) || turn >= resume {
+                &[10, 11, 12, 13]
+            } else {
+                &[10, 11, 12]
+            };
+            let rows = group(&mut host, now, expected);
+            settle(&mut host, rows, |_| (Ok(step(false)), false));
+            for &id in expected {
+                peer.frame(&mut host, id, 2);
+            }
+        }
+        assert!(host.next_work(CPU, now, &mut None).is_none());
+        assert_eq!(host.clients[&1].slots, 0);
+    }
+}
+
+#[test]
+fn regrant_does_not_buy_a_second_publication_before_the_fifth_turn() {
+    let (mut host, peer, sessions, _) = triple();
+    host.max_sessions = 6;
+    host.per_model = 5;
+    let fourth = peer.open(&mut host, 7, "A");
+    let fifth = peer.open(&mut host, 8, "A");
+    let now = Instant::now();
+    for (id, session) in (10..).zip(sessions) {
+        peer.generate(&mut host, id, session, Live, 2);
+    }
+    peer.generate(&mut host, 13, fourth, Live, 1);
+    peer.generate(&mut host, 14, fifth, Live, 2);
+    let rows = group(&mut host, now, &[10, 11, 12, 13]);
+    settle(&mut host, rows, |_| (Ok(step(false)), false));
+    for id in 10..14 {
+        peer.frame(&mut host, id, 2);
+    }
+    peer.grant(&mut host, 20, &[(13, 1)]);
+    peer.frame(&mut host, 20, 1);
+    let work = host.next_work(CPU, now, &mut None).expect("waiting fifth");
+    assert_eq!(work.key.request, 14);
+    assert!(matches!(work.action, Action::Generate(_)));
+    reply(&mut host, CPU, work.key, Ok(step(false)));
+    peer.frame(&mut host, 14, 2);
+    let rows = group(&mut host, now, &[10, 11, 12, 13]);
+    assert!(rows.iter().all(|row| row.start.is_none()));
+}
+
+#[test]
 fn same_tier_fifth_and_other_resident_get_a_turn_before_the_next_round() {
     let (mut host, peer, [a, b, c], other) = triple();
     host.max_sessions = 6;

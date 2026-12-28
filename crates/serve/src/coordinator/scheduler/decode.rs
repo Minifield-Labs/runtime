@@ -83,7 +83,7 @@ impl Ready {
                 }
             } else if !peer.backbone
                 || peer.joined.is_some()
-                || (peer.priority == priority && peer.round > round)
+                || (peer.priority == priority && peer.round.is_some_and(|due| due > round))
             {
                 return;
             }
@@ -100,7 +100,7 @@ impl Ready {
             }
             // Lower tiers rotate in resident FIFO order. Piggybacking while an
             // incompatible head waits must not build up a debt of future rounds.
-            peer.round = round;
+            peer.round = Some(round);
             turns.push(DecodeTurn {
                 key,
                 session: peer.session,

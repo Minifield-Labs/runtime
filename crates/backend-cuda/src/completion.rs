@@ -84,7 +84,18 @@ impl InferenceCompletion for CudaReadback {
             return CompletionPoll::Pending;
         };
         let output = result.and_then(|()| staging.pinned.read_f32_completed(staging.bytes));
-        self.staging = None;
+        // Reuse only after a successful copy-out and release by the submission.
+        // Failed or abandoned work follows the ordinary retirement path.
+        let retired = self.staging.take().and_then(Rc::into_inner);
+        if output.is_ok()
+            && let Some(staging) = retired
+        {
+            let capacity = staging.charge.reserved - staging.bytes as u64;
+            self.device
+                .pool
+                .borrow_mut()
+                .put_readback(capacity, staging.pinned);
+        }
         CompletionPoll::Ready(output)
     }
 

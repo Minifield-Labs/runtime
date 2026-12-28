@@ -4,8 +4,8 @@ mod greedy;
 mod int8;
 
 use crate::{
-    Bucket, CudaBackend, CudaBuffer, CudaFence, CudaFenceRetirement, CudaReadback, ReadbackStaging,
-    encode_words, kernels::Kernel, p, product,
+    CudaBackend, CudaBuffer, CudaFence, CudaFenceRetirement, CudaReadback, encode_words,
+    kernels::Kernel, p, product,
 };
 use minifield_engine_api::{
     AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, BitplaneHeadRef,
@@ -1252,28 +1252,7 @@ impl InferenceOps for CudaBackend {
             .map_err(|_| ExecutorError::ResourceLimit("CUDA readback exceeds address space"))?;
         let source = buffer.allocation.raw()?;
         let mut submission = self.device.prepare_submission()?;
-        let reserved = self.device.accounting.borrow_mut().reserve_buffers(
-            Bucket::Pending,
-            &[bytes.max(4), bytes],
-            &mut self.device.pool.borrow_mut(),
-            self.device.limits,
-        )?;
-        let pinned = match self.device.raw.alloc_pinned(copy_len.max(4)) {
-            Ok(s) => s,
-            Err(err) => {
-                self.device
-                    .accounting
-                    .borrow_mut()
-                    .subtract(Bucket::Pending, reserved);
-                return Err(err);
-            }
-        };
-        let staging = Rc::new(ReadbackStaging {
-            pinned,
-            bytes: copy_len,
-            reserved,
-            accounting: Rc::clone(&self.device.accounting),
-        });
+        let staging = Rc::new(self.device.pinned_staging(copy_len, bytes)?);
         submission.readback = Some((Rc::clone(&buffer.allocation), Rc::clone(&staging)));
         self.device
             .raw

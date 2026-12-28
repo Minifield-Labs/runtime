@@ -164,6 +164,33 @@ fn abandoned_readback_does_not_corrupt_the_next_copy_or_leak_charges() {
 
 #[test]
 #[ignore = "requires real native CUDA device"]
+fn reused_readback_keeps_an_unread_snapshot_exclusive() {
+    let mut gpu = cuda();
+    let large = gpu
+        .upload_f32_classified(
+            Shape::new(&[1024]).expect("shape"),
+            &[1.; 1024],
+            AllocationClass::Weight,
+        )
+        .expect("large");
+    let small = gpu
+        .upload_f32(Shape::new(&[1]).expect("shape"), &[-7.])
+        .expect("small");
+    let scratch = gpu.resource_report().scratch_bytes;
+    assert_eq!(read(&gpu, &large), [1.; 1024]);
+
+    let unread = gpu.read_f32_async(&small).expect("second read");
+    // Reusing the larger pin charges its full capacity plus just one result.
+    assert_eq!(gpu.resource_report().pending_operation_bytes, 4096 + 4);
+    assert_eq!(read(&gpu, &large), [1.; 1024]);
+    assert_eq!(wait(unread), [-7.]);
+    assert_eq!(gpu.resource_report().pending_operation_bytes, 0);
+    drop(large);
+    assert_eq!(gpu.resource_report().scratch_bytes, scratch);
+}
+
+#[test]
+#[ignore = "requires real native CUDA device"]
 fn scratch_limit_rejects_the_bucket_but_not_an_exact_weight() {
     let budget = ResourceLimits {
         max_allocation_bytes: 300,

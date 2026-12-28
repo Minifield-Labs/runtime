@@ -2,7 +2,7 @@
 //! operations first so no allocation, polling or staging occurs in capture.
 
 use crate::{
-    Allocation, Bucket, CudaBackend, CudaBuffer, DType, Device, Kernel, ReadbackStaging, bridge, p,
+    Allocation, CudaBackend, CudaBuffer, DType, Device, Kernel, ReadbackStaging, bridge, p,
     vmm::{GraphBinding, GraphKey},
 };
 use minifield_engine_api::{
@@ -332,29 +332,6 @@ impl Device {
         }
     }
 
-    fn control_staging(&self) -> Result<ReadbackStaging> {
-        let reserved = self.accounting.borrow_mut().reserve_buffers(
-            Bucket::Pending,
-            &[12],
-            &mut self.pool.borrow_mut(),
-            self.limits,
-        )?;
-        match self.raw.alloc_pinned(12) {
-            Ok(pinned) => Ok(ReadbackStaging {
-                pinned,
-                reserved,
-                bytes: 12,
-                accounting: Rc::clone(&self.accounting),
-            }),
-            Err(err) => {
-                self.accounting
-                    .borrow_mut()
-                    .subtract(Bucket::Pending, reserved);
-                Err(err)
-            }
-        }
-    }
-
     fn instantiate(&self, trace: &Trace, key: Key) -> Result<Rc<Executable>> {
         let control = &trace.control.allocation;
         let layers = trace
@@ -379,7 +356,7 @@ impl Device {
                 "incomplete CUDA greedy trace",
             ));
         }
-        let staging = self.control_staging()?;
+        let staging = self.pinned_staging(12, 0)?;
         let mut bindings = BTreeMap::new();
         let mut inventory = BTreeMap::new();
         let mut prepared = Vec::with_capacity(trace.nodes.len());

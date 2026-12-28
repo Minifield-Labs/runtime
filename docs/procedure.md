@@ -94,6 +94,8 @@ done
 
 Record the driver, device, requested ordinal, actual reported backend, test count and exit statuses. Require eight finite scores per run, a nonconstant CPU result, equal first argmax and `abs(gpu - cpu) <= 2e-5 + 2e-5 * abs(cpu)` per score. Repeat with `--backend cuda:9999`: require failure, a diagnostic on stderr and no prediction on stdout. The telemetry opt-out applies only to the standalone binary.
 
+For CUDA readback changes, check overlapping readers and abandonment in the native gate. Trace a warmed resident request with `nsys profile --trace=cuda,osrt`. Compare `cuMemHostAlloc` and `cuMemFreeHost` counts with the number and size of DtoH copies. Separate model loading from requests, and check that a smaller read after a large one still returns only the requested values.
+
 ### Optional CUDA projections and graph replay
 
 On a Linux CUDA host, compare the default kernels with each opt-in mode:

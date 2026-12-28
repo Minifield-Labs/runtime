@@ -20,6 +20,15 @@ const V: usize = 256;
 const HEAD: u128 = (2 * H * V) as u128;
 
 fn model<B: InferenceOps>(backend: B, asset: Asset, precision: KvPrecision) -> SequenceExecutor<B> {
+    with_vocab(backend, asset, precision, V)
+}
+
+fn with_vocab<B: InferenceOps>(
+    backend: B,
+    asset: Asset,
+    precision: KvPrecision,
+    vocab: usize,
+) -> SequenceExecutor<B> {
     let layers: &[&str] = if asset == Asset::Overflow {
         &["short_conv"]
     } else {
@@ -33,20 +42,20 @@ fn model<B: InferenceOps>(backend: B, asset: Asset, precision: KvPrecision) -> S
     };
     let config = serde_json::to_vec(&serde_json::json!({
         "hidden_size":H, "intermediate_size":H, "block_auto_adjust_ff_dim":false,
-        "vocab_size":V, "tie_word_embeddings":asset != Asset::Overflow,
+        "vocab_size":vocab, "tie_word_embeddings":asset != Asset::Overflow,
         "num_attention_heads":2, "num_key_value_heads":2, "head_dim":64, "conv_width":3,
         "sliding_window":5, "rope_theta":1_000_000.0, "rope_dim":64,
         "sliding_rope_theta":10000.0, "sliding_rope_dim":32, "norm_eps":0.00001,
         "norm_style":"sandwich_norm", "attention_gate":true,
         "qk_norm":(asset == Asset::Signed) != (precision == KvPrecision::F32),
         "num_hidden_layers":layers.len(), "layer_types":layers,
-        "max_position_embeddings":96, "dtype":"float32"
+        "max_position_embeddings":144, "dtype":"float32"
     }))
     .expect("configuration");
     load_stack(
         backend,
         config,
-        96,
+        144,
         KvOptions {
             precision,
             ..KvOptions::default()
@@ -168,9 +177,8 @@ fn compare_row<B: InferenceOps>(
     );
 }
 
-fn parity<B: DecodeBatchOps>(exec: &SequenceExecutor<B>, exact: bool) {
-    let owners = [71, 72, 73, 74].map(|cap| exec.limited_view(cap).expect("restricted view"));
-    let bases: Vec<_> = [63, 64, 65, 64]
+fn prompts<B: InferenceOps>(owners: &[SequenceExecutor<B>]) -> Vec<ForwardOutput<B>> {
+    [63, 64, 65, 64, 128]
         .into_iter()
         .enumerate()
         .map(|(i, n)| {
@@ -184,10 +192,17 @@ fn parity<B: DecodeBatchOps>(exec: &SequenceExecutor<B>, exact: bool) {
             )
             .expect("prefill")
         })
-        .collect();
+        .collect()
+}
+
+fn parity<B: DecodeBatchOps>(exec: &SequenceExecutor<B>, exact: bool) {
+    let owners = [71, 72, 73, 74, 132].map(|cap| exec.limited_view(cap).expect("restricted view"));
+    let bases = prompts(&owners);
     // (prefix index, continuous input, requested boundary). Vary compaction and order.
     let cases: &[&[(usize, bool, BatchReadout)]] = &[
         &[(0, true, Hidden), (2, true, Hidden)],
+        // Window five retains two 64-row pages. Only the first append wraps.
+        &[(4, false, LogitsAndHidden), (1, true, Hidden)],
         &[
             (2, false, GreedyToken),
             (1, false, LogitsAndHidden),
@@ -285,6 +300,7 @@ fn abandon_reader<B: DecodeBatchOps>(exec: &SequenceExecutor<B>, exact: bool) {
         row(exec, Some(base), Token(2), Hidden),
     ])
     .expect("overlap");
+    group.pause_first_reader();
     let start = Instant::now();
     loop {
         assert!(matches!(group.poll_step(), CompletionPoll::Pending));
@@ -597,6 +613,7 @@ fn retirement(exec: &Exec) {
             let mut reader = exec.deferred_logits(base).expect("unrelated reader");
             assert!(matches!(reader.poll_step(), CompletionPoll::Pending));
             let mut group = mixed(exec, base);
+            group.pause_first_reader();
             for _ in 0..polls {
                 assert!(matches!(group.poll_step(), CompletionPoll::Pending));
             }
@@ -627,6 +644,145 @@ fn retirement(exec: &Exec) {
             compare(&first.scores, &replay.scores, true);
         }
     }
+}
+
+fn pair(exec: &Exec, base: &Prefix, second: BatchReadout) -> DecodeBatch<CpuBackend> {
+    DecodeBatch::start(vec![
+        row(exec, Some(base), Token(5), Logits),
+        row(exec, Some(base), Token(8), second),
+    ])
+    .expect("two independent rows")
+}
+
+fn compact_pressure() {
+    const LIMIT: u64 = 16 << 20;
+    const WIDE: usize = 8192;
+    const ROW_BYTES: u64 = WIDE as u64 * 4;
+    let limits = ResourceLimits {
+        max_allocation_bytes: LIMIT,
+        max_total_bytes: LIMIT,
+        max_pending_operations: 1,
+    };
+    let exec = with_vocab(
+        CpuBackend::new(1, limits),
+        Asset::Overflow,
+        KvPrecision::F32,
+        WIDE,
+    );
+    let first = serial(&exec, None, Token(3));
+    let base = first.prefix.as_ref().expect("base");
+    let mut group = pair(&exec, base, Logits);
+    group.pause_first_reader();
+    assert!(matches!(group.poll_step(), CompletionPoll::Pending));
+    let recorded = exec.resource_report().expect("recorded");
+    // Fill the remaining budget while recording is fenced. Even releasing every
+    // activation other than the compact logits cannot buy one host result.
+    assert!((2 * ROW_BYTES..3 * ROW_BYTES).contains(&recorded.scratch_bytes));
+    let words = (LIMIT - recorded.total_owned_bytes().expect("live")) / 4;
+    let filler = exec
+        .context
+        .backend
+        .borrow_mut()
+        .allocate_f32(minifield_engine_api::Shape::new(&[words]).expect("shape"))
+        .expect("pressure");
+    assert!(matches!(group.poll_step(), CompletionPoll::Pending));
+    assert_eq!(
+        exec.resource_report()
+            .expect("one reader")
+            .pending_operation_bytes,
+        ROW_BYTES
+    );
+    let rows = ready(group);
+    drop(filler);
+    assert_eq!(exec.decode_batches(), 1);
+    assert_eq!(rows.len(), 2);
+    for (result, id) in rows.into_iter().zip([5, 8]) {
+        let expected = serial(&exec, Some(base), Token(id));
+        compare_row(
+            &exec,
+            Logits,
+            &expected,
+            &result.expect("private read"),
+            true,
+        );
+    }
+    assert_eq!(base.token_history(), [3]);
+}
+
+fn failed_completion(exec: &Exec, base: &Prefix, second: BatchReadout) {
+    let mut group = pair(exec, base, second);
+    group.pause_first_reader();
+    for _ in 0..2 {
+        assert!(matches!(group.poll_step(), CompletionPoll::Pending));
+    }
+    let width = if second == Logits { 2 } else { 1 };
+    assert_eq!(
+        exec.resource_report()
+            .expect("active read")
+            .pending_operation_bytes,
+        width * u64::from(exec.config().vocab_size) * 4
+    );
+    group
+        .reject_readback()
+        .expect("native result allocation failure");
+    let results = ready(group);
+    assert_eq!(results.len(), 2);
+    if second == Logits {
+        compare_row(
+            exec,
+            Logits,
+            &serial(exec, Some(base), Token(5)),
+            results[0].as_ref().expect("matrix split"),
+            true,
+        );
+    } else {
+        assert!(matches!(results[0], Err(ExecutorError::ResourceLimit(_))));
+    }
+    compare_row(
+        exec,
+        second,
+        &serial(exec, Some(base), Token(8)),
+        results[1].as_ref().expect("independent peer"),
+        true,
+    );
+}
+
+#[test]
+fn decode_rows_retirement_pressure() {
+    compact_pressure();
+    let exec = hybrid(3);
+    let first = serial(&exec, None, Token(3));
+    let base = first.prefix.as_ref().expect("base");
+    let initial = exec.resource_report().expect("baseline");
+    let mut group = pair(&exec, base, Logits);
+    group.reject_cache_copy();
+    assert!(matches!(group.poll_step(), CompletionPoll::Pending));
+    assert_eq!(
+        exec.resource_report()
+            .expect("copy fence")
+            .pending_operations,
+        1
+    );
+    let results = ready(group);
+    assert_eq!(exec.decode_batches(), 0);
+    assert_eq!(results.len(), 2);
+    for (result, id) in results.into_iter().zip([5, 8]) {
+        let expected = serial(&exec, Some(base), Token(id));
+        compare_row(&exec, Logits, &expected, &result.expect("narrowed"), true);
+    }
+    failed_completion(&exec, base, Logits);
+    failed_completion(&exec, base, Hidden);
+    exec.poll_retired().expect("retire");
+    let idle = exec.resource_report().expect("idle");
+    assert_eq!(idle.pending_operations, 0);
+    assert_eq!(idle.pending_operation_bytes, 0);
+    assert_eq!(idle.cache_bytes, initial.cache_bytes);
+    assert_eq!(idle.staged_branch_bytes, 0);
+    compare(
+        &first.scores,
+        &ready(exec.deferred_logits(base).expect("source still usable")),
+        true,
+    );
 }
 
 fn constrained() {

@@ -516,7 +516,7 @@ fn trim_keeps_media_private_while_text_publishes_and_runs_alone() {
 }
 
 #[test]
-fn reader_abandonment_allows_survivors_and_smaller_reads() {
+fn abandoned_group_and_buffered_rows_allow_survivors_and_smaller_reads() {
     let model = load(Fixture::text().predictor().source()).expect("dual model");
     let parent = prompt(&model);
     let request = sampled(OutputKind::Tokens);
@@ -527,25 +527,24 @@ fn reader_abandonment_allows_survivors_and_smaller_reads() {
             prepare(&mut row, request);
             row
         });
-        // One layer on the synchronous CPU: submit, then observe that fence
-        // and start the first reader. Don't advance to read completion.
+        // The synchronous CPU can complete every read on the fence poll.
+        // Abandon before that poll, or let one ticket consume the shared
+        // readback and discard another ticket's still-unpublished result.
         let before = model.decode_batches();
-        for _ in 0..2 {
-            let pending = Session::poll_decode_batch(&mut rows.each_mut()).expect("joined");
-            assert!(pending.iter().all(|r| matches!(r, CompletionPoll::Pending)));
-            assert!(rows.iter().all(Session::in_backbone_batch));
-        }
+        let pending = Session::poll_decode_batch(&mut rows.each_mut()).expect("joined");
+        assert!(pending.iter().all(|r| matches!(r, CompletionPoll::Pending)));
+        assert!(rows.iter().all(Session::in_backbone_batch));
         assert_eq!(model.decode_batches(), before + 1);
         if abandon_all {
             drop(rows);
         } else {
             let [first, mut a, mut b, mut last] = rows;
             drop(first);
-            last.cancel().expect("detach last");
             for (id, row) in [(1, &mut a), (2, &mut b), (3, &mut last)] {
                 let mut reference = prompt(&model);
                 prefill(&mut reference, InputChunk::Tokens(vec![id]));
                 let actual = if id == 3 {
+                    row.cancel().expect("discard buffered result");
                     one(row, request)
                 } else {
                     next(row, true)

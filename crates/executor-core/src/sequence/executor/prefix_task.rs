@@ -200,6 +200,10 @@ impl<B: InferenceOps> Submission<B> {
         }
     }
 
+    pub(super) fn reading(&self) -> bool {
+        matches!(self.phase, Phase::Readback(_))
+    }
+
     pub(super) fn read(&mut self, readback: B::Readback) {
         self.phase = Phase::Readback(readback);
     }

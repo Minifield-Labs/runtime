@@ -14,6 +14,10 @@ use super::{
 use crate::sequence::{weights::Branches, work::Pass};
 use minifield_engine_api::{DecodeBatchOps, VerificationStatus};
 
+#[cfg(test)]
+#[path = "tests/decode_faults.rs"]
+mod faults;
+
 pub const MAX_DECODE_BATCH: usize = 4;
 
 /// Exactly one new logical position.
@@ -196,6 +200,10 @@ pub struct DecodeBatch<B: InferenceOps> {
     record: fn(&mut Self) -> Result<()>,
     reads: Vec<Read>,
     retry: Option<ExecutorError>,
+    #[cfg(test)]
+    reject_cache_copy: bool,
+    #[cfg(test)]
+    pause_reader: Option<()>,
     complete: bool,
     terminal: bool,
 }
@@ -241,6 +249,10 @@ impl<B: DecodeBatchOps> DecodeBatch<B> {
             record: Self::slice,
             reads: Vec::new(),
             retry: None,
+            #[cfg(test)]
+            reject_cache_copy: false,
+            #[cfg(test)]
+            pause_reader: None,
             complete: false,
             terminal: false,
         })
@@ -465,43 +477,63 @@ impl<B: InferenceOps> DecodeBatch<B> {
         task.context.borrow_backend()?.read_f32_async(buffer)
     }
 
-    // The backend is authoritative for pending-byte admission. A refused matrix
-    // read has not started; fall back to individual boundaries, never two pins.
+    // Whether rejected on admission or at completion, this descriptor no
+    // longer has an active reader. Only hidden slices may queue new copies.
+    fn read_pressure(&mut self, error: ExecutorError) -> Result<bool> {
+        let read = self.reads.pop().ok_or(ExecutorError::CompletionConsumed)?;
+        if let [i] = read.rows[..] {
+            self.status.record(i, error)?;
+            return Ok(false);
+        }
+        if read.field == Field::Hidden {
+            self.lead.recording();
+        }
+        for i in read.rows {
+            if read.field == Field::Hidden {
+                let normalized = read.matrix.ok_or(ExecutorError::MissingRequiredTensor)?;
+                match self.hidden_read(normalized, i, read.width) {
+                    Err(error @ ExecutorError::ResourceLimit(_)) => self.status.record(i, error)?,
+                    result => result?,
+                }
+            } else {
+                self.reads.push(Read {
+                    rows: vec![i],
+                    field: read.field,
+                    width: read.width,
+                    matrix: None,
+                });
+            }
+        }
+        self.reads.sort_unstable_by_key(Read::elements);
+        if read.field == Field::Hidden {
+            self.lead.submit()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     fn start_read(&mut self) -> Result<bool> {
-        while let Some(read) = self.reads.last() {
+        while !self.reads.is_empty() {
+            // Only reached after a confirmed fence or terminal reader. In
+            // particular, drop redundant compact scores before individual reads.
+            self.lead.scratch.retain_confirmed(|old, new| {
+                let mut keep = false;
+                for read in &mut self.reads {
+                    if read.matrix == Some(old) {
+                        read.matrix = Some(new);
+                        keep = true;
+                    }
+                }
+                keep
+            });
+            let read = self.reads.last().ok_or(ExecutorError::CompletionConsumed)?;
             match self.reader(read) {
                 Ok(reader) => {
                     self.lead.read(reader);
                     return Ok(true);
                 }
                 Err(error @ ExecutorError::ResourceLimit(_)) => {
-                    let read = self.reads.pop().ok_or(ExecutorError::CompletionConsumed)?;
-                    if let [i] = read.rows[..] {
-                        self.status.record(i, error)?;
-                        continue;
-                    }
-                    if read.field == Field::Hidden {
-                        self.lead.recording();
-                    }
-                    for i in read.rows {
-                        if read.field == Field::Hidden {
-                            self.hidden_read(
-                                read.matrix.ok_or(ExecutorError::MissingRequiredTensor)?,
-                                i,
-                                read.width,
-                            )?;
-                        } else {
-                            self.reads.push(Read {
-                                rows: vec![i],
-                                field: read.field,
-                                width: read.width,
-                                matrix: None,
-                            });
-                        }
-                    }
-                    self.reads.sort_unstable_by_key(Read::elements);
-                    if read.field == Field::Hidden {
-                        self.lead.submit()?;
+                    if self.read_pressure(error)? {
                         return Ok(true);
                     }
                 }
@@ -606,18 +638,31 @@ impl<B: InferenceOps> DecodeBatch<B> {
         self.next()
     }
 
-    fn record_slice(&mut self) -> Result<()> {
-        self.lead.recording();
+    fn record_operations(&mut self) -> Result<()> {
         if self.cursor.is_none() {
             for member in &mut self.lead.members {
                 member.copy_cache()?;
+                #[cfg(test)]
+                if std::mem::take(&mut self.reject_cache_copy) {
+                    return Err(ExecutorError::ResourceLimit("cache copy allocation"));
+                }
             }
         }
-        match (self.record)(self) {
+        (self.record)(self)
+    }
+
+    fn record_slice(&mut self) -> Result<()> {
+        self.lead.recording();
+        match self.record_operations() {
             Err(error @ ExecutorError::ResourceLimit(_)) => self.retry = Some(error),
             result => result?,
         }
         self.lead.submit()
+    }
+
+    #[cfg(test)]
+    pub(in crate::sequence::executor) fn pause_first_reader(&mut self) {
+        self.pause_reader = Some(());
     }
 
     fn advance(&mut self) -> Result<bool> {
@@ -625,7 +670,24 @@ impl<B: InferenceOps> DecodeBatch<B> {
             return Ok(true);
         }
         loop {
-            match self.lead.poll()? {
+            let reading = self.lead.reading();
+            let boundary = match self.lead.poll() {
+                Err(error @ ExecutorError::ResourceLimit(_)) if reading => {
+                    self.lead.context.validate_backend()?;
+                    if self.read_pressure(error)? {
+                        return Ok(false);
+                    }
+                    if !self.start_read()? {
+                        return Ok(self.publish());
+                    }
+                    if self.lead.reading() {
+                        continue;
+                    }
+                    return Ok(false);
+                }
+                result => result?,
+            };
+            match boundary {
                 Boundary::Start => {
                     match self.reserve() {
                         Err(error @ ExecutorError::ResourceLimit(_)) => {
@@ -650,14 +712,20 @@ impl<B: InferenceOps> DecodeBatch<B> {
                     if !self.start_read()? {
                         return Ok(self.publish());
                     }
-                    // The previous reader was dropped by poll(). Consume immediately
-                    // ready successors, bounded by the remaining descriptors.
-                    continue;
                 }
-                Boundary::Pending => {}
+                Boundary::Pending => return Ok(false),
                 Boundary::Record => {
                     return Err(ExecutorError::BackendFailure("decode lacks fence"));
                 }
+            }
+            // Only a freshly started reader gets an immediate poll. A pending
+            // reader or a newly submitted layer/copy fence always yields.
+            if self.lead.reading() {
+                #[cfg(test)]
+                if self.pause_reader.take().is_some() {
+                    return Ok(false);
+                }
+                continue;
             }
             return Ok(false);
         }

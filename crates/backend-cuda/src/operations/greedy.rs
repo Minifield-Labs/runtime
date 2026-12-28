@@ -139,7 +139,7 @@ impl CudaBackend {
             Kernel::GreedyAttention,
             &[output, query, key_cache, value_cache, &scores, control],
             &words,
-            product(rows, 32)?,
+            rows,
         )
     }
 }

@@ -459,18 +459,18 @@ impl CudaBackend {
         self.allocate_uninit(shape, DType::F32, AllocationClass::Scratch)
     }
 
+    pub(super) fn flash_geometry(head_dim: u32, group_size: u32) -> bool {
+        matches!(head_dim, 32 | 64 | 96 | 128 | 160) && (1..=8).contains(&group_size)
+    }
+
     fn flash_attention_admitted(spec: GqaSpec) -> Option<(u32, u32, u32)> {
         let head_dim = spec.query_heads().head_dim();
-        let query_heads = spec.query_heads().heads();
-        let kv_heads = spec.key_value_heads().heads();
-        if !matches!(head_dim, 32 | 64 | 96 | 128) || kv_heads == 0 || query_heads % kv_heads != 0 {
-            return None;
-        }
-        let group_size = query_heads / kv_heads;
-        if !(1..=8).contains(&group_size) {
-            return None;
-        }
-        Some((kv_heads, group_size, head_dim))
+        let group_size = spec.group_size();
+        Self::flash_geometry(head_dim, group_size).then_some((
+            spec.key_value_heads().heads(),
+            group_size,
+            head_dim,
+        ))
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -513,7 +513,7 @@ impl CudaBackend {
                 0,
             );
         }
-        // The attention fallback addresses each score row with a 32-bit index.
+        // The scalar attention fallback addresses each score with a 32-bit index.
         p(product(rows, key_tokens)?)?;
         let scores = self.new_scratch(Shape::new(&[rows, key_tokens])?)?;
         let words = [
@@ -530,7 +530,7 @@ impl CudaBackend {
             Kernel::Attention,
             &[output, query, key, value, &scores, segments],
             &words,
-            product(rows, 32)?,
+            rows,
         )
     }
 

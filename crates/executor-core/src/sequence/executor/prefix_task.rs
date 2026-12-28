@@ -81,11 +81,11 @@ impl<B: InferenceOps> Submission<B> {
         };
         self.context.validate_prefix(&source)?;
         if copy == CopyState::Argmax
+            && rows == 1
             && source.storage.layers.iter().all(|layer| match layer {
                 LayerCache::Conv { history } => Rc::strong_count(history) == 1,
                 LayerCache::Attention { .. } => true,
-                // A packed append must stage a fresh range reservation.
-                LayerCache::Packed(_) => false,
+                LayerCache::Packed(layer) => layer.exclusive_append(),
             })
         {
             // The owned greedy path alone may reuse storage, and only if no

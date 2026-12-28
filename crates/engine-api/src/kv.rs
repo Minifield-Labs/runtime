@@ -308,6 +308,32 @@ impl KvSlot {
         Ok(())
     }
 
+    /// Check the absolute visible interval `[first, end)` on every layer.
+    /// An empty history (for example, a window of one) needs no readable rows.
+    pub fn validate_history(&self, first: u32, end: u32) -> Result<()> {
+        let rows = end
+            .checked_sub(first)
+            .ok_or(ExecutorError::OutOfBounds("reversed KV history"))?;
+        if rows == 0 {
+            return Ok(());
+        }
+        let range = self.check_range(first, rows)?;
+        for layer in 0..self.layout().layers {
+            self.check_initialized(layer, &range)?;
+        }
+        Ok(())
+    }
+
+    /// Revoke every alias's readable history after an uncertain write without
+    /// changing backing. Only this slot's private storage can authorize it.
+    pub fn invalidate_history<T: 'static>(&self, storage: &T) {
+        if self.owns(storage) {
+            for interval in &self.0.initialized {
+                interval.set((0, 0));
+            }
+        }
+    }
+
     pub fn validate_copy(&self, dst: &Self, start: u32, rows: u32) -> Result<()> {
         if self.same_slot(dst) || self.layout() != dst.layout() {
             return Err(ExecutorError::InvalidArgument(
@@ -440,6 +466,26 @@ pub struct KvRead<'a> {
 
 impl KvRead<'_> {
     pub fn validate(self, query: Shape, output: Shape, spec: GqaSpec) -> Result<()> {
+        self.validate_read(query, output, spec, false)
+    }
+
+    /// Validate a one-row read following an uncommitted append. The backend
+    /// must enforce a preceding write to this slot, layer and absolute row.
+    /// This checks prior history without publishing the pending row.
+    pub fn validate_pending_append(self, query: Shape, output: Shape, spec: GqaSpec) -> Result<()> {
+        if self.rows != 1 {
+            return Err(ExecutorError::InvalidShape("expected one pending KV row"));
+        }
+        self.validate_read(query, output, spec, true)
+    }
+
+    fn validate_read(
+        self,
+        query: Shape,
+        output: Shape,
+        spec: GqaSpec,
+        pending: bool,
+    ) -> Result<()> {
         let layout = self.slot.layout();
         if layout.heads != spec.key_value_heads()
             || (layout.circular && spec.window_size().is_none())
@@ -457,8 +503,17 @@ impl KvRead<'_> {
             ));
         }
         let range = self.slot.check_range(self.query_start, self.rows)?;
-        self.slot
-            .check_initialized(self.layer, &(first..range.end))?;
+        if range.end - first > layout.capacity {
+            return Err(ExecutorError::OutOfBounds(
+                "visible KV rows exceed capacity",
+            ));
+        }
+        let end = if pending { self.query_start } else { range.end };
+        if first < end {
+            self.slot.check_initialized(self.layer, &(first..end))?;
+        } else if self.layer >= layout.layers {
+            return Err(ExecutorError::OutOfBounds("invalid KV layer"));
+        }
         check_slice(query, spec.query_heads(), self.query_offset, self.rows)?;
         check_slice(output, spec.query_heads(), self.output_offset, self.rows)
     }
@@ -486,7 +541,190 @@ pub trait KvOps<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BackendIdentity, BackendKind};
+    use crate::{BackendIdentity, BackendKind, GreedyStep};
+
+    fn packed_lease() -> BackendLease {
+        BackendLease::new(BackendIdentity {
+            kind: BackendKind::Cpu,
+            ordinal: 0,
+            owner: 1,
+            generation: 1,
+        })
+    }
+
+    #[test]
+    fn greedy_graph_packed_requires_ordered_backed_slots() -> Result<()> {
+        let lease = packed_lease();
+        let slot = |layout, backed| -> Result<KvSlot> {
+            let slot = KvSlot::new(lease.clone(), layout, 7_u8)?;
+            slot.commit_resize(backed, slot.storage::<u8>(&lease)?);
+            Ok(slot)
+        };
+        let full = slot(KvLayout::new(8, 2, 3, 64)?, 6)?;
+        let ring = slot(KvLayout::new(4, 1, 3, 64)?.with_circular(), 4)?;
+        let owner = Rc::new(());
+        let step = |has_full, window| {
+            GreedyStep::new(
+                &owner, [0; 32], [1; 32], 8, 5, 1, 8, window, has_full, 64, 2,
+            )
+        };
+        let both = step(true, Some(4))?;
+        assert!(both.packed_full().is_none() && both.packed_sliding().is_none());
+        let packed = both.with_packed_kv(Some(&full), Some(&ring))?;
+        assert!(packed.packed_full().is_some_and(|s| s.same_slot(&full)));
+        assert!(packed.packed_sliding().is_some_and(|s| s.same_slot(&ring)));
+        assert!(both.with_packed_kv(Some(&ring), Some(&full)).is_err());
+        assert!(both.with_packed_kv(None, Some(&ring)).is_err());
+        assert!(both.with_packed_kv(Some(&full), None).is_err());
+        assert!(both.with_packed_kv(None, None).is_err());
+        let only_full = step(true, None)?;
+        only_full.with_packed_kv(Some(&full), None)?;
+        assert!(only_full.with_packed_kv(Some(&full), Some(&ring)).is_err());
+        let only_ring = step(false, Some(4))?;
+        only_ring.with_packed_kv(None, Some(&ring))?;
+        assert!(only_ring.with_packed_kv(Some(&full), Some(&ring)).is_err());
+        assert!(
+            step(false, Some(5))?
+                .with_packed_kv(None, Some(&ring))
+                .is_err()
+        );
+        let bounded = slot(full.layout().with_circular(), 6)?;
+        step(false, Some(10))?.with_packed_kv(None, Some(&bounded))?;
+        for bad in [
+            slot(KvLayout::new(7, 2, 3, 64)?, 6)?,
+            slot(KvLayout::new(8, 2, 3, 128)?, 6)?,
+            slot(KvLayout::new(8, 2, 2, 64)?, 6)?,
+            slot(full.layout().with_circular(), 6)?,
+            slot(full.layout(), 5)?,
+        ] {
+            assert!(both.with_packed_kv(Some(&bad), Some(&ring)).is_err());
+        }
+        let limit = u64::from(u32::MAX);
+        let overflow = GreedyStep::new(
+            &owner,
+            [0; 32],
+            [1; 32],
+            limit + 1,
+            limit,
+            1,
+            8,
+            Some(1),
+            false,
+            64,
+            2,
+        )?;
+        assert!(overflow.with_packed_kv(None, Some(&ring)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn greedy_graph_packed_history_requires_every_layer_and_exact_authority() -> Result<()> {
+        let lease = packed_lease();
+        let slot = KvSlot::new(lease.clone(), KvLayout::new(4, 2, 1, 64)?, 7_u8)?;
+        let storage = slot.storage::<u8>(&lease)?;
+        let alias = slot.clone();
+        slot.commit_resize(4, storage);
+        let write = KvWrite {
+            slot: &slot,
+            layer: 0,
+            start: 0,
+            rows: 4,
+            input_offset: 0,
+        };
+        write.commit(storage);
+        assert!(slot.validate_history(0, 4).is_err());
+        KvWrite { layer: 1, ..write }.commit(storage);
+        slot.invalidate_history(&7_u8);
+        alias.validate_history(0, 4)?;
+        slot.commit_resize(3, storage);
+        slot.commit_resize(4, storage);
+        alias.validate_history(0, 3)?;
+        assert!(alias.validate_history(0, 4).is_err());
+        slot.invalidate_history(storage);
+        assert_eq!(alias.backed_rows(), 4);
+        let shape = Shape::new(&[1, 64])?;
+        let spec = GqaSpec::new(1, 1, 64)?;
+        for layer in 0..2 {
+            let read = KvRead {
+                slot: &alias,
+                layer,
+                first_visible: 0,
+                query_start: 0,
+                rows: 1,
+                query_offset: 0,
+                output_offset: 0,
+            };
+            assert!(read.validate(shape, shape, spec).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn greedy_graph_packed_pending_read_requires_only_prior_visible_rows() -> Result<()> {
+        let lease = packed_lease();
+        let slot = KvSlot::new(
+            lease.clone(),
+            KvLayout::new(4, 1, 1, 64)?.with_circular(),
+            7_u8,
+        )?;
+        let storage = slot.storage::<u8>(&lease)?;
+        slot.commit_resize(4, storage);
+        slot.validate_history(8, 8)?;
+        assert!(slot.validate_history(8, 7).is_err());
+        let shape = Shape::new(&[2, 64])?;
+        let spec = GqaSpec::new(1, 1, 64)?.with_window(4)?;
+        let read = KvRead {
+            slot: &slot,
+            layer: 0,
+            first_visible: 5,
+            query_start: 8,
+            rows: 1,
+            query_offset: 0,
+            output_offset: 0,
+        };
+        let empty = KvRead {
+            first_visible: 8,
+            ..read
+        };
+        let one = spec.with_window(1)?;
+        empty.validate_pending_append(shape, shape, one)?;
+        assert!(
+            KvRead { layer: 1, ..empty }
+                .validate_pending_append(shape, shape, one)
+                .is_err()
+        );
+        assert!(
+            KvRead { rows: 2, ..empty }
+                .validate_pending_append(shape, shape, one)
+                .is_err()
+        );
+        assert!(read.validate_pending_append(shape, shape, spec).is_err());
+        slot.commit_copy(4, 4, storage);
+        slot.validate_history(4, 8)?;
+        let overwritten = KvRead {
+            first_visible: 4,
+            ..read
+        };
+        assert!(
+            overwritten
+                .validate_pending_append(shape, shape, spec.with_window(5)?)
+                .is_err()
+        );
+        read.validate_pending_append(shape, shape, spec)?;
+        assert!(read.validate(shape, shape, spec).is_err());
+        KvWrite {
+            slot: &slot,
+            layer: 0,
+            start: 8,
+            rows: 1,
+            input_offset: 0,
+        }
+        .commit(storage);
+        read.validate(shape, shape, spec)?;
+        slot.validate_history(5, 9)?;
+        assert!(slot.validate_history(4, 8).is_err());
+        Ok(())
+    }
 
     #[test]
     fn kv_policy_and_bounds() -> Result<()> {
@@ -526,12 +764,7 @@ mod tests {
 
     #[test]
     fn kv_batch_preserves_each_layers_contiguous_history() -> Result<()> {
-        let lease = BackendLease::new(BackendIdentity {
-            kind: BackendKind::Cpu,
-            ordinal: 0,
-            owner: 1,
-            generation: 1,
-        });
+        let lease = packed_lease();
         let slot = KvSlot::new(
             lease.clone(),
             KvLayout::new(4, 2, 1, 64)?.with_circular(),

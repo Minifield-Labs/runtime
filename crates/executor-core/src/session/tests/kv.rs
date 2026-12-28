@@ -110,6 +110,60 @@ fn kv_shared_prefill_survives_conflicting_tails_and_publisher_close() {
 }
 
 #[test]
+fn kv_branch_divergence_shares_full_pages_and_survives_source_restore() {
+    use super::{Sampling, Stream, token};
+
+    let lane = backend();
+    let mut fixture = Fixture::wide(64);
+    fixture.config["max_position_embeddings"] = json!(256);
+    let mut policy = options();
+    policy.max_tokens = 256;
+    let model = complete(
+        BundleLoadTask::new_with_kv_options(Rc::clone(&lane), fixture.source(), policy, packed())
+            .expect("load"),
+    );
+    let cache = || lane.borrow().resource_report().cache_bytes;
+    let replay = |long: bool, suffix: Vec<u32>| {
+        let mut fresh = open(&model);
+        prefill(&mut fresh, InputChunk::Tokens(vec![1; 31]));
+        if long {
+            prefill(&mut fresh, InputChunk::Tokens(vec![2; 99]));
+        }
+        prefill(&mut fresh, InputChunk::Tokens(suffix));
+        fresh
+    };
+    let compare = |branch: &mut Stream, mut fresh: Stream| {
+        assert_eq!(peek(branch), peek(&mut fresh));
+        assert_eq!(
+            token(branch, Sampling::default()),
+            token(&mut fresh, Sampling::default())
+        );
+        assert_eq!(peek(branch), peek(&mut fresh));
+    };
+    let mut source = open(&model);
+    prefill(&mut source, InputChunk::Tokens(vec![1; 31]));
+    let saved = source.snapshot().expect("save");
+    prefill(&mut source, InputChunk::Tokens(vec![2; 99]));
+    let base = cache();
+    let mut child = source.fork().expect("branch");
+    assert_eq!(cache(), base);
+    prefill(&mut source, InputChunk::Tokens(vec![3, 4]));
+    let first = cache();
+    prefill(&mut child, InputChunk::Tokens(vec![5, 0]));
+    let delta = cache() - first;
+    // One packed page plus any saved output, not another three pages.
+    assert!((8448..8704).contains(&delta));
+    compare(&mut source, replay(true, vec![3, 4]));
+    source.restore(saved).expect("restore before shared page");
+    prefill(&mut source, InputChunk::Tokens(vec![0, 5]));
+    compare(&mut source, replay(false, vec![0, 5]));
+    source.close().expect("close source");
+    compare(&mut child, replay(true, vec![5, 0]));
+    drop(child);
+    assert_eq!(cache(), 0);
+}
+
+#[test]
 fn kv_snapshot_rollback_releases_tail_without_replaying() {
     let lane = backend();
     let mut fixture = Fixture::wide(64);

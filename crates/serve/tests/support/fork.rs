@@ -111,6 +111,55 @@ fn diverge(client: &mut Client, prefix: &[Value], sliding: bool) -> Result {
     client.close(child)
 }
 
+// Inspect reports lane totals, not KV alone. Use the warmed, idle model as the
+// baseline; this fixture's other live state and directories fit below one page.
+fn packed_pages(client: &mut Client, backend: &str, tokens: &[usize]) -> Result {
+    const PAGE: u64 = 64 * 2 * (64 + 2);
+    let mut peak = 0;
+    let mut bytes = |client: &mut Client| -> Result<u64> {
+        let report = client.inspect()?;
+        let device = super::device(&report, backend)?;
+        let live = super::number(&device["resident_bytes"])?;
+        let high = super::number(&device["peak_bytes"])?;
+        assert!(high >= live && high >= peak);
+        peak = high;
+        Ok(live)
+    };
+    let idle = bytes(client)?;
+    for base in [128, 130] {
+        let parent = start(client, &[json!({"tokens":&tokens[..base]})])?;
+        let prefix = bytes(client)?;
+        let child = client.fork(parent, None)?;
+        assert_eq!(bytes(client)?, prefix);
+        client.prefill(parent, &json!({"tokens":[7]}))?;
+        let first = bytes(client)?;
+        client.prefill(child, &json!({"tokens":[4]}))?;
+        let both = bytes(client)?;
+        client.close(parent)?;
+        let remaining = bytes(client)?;
+        assert!(both > first && remaining > idle && remaining <= both);
+        if backend.starts_with("cuda:") {
+            // A borrowed page can pin an entire static reservation or VMM
+            // chunk. This small root fits in one chunk, so test the second
+            // mapping here and distinguish multi-chunk growth in backend tests.
+            if prefix - idle >= 2 << 20 {
+                assert_eq!((both - idle) / (2 << 20), 2);
+            } else {
+                assert_eq!((both - idle) / PAGE, 5); // four static + one private
+            }
+        } else {
+            let pages = |live| (live - idle) / PAGE;
+            assert_eq!(pages(prefix), if base == 128 { 2 } else { 3 });
+            assert_eq!(pages(first), 3);
+            assert_eq!(pages(both), 4);
+            assert_eq!(pages(remaining), 3);
+        }
+        client.close(child)?;
+        assert_eq!(bytes(client)?, idle);
+    }
+    Ok(())
+}
+
 pub fn matrix(backend: &str, packed: bool) -> Result {
     let server = Server::start(&[(backend, 512 << 20)], 3, 3)?;
     let load = |name: &str, bundle: Bundle| -> Result<Client> {
@@ -150,6 +199,9 @@ pub fn matrix(backend: &str, packed: bool) -> Result {
                 json!({"tokens":&tokens[frames.len()..]}),
             ];
             diverge(&mut client, &mixed, false)?;
+            if packed {
+                packed_pages(&mut client, backend, &tokens)?;
+            }
         }
         client.unload("branch")?;
     }

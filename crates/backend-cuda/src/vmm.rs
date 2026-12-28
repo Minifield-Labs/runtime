@@ -2,8 +2,8 @@
 //! mappings and the immutable device page table enter the resource ledger.
 use crate::{Accounting, Bucket, CudaBackend, CudaBuffer, Device, bridge};
 use minifield_engine_api::{
-    AllocationClass, DType, ExecutorError, KvBacking, KvLayout, KvOptions, KvSlot, KvStats, Result,
-    Shape,
+    AllocationClass, DType, ExecutorError, KV_PAGE_ROWS, KvBacking, KvLayout, KvOptions,
+    KvSharePin, KvSlot, KvStats, Result, Shape,
 };
 use std::{cell::RefCell, rc::Rc, sync::Mutex};
 
@@ -45,32 +45,75 @@ pub(crate) struct Storage {
     state: RefCell<State>,
 }
 
-struct State {
-    layout: KvLayout,
-    floor: u64,
+type Owner = Rc<RefCell<Mapping>>;
+
+// Owners know neither their exporting slot nor the device's submission queue.
+// The logical extent and all borrowed high waters are independent.
+struct Mapping {
     memory: bridge::Memory,
     accounting: Rc<RefCell<Accounting>>,
-    table: Option<CudaBuffer>,
-    table_bytes: Rc<std::cell::Cell<u64>>,
+    capacity: u64,
     physical: u64,
-    rows: u32,
+    requested: u64,
     pins: std::collections::BTreeMap<u64, usize>,
 }
 
-impl State {
-    fn target(&self, rows: u32) -> Result<u64> {
-        let payload = self.layout.bytes_for_rows(rows)?;
+impl Mapping {
+    fn reserve(gpu: &CudaBackend, capacity: u64, enable: bool) -> Result<Owner> {
+        let memory = gpu.device.raw.reserve_memory(capacity, enable)?;
+        Ok(Rc::new(RefCell::new(Self {
+            memory,
+            accounting: Rc::clone(&gpu.device.accounting),
+            capacity,
+            physical: 0,
+            requested: 0,
+            pins: std::collections::BTreeMap::new(),
+        })))
+    }
+
+    fn suffix(gpu: &CudaBackend, capacity: u64) -> Result<Owner> {
+        let owner = Self::reserve(gpu, capacity, true)?;
+        if !owner.borrow().memory.is_virtual() {
+            return Err(ExecutorError::BackendFailure(
+                "CUDA KV VMM capability changed",
+            ));
+        }
+        Ok(owner)
+    }
+
+    fn target(&self, payload: u64) -> Result<u64> {
         if self.memory.is_virtual() {
             rounded(payload)
-        } else if rows == 0 {
+        } else if payload == 0 {
             Ok(0)
         } else {
-            Ok(self.layout.capacity_bytes())
+            Ok(self.capacity)
         }
     }
 
-    fn shrink(&mut self, target: u64) -> Result<()> {
-        let target = target.max(self.pins.last_key_value().map_or(0, |(&bytes, _)| bytes));
+    fn grow(&mut self, device: &Device, target: u64) -> Result<()> {
+        if target <= self.physical {
+            return Ok(());
+        }
+        let growth = target - self.physical;
+        self.accounting.borrow_mut().reserve_buffers(
+            CACHE,
+            &[growth],
+            &mut device.pool.borrow_mut(),
+            device.limits,
+        )?;
+        if let Err(error) = self.memory.resize(target) {
+            // Keep the provisional charge if cleanup cannot be proved.
+            self.memory.resize(self.physical)?;
+            self.accounting.borrow_mut().subtract(CACHE, growth);
+            return Err(error);
+        }
+        self.physical = target;
+        Ok(())
+    }
+
+    fn trim(&mut self, requested: u64) -> Result<()> {
+        let target = requested.max(self.pins.last_key_value().map_or(0, |(&bytes, _)| bytes));
         if target < self.physical {
             self.memory.resize(target)?;
             self.accounting
@@ -78,108 +121,307 @@ impl State {
                 .subtract(CACHE, self.physical - target);
             self.physical = target;
         }
+        self.requested = requested;
+        Ok(())
+    }
+}
+
+struct Guard {
+    owner: Owner,
+    bytes: u64,
+}
+
+impl Guard {
+    fn new(owner: &Owner, bytes: u64) -> Self {
+        *owner.borrow_mut().pins.entry(bytes).or_default() += 1;
+        Self {
+            owner: Rc::clone(owner),
+            bytes,
+        }
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let mut mapping = self.owner.borrow_mut();
+        if let Some(count) = mapping.pins.get_mut(&self.bytes) {
+            *count -= 1;
+            if *count == 0 {
+                mapping.pins.remove(&self.bytes);
+                let requested = mapping.requested;
+                let _ = mapping.trim(requested);
+            }
+        }
+    }
+}
+
+// Each contiguous run starts at byte zero of its original reservation. A
+// prefix cut can shorten the last run but never shifts its logical start.
+struct Run {
+    first: u64,
+    end: u64,
+    guard: Guard,
+}
+
+impl Run {
+    fn new(owner: &Owner, first: u64, end: u64, stride: u64) -> Result<Self> {
+        let bytes = owner.borrow().target((end - first) * stride)?;
+        Ok(Self {
+            first,
+            end,
+            guard: Guard::new(owner, bytes),
+        })
+    }
+}
+
+struct State {
+    layout: KvLayout,
+    floor: u64,
+    virtual_memory: bool,
+    branched: bool,
+    // Imported runs, followed on static branches by private one-page runs.
+    // A launch retains the immutable run list without walking its pages.
+    runs: Rc<Vec<Run>>,
+    local: Option<Owner>,
+    table: Option<CudaBuffer>,
+    table_bytes: Rc<std::cell::Cell<u64>>,
+    valid_pages: u64,
+    rows: u32,
+}
+
+const RUN_LIMIT: ExecutorError = ExecutorError::ResourceLimit("CUDA KV runs exceed host capacity");
+
+impl State {
+    fn prefix(&self) -> u64 {
+        self.runs.last().map_or(0, |run| run.end)
+    }
+
+    fn local_bytes(&self) -> u64 {
+        self.local.as_ref().map_or(0, |m| m.borrow().physical)
+    }
+
+    fn physical_bytes(&self) -> u64 {
+        self.runs
+            .iter()
+            .fold(self.local_bytes(), |n, run| n + run.guard.bytes)
+    }
+
+    fn target(&self, rows: u32) -> Result<u64> {
+        let payload = self.layout.bytes_for_rows(rows)?;
+        let bytes = payload.saturating_sub(self.prefix() * self.layout.page_bytes());
+        self.local
+            .as_ref()
+            .map_or(Ok(0), |m| m.borrow().target(bytes))
+    }
+
+    fn export(&self, pages: u64) -> Result<Vec<Run>> {
+        let mut runs = Vec::new();
+        let n = self.runs.partition_point(|run| run.first < pages);
+        runs.try_reserve_exact(n + usize::from(pages > self.prefix()))
+            .map_err(|_| RUN_LIMIT)?;
+        let stride = self.layout.page_bytes();
+        for run in &self.runs[..n] {
+            runs.push(Run::new(
+                &run.guard.owner,
+                run.first,
+                run.end.min(pages),
+                stride,
+            )?);
+        }
+        if pages > self.prefix() {
+            let owner = self
+                .local
+                .as_ref()
+                .ok_or(ExecutorError::BackendFailure("missing CUDA KV suffix"))?;
+            runs.push(Run::new(owner, self.prefix(), pages, stride)?);
+        }
+        Ok(runs)
+    }
+
+    fn page(&self, page: u64) -> Result<(&Owner, u64)> {
+        let index = self.runs.partition_point(|run| run.end <= page);
+        let (owner, first) = if let Some(run) = self.runs.get(index) {
+            (&run.guard.owner, run.first)
+        } else {
+            (
+                self.local
+                    .as_ref()
+                    .ok_or(ExecutorError::OutOfBounds("missing CUDA KV page"))?,
+                self.prefix(),
+            )
+        };
+        Ok((owner, (page - first) * self.layout.page_bytes()))
+    }
+
+    fn trim(&self, target: u64) -> Result<()> {
+        if let Some(owner) = &self.local {
+            owner.borrow_mut().trim(target)?;
+        }
         Ok(())
     }
 
-    fn resize(&mut self, backend: &CudaBackend, target: u64) -> Result<()> {
-        if target == 0 {
-            self.shrink(0)?;
+    fn resize(&mut self, gpu: &CudaBackend, rows: u32) -> Result<()> {
+        let stride = self.layout.page_bytes();
+        let needed = self.layout.bytes_for_rows(rows)? / stride;
+        let prefix = self.prefix();
+        if needed < prefix {
+            // Never reuse the now inaccessible tail of a directory: a new
+            // private suffix can start earlier, at a different VA.
+            let runs = self.export(needed)?;
+            self.trim(0)?;
+            self.local = None;
+            self.runs = Rc::new(runs);
+            self.valid_pages = needed;
+        }
+        if needed == 0 {
+            self.trim(0)?;
             self.table = None;
+            self.valid_pages = 0;
             return Ok(());
         }
-        // Describe only complete pages in the requested mapping, not the
-        // reserved address space or extra chunks pinned by prior launches.
-        let pages = (target / self.layout.page_bytes()).min(u64::from(self.layout.pages()));
-        let current = self.table.as_ref().map_or(0, |old| old.allocation.bytes);
-        let covered = current >= pages * 8;
-        if covered && target <= self.physical {
-            if target < self.physical && current > pages * 8 {
-                // Compaction is optional: a full budget or VRAM floor must
-                // not prevent rollback. The immutable VA prefix remains valid.
-                match self.resize_mapping(backend, target, pages) {
+        if needed < prefix {
+            return Ok(());
+        }
+        if self.virtual_memory && self.local.is_none() && needed > prefix {
+            let bytes = self.layout.capacity_bytes() - prefix * stride;
+            self.local = Some(Mapping::suffix(gpu, bytes)?);
+            // The rebased VA is provisional until both the physical growth
+            // and replacement table commit. Existing owners never enter here.
+            return self.resize_backing(gpu, rows, needed).inspect_err(|_| {
+                self.local = None;
+            });
+        }
+        self.resize_backing(gpu, rows, needed)
+    }
+
+    fn resize_backing(&mut self, gpu: &CudaBackend, rows: u32, needed: u64) -> Result<()> {
+        let prefix = self.prefix();
+        let stride = self.layout.page_bytes();
+        let target = self.target(rows)?;
+        let pages = (prefix + target / stride)
+            .max(needed)
+            .min(u64::from(self.layout.pages()));
+        let covered = self.valid_pages >= pages;
+        if covered && target <= self.local_bytes() {
+            if target < self.local_bytes() && self.valid_pages > pages {
+                // Compaction is optional even at a saturated budget.
+                match self.resize_mapping(gpu, target, pages) {
                     Err(ExecutorError::ResourceLimit(_)) => {}
                     result => return result,
                 }
             }
-            return self.shrink(target);
+            return self.trim(target);
         }
-        // A previously retained table covers regrowth, but the physical
-        // chunks still need admission and mapping.
-        self.resize_mapping(backend, target, if covered { 0 } else { pages })
+        self.resize_mapping(gpu, target, if covered { 0 } else { pages })
     }
 
-    fn resize_mapping(&mut self, backend: &CudaBackend, target: u64, pages: u64) -> Result<()> {
+    fn table_for(&self, gpu: &CudaBackend, runs: &[Run], pages: u64) -> Result<CudaBuffer> {
         let table = pages * 8;
-        let device = &backend.device;
-        let growth = target.saturating_sub(self.physical);
-        let live = self.accounting.borrow().report.total_owned_bytes()?;
-        if growth > 0 {
-            device
-                .limits
-                .validate_allocation(target, live - self.physical)?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(usize::try_from(table).map_err(|_| RUN_LIMIT)?)
+            .map_err(|_| ExecutorError::ResourceLimit("CUDA KV table allocation failed"))?;
+        let stride = self.layout.page_bytes();
+        for run in runs {
+            run.guard
+                .owner
+                .borrow()
+                .memory
+                .append_pages(&mut data, run.end - run.first, stride)?;
+        }
+        let prefix = runs.last().map_or(0, |run| run.end);
+        if pages > prefix {
+            self.local
+                .as_ref()
+                .ok_or(ExecutorError::BackendFailure("missing CUDA KV suffix"))?
+                .borrow()
+                .memory
+                .append_pages(&mut data, pages - prefix, stride)?;
+        }
+        let mut buffer = gpu.allocate_after_reap(
+            Shape::new(&[table])?,
+            DType::U8,
+            AllocationClass::Cache,
+            Some(&data),
+            false,
+        )?;
+        let allocation = Rc::get_mut(&mut buffer.allocation).ok_or(
+            ExecutorError::BackendFailure("shared new CUDA KV page table"),
+        )?;
+        allocation.kv_table_bytes = Some(Rc::clone(&self.table_bytes));
+        self.table_bytes.set(self.table_bytes.get() + table);
+        Ok(buffer)
+    }
+
+    fn resize_mapping(&mut self, gpu: &CudaBackend, target: u64, pages: u64) -> Result<()> {
+        let table = pages * 8;
+        let device = &gpu.device;
+        let stride = self.layout.page_bytes();
+        let physical = self.local_bytes();
+        let extra = if self.branched && !self.virtual_memory {
+            pages.saturating_sub(self.prefix())
+        } else {
+            0
+        };
+        let growth = target.saturating_sub(physical) + extra * stride;
+        let live = device.accounting.borrow().report.total_owned_bytes()?;
+        if extra > 0 {
+            device.limits.validate_allocation(stride, live)?;
+        } else if growth > 0 {
+            device.limits.validate_allocation(target, live - physical)?;
         }
         if table > 0 {
-            device.limits.validate_allocation(table, live + growth)?;
+            device.limits.validate_allocation(
+                table,
+                live.checked_add(growth)
+                    .ok_or(ExecutorError::Overflow("CUDA KV growth overflows"))?,
+            )?;
         }
         let _guard = ADMISSION
             .lock()
             .map_err(|_| ExecutorError::BackendFailure("CUDA admission lock poisoned"))?;
         admit(device.raw.memory_info()?.0, growth, table, self.floor)?;
-        if growth > 0 {
-            self.accounting.borrow_mut().reserve_buffers(
-                CACHE,
-                &[growth],
-                &mut device.pool.borrow_mut(),
-                device.limits,
-            )?;
+        if let Some(owner) = &self.local {
+            owner.borrow_mut().grow(device, target)?;
         }
-        // Both immutable versions count against admission until the swap.
-        // A queued indirect launch may retain the old one even longer.
-        let result = self
-            .memory
-            .resize(target.max(self.physical))
-            .and_then(|()| {
-                if pages == 0 {
-                    return Ok(None);
-                }
-                let pages = u32::try_from(pages)
-                    .map_err(|_| ExecutorError::Overflow("CUDA KV page count overflows"))?;
-                let data = self.memory.table(pages, self.layout.page_bytes())?;
-                let mut buffer = backend.allocate_after_reap(
-                    Shape::new(&[table])?,
-                    DType::U8,
-                    AllocationClass::Cache,
-                    Some(&data),
-                    false,
-                )?;
-                let allocation = Rc::get_mut(&mut buffer.allocation).ok_or(
-                    ExecutorError::BackendFailure("shared new CUDA KV page table"),
-                )?;
-                allocation.kv_table_bytes = Some(Rc::clone(&self.table_bytes));
-                self.table_bytes.set(self.table_bytes.get() + table);
-                Ok(Some(buffer))
-            });
-        let replacement = match result {
+        if pages == 0 {
+            return self.trim(target);
+        }
+        // Keep both versions charged until swap and eventual retirement.
+        let mut replacement = None;
+        if extra != 0 {
+            let mut runs = self.export(self.prefix())?;
+            runs.try_reserve_exact(usize::try_from(extra).map_err(|_| RUN_LIMIT)?)
+                .map_err(|_| RUN_LIMIT)?;
+            for first in self.prefix()..pages {
+                let owner = Mapping::reserve(gpu, stride, false)?;
+                owner.borrow_mut().grow(device, stride)?;
+                runs.push(Run::new(&owner, first, first + 1, stride)?);
+            }
+            replacement = Some(Rc::new(runs));
+        }
+        let buffer = match self.table_for(gpu, replacement.as_ref().unwrap_or(&self.runs), pages) {
             Ok(buffer) => buffer,
             Err(error) => {
-                // Keep the provisional charge if cleanup cannot be proved.
-                self.memory.resize(self.physical)?;
-                self.accounting.borrow_mut().subtract(CACHE, growth);
+                if let Some(owner) = &self.local {
+                    let requested = owner.borrow().requested;
+                    owner.borrow_mut().trim(requested)?;
+                }
                 return Err(error);
             }
         };
-        self.physical += growth;
-        self.shrink(target)?;
-        if let Some(buffer) = replacement {
-            self.table = Some(buffer);
+        self.trim(target)?;
+        if let Some(runs) = replacement {
+            self.runs = runs;
         }
+        self.table = Some(buffer);
+        self.valid_pages = pages;
         Ok(())
     }
 }
 
 impl Drop for State {
     fn drop(&mut self) {
-        let _ = self.shrink(0);
+        let _ = self.trim(0);
     }
 }
 
@@ -208,20 +450,65 @@ impl CudaBackend {
     ) -> Result<KvSlot> {
         self.device.reject_trace()?;
         options.validate_packed()?;
-        let memory = self
-            .device
-            .raw
-            .reserve_memory(layout.capacity_bytes(), enable)?;
+        let owner = Mapping::reserve(self, layout.capacity_bytes(), enable)?;
+        let virtual_memory = owner.borrow().memory.is_virtual();
+        self.new_slot(
+            layout,
+            options.free_vram_reserve_bytes,
+            virtual_memory,
+            Vec::new(),
+            Some(owner),
+        )
+    }
+
+    pub(crate) fn reserve_kv_branch(
+        &self,
+        src: &KvSlot,
+        base: u32,
+        options: KvOptions,
+    ) -> Result<KvSlot> {
+        options.validate_packed()?;
+        self.device.reap();
+        let source = self.kv_storage(src)?.state.borrow();
+        let shared = src.validate_branch(base)?;
+        let runs = source.export(u64::from(shared / KV_PAGE_ROWS))?;
+        let local = if source.virtual_memory {
+            let bytes = source.layout.capacity_bytes() - source.layout.bytes_for_rows(shared)?;
+            Some(Mapping::suffix(self, bytes)?)
+        } else {
+            None
+        };
+        let slot = self.new_slot(
+            source.layout,
+            source.floor.max(options.free_vram_reserve_bytes),
+            source.virtual_memory,
+            runs,
+            local,
+        )?;
+        self.resize_kv(&slot, shared)?;
+        slot.share_prefix(src, shared, self.kv_storage(&slot)?)?;
+        Ok(slot)
+    }
+
+    fn new_slot(
+        &self,
+        layout: KvLayout,
+        floor: u64,
+        virtual_memory: bool,
+        runs: Vec<Run>,
+        local: Option<Owner>,
+    ) -> Result<KvSlot> {
         let state = State {
             layout,
-            floor: options.free_vram_reserve_bytes,
-            memory,
-            accounting: Rc::clone(&self.device.accounting),
+            floor,
+            virtual_memory,
+            branched: !runs.is_empty(),
+            runs: Rc::new(runs),
+            local,
             table: None,
             table_bytes: Rc::default(),
-            physical: 0,
+            valid_pages: 0,
             rows: 0,
-            pins: std::collections::BTreeMap::new(),
         };
         KvSlot::new(
             self.device.lease.with_identity(self.device.identity.get()),
@@ -238,7 +525,20 @@ impl CudaBackend {
         let lease = self.device.lease.with_identity(self.device.identity.get());
         let storage = slot.storage::<Rc<Storage>>(&lease)?;
         let state = storage.state.borrow();
-        if state.memory.quarantined()
+        // Static pages cannot be unmapped individually while referenced;
+        // one context check covers the entire static branch. VMM owners may
+        // independently quarantine a failed trim of an unshared suffix.
+        let quarantined = |run: &Run| run.guard.owner.borrow().memory.quarantined();
+        let invalid_runs = if state.virtual_memory {
+            state.runs.iter().any(quarantined)
+        } else {
+            state.runs.first().is_some_and(quarantined)
+        };
+        if state
+            .local
+            .as_ref()
+            .is_some_and(|m| m.borrow().memory.quarantined())
+            || invalid_runs
             || state.layout != slot.layout()
             || state.rows != slot.backed_rows()
         {
@@ -252,8 +552,7 @@ impl CudaBackend {
         self.device.reap();
         let storage = self.kv_storage(slot)?;
         let mut state = storage.state.borrow_mut();
-        let target = state.target(rows)?;
-        state.resize(self, target)?;
+        state.resize(self, rows)?;
         state.rows = rows;
         slot.commit_resize(rows, storage);
         Ok(())
@@ -265,8 +564,10 @@ impl CudaBackend {
         let state = self.kv_storage(slot)?.state.borrow();
         let payload_bytes = state.layout.bytes_for_rows(state.rows)?;
         let capacity_bytes = state.layout.capacity_bytes();
-        let (backing, virtual_bytes) = if state.memory.is_virtual() {
-            (KvBacking::CudaVmm, rounded(capacity_bytes)?)
+        let physical_bytes = state.physical_bytes();
+        let (backing, virtual_bytes) = if state.virtual_memory {
+            let capacity = state.local.as_ref().map_or(0, |m| m.borrow().capacity);
+            (KvBacking::CudaVmm, rounded(capacity)?)
         } else {
             (KvBacking::CudaStatic, 0)
         };
@@ -275,9 +576,9 @@ impl CudaBackend {
             capacity_bytes,
             virtual_bytes,
             payload_bytes,
-            physical_bytes: state.physical,
+            physical_bytes,
             table_bytes: state.table_bytes.get(),
-            padding_bytes: state.physical - payload_bytes,
+            padding_bytes: physical_bytes - payload_bytes,
             backed_rows: state.rows,
         })
     }
@@ -304,15 +605,17 @@ pub(super) struct GraphBinding<'a> {
 impl GraphBinding<'_> {
     /// Retain the entire observed mapping through this submission's retirement.
     pub fn pin(&self, gpu: &CudaBackend) -> Result<()> {
-        let mut state = self.storage.state.borrow_mut();
-        if state.physical != self.key.physical
+        let state = self.storage.state.borrow();
+        if state.physical_bytes() != self.key.physical
             || state.table.as_ref().map(|t| t.descriptor.allocation) != Some(self.key.table)
         {
             return Err(ExecutorError::BackendFailure(
                 "CUDA KV graph binding changed",
             ));
         }
-        gpu.pin_mapping(self.storage, &mut state, self.key.physical)
+        // Imported runs already carry their own high-water guards. Pin only
+        // the actual local extent on the private reservation.
+        gpu.pin_mapping(self.slot, &state, state.local_bytes())
     }
 
     /// Borrow the pinned allocation for node recording without uploading descriptors.
@@ -346,31 +649,51 @@ impl CudaBackend {
     ) -> Result<Option<GraphBinding<'a>>> {
         let storage = self.kv_storage(slot)?;
         let state = storage.state.borrow();
-        let required = (position + 1).min(state.layout.capacity());
-        if state.rows < required {
+        let required = position
+            .checked_add(1)
+            .ok_or(ExecutorError::Overflow("CUDA graph KV position overflows"))?
+            .min(state.layout.capacity());
+        if state.rows < required
+            || (!state.layout.circular() && position >= state.layout.capacity())
+        {
             return Err(ExecutorError::OutOfBounds("CUDA KV graph row unbacked"));
         }
         slot.validate_history(first, position)?;
+        if position < slot.protected_rows() {
+            return Err(ExecutorError::InvalidArgument(
+                "protected CUDA KV graph write",
+            ));
+        }
+        // The first write beyond an imported-only prefix stays eager. Once
+        // the private suffix has history, its immutable absolute-address
+        // table is just as stable for replay as a root table.
+        if !state.virtual_memory
+            || (state.branched && u64::from(position) <= state.prefix() * u64::from(KV_PAGE_ROWS))
+        {
+            return Ok(None);
+        }
         let table = state
             .table
             .as_ref()
             .ok_or(ExecutorError::BackendFailure("missing CUDA KV page table"))?;
         self.check(table, DType::U8)?;
-        if state.physical < state.layout.bytes_for_rows(required)?
-            || table.allocation.bytes < u64::from(required.div_ceil(64)) * 8
+        let pages = u64::from(required.div_ceil(KV_PAGE_ROWS));
+        if state.local_bytes() < state.target(required)?
+            || state.valid_pages < pages
+            || table.allocation.bytes < pages * 8
         {
             return Err(ExecutorError::BackendFailure(
                 "incomplete CUDA KV graph mapping",
             ));
         }
-        Ok(state.memory.is_virtual().then_some(GraphBinding {
+        Ok(Some(GraphBinding {
             slot,
             storage,
             key: GraphKey {
                 storage: Rc::as_ptr(storage) as usize,
                 layout: state.layout,
                 table: table.descriptor.allocation,
-                physical: state.physical,
+                physical: state.physical_bytes(),
             },
         }))
     }
@@ -379,24 +702,10 @@ impl CudaBackend {
 // A pending operation owns its original physical high water independently
 // of the caller's current logical extent. Never hold a Device (cycle) here.
 pub(crate) struct Pin {
-    storage: Rc<Storage>,
     _table: Rc<crate::Allocation>,
-    bytes: u64,
-}
-
-impl Drop for Pin {
-    fn drop(&mut self) {
-        let mut state = self.storage.state.borrow_mut();
-        if let Some(count) = state.pins.get_mut(&self.bytes) {
-            *count -= 1;
-            if *count == 0 {
-                state.pins.remove(&self.bytes);
-                if let Ok(target) = state.target(state.rows) {
-                    let _ = state.shrink(target);
-                }
-            }
-        }
-    }
+    _runs: Rc<Vec<Run>>,
+    _local: Option<Guard>,
+    _shares: Option<KvSharePin>,
 }
 
 impl Device {
@@ -417,16 +726,16 @@ impl CudaBackend {
 
     fn pin_kv<'a>(&self, slot: &'a KvSlot, required: u32) -> Result<&'a Rc<Storage>> {
         let storage = self.kv_storage(slot)?;
-        let mut state = storage.state.borrow_mut();
+        let state = storage.state.borrow();
         if required == 0 || required > state.rows {
             return Err(ExecutorError::OutOfBounds("CUDA KV unbacked range"));
         }
         let bytes = state.target(required)?;
-        self.pin_mapping(storage, &mut state, bytes)?;
+        self.pin_mapping(slot, &state, bytes)?;
         Ok(storage)
     }
 
-    fn pin_mapping(&self, storage: &Rc<Storage>, state: &mut State, bytes: u64) -> Result<()> {
+    fn pin_mapping(&self, slot: &KvSlot, state: &State, bytes: u64) -> Result<()> {
         let mut batch = self.device.batch_kv.borrow_mut();
         batch
             .try_reserve(1)
@@ -435,12 +744,15 @@ impl CudaBackend {
             .table
             .as_ref()
             .ok_or(ExecutorError::BackendFailure("missing CUDA KV page table"))?;
-        let allocation = Rc::clone(&table.allocation);
-        *state.pins.entry(bytes).or_default() += 1;
         batch.push(Pin {
-            storage: Rc::clone(storage),
-            _table: allocation,
-            bytes,
+            _table: Rc::clone(&table.allocation),
+            _runs: Rc::clone(&state.runs),
+            _local: state
+                .local
+                .as_ref()
+                .filter(|_| bytes != 0)
+                .map(|m| Guard::new(m, bytes)),
+            _shares: slot.share_pin(),
         });
         Ok(())
     }
@@ -462,8 +774,13 @@ impl CudaBackend {
         rows: u32,
     ) -> Result<()> {
         self.kv_storage(src)?;
-        self.kv_storage(dst)?;
-        src.validate_copy(dst, start, rows)?;
+        let destination = self.kv_storage(dst)?;
+        let first = src.copy_start(dst, start, rows)?;
+        let mut remaining = rows - (first - start);
+        if remaining == 0 {
+            dst.commit_copy(start, rows, destination);
+            return Ok(());
+        }
         let (source, storage) = self.with_kv_pins(|| {
             Ok((
                 self.pin_kv(src, src.backed_rows())?,
@@ -473,17 +790,19 @@ impl CudaBackend {
         let source = source.state.borrow();
         let destination = storage.state.borrow();
         let layout = source.layout;
-        let mut position = start % layout.capacity();
-        let mut remaining = rows;
+        let mut position = first % layout.capacity();
         while remaining > 0 {
             let count = remaining
                 .min(layout.capacity() - position)
                 .min(64 - position % 64);
-            if count == 64 {
-                let offset = u64::from(position / 64) * layout.page_bytes();
-                destination
-                    .memory
-                    .copy_from(&source.memory, offset, layout.page_bytes())?;
+            let page = u64::from(position / KV_PAGE_ROWS);
+            let (src_owner, src_base) = source.page(page)?;
+            let (dst_owner, dst_base) = destination.page(page)?;
+            let from = src_owner.borrow();
+            let to = dst_owner.borrow();
+            if count == KV_PAGE_ROWS {
+                to.memory
+                    .copy_from(&from.memory, src_base, dst_base, layout.page_bytes())?;
             } else {
                 let codes = u64::from(count) * u64::from(layout.head_dim());
                 let scales = u64::from(count) * u64::from(layout.groups()) * 2;
@@ -496,9 +815,13 @@ impl CudaBackend {
                             (offsets.k_scales, scales),
                             (offsets.v_scales, scales),
                         ] {
-                            destination
-                                .memory
-                                .copy_from(&source.memory, offset, bytes)?;
+                            let relative = offset - page * layout.page_bytes();
+                            to.memory.copy_from(
+                                &from.memory,
+                                src_base + relative,
+                                dst_base + relative,
+                                bytes,
+                            )?;
                         }
                     }
                 }

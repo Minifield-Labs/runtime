@@ -46,6 +46,8 @@ pub(super) struct Submission<B: InferenceOps> {
     pub(super) staged: Option<PrefixStorage<B>>,
     pub(super) scratch: Scratch<B::Buffer>,
     consumed_sample: Option<Tensor<B>>,
+    // Batch members have no independent fence. The lead owns all retirement.
+    pub(super) members: Vec<Self>,
 }
 
 impl<B: InferenceOps> Submission<B> {
@@ -57,10 +59,20 @@ impl<B: InferenceOps> Submission<B> {
             staged: None,
             scratch: Scratch::default(),
             consumed_sample: None,
+            members: Vec::new(),
         }
     }
 
     pub(super) fn prepare(&mut self, copy: CopyState, rows: u64) -> Result<()> {
+        self.reserve(copy, rows)?;
+        if copy != CopyState::Resample && self.needs_copy() {
+            self.recording();
+            self.copy_cache()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn reserve(&mut self, copy: CopyState, rows: u64) -> Result<()> {
         self.context.validate_backend()?;
         if self.context.retirement.has_unresolved()
             || !self.context.abandoned_prefixes.borrow().is_empty()
@@ -123,18 +135,36 @@ impl<B: InferenceOps> Submission<B> {
             rows,
             copy == CopyState::Resample,
         )?;
-        let original = self.source.insert(source);
-        let destination = self.staged.insert(staged);
-        if copy != CopyState::Resample
+        self.source = Some(source);
+        self.staged = Some(staged);
+        Ok(())
+    }
+
+    fn needs_copy(&self) -> bool {
+        self.source.is_some()
             && (self.context.kv.precision == crate::KvPrecision::Int8G64
                 || self
                     .context
                     .config()
                     .conv_width
                     .is_some_and(|width| width > 1))
-        {
-            self.phase = Phase::Recording;
-            copy_convolution(&*backend, &original.storage, destination)?;
+    }
+
+    pub(super) fn copy_cache(&mut self) -> Result<()> {
+        if self.needs_copy() {
+            let original = self
+                .source
+                .as_ref()
+                .ok_or(ExecutorError::CompletionConsumed)?;
+            let destination = self
+                .staged
+                .as_mut()
+                .ok_or(ExecutorError::CompletionConsumed)?;
+            copy_convolution(
+                &*self.context.borrow_backend()?,
+                &original.storage,
+                destination,
+            )?;
         }
         Ok(())
     }
@@ -212,6 +242,9 @@ impl<B: InferenceOps> Submission<B> {
 
     fn buffers(&mut self, fenced: bool) -> Vec<B::Buffer> {
         let mut buffers = std::mem::take(&mut self.scratch).into_buffers();
+        for member in &mut self.members {
+            buffers.extend(member.buffers(fenced));
+        }
         if let Some(staged) = self.staged.take() {
             let retained = if fenced {
                 &self.context.abandoned_shared
@@ -226,24 +259,29 @@ impl<B: InferenceOps> Submission<B> {
         buffers
     }
 
+    fn sources(&mut self) -> Vec<SequencePrefix<B>> {
+        self.source
+            .take()
+            .into_iter()
+            .chain(
+                self.members
+                    .iter_mut()
+                    .filter_map(|member| member.source.take()),
+            )
+            .collect()
+    }
+
     fn quarantine(&mut self) {
         let buffers = self.buffers(false);
-        self.context
-            .quarantine_unfenced(buffers, self.source.take().into_iter().collect());
+        let sources = self.sources();
+        self.context.quarantine_unfenced(buffers, sources);
         self.phase = Phase::Terminal;
     }
 
     fn retire(&mut self, fence: B::Fence) -> Result<()> {
         let buffers = self.buffers(true);
-        if let Some(source) = self.source.take() {
-            self.context.abandoned_prefixes.borrow_mut().push(source);
-        }
-        if let Err(rejected) = self.context.retirement.retire(fence, buffers) {
-            let cause = rejected.cause().clone();
-            self.context.retirement.quarantine_rejected(rejected);
-            return Err(cause);
-        }
-        Ok(())
+        let sources = self.sources();
+        self.context.retire(fence, buffers, sources)
     }
 
     fn discard(&mut self) {
@@ -260,6 +298,7 @@ impl<B: InferenceOps> Submission<B> {
         self.source = None;
         self.consumed_sample = None;
         self.scratch.clear();
+        self.members.clear();
     }
 
     pub(super) fn finish<T>(&mut self, result: Result<T>) -> CompletionPoll<T> {
@@ -288,6 +327,23 @@ impl<B: InferenceOps> Submission<B> {
         };
         self.discard();
         result
+    }
+}
+
+impl<B: InferenceOps> ModelContext<B> {
+    pub(super) fn retire(
+        &self,
+        fence: B::Fence,
+        buffers: Vec<B::Buffer>,
+        sources: Vec<SequencePrefix<B>>,
+    ) -> Result<()> {
+        self.abandoned_prefixes.borrow_mut().extend(sources);
+        if let Err(rejected) = self.retirement.retire(fence, buffers) {
+            let cause = rejected.cause().clone();
+            self.retirement.quarantine_rejected(rejected);
+            return Err(cause);
+        }
+        Ok(())
     }
 }
 

@@ -7,7 +7,7 @@ use super::{
     state::{MelSegment, State, Transfer},
 };
 use crate::{
-    ForwardTask, PointerTask, SequenceExecutor, SequenceOutput, SequencePrefix,
+    ForwardOutput, ForwardTask, PointerTask, SequenceExecutor, SequenceOutput, SequencePrefix,
     audio::{AudioRows, AudioTask},
     codec::{
         DecodeTask, DecoderState, FsqWaveformDecoder,
@@ -18,6 +18,9 @@ use minifield_engine_api::{
     CompletionPoll, EncoderOps, ExecutorError, InferenceCompletion, Result,
 };
 use std::{rc::Rc, sync::Arc, vec::IntoIter};
+
+mod batch;
+use batch::Joined;
 
 const QUANTUM: usize = 32;
 const CAPACITY: ExecutorError = ExecutorError::ResourceLimit("session context capacity exceeded");
@@ -387,6 +390,9 @@ struct Generate<B: EncoderOps> {
     remaining: u64,
     rng: u64,
     child: Child<B>,
+    joined: Option<Joined<B>>,
+    projection: Option<Box<crate::LogitsTask<B>>>,
+    projected: Option<Vec<f32>>,
     // Allocated only for frames wholly consumed by the initial left trim.
     unpublished: Option<Box<State<B>>>,
 }
@@ -429,13 +435,17 @@ impl<B: EncoderOps> Generate<B> {
                 1
             }
             OutputKind::Tokens | OutputKind::Logits => {
-                if !outputs.contains(&"logits") || state.payload.scores.is_empty() {
+                if !outputs.contains(&"logits")
+                    || (state.payload.scores.is_empty()
+                        && (state.prefix.is_none() || state.payload.hidden.is_empty()))
+                {
                     return Err(CONDITIONING);
                 }
                 if steps == 0 || (!advance && (output != OutputKind::Logits || steps != 1)) {
                     return Err(PARAMETERS);
                 }
-                sampling.validate(state.payload.scores.len(), max)?;
+                let root = graph.root().ok_or(UNAVAILABLE)?;
+                sampling.validate(root.config().vocab_size as usize, max)?;
                 if advance && !state.token_eos {
                     checked_end(state.position, steps, max)?;
                 }
@@ -489,8 +499,21 @@ impl<B: EncoderOps> Generate<B> {
                 OutputKind::Pcm if max_steps.is_none() => Child::Decode(Box::default()),
                 OutputKind::Codes | OutputKind::Pcm => Child::Frame(Box::default()),
             },
+            joined: None,
+            projection: None,
+            projected: None,
             unpublished: None,
         })
+    }
+
+    fn sample(&mut self, committed: &State<B>) -> Result<u32> {
+        let state = self.unpublished.as_deref().unwrap_or(committed);
+        let prefix = state.prefix.as_ref().ok_or(CONDITIONING)?;
+        self.request.sampling.sample(
+            self.projected.as_deref().unwrap_or(&state.payload.scores),
+            prefix.token_history().iter().copied(),
+            &mut self.rng,
+        )
     }
 
     fn begin(&mut self, graph: &Graph<B>, state: &mut State<B>) -> Result<Option<SessionStep>> {
@@ -509,26 +532,25 @@ impl<B: EncoderOps> Generate<B> {
                             .ok_or(CONDITIONING)?
                             .clone(),
                     ),
-                    OutputKind::Logits => {
-                        OutputChunk::Logits(state.payload.scores.as_ref().clone())
-                    }
+                    OutputKind::Logits => OutputChunk::Logits(
+                        self.projected
+                            .take()
+                            .unwrap_or_else(|| state.payload.scores.as_ref().clone()),
+                    ),
                     _ => return Err(PARAMETERS),
                 };
                 return Ok(Some(generated(Some(chunk), true)));
             }
-            Child::Token(slot) => {
+            Child::Token(_) => {
                 if state.token_eos {
                     return Ok(Some(generated(None, true)));
                 }
-                let root = graph.root().ok_or(UNAVAILABLE)?;
-                let prefix = state.prefix.as_ref().ok_or(CONDITIONING)?;
-                let id = sampling.sample(
-                    &state.payload.scores,
-                    prefix.token_history().iter().copied(),
-                    &mut self.rng,
+                let id = self.sample(state)?;
+                self.start_single(
+                    graph,
+                    state,
+                    crate::sequence::executor::BatchInput::Token(id),
                 )?;
-                let task = root.forward_tokens(Some(prefix), vec![id], root_output(graph))?;
-                **slot = Some((id, task));
             }
             Child::Decode(slot) => {
                 let decoder = graph.decoder.as_ref().ok_or(UNAVAILABLE)?;
@@ -559,34 +581,84 @@ impl<B: EncoderOps> Generate<B> {
     }
 
     fn step(&mut self, graph: &Graph<B>, committed: &mut State<B>) -> Result<Option<SessionStep>> {
+        let state = self.unpublished.as_deref().unwrap_or(committed);
+        if let Some(joined) = &self.joined {
+            if !joined.advance() {
+                return Ok(None);
+            }
+        } else if matches!(self.request.output, OutputKind::Tokens | OutputKind::Logits)
+            && state.payload.scores.is_empty()
+            && self.projected.is_none()
+            && (!self.request.advance || !state.token_eos)
+        {
+            // Media feedback can leave a normalized row without host logits.
+            // Resolve them privately, yielding before issuing the next append.
+            if self.projection.is_none() {
+                let root = graph.root().ok_or(UNAVAILABLE)?;
+                let prefix = state.prefix.as_ref().ok_or(CONDITIONING)?;
+                self.projection = Some(Box::new(root.deferred_logits(prefix)?));
+            }
+            let task = self.projection.as_deref_mut().ok_or(CONDITIONING)?;
+            if let Some(scores) = poll_once(task)? {
+                self.projected = Some(scores);
+                self.projection = None;
+            }
+            return Ok(None);
+        }
+        self.finish_child(graph, committed)
+    }
+
+    fn finish_token(
+        &mut self,
+        root: &SequenceExecutor<B>,
+        state: &mut State<B>,
+        id: u32,
+        result: ForwardOutput<B>,
+    ) -> SessionStep {
+        // Keep old scores through set_root so an unshared vector can be moved
+        // into the emission rather than cloned. Lazy scores are already private.
+        let projected = self.projected.take();
+        let previous = (self.request.output == OutputKind::Logits && projected.is_none())
+            .then(|| Arc::clone(&state.payload.scores));
+        state.set_root(result, root.config().hidden_size as usize);
+        state.position += 1;
+        state.rng = self.rng;
+        state.token_eos = Some(id) == root.config().eos_token_id;
+        self.remaining -= 1;
+        let chunk = match (previous, projected) {
+            (Some(scores), _) => OutputChunk::Logits(Arc::unwrap_or_clone(scores)),
+            (_, Some(scores)) if self.request.output == OutputKind::Logits => {
+                OutputChunk::Logits(scores)
+            }
+            _ => OutputChunk::Token(id),
+        };
+        generated(Some(chunk), self.remaining == 0 || state.token_eos)
+    }
+
+    fn finish_child(
+        &mut self,
+        graph: &Graph<B>,
+        committed: &mut State<B>,
+    ) -> Result<Option<SessionStep>> {
+        let row = self.joined.take().map(Joined::take).transpose()?;
         // The hidden trim transaction, when present, supplies all conditioning
         // until a visible or terminal result makes the whole transaction public.
         let mut staged = self.unpublished.take();
         let state = staged.as_deref_mut().unwrap_or(committed);
         let result = match &mut self.child {
-            Child::Token(slot) if slot.is_some() => {
-                let (id, task) = slot.as_mut().as_mut().ok_or(CONDITIONING)?;
-                let Some(result) = poll_once(task)? else {
-                    return Ok(None);
+            Child::Token(slot) if slot.is_some() || row.is_some() => {
+                let (id, result) = if let Some((id, result)) = row {
+                    (id.ok_or(CONDITIONING)?, result)
+                } else {
+                    let (id, task) = slot.as_mut().as_mut().ok_or(CONDITIONING)?;
+                    let Some(result) = poll_once(task)? else {
+                        return Ok(None);
+                    };
+                    (*id, result)
                 };
-                let id = *id;
                 let root = graph.root().ok_or(UNAVAILABLE)?;
                 **slot = None;
-                let previous = (self.request.output == OutputKind::Logits)
-                    .then(|| Arc::clone(&state.payload.scores));
-                state.set_root(result, root.config().hidden_size as usize);
-                state.position += 1;
-                state.rng = self.rng;
-                state.token_eos = Some(id) == root.config().eos_token_id;
-                self.remaining -= 1;
-                let chunk = match previous {
-                    Some(scores) => OutputChunk::Logits(Arc::unwrap_or_clone(scores)),
-                    None => OutputChunk::Token(id),
-                };
-                Some(generated(
-                    Some(chunk),
-                    self.remaining == 0 || state.token_eos,
-                ))
+                Some(self.finish_token(root, state, id, result))
             }
             Child::Decode(slot) if slot.is_some() => {
                 let task = slot.as_mut().as_mut().ok_or(CONDITIONING)?;
@@ -604,13 +676,17 @@ impl<B: EncoderOps> Generate<B> {
                 } else {
                     None
                 };
-                let frame = pipeline.step(
-                    graph.root().ok_or(UNAVAILABLE)?,
-                    state.prefix.as_ref(),
-                    root_output(graph),
-                    decoder,
-                    state.decoder.as_ref(),
-                )?;
+                let frame = if let Some((_, result)) = row {
+                    Some(pipeline.finish_feedback(result)?)
+                } else {
+                    pipeline.step(
+                        graph.root().ok_or(UNAVAILABLE)?,
+                        state.prefix.as_ref(),
+                        root_output(graph),
+                        decoder,
+                        state.decoder.as_ref(),
+                    )?
+                };
                 if let Some(mut frame) = frame {
                     **slot = None;
                     if frame.prediction.eos {
@@ -705,6 +781,12 @@ impl<B: EncoderOps> Generate<B> {
     }
 
     fn cancel(&mut self) -> Result<()> {
+        if let Some(joined) = self.joined.take() {
+            return joined.cancel();
+        }
+        if let Some(task) = &mut self.projection {
+            return task.cancel();
+        }
         match &mut self.child {
             Child::Immediate => Ok(()),
             Child::Token(slot) => slot
@@ -933,7 +1015,12 @@ impl<B: EncoderOps> Session<B> {
         let Some(operation) = &mut self.pending else {
             return CompletionPoll::Ready(Err(ExecutorError::CompletionConsumed));
         };
-        match operation.step(&self.graph, &mut self.state) {
+        let result = operation.step(&self.graph, &mut self.state);
+        self.finish_poll(result)
+    }
+
+    fn finish_poll(&mut self, result: Result<Option<SessionStep>>) -> CompletionPoll<SessionStep> {
+        match result {
             Ok(None) => CompletionPoll::Pending,
             Ok(Some(step)) => {
                 if !matches!(step, SessionStep::Generated { done: false, .. }) {

@@ -4,6 +4,7 @@ use crate::{Allocation, Bucket, Kernel, MetalBackend, MetalBuffer, p, packed::Ge
 use minifield_engine_api::{
     AllocationClass, DType, ExecutorError, GqaSpec, InferenceOps, KV_PAGE_ROWS, KvBacking,
     KvLayout, KvOps, KvOptions, KvRead, KvSlot, KvStats, KvWrite, Result, Shape,
+    VerificationStatus,
 };
 use std::{
     cell::{Ref, RefCell},
@@ -324,12 +325,60 @@ impl KvOps<MetalBuffer> for MetalBackend {
         read: KvRead<'_>,
         spec: GqaSpec,
     ) -> Result<()> {
+        self.attend_int8(out, query, read, spec, None)
+    }
+
+    fn decode_int8_row(
+        &self,
+        out: &mut MetalBuffer,
+        [query, key, value]: [&MetalBuffer; 3],
+        write: KvWrite<'_>,
+        read: KvRead<'_>,
+        spec: GqaSpec,
+        _status: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.attend_int8(out, query, read, spec, Some((write, [key, value])))
+    }
+
+    fn stats(&self, slot: &KvSlot) -> Result<KvStats> {
+        let pool = self.kv_pool(slot)?;
+        let backed_rows = slot.backed_rows();
+        let payload_bytes = slot.layout().bytes_for_rows(backed_rows)?;
+        let pages = pool.0.borrow();
+        let physical_bytes = pages.entries.len() as u64 * slot.layout().page_bytes();
+        Ok(KvStats {
+            backing: KvBacking::Metal,
+            capacity_bytes: slot.layout().capacity_bytes(),
+            virtual_bytes: 0,
+            payload_bytes,
+            physical_bytes,
+            table_bytes: pages.directory.as_ref().map_or(0, |b| b.allocation.bytes),
+            padding_bytes: physical_bytes - payload_bytes,
+            backed_rows,
+        })
+    }
+}
+
+impl MetalBackend {
+    fn attend_int8(
+        &self,
+        out: &MetalBuffer,
+        query: &MetalBuffer,
+        read: KvRead<'_>,
+        spec: GqaSpec,
+        append: Option<(KvWrite<'_>, [&MetalBuffer; 2])>,
+    ) -> Result<()> {
         let pool = self.kv_pool(read.slot)?;
         self.check(query, DType::F32)?;
         let output = out.descriptor.layout.shape();
         self.output(out, output)?;
         Self::distinct(out, &[query])?;
-        read.validate(query.descriptor.layout.shape(), output, spec)?;
+        let input = query.descriptor.layout.shape();
+        if let Some((write, kv)) = append {
+            read.append_for_decode(self, write, kv, [input, output], spec)?;
+        } else {
+            read.validate(input, output, spec)?;
+        }
         let l = read.slot.layout();
         let heads = spec.query_heads().heads();
         let words = [
@@ -356,23 +405,5 @@ impl KvOps<MetalBuffer> for MetalBackend {
             ]),
             std::slice::from_ref(&access),
         )
-    }
-
-    fn stats(&self, slot: &KvSlot) -> Result<KvStats> {
-        let pool = self.kv_pool(slot)?;
-        let backed_rows = slot.backed_rows();
-        let payload_bytes = slot.layout().bytes_for_rows(backed_rows)?;
-        let pages = pool.0.borrow();
-        let physical_bytes = pages.entries.len() as u64 * slot.layout().page_bytes();
-        Ok(KvStats {
-            backing: KvBacking::Metal,
-            capacity_bytes: slot.layout().capacity_bytes(),
-            virtual_bytes: 0,
-            payload_bytes,
-            physical_bytes,
-            table_bytes: pages.directory.as_ref().map_or(0, |b| b.allocation.bytes),
-            padding_bytes: physical_bytes - payload_bytes,
-            backed_rows,
-        })
     }
 }

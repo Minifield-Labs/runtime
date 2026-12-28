@@ -721,6 +721,26 @@ impl KvRead<'_> {
         Ok(())
     }
 
+    /// After checking native buffer ownership, access and aliasing, validate
+    /// the pending read against the actual query and output shapes before
+    /// recording any write. Later positions use the indirect append path.
+    pub fn append_for_decode<B>(
+        self,
+        backend: &impl KvOps<B>,
+        write: KvWrite<'_>,
+        [key, value]: [&B; 2],
+        [query, output]: [Shape; 2],
+        spec: GqaSpec,
+    ) -> Result<()> {
+        self.validate_decode_row(write)?;
+        self.validate_pending_append(query, output, spec)?;
+        if write.start > 0 {
+            backend.kv_append_int8_indirect(&[write], key, value)
+        } else {
+            backend.kv_append_int8(write, key, value)
+        }
+    }
+
     pub fn validate(self, query: Shape, output: Shape, spec: GqaSpec) -> Result<()> {
         self.validate_read(query, output, spec, false)
     }
@@ -796,25 +816,18 @@ pub trait KvOps<B> {
         read: KvRead<'_>,
         spec: GqaSpec,
     ) -> Result<()>;
-    /// Append and attend one private decode row. Eager arithmetic errors
+    /// Append and attend one private decode row. Validate both descriptors
+    /// and all read operands before appending. Eager arithmetic errors
     /// belong to row zero of the caller's slot-local status, not the group.
     fn decode_int8_row(
         &self,
         out: &mut B,
-        [query, key, value]: [&B; 3],
+        qkv: [&B; 3],
         write: KvWrite<'_>,
         read: KvRead<'_>,
         spec: GqaSpec,
-        _status: &mut VerificationStatus,
-    ) -> Result<()> {
-        read.validate_decode_row(write)?;
-        if write.start > 0 {
-            self.kv_append_int8_indirect(&[write], key, value)?;
-        } else {
-            self.kv_append_int8(write, key, value)?;
-        }
-        self.causal_gqa_int8(out, query, read, spec)
-    }
+        status: &mut VerificationStatus,
+    ) -> Result<()>;
 
     fn stats(&self, slot: &KvSlot) -> Result<KvStats>;
 }

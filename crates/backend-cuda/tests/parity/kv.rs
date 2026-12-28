@@ -90,6 +90,78 @@ fn read_at(slot: &KvSlot, position: u32, layer: u32) -> KvRead<'_> {
 
 #[test]
 #[ignore = "requires real native CUDA device"]
+fn kv_decode_preflight_preserves_history() -> Result<()> {
+    let mut gpu = cuda();
+    let mut other = cuda();
+    let cache = slot(&gpu, KvLayout::new(64, 1, 1, 64)?)?;
+    let shape = matrix(1, 64)?;
+    let spec = GqaSpec::new(1, 1, 64)?;
+    let query = gpu.upload_f32(shape, &[0.; 64])?;
+    let narrow = gpu.allocate_f32(matrix(1, 32)?)?;
+    let mut foreign = other.allocate_f32(shape)?;
+    let key = gpu.upload_f32(shape, &[1.; 64])?;
+    let value = gpu.upload_f32(shape, &[127.; 64])?;
+    let mut out = gpu.allocate_f32(shape)?;
+    let mut status = minifield_engine_api::VerificationStatus::default();
+    let first = read_at(&cache, 0, 0);
+    let write = record(&cache, 0, 1, 0);
+    for (q, read) in [
+        (
+            &query,
+            KvRead {
+                output_offset: 1,
+                ..first
+            },
+        ),
+        (
+            &query,
+            KvRead {
+                query_offset: 1,
+                ..first
+            },
+        ),
+        (&narrow, first),
+        (&foreign, first),
+    ] {
+        assert!(
+            gpu.decode_int8_row(&mut out, [q, &key, &value], write, read, spec, &mut status)
+                .is_err()
+        );
+        assert!(cache.validate_history(0, 1).is_err());
+    }
+    let qkv = [&query, &key, &value];
+    assert_eq!(
+        gpu.decode_int8_row(&mut foreign, qkv, write, first, spec, &mut status),
+        Err(ExecutorError::WrongBackend)
+    );
+    assert!(cache.validate_history(0, 1).is_err());
+    gpu.decode_int8_row(&mut out, qkv, write, first, spec, &mut status)?;
+    for (position, offset) in [(1, 1), (2, 0)] {
+        let read = KvRead {
+            output_offset: offset,
+            ..read_at(&cache, position, 0)
+        };
+        assert!(
+            gpu.decode_int8_row(
+                &mut out,
+                qkv,
+                record(&cache, position, 1, 0),
+                read,
+                spec,
+                &mut status
+            )
+            .is_err()
+        );
+        cache.validate_history(0, 1)?;
+        assert!(cache.validate_history(position, position + 1).is_err());
+    }
+    status.check(0)?;
+    assert_eq!(wait(gpu.read_f32_async(&out)?), vec![127.; 64]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires real native CUDA device"]
 fn kv_branch_nested_trim_and_retirement() -> Result<()> {
     let mut gpu = cuda();
     let layout = KvLayout::new(260, 2, 1, 64)?;

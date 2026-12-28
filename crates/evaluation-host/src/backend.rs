@@ -1,7 +1,7 @@
 //! Explicit backend construction and evidence. Unsupported selections fail.
 use crate::{HostResult, request::Request, run};
 use minifield_backend_cpu::CpuBackend;
-use minifield_engine_api::{EncoderOps, ResourceLimits};
+use minifield_engine_api::{EncoderOps, KernelCacheConfig, ResourceLimits};
 use serde_json::{Value, json};
 use std::time::Instant;
 
@@ -63,7 +63,13 @@ fn limits() -> ResourceLimits {
     }
 }
 
-pub(crate) fn evaluate(request: &Request, started: Instant) -> HostResult<Value> {
+pub(crate) fn evaluate(
+    request: &Request,
+    started: Instant,
+    cache: &KernelCacheConfig,
+) -> HostResult<Value> {
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    let _ = cache;
     match request.backend.as_str() {
         "cpu_reference" => run::evaluate(CpuBackend::new(91, limits()), request, started),
         #[cfg(feature = "wgpu")]
@@ -93,7 +99,12 @@ pub(crate) fn evaluate(request: &Request, started: Instant) -> HostResult<Value>
         }
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         "native_cuda" => run::evaluate(
-            minifield_backend_cuda::CudaBackend::new(91, limits())?,
+            minifield_backend_cuda::CudaBackend::new_on_device_with_kernel_cache(
+                91,
+                0,
+                limits(),
+                cache,
+            )?,
             request,
             started,
         ),

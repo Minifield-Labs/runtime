@@ -69,6 +69,26 @@ Wait for `Load` success before relying on `Inspect`: it lists published models a
 
 To stop, press Ctrl-C (`SIGINT`) or send `SIGTERM` and wait for exit. The server closes connections and removes its own socket, not a replacement entry. Startup never replaces an existing path. After a crash or `SIGKILL`, confirm the server has stopped and the entry is its stale socket before removing it. Remove the empty private directory with `rmdir "$dir"`.
 
+## Native kernel disk cache
+
+Caching compiled CUDA PTX is off by default. Add `--kernel-cache DIR` to a CUDA prediction, evaluation or server command. The server opens the cache only when a CUDA worker starts. Clients can't choose the directory. This is separate from session state, cached prefixes and device memory budgets.
+
+Metal, CPU and WGPU accept valid cache options but never access the cache directory. Native Metal loads an embedded `metallib` when available and falls back to compiling MSL, independently of these flags.
+
+Use a dedicated local directory you trust: compiled code isn't authenticated. Use a physical path without symlinks or `..` (on macOS, `/private/tmp` rather than `/tmp`). A new directory is private; an existing one must belong to the current user with mode `0700`. Use separate directories for different devices or builds: opening a cache purges incompatible entries. Entries unused for more than seven days expire. Cache errors or rejected entries fall back to live compilation on the requested device.
+
+The default cap is 64 MiB. With `--kernel-cache DIR`, add `--kernel-cache-max-mb N` for a positive whole number of MiB. A file can use the full cap. Only under pressure does eviction remove least recently used entries toward half the cap. A write that can't fit is skipped.
+
+The cache reserves `<key>.tmp.<pid>` for pending writes, where `key` is a 64-character lowercase hexadecimal SHA-256 digest and `pid` is a positive decimal process ID without leading zeros. Maintenance removes pending files older than 60 seconds. Explicit clear removes them regardless of age.
+
+To remove only runtime cache entries and pending files, run any one of these standalone commands. No model, request, socket or GPU is required. Missing directories are left absent; unsafe paths or cleanup errors fail the command.
+
+```sh
+minifield-infer --clear-kernel-cache "$CACHE"
+minifield-eval --clear-kernel-cache "$CACHE"
+minifield-serve --clear-kernel-cache "$CACHE"
+```
+
 ## Supported execution
 
 [Architecture and bundle schema](docs/architecture.md) describes validated layer geometry, tied and independent heads, optional media components and bounded cooperative sessions. Dense F32, BF16 and F16 SafeTensors expand to F32; ternary, NF4 and signed INT8 matrices use group-128 scales, including mixed per-role formats. GGUF v3 supports F32 and Q8_0, with an optional in-memory INT8 repack for eligible matrices. Neither container implies support for arbitrary operations or layouts.
@@ -99,6 +119,7 @@ Releases include six native CPU CLI archives, two Linux CUDA archives with `mini
 | `crates/backend-wgpu` | WebGPU storage, WGSL dispatch, completion and diagnostics |
 | `crates/backend-metal` | Independent native Metal storage, MSL dispatch and completion |
 | `crates/backend-cuda` | Native CUDA storage, NVRTC, cuBLAS/MMA dispatch and completion |
+| `crates/kernel-cache` | Opt-in storage, eviction and clearing of CUDA PTX |
 | `crates/executor-core` | Checked loaders, sequence execution, media components, resident models, sessions and snapshots |
 | `crates/text-tokenizer`, `crates/text-generation` | Bounded BPE, incremental decoding, generation and choice scoring |
 | `crates/json-grammar`, `crates/decoding-protocol` | Token constraints, schema validation, framing and teacher traces |

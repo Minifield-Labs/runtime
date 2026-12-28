@@ -11,7 +11,8 @@ use crate::{
 };
 use minifield_backend_cpu::CpuBackend;
 use minifield_engine_api::{
-    CompletionPoll, EncoderOps, ExecutorError, InferenceCompletion, InferenceOps, ResourceLimits,
+    CompletionPoll, EncoderOps, ExecutorError, InferenceCompletion, InferenceOps,
+    KernelCacheConfig, ResourceLimits,
 };
 use minifield_executor_core::session::{BundleLoadTask, ResidentModel, Session, SessionLimits};
 use std::{
@@ -19,7 +20,10 @@ use std::{
     collections::{HashMap, hash_map::Entry},
     io,
     rc::Rc,
-    sync::mpsc::{Receiver, SyncSender, sync_channel},
+    sync::{
+        Arc,
+        mpsc::{Receiver, SyncSender, sync_channel},
+    },
     thread,
 };
 
@@ -72,6 +76,7 @@ pub(crate) fn spawn(
     device: Device,
     owner: u64,
     bytes: u64,
+    kernel_cache: Arc<KernelCacheConfig>,
     events: SyncSender<Event>,
 ) -> io::Result<(SyncSender<Work>, thread::JoinHandle<()>)> {
     let (tx, commands) = sync_channel(1);
@@ -80,7 +85,7 @@ pub(crate) fn spawn(
         commands,
         events,
     };
-    let handle = thread::Builder::new().spawn(move || worker.run(owner, bytes))?;
+    let handle = thread::Builder::new().spawn(move || worker.run(owner, bytes, &kernel_cache))?;
     Ok((tx, handle))
 }
 
@@ -100,7 +105,9 @@ impl Drop for Worker {
 }
 
 impl Worker {
-    fn run(&self, owner: u64, bytes: u64) {
+    fn run(&self, owner: u64, bytes: u64, kernel_cache: &KernelCacheConfig) {
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        let _ = kernel_cache;
         let limits = ResourceLimits {
             max_total_bytes: bytes,
             max_allocation_bytes: bytes,
@@ -112,8 +119,12 @@ impl Worker {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         if let Device::Cuda(ordinal) = self.device {
             return self.serve(|| {
-                let backend =
-                    minifield_backend_cuda::CudaBackend::new_on_device(owner, ordinal, limits)?;
+                let backend = minifield_backend_cuda::CudaBackend::new_on_device_with_kernel_cache(
+                    owner,
+                    ordinal,
+                    limits,
+                    kernel_cache,
+                )?;
                 Ok(Lane::new(backend, bytes, None))
             });
         }

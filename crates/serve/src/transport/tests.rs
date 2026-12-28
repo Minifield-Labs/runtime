@@ -15,6 +15,49 @@ fn parse(command: &str) -> io::Result<Config> {
 }
 
 #[test]
+fn kernel_cache_requires_explicit_directory_and_checked_mib() -> TestResult {
+    let base = "--socket s --max-sessions 2 --max-sessions-per-model 1 --memory-limit cpu=1024";
+    assert!(!parse(base)?.kernel_cache.enabled);
+    for (options, mib) in [
+        ("--kernel-cache dir", 64_u64),
+        ("--kernel-cache-max-mb 1 --kernel-cache dir", 1),
+        ("--kernel-cache dir --kernel-cache-max-mb 3", 3),
+    ] {
+        for command in [format!("{base} {options}"), format!("{options} {base}")] {
+            let config = parse(&format!("{command} --prefix-sharing resident"))?;
+            assert_eq!(config.prefix_sharing, PrefixSharing::Resident);
+            let cache = config.kernel_cache;
+            assert!(cache.enabled);
+            assert_eq!(cache.directory, Path::new("dir"));
+            assert_eq!(cache.max_bytes, mib << 20);
+            assert_eq!(cache.target_bytes_after_evict, mib << 19);
+        }
+    }
+    for options in [
+        "--kernel-cache",
+        "--kernel-cache --unknown",
+        "--kernel-cache -x",
+        "--kernel-cache dir --kernel-cache other",
+        "--kernel-cache-max-mb 1",
+        "--kernel-cache dir --kernel-cache-max-mb 1 --kernel-cache-max-mb 2",
+        "--kernel-cache dir --unknown 1",
+        "--clear-kernel-cache dir",
+    ] {
+        assert!(parse(&format!("{base} {options}")).is_err(), "{options}");
+    }
+    for bad in ["", "0", "+1", "-1", " 1", "1 ", "3a", "17592186044416"] {
+        let args = base
+            .split_ascii_whitespace()
+            .chain(["--kernel-cache", "dir", "--kernel-cache-max-mb", bad])
+            .map(OsString::from);
+        assert!(parse_args(args).is_err(), "{bad:?}");
+    }
+    let args = base.split_ascii_whitespace().chain(["--kernel-cache", ""]);
+    assert!(parse_args(args.map(OsString::from)).is_err());
+    Ok(())
+}
+
+#[test]
 fn requires_one_socket_both_caps_and_distinct_enabled_devices() -> TestResult {
     let base = "--socket s --max-sessions 8 --max-sessions-per-model 4";
     let command = format!("{base} --memory-limit cpu=1024");

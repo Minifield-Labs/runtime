@@ -154,50 +154,10 @@ impl Kernel {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn library_source() -> String {
-    // One library keeps the canonical NF4 table and SiLU expression shared by
-    // the scalar and cooperative native bodies. Neither source imports WGPU.
-    let baseline = include_str!("kernels.metal");
-    let tiled = include_str!("shaders/packed_tile8.metal");
-    let flash = include_str!("shaders/attention_flash.metal");
-    let kv = include_str!("shaders/kv.metal");
-    let argmax = include_str!("shaders/argmax_simd.metal");
-    let fused = include_str!("shaders/fused_ops.metal");
-    let gemv = include_str!("shaders/packed_gemv.metal");
-    let mma = include_str!("shaders/mma_gemm.metal");
-    let mut source = String::with_capacity(
-        baseline.len()
-            + tiled.len()
-            + flash.len()
-            + argmax.len()
-            + fused.len()
-            + gemv.len()
-            + mma.len()
-            + kv.len()
-            + 7,
-    );
-    source.push_str(baseline);
-    source.push('\n');
-    source.push_str(tiled);
-    source.push('\n');
-    source.push_str(flash);
-    source.push('\n');
-    source.push_str(argmax);
-    source.push('\n');
-    source.push_str(fused);
-    source.push('\n');
-    source.push_str(gemv);
-    source.push('\n');
-    source.push_str(mma);
-    source.push('\n');
-    source.push_str(kv);
-    source
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Kernel, library_source};
+    use super::Kernel;
+    use crate::library_source::library_source;
     use std::collections::BTreeSet;
 
     #[test]

@@ -15,6 +15,7 @@ cuda = ["dep:minifield-backend-cuda"]
 minifield-text-generation = { path = "../text-generation" }
 minifield-text-tokenizer = { path = "../text-tokenizer" }
 minifield-engine-api = { path = "../engine-api" }
+minifield-kernel-cache = { path = "../kernel-cache" }
 minifield-executor-core = { path = "../executor-core" }
 minifield-backend-cpu = { path = "../backend-cpu" }
 minifield-backend-cuda = { path = "../backend-cuda", optional = true }

@@ -9,6 +9,7 @@ description = "Independent native CUDA inference operations and completion owner
 
 [dependencies]
 minifield-engine-api = { path = "../engine-api" }
+minifield-kernel-cache = { path = "../kernel-cache" }
 
 [dev-dependencies]
 minifield-backend-cpu = { path = "../backend-cpu" }

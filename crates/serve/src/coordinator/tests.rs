@@ -19,6 +19,7 @@ fn coordinator(devices: &[Device]) -> Coordinator {
 fn configured(devices: &[Device], prefix_sharing: PrefixSharing) -> Coordinator {
     Coordinator::new(&Config {
         socket: "unused".into(),
+        kernel_cache: Arc::default(),
         limits: devices.iter().map(|&device| (device, 1 << 20)).collect(),
         max_sessions: 4,
         max_sessions_per_model: 2,
@@ -43,6 +44,26 @@ fn open_delivers_the_operator_policy_to_each_device() {
             peer.frame(&mut host, 2, 1);
         }
     }
+}
+
+#[test]
+fn kernel_cache_survives_lane_failure() {
+    let config = Config {
+        socket: "unused".into(),
+        kernel_cache: Arc::new(KernelCacheConfig {
+            enabled: true,
+            directory: "private".into(),
+            ..KernelCacheConfig::default()
+        }),
+        limits: BTreeMap::from([(OTHER, 1 << 20)]),
+        max_sessions: 1,
+        max_sessions_per_model: 1,
+        prefix_sharing: PrefixSharing::Resident,
+    };
+    let mut host = Coordinator::new(&config).expect("valid baseline");
+    host.lane_failed(OTHER);
+    assert_eq!(host.lanes[&OTHER].kernel_cache, config.kernel_cache);
+    assert_eq!(host.prefix_sharing, config.prefix_sharing);
 }
 
 // Exercise the coordinator's two channel boundaries, controlling each yield explicitly.

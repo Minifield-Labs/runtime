@@ -1,0 +1,18 @@
+[package]
+name = "minifield-kernel-cache"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Private opt-in storage for CUDA PTX"
+
+[dependencies]
+minifield-engine-api = { path = "../engine-api" }
+sha2 = "=0.10.9"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "=1.1.6", features = ["fs", "process"] }
+
+[lints]
+workspace = true

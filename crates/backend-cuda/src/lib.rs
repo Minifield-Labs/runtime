@@ -1,8 +1,8 @@
 //! Native CUDA execution, independent from WebGPU and Metal.
 //!
 //! Finite operations enqueue onto a non-blocking CUDA stream via dynamically
-//! loaded `libcuda.so.1` and `libnvrtc.so.12` with zero external crate
-//! dependencies. Fence and readback calls record CUDA events, and polling
+//! loaded `libcuda.so.1`, opening `libnvrtc.so.12` only for compilation.
+//! Fence and readback calls record CUDA events, and polling
 //! observes completion via `cuEventQuery` without blocking.
 //!
 //! [`CudaOptions::int8_decode`] opts into lossy group-128 activation staging for signed
@@ -31,6 +31,8 @@
 
 #[allow(unsafe_code)]
 mod bridge;
+#[cfg(test)]
+mod cache_tests;
 mod completion;
 mod encoder;
 mod graph;
@@ -50,6 +52,7 @@ use minifield_engine_api::{
     BufferDescriptor, DType, DTypeSet, ExecutorError, OperationKind, OperationSet, PrecisionPolicy,
     ResourceLimits, ResourceReport, Result, Shape, TensorLayout,
 };
+use minifield_kernel_cache::{KernelCacheConfig, KernelCacheReport};
 use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::BTreeMap,
@@ -579,6 +582,7 @@ pub struct CudaBackend {
     device: Rc<Device>,
     retirement: Rc<CudaFenceRetirement>,
     capabilities: BackendCapabilities,
+    cache_report: KernelCacheReport,
 }
 
 impl CudaBackend {
@@ -608,7 +612,53 @@ impl CudaBackend {
         limits: ResourceLimits,
         options: CudaOptions,
     ) -> Result<Self> {
-        let (raw, info) = bridge::Device::new(ordinal)?;
+        Self::new_on_device_with_options_and_kernel_cache(
+            owner,
+            ordinal,
+            limits,
+            options,
+            &KernelCacheConfig::default(),
+        )
+    }
+
+    /// Observed native work and cache outcome for this construction.
+    #[must_use]
+    pub const fn kernel_cache_report(&self) -> &KernelCacheReport {
+        &self.cache_report
+    }
+
+    /// Open a CUDA device, optionally reusing PTX from a private disk cache.
+    ///
+    /// # Errors
+    /// Returns an error for invalid settings or if native initialization fails.
+    /// Cache I/O and rejected PTX fall back to live compilation.
+    pub fn new_on_device_with_kernel_cache(
+        owner: u64,
+        ordinal: u32,
+        limits: ResourceLimits,
+        cache: &KernelCacheConfig,
+    ) -> Result<Self> {
+        Self::new_on_device_with_options_and_kernel_cache(
+            owner,
+            ordinal,
+            limits,
+            CudaOptions::default(),
+            cache,
+        )
+    }
+
+    /// Select kernels independently of PTX reuse. All dispatch modes share the
+    /// same compiled source, but each backend owns its module and graph state.
+    pub fn new_on_device_with_options_and_kernel_cache(
+        owner: u64,
+        ordinal: u32,
+        limits: ResourceLimits,
+        options: CudaOptions,
+        cache: &KernelCacheConfig,
+    ) -> Result<Self> {
+        minifield_kernel_cache::validate(cache)
+            .map_err(|_| ExecutorError::InvalidArgument("invalid CUDA kernel cache settings"))?;
+        let (raw, info, cache_report) = bridge::Device::new(ordinal, cache)?;
         if options.decode_graph {
             raw.require_graphs()?;
         }
@@ -684,6 +734,7 @@ impl CudaBackend {
             device,
             retirement,
             capabilities,
+            cache_report,
         })
     }
 

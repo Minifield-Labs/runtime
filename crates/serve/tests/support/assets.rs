@@ -63,7 +63,6 @@ impl Bundle {
         }
         bundle
     }
-
 }
 
 fn string(data: &mut Vec<u8>, value: &str) {

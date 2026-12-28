@@ -204,15 +204,7 @@ impl KvOps<CpuBuffer> for CpuBackend {
         spec: GqaSpec,
         status: &mut VerificationStatus,
     ) -> Result<()> {
-        if write.rows != 1
-            || write.start != read.query_start
-            || write.layer != read.layer
-            || !std::ptr::eq(write.slot, read.slot)
-        {
-            return Err(ExecutorError::InvalidArgument(
-                "mismatched packed decode row",
-            ));
-        }
+        read.validate_decode_row(write)?;
         let storage = self.check_int8_read(out, query, read, spec, true)?;
         self.append_int8(&[write], key, value, &mut RowErrors::qualified(status))?;
         if status.check(0).is_ok() {

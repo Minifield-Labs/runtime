@@ -302,7 +302,7 @@ impl<B: DecodeBatchOps> DecodeBatch<B> {
         .batch_scores(normalized, &recipients)?;
         for (j, &i) in recipients.iter().enumerate() {
             if let Err(error) = head_status.check(j) {
-                self.status.record(i, error);
+                self.status.record(i, error)?;
             }
         }
         let mut work = context.work.get();
@@ -477,7 +477,7 @@ impl<B: InferenceOps> DecodeBatch<B> {
                 Err(error @ ExecutorError::ResourceLimit(_)) => {
                     let read = self.reads.pop().ok_or(ExecutorError::CompletionConsumed)?;
                     if let [i] = read.rows[..] {
-                        self.status.record(i, error);
+                        self.status.record(i, error)?;
                         continue;
                     }
                     if read.field == Field::Hidden {
@@ -528,7 +528,7 @@ impl<B: InferenceOps> DecodeBatch<B> {
                 self.status.record(
                     i,
                     ExecutorError::BackendFailure("non-finite decode readback"),
-                );
+                )?;
                 continue;
             }
             let state = staged(&mut self.lead.members[i])?;
@@ -552,7 +552,7 @@ impl<B: InferenceOps> DecodeBatch<B> {
                         || sample.fract() != 0.0
                         || f64::from(sample) >= f64::from(self.rows[i].context.config().vocab_size)
                     {
-                        self.status.record(i, INVALID_SAMPLE);
+                        self.status.record(i, INVALID_SAMPLE)?;
                     } else {
                         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                         {

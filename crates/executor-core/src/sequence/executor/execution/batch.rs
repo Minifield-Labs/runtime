@@ -144,7 +144,7 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
                             let mut local = VerificationStatus::default();
                             let slot = apply(b, s, state, row, ops.local(&mut local))?;
                             if let Err(error) = local.check(0) {
-                                ops.status.record(i, error);
+                                ops.status.record(i, error)?;
                             }
                             slot
                         };
@@ -202,7 +202,7 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
                     &mut Some(ops.local(&mut local)),
                 )?;
                 if let Err(error) = local.check(0) {
-                    ops.status.record(to, error);
+                    ops.status.record(to, error)?;
                 }
             }
             if input != normalized {

@@ -451,8 +451,7 @@ impl RowErrors<'_> {
     #[cold]
     pub(super) fn reject_error(&mut self, row: usize, error: ExecutorError) -> Result<()> {
         if let Some(status) = &mut self.0 {
-            status.record(row, error);
-            Ok(())
+            status.record(row, error)
         } else {
             Err(error)
         }

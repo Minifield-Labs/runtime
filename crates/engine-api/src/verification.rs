@@ -27,18 +27,25 @@ impl VerificationStatus {
     }
 
     /// Record only row-local arithmetic errors after validating all operands.
-    pub fn record(&mut self, row: usize, error: ExecutorError) {
+    pub fn record(&mut self, row: usize, error: ExecutorError) -> Result<()> {
         if let Some(rows) = &mut self.independent {
-            rows[row].get_or_insert(error);
+            rows.get_mut(row)
+                .ok_or(ExecutorError::OutOfBounds("invalid independent decode row"))?
+                .get_or_insert(error);
         } else if self.failure.as_ref().is_none_or(|(first, _)| row < *first) {
             self.failure = Some((row, error));
         }
+        Ok(())
     }
 
     /// Validate the independent row or the causal prefix ending there.
     pub fn check(&self, row: usize) -> Result<()> {
         if let Some(rows) = &self.independent {
-            return rows[row].clone().map_or(Ok(()), Err);
+            return rows
+                .get(row)
+                .ok_or(ExecutorError::OutOfBounds("invalid independent decode row"))?
+                .clone()
+                .map_or(Ok(()), Err);
         }
         match &self.failure {
             Some((first, error)) if row >= *first => Err(error.clone()),
@@ -303,5 +310,36 @@ pub trait DecodeBatchOps:
         _status: &mut VerificationStatus,
     ) -> Result<()> {
         self.sigmoid_gate_heads(output, input, gate, heads)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn independent_rows_reject_invalid_indices_without_changing_valid_rows() -> Result<()> {
+        let mut status = VerificationStatus::independent(2);
+        let first = ExecutorError::BackendFailure("first");
+        status.record(0, first.clone())?;
+        for index in [2, usize::MAX] {
+            assert!(matches!(
+                status.record(index, ExecutorError::BackendFailure("invalid")),
+                Err(ExecutorError::OutOfBounds(_))
+            ));
+            assert!(matches!(
+                status.check(index),
+                Err(ExecutorError::OutOfBounds(_))
+            ));
+        }
+        assert_eq!(status.check(0), Err(first));
+        status.check(1)?;
+        let mut empty = VerificationStatus::independent(0);
+        assert!(matches!(
+            empty.record(0, ExecutorError::BackendFailure("invalid")),
+            Err(ExecutorError::OutOfBounds(_))
+        ));
+        assert!(matches!(empty.check(0), Err(ExecutorError::OutOfBounds(_))));
+        Ok(())
     }
 }

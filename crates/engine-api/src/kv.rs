@@ -705,6 +705,22 @@ pub struct KvRead<'a> {
 }
 
 impl KvRead<'_> {
+    /// Ensure a decode read and its pending write name the same single row
+    /// before either operation can mutate a cache or enqueue device work.
+    pub fn validate_decode_row(self, write: KvWrite<'_>) -> Result<()> {
+        if write.rows != 1
+            || self.rows != 1
+            || write.start != self.query_start
+            || write.layer != self.layer
+            || !write.slot.same_slot(self.slot)
+        {
+            return Err(ExecutorError::InvalidArgument(
+                "mismatched packed decode row",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn validate(self, query: Shape, output: Shape, spec: GqaSpec) -> Result<()> {
         self.validate_read(query, output, spec, false)
     }
@@ -791,6 +807,7 @@ pub trait KvOps<B> {
         spec: GqaSpec,
         _status: &mut VerificationStatus,
     ) -> Result<()> {
+        read.validate_decode_row(write)?;
         if write.start > 0 {
             self.kv_append_int8_indirect(&[write], key, value)?;
         } else {

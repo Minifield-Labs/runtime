@@ -932,8 +932,93 @@ fn independent_rows_keep_serial_projection_and_cross_attention() -> minifield_en
     queries.check(1)?;
     assert_eq!(queries.check(2), Err(cross.clone()));
     assert_close(&cpu.read_f32(&out)?, &[0., 1.25, 0.], 0.);
-    rows.record(0, cross);
+    rows.record(0, cross)?;
     assert_eq!(rows.check(0), Err(error));
+    Ok(())
+}
+
+#[test]
+fn independent_rows_validate_packed_pair_before_append() -> minifield_engine_api::Result<()> {
+    use minifield_engine_api::{KvLayout, KvOps, KvOptions, KvPrecision, KvRead, KvWrite};
+    let mut cpu = CpuBackend::new(
+        2,
+        ResourceLimits {
+            max_allocation_bytes: 65536,
+            max_total_bytes: 65536,
+            ..limits()
+        },
+    );
+    let layout = KvLayout::new(64, 2, 1, 64)?;
+    let options = KvOptions {
+        precision: KvPrecision::Int8G64,
+        ..KvOptions::default()
+    };
+    let slot = cpu.reserve(layout, options)?;
+    let other = cpu.reserve(layout, options)?;
+    cpu.resize(&slot, 64)?;
+    cpu.resize(&other, 64)?;
+    let alias = slot.clone();
+    let write = KvWrite {
+        slot: &slot,
+        layer: 0,
+        start: 0,
+        rows: 1,
+        input_offset: 0,
+    };
+    let read = KvRead {
+        slot: &alias,
+        layer: 0,
+        first_visible: 0,
+        query_start: 0,
+        rows: 1,
+        query_offset: 0,
+        output_offset: 0,
+    };
+    let shape = Shape::new(&[2, 64])?;
+    let spec = GqaSpec::new(1, 1, 64)?;
+    let query = cpu.upload_f32(shape, &[1.; 128])?;
+    let key = cpu.upload_f32(shape, &[2.; 128])?;
+    let value = cpu.upload_f32(shape, &[127.; 128])?;
+    let mut out = cpu.upload_f32(shape, &[7.; 128])?;
+    let qkv = [&query, &key, &value];
+    let mut status = VerificationStatus::default();
+    for (w, r) in [
+        (KvWrite { rows: 2, ..write }, read),
+        (write, KvRead { rows: 2, ..read }),
+        (
+            write,
+            KvRead {
+                query_start: 1,
+                ..read
+            },
+        ),
+        (write, KvRead { layer: 1, ..read }),
+        (
+            write,
+            KvRead {
+                slot: &other,
+                ..read
+            },
+        ),
+    ] {
+        assert!(matches!(
+            r.validate_decode_row(w),
+            Err(ExecutorError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            cpu.decode_int8_row(&mut out, qkv, w, r, spec, &mut status),
+            Err(ExecutorError::InvalidArgument(_))
+        ));
+        status.check(0)?;
+        assert!(read.validate(shape, shape, spec).is_err());
+        assert_close(out.as_slice(), &[7.; 128], 0.);
+    }
+    read.validate_decode_row(write)?;
+    cpu.decode_int8_row(&mut out, qkv, write, read, spec, &mut status)?;
+    status.check(0)?;
+    read.validate(shape, shape, spec)?;
+    assert_close(&out.as_slice()[..64], &[127.; 64], 0.);
+    assert_close(&out.as_slice()[64..], &[7.; 64], 0.);
     Ok(())
 }
 

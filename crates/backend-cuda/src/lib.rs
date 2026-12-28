@@ -174,6 +174,7 @@ impl Accounting {
 
 struct ScratchPool {
     buckets: BTreeMap<u64, Vec<bridge::Buffer>>,
+    readback: Option<(u64, bridge::PinnedHost)>,
     total_bytes: u64,
     max_bytes: u64,
 }
@@ -182,6 +183,7 @@ impl ScratchPool {
     fn new(max_total_bytes: u64) -> Self {
         Self {
             buckets: BTreeMap::new(),
+            readback: None,
             total_bytes: 0,
             max_bytes: (max_total_bytes / 4).min(64 << 20),
         }
@@ -204,7 +206,31 @@ impl ScratchPool {
         }
     }
 
+    fn take_readback(&mut self) -> Option<(u64, bridge::PinnedHost)> {
+        let entry = self.readback.take()?;
+        self.total_bytes -= entry.0;
+        Some(entry)
+    }
+
+    fn put_readback(&mut self, capacity: u64, pinned: bridge::PinnedHost) {
+        // Keep at most one pinned destination. Leave at least half the pool
+        // for device scratch, allowing for a host page even on tiny reads.
+        if capacity.max(4096) > self.max_bytes / 2
+            || self.readback.as_ref().is_some_and(|(n, _)| *n >= capacity)
+        {
+            return;
+        }
+        self.take_readback();
+        if capacity <= self.max_bytes - self.total_bytes {
+            self.total_bytes += capacity;
+            self.readback = Some((capacity, pinned));
+        }
+    }
+
     fn evict_to_fit(&mut self, available: u64) {
+        if self.total_bytes > available {
+            self.take_readback();
+        }
         while self.total_bytes > available {
             let Some((&size, _)) = self.buckets.last_key_value() else {
                 break;
@@ -249,6 +275,10 @@ impl Drop for Allocation {
             && let Some(buf) = self.raw.take()
         {
             self.pool.borrow_mut().put(buf, self.bytes);
+        } else if self.bucket == Bucket::Classified(AllocationClass::Weight)
+            && self.accounting.borrow().report.resident_weight_bytes == 0
+        {
+            self.pool.borrow_mut().take_readback();
         }
     }
 }
@@ -258,11 +288,15 @@ impl Drop for Allocation {
 struct ReadbackStaging {
     pinned: bridge::PinnedHost,
     bytes: usize,
+    charge: PendingCharge,
+}
+
+struct PendingCharge {
     reserved: u64,
     accounting: Rc<RefCell<Accounting>>,
 }
 
-impl Drop for ReadbackStaging {
+impl Drop for PendingCharge {
     fn drop(&mut self) {
         self.accounting
             .borrow_mut()
@@ -432,6 +466,47 @@ impl Device {
         self.batch_retained
             .borrow_mut()
             .extend(allocations.iter().cloned());
+    }
+
+    // A readback reserves both the pinned destination and the returned Vec.
+    // Graph control uploads have no result and always own a private pin.
+    fn pinned_staging(&self, bytes: usize, result_bytes: u64) -> Result<ReadbackStaging> {
+        let mut pool = self.pool.borrow_mut();
+        let mut accounting = self.accounting.borrow_mut();
+        let live = accounting.report.total_owned_bytes()?;
+        let available = (self.limits.max_total_bytes - live).saturating_sub(result_bytes);
+        let required = bytes.max(4) as u64;
+        let cached = if result_bytes != 0
+            && pool
+                .readback
+                .as_ref()
+                .is_some_and(|(n, _)| (required..=available).contains(n))
+        {
+            pool.take_readback()
+        } else {
+            None
+        };
+        let capacity = cached.as_ref().map_or(required, |(n, _)| *n);
+        let reserved = accounting.reserve_buffers(
+            Bucket::Pending,
+            &[capacity, result_bytes],
+            &mut pool,
+            self.limits,
+        )?;
+        drop(accounting);
+        let charge = PendingCharge {
+            reserved,
+            accounting: Rc::clone(&self.accounting),
+        };
+        let pinned = match cached {
+            Some((_, pinned)) => pinned,
+            None => self.raw.alloc_pinned(bytes.max(4))?,
+        };
+        Ok(ReadbackStaging {
+            pinned,
+            bytes,
+            charge,
+        })
     }
 
     fn prepare_submission(&self) -> Result<Submission> {

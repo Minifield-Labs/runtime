@@ -513,7 +513,7 @@ impl CudaBackend {
                 0,
             );
         }
-        // The scalar attention fallback addresses each score with a 32-bit index.
+        // The attention fallback addresses each score row with a 32-bit index.
         p(product(rows, key_tokens)?)?;
         let scores = self.new_scratch(Shape::new(&[rows, key_tokens])?)?;
         let words = [
@@ -530,7 +530,7 @@ impl CudaBackend {
             Kernel::Attention,
             &[output, query, key, value, &scores, segments],
             &words,
-            rows,
+            product(rows, 32)?,
         )
     }
 

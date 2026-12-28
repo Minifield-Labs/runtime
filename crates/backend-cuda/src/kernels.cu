@@ -494,7 +494,10 @@ __device__ __forceinline__ void attention_impl(
     const unsigned int* segments,
     Params p
 ) {
-    unsigned int row = blockIdx.x * blockDim.x + threadIdx.x;
+    // Keep the scalar reduction order within a row. Only independent dot
+    // products and output columns are striped across the warp.
+    unsigned int row = blockIdx.x * (blockDim.x / 32u) + threadIdx.x / 32u;
+    unsigned long long lane = threadIdx.x % 32u;
     unsigned int tokens = p.v[0];
     unsigned int heads = p.v[1];
     unsigned int dimension = p.v[2];
@@ -507,14 +510,14 @@ __device__ __forceinline__ void attention_impl(
     bool bidirectional = p.v[6] == 1u;
     AttentionBounds bounds = attention_bounds(token, p);
     if (bidirectional && segments[token] == 0u) {
-        for (unsigned int column = 0u; column < dimension; column++) {
+        for (auto column = lane; column < dimension; column += 32u) {
             out[row * dimension + column] = 0.0f;
         }
         return;
     }
     float scale = rsqrtf(static_cast<float>(dimension));
-    float maximum = cuda_neg_inf();
-    for (unsigned int source = bounds.start; source < bounds.end; source++) {
+    float* row_scores = scores + row * key_tokens;
+    for (auto source = bounds.start + lane; source < bounds.end; source += 32u) {
         if (bidirectional && segments[source] != segments[token]) continue;
         float score = 0.0f;
         const float* q_ptr = query + row * dimension;
@@ -522,23 +525,30 @@ __device__ __forceinline__ void attention_impl(
         for (unsigned int column = 0u; column < dimension; column++) {
             score += q_ptr[column] * k_ptr[column];
         }
-        score *= scale;
-        scores[row * key_tokens + source] = score;
-        maximum = fmaxf(maximum, score);
+        row_scores[source] = score * scale;
     }
+    __syncwarp();
     float denominator = 0.0f;
-    for (unsigned int source = bounds.start; source < bounds.end; source++) {
-        if (bidirectional && segments[source] != segments[token]) continue;
-        float probability = expf(scores[row * key_tokens + source] - maximum);
-        scores[row * key_tokens + source] = probability;
-        denominator += probability;
+    if (lane == 0u) {
+        float maximum = cuda_neg_inf();
+        for (unsigned int source = bounds.start; source < bounds.end; source++) {
+            if (bidirectional && segments[source] != segments[token]) continue;
+            maximum = fmaxf(maximum, row_scores[source]);
+        }
+        for (unsigned int source = bounds.start; source < bounds.end; source++) {
+            if (bidirectional && segments[source] != segments[token]) continue;
+            float probability = expf(row_scores[source] - maximum);
+            row_scores[source] = probability;
+            denominator += probability;
+        }
     }
-    for (unsigned int column = 0u; column < dimension; column++) {
+    __syncwarp();
+    denominator = __shfl_sync(0xffffffffu, denominator, 0);
+    for (auto column = lane; column < dimension; column += 32u) {
         float sum = 0.0f;
         for (unsigned int source = bounds.start; source < bounds.end; source++) {
             if (bidirectional && segments[source] != segments[token]) continue;
-            sum += scores[row * key_tokens + source]
-                * value[(source * kv_heads + kv_head) * dimension + column];
+            sum += row_scores[source] * value[(source * kv_heads + kv_head) * dimension + column];
         }
         out[row * dimension + column] = sum / denominator;
     }

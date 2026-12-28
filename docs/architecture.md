@@ -231,6 +231,8 @@ Specialized plaintext, browser and evaluation hosts can instead use idle executo
 
 ## Execution policy and limits
 
+CUDA attention outside the flash dispatch range uses one warp per query head and position. Lanes share a row of score scratch. They compute separate dot products. One lane computes the softmax weights and their sum, then the warp computes and normalizes separate output columns. The ordered F32 sums, visible source range and segment exclusions are the same for ordinary and graph-controlled dispatch.
+
 `KvOptions` selects causal attention storage independently of weight formats. `SequenceExecutor`, `SequenceClassifier` and `BundleLoadTask` accept it through `new_with_kv_options`. Existing constructors default to `KvPrecision::F32`. A resident graph shares the policy across opens, not the mutable state. Complete encoders and short convolution are unchanged.
 
 `KvPrecision::Int8G64` requires CPU, native Metal or CUDA for causal attention and a head dimension divisible by 64. Each 64-token page stores K and V separately with signed codes and one F16 scale per 64 values per head and row. Attention reads these lossy values directly, accumulating in F32. Each group costs 66 bytes instead of 256 before page padding, allocation granularity and tables. Short contexts can cost more than dense storage. Snapshots and shared prefills pin visible rows. Branches can append into unused space, but a conflicting append or sliding-window wrap that would overwrite pinned rows needs private storage for the live history. Restoring or closing can release unpinned storage once outstanding operations retire.

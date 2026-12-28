@@ -106,6 +106,8 @@ Record the driver, device, requested ordinal, actual reported backend, test coun
 
 For CUDA readback changes, check overlapping readers and abandonment in the native gate. Trace a warmed resident request with `nsys profile --trace=cuda,osrt`. Compare `cuMemHostAlloc` and `cuMemFreeHost` counts with the number and size of DtoH copies. Separate model loading from requests, and check that a smaller read after a large one still returns only the requested values.
 
+For CUDA attention changes, compare the same prefill and decode with the previous release. Include a head width outside flash dispatch, a sliding window longer than a warp, and padded segments. Check the complete score arrays and generated IDs. In the trace, distinguish `attention` from `attention_flash_warp` and report the grid, kernel time and end-to-end wall time separately.
+
 ### Optional CUDA projections and graph replay
 
 On a Linux CUDA host, compare the default kernels with each opt-in mode:

@@ -523,13 +523,15 @@ fn partial_rope_and_sliding_window_gqa_across_head_dimensions() {
     let mut cpu = CpuBackend::new(3, limits());
     let mut gpu = cuda();
 
-    // Test D in {32, 64, 96, 128} with full & 0.5 partial RoPE, and W in {30, 32, 256}.
+    // Exercise full and partial RoPE, including a non-flash window and width
+    // that span multiple warp strides and leave a partial final block.
     for (q_heads, kv_heads, head_dim, rotary_dim, window, prefill) in [
         (8_u32, 4_u32, 32_u32, 32_u32, Some(30_u32), 12_usize),
         (8, 2, 64, 32, Some(30), 34),
         (8, 4, 96, 96, Some(32), 36),
         (16, 4, 128, 64, None, 10),
         (16, 4, 128, 128, Some(256), 10),
+        (3, 1, 66, 32, Some(35), 39),
     ] {
         let q_spec = PackedHeadSpec::new(q_heads, head_dim).expect("qs");
         let kv_spec = PackedHeadSpec::new(kv_heads, head_dim).expect("kvs");
@@ -610,12 +612,16 @@ fn partial_rope_and_sliding_window_gqa_across_head_dimensions() {
 
 #[test]
 #[ignore = "requires real native CUDA device"]
-fn segmented_windows_match_independent_means_on_scalar_and_flash_paths() {
+fn segmented_windows_match_independent_means_on_scratch_and_flash_paths() {
     let mut gpu = cuda();
     let segments = EncoderSegments::new(vec![3, 3, 3, 3, 4, 4, 4, 0]).expect("segments");
     let values = [2.0, 4.0, 12.0, 20.0, 30.0, 60.0, 120.0, f32::NAN];
     let full = [9.5, 9.5, 9.5, 9.5, 70.0, 70.0, 70.0, 0.0];
-    for (dim, kernel) in [(3_u32, "attention"), (32, "attention_flash_warp")] {
+    for (dim, kernel) in [
+        (3_u32, "attention"),
+        (67, "attention"),
+        (32, "attention_flash_warp"),
+    ] {
         let width = dim as usize;
         let query_shape = Shape::new(&[8, 2 * u64::from(dim)]).expect("query shape");
         let kv_shape = Shape::new(&[8, u64::from(dim)]).expect("KV shape");

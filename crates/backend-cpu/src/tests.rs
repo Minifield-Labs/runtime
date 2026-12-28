@@ -2,9 +2,10 @@
 
 use super::{CpuBackend, CpuCompletion};
 use minifield_engine_api::{
-    AllocationClass, CompletionPoll, Conv2dStride2Spec, EncoderOps, EncoderSegments, ExecutorError,
-    FenceRetirement, GqaSpec, InferenceCompletion, InferenceOps, PackedHeadSpec, ResourceLimits,
-    RotarySpec, Shape, TokenIds,
+    AllocationClass, CompletionPoll, Conv2dStride2Spec, DecodeAttentionOps, DecodeBatchOps,
+    DecodeConvOps, DecodeDenseOps, DecodePackedOps, EncoderOps, EncoderSegments, ExecutorError,
+    FenceRetirement, GatedShortConvSpec, GqaSpec, InferenceCompletion, InferenceOps,
+    PackedHeadSpec, ResourceLimits, RotarySpec, Shape, TokenIds, VerificationStatus,
 };
 use std::rc::Rc;
 
@@ -850,4 +851,171 @@ fn rms_norm_add_layer_norm_bias_gate_gelu_silu_and_conv2d() {
         .expect("conv2d dw");
     // (oh=0,ow=0) center tap lands at (ih=0,iw=0): ch0 = 1.0*1.0 + 0.25 = 1.25; ch1 = 10.0*2.0 - 1.0 = 19.0
     assert_close(dw_out.as_slice(), &[1.25, 19.0], 1e-6);
+}
+
+#[test]
+fn verification_dense_and_norm_preserve_first_error_per_token() -> minifield_engine_api::Result<()>
+{
+    let mut cpu = CpuBackend::new(1, limits());
+    let shape = Shape::new(&[2, 4])?;
+    let input = cpu.upload_f32(shape, &[0., 1., 0., 1., 0., 1., 1., 0.])?;
+    let gain = cpu.upload_f32(Shape::new(&[2])?, &[f32::MAX, 1.])?;
+    let heads = PackedHeadSpec::new(2, 2)?;
+    let mut out = cpu.allocate_f32(shape)?;
+    let mut status = VerificationStatus::default();
+    let error = cpu
+        .head_rms_norm(&mut out, &input, &gain, heads, 0.25)
+        .expect_err("head overflow");
+    cpu.verify_head_rms_norm(&mut out, &input, &gain, heads, 0.25, &mut status)?;
+    status.check(0)?;
+    assert_eq!(status.check(1), Err(error.clone()));
+    let normalized = 0.75_f32.sqrt().recip();
+    assert_close(
+        &cpu.read_f32(&out)?[..4],
+        &[0., normalized, 0., normalized],
+        0.,
+    );
+    let weight = cpu.upload_f32(Shape::new(&[1, 4])?, &[0., 0., f32::MAX, 0.])?;
+    let mut scores = cpu.allocate_f32(Shape::new(&[2, 1])?)?;
+    let late = cpu.upload_f32(shape, &[0., 0., 0., 0., 0., 0., 2., 0.])?;
+    cpu.verify_linear(&mut scores, &late, &weight, &mut status)?;
+    assert_eq!(status.check(1), Err(error));
+    let early = cpu.upload_f32(shape, &[0., 0., 2., 0., 0., 0., 0., 0.])?;
+    let first = cpu
+        .linear(&mut scores, &early, &weight)
+        .expect_err("linear overflow");
+    cpu.verify_linear(&mut scores, &early, &weight, &mut status)?;
+    assert_eq!(status.check(0), Err(first.clone()));
+    assert_eq!(status.check(1), Err(first));
+    assert!(matches!(
+        cpu.verify_linear(&mut scores, &early, &gain, &mut status),
+        Err(ExecutorError::InvalidShape(_))
+    ));
+    cpu.linear(&mut scores, &input, &weight)?;
+    assert_close(&cpu.read_f32(&scores)?, &[0., f32::MAX], 0.);
+    Ok(())
+}
+
+#[test]
+fn verification_packed_projection_pair_and_fused_activation() -> minifield_engine_api::Result<()> {
+    let mut cpu = CpuBackend::new(2, limits());
+    let shape = Shape::new(&[2, 128])?;
+    let mut data = [0.; 256];
+    data[1] = 1.;
+    data[128] = 2.;
+    let input = cpu.upload_f32(shape, &data)?;
+    let codes_shape = Shape::new(&[1, 128])?;
+    let codes = cpu.upload_u8_classified(codes_shape, &[1; 128], AllocationClass::Weight)?;
+    let scale = cpu.upload_f32(Shape::new(&[1, 1])?, &[f32::MAX])?;
+    let unit = cpu.upload_f32(Shape::new(&[1, 1])?, &[1.])?;
+    let mut a = cpu.allocate_f32(Shape::new(&[2, 1])?)?;
+    let mut b = cpu.allocate_f32(Shape::new(&[2, 1])?)?;
+    let error = cpu
+        .packed_linear(&mut a, &input, &codes, &scale)
+        .expect_err("packed overflow");
+    let mut status = VerificationStatus::default();
+    cpu.verify_packed_linear(&mut a, &input, &codes, &scale, &mut status)?;
+    status.check(0)?;
+    assert_eq!(status.check(1), Err(error.clone()));
+    assert_eq!(cpu.read_f32(&a)?[0].to_bits(), f32::MAX.to_bits());
+    let mut pair = VerificationStatus::default();
+    cpu.verify_packed_linear_pair(
+        &mut a, &mut b, &input, &codes, &scale, &codes, &unit, &mut pair,
+    )?;
+    pair.check(0)?;
+    assert_eq!(pair.check(1), Err(error));
+    assert_close(&cpu.read_f32(&b)?, &[1., 2.], 0.);
+    let mut fused = VerificationStatus::default();
+    cpu.verify_packed_swiglu_pair(&mut a, &input, &codes, &unit, &codes, &scale, &mut fused)?;
+    fused.check(0)?;
+    assert!(fused.check(1).is_err());
+    let up = cpu.upload_f32(shape, &[f32::MAX; 256])?;
+    for (values, scales) in [(&input, &scale), (&up, &unit)] {
+        let mut down = VerificationStatus::default();
+        let expected = cpu
+            .packed_swiglu_linear(&mut a, &input, values, &codes, scales)
+            .expect_err("down overflow");
+        cpu.verify_packed_swiglu_linear(&mut a, &input, values, &codes, scales, &mut down)?;
+        down.check(0)?;
+        assert_eq!(down.check(1), Err(expected));
+        assert!(cpu.read_f32(&a)?[0] > 0.);
+    }
+    let invalid = cpu.upload_u8_classified(codes_shape, &[128; 128], AllocationClass::Weight)?;
+    assert!(matches!(
+        cpu.verify_packed_linear(&mut a, &input, &invalid, &unit, &mut status),
+        Err(ExecutorError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        cpu.verify_packed_linear(&mut a, &input, &codes, &b, &mut status),
+        Err(ExecutorError::InvalidShape(_))
+    ));
+    // Leave room for all operands, but not the 128-element activation scratch.
+    let _held = cpu.allocate_f32(Shape::new(&[400])?)?;
+    assert!(matches!(
+        cpu.verify_packed_swiglu_linear(&mut a, &input, &up, &codes, &unit, &mut status),
+        Err(ExecutorError::ResourceLimit(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn verification_attention_error_uses_query_row_not_cache_offset() -> minifield_engine_api::Result<()>
+{
+    let mut cpu = CpuBackend::new(3, limits());
+    let spec = GqaSpec::new(2, 1, 2)?;
+    let mut len = 1;
+    let mut keys = cpu.allocate_f32(Shape::new(&[3, 2])?)?;
+    let mut values = cpu.allocate_f32(Shape::new(&[3, 2])?)?;
+    let q = cpu.upload_f32(Shape::new(&[2, 4])?, &[1., 1., 1., 1., 1., 1., 2., 1.])?;
+    let k = cpu.upload_f32(Shape::new(&[2, 2])?, &[0., 0., f32::MAX, 0.])?;
+    let v = cpu.upload_f32(Shape::new(&[2, 2])?, &[2., 4., 6., 8.])?;
+    let mut out = cpu.allocate_f32(Shape::new(&[2, 4])?)?;
+    let mut status = VerificationStatus::default();
+    let error = cpu
+        .causal_gqa(&mut out, &q, &k, &v, &mut keys, &mut values, &mut len, spec)
+        .expect_err("score overflow");
+    cpu.verify_causal_gqa(
+        &mut out,
+        &q,
+        &k,
+        &v,
+        &mut keys,
+        &mut values,
+        &mut len,
+        spec,
+        &mut status,
+    )?;
+    status.check(0)?;
+    assert_eq!(status.check(1), Err(error));
+    assert_close(&cpu.read_f32(&out)?[..4], &[1., 2., 1., 2.], 0.);
+    Ok(())
+}
+
+#[test]
+fn verification_convolution_stages_finite_gates_and_outputs() -> minifield_engine_api::Result<()> {
+    let mut cpu = CpuBackend::new(4, limits());
+    let spec = GatedShortConvSpec::new(1, 2)?;
+    let kernel = cpu.upload_f32(Shape::new(&[1, 2])?, &[1., 1.])?;
+    let mut out = cpu.allocate_f32(Shape::new(&[2, 1])?)?;
+    for (gate, scale) in [(f32::MAX, 1.), (1., f32::MAX)] {
+        let mut history = cpu.allocate_f32(Shape::new(&[1, 1])?)?;
+        let input = cpu.upload_f32(Shape::new(&[2, 3])?, &[1., 2., 3., gate, scale, 2.])?;
+        let mut status = VerificationStatus::default();
+        let error = cpu
+            .gated_short_convolution(&mut out, &input, &kernel, &mut history, spec)
+            .expect_err("convolution overflow");
+        cpu.verify_gated_short_convolution(
+            &mut out,
+            &input,
+            &kernel,
+            &mut history,
+            spec,
+            &mut status,
+        )?;
+        status.check(0)?;
+        assert_eq!(status.check(1), Err(error));
+        assert_eq!(cpu.read_f32(&out)?[0].to_bits(), 6_f32.to_bits());
+        assert!(cpu.read_f32(&history)?[0].is_finite());
+    }
+    Ok(())
 }

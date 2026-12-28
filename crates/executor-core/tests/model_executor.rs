@@ -23,6 +23,9 @@ use minifield_executor_core::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+#[path = "model_executor/verification.rs"]
+mod verification;
+
 const CONFIG: &[u8] = include_bytes!("fixtures/synthetic-hybrid-001-config.json");
 const WEIGHTS: &[u8] = include_bytes!("fixtures/synthetic-hybrid-001-weights.safetensors");
 const BASE: [u32; 8] = [1, 3, 7, 11, 6, 14, 2, 5];
@@ -62,6 +65,15 @@ fn load_with_backend<B: InferenceOps<Buffer = CpuBuffer>>(
     limits: SequenceExecutionLimits,
 ) -> SequenceExecutor<B> {
     let (backend, weights) = load_weights(config, weights, backend);
+    if weights.classes().is_some() {
+        return SequenceExecutor::new_shared(
+            Rc::new(RefCell::new(backend)),
+            weights,
+            limits,
+            SequenceExecutionOptions::default(),
+        )
+        .expect("classifier view");
+    }
     SequenceExecutor::new(backend, weights, limits).expect("executor")
 }
 
@@ -617,6 +629,11 @@ fn assert_score(actual: f32, expected: f64) {
 
 #[derive(Debug, Default)]
 struct DeferredState {
+    gathers: Cell<usize>,
+    projections: RefCell<Vec<Shape>>,
+    mixers: Cell<usize>,
+    fail_allocation: Cell<bool>,
+    poison: Cell<Option<usize>>,
     fence_polls: Cell<u8>,
     readback_polls: Cell<u8>,
     readback_count: Cell<usize>,
@@ -719,7 +736,13 @@ impl InferenceCompletion for DeferredReadback {
             self.pending -= 1;
             CompletionPoll::Pending
         } else {
-            self.inner.poll_step()
+            let mut result = self.inner.poll_step();
+            if let CompletionPoll::Ready(Ok(values)) = &mut result
+                && let Some(index) = self.state.poison.take()
+            {
+                values[index] = f32::NAN;
+            }
+            result
         }
     }
 
@@ -884,6 +907,9 @@ impl InferenceOps for DeferredBackend {
                 "injected page allocation failure",
             ));
         }
+        if self.state.fail_allocation.get() {
+            return Err(ExecutorError::ResourceLimit("injected allocation failure"));
+        }
         self.cpu.allocate_f32_classified(shape, class)
     }
 
@@ -958,6 +984,7 @@ impl InferenceOps for DeferredBackend {
         table: &Self::Buffer,
         ids: TokenIds<'_, Self>,
     ) -> Result<()> {
+        self.state.gathers.set(self.state.gathers.get() + 1);
         self.cpu.gather_rows(
             output,
             table,

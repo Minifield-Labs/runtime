@@ -24,6 +24,7 @@ fn main(
     let tiles = pc.p.w;
     let rows_per_wg = 256u / lanes;
     let i = flat / tiles;
+    if i >= pc.q.y { return; }
     let row0 = (flat - i * tiles) * rows_per_wg;
     let tid = lid.x;
     let group = tid / lanes;

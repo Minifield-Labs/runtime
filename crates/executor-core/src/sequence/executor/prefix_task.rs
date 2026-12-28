@@ -9,6 +9,9 @@ use super::{
     sample_epilogue, scratch::Scratch,
 };
 
+pub(super) const INVALID_SAMPLE: ExecutorError =
+    ExecutorError::BackendFailure("invalid greedy sample or non-finite logits");
+
 enum Phase<B: InferenceOps> {
     New,
     Staged,
@@ -39,7 +42,7 @@ pub(super) enum CopyState {
 pub(super) struct Submission<B: InferenceOps> {
     pub(super) context: Rc<ModelContext<B>>,
     phase: Phase<B>,
-    source: Option<SequencePrefix<B>>,
+    pub(super) source: Option<SequencePrefix<B>>,
     pub(super) staged: Option<PrefixStorage<B>>,
     pub(super) scratch: Scratch<B::Buffer>,
     consumed_sample: Option<Tensor<B>>,
@@ -558,9 +561,7 @@ impl<B: InferenceOps> PrefixTask<B> {
                     ));
                 };
                 if !sample.is_finite() || *sample < 0.0 || sample.fract() != 0.0 {
-                    return Err(ExecutorError::BackendFailure(
-                        "invalid greedy sample or non-finite logits",
-                    ));
+                    return Err(INVALID_SAMPLE);
                 }
                 let state = self
                     .submission

@@ -126,7 +126,7 @@ impl CudaBackend {
             return self.device.launch(
                 Kernel::AttentionFlashReduce,
                 &[output, &partials],
-                &[heads, dimension, splits],
+                &[heads, dimension, kv_heads, 0, 0, splits, 0],
                 [heads, 1, 1],
                 [32, 1, 1],
                 0,

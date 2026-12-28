@@ -1,5 +1,6 @@
 //! Dense operation admission and dispatch.
 
+use super::dispatch::ReductionOrder;
 use super::{
     BufferAccess, ExecutorError, Kernel, MAX_WGS_PER_DIM, OperationKind, RectCopy2d, Result, Shape,
     WgpuBackend, WgpuBuffer, element_groups, flat_grid, gemv_lanes, gemv_tiles, param32, params,
@@ -142,6 +143,16 @@ impl WgpuBackend {
         input: &WgpuBuffer,
         weight: &WgpuBuffer,
     ) -> Result<()> {
+        self.linear_ordered(output, input, weight, ReductionOrder::Ordinary)
+    }
+
+    pub(super) fn linear_ordered(
+        &self,
+        output: &mut WgpuBuffer,
+        input: &WgpuBuffer,
+        weight: &WgpuBuffer,
+        order: ReductionOrder,
+    ) -> Result<()> {
         self.check_operation(OperationKind::Linear)?;
         self.check_f32_buffer(input)?;
         self.check_f32_buffer(weight)?;
@@ -174,14 +185,30 @@ impl WgpuBackend {
         let x = input.wgpu_buffer()?.clone();
         let w = weight.wgpu_buffer()?.clone();
         let destination = output.wgpu_buffer()?.clone();
-        if rows == 1 {
+        if rows == 1 || order == ReductionOrder::Decode {
             // `w4` rebinds the weight as vec4 for 128-bit row loads.
             let lanes = gemv_lanes(output_width);
+            let tiles = gemv_tiles(output_width, lanes);
+            let groups = rows.checked_mul(tiles).ok_or(ExecutorError::Overflow(
+                "linear GEMV workgroup count overflows u64",
+            ))?;
+            let grid = flat_grid(groups)?;
+            // The shader flattens the entire padded grid before checking bounds.
+            param32(u64::from(grid.0) * u64::from(grid.1) * u64::from(grid.2))?;
+            param32(input_shape.element_count()?)?;
+            param32(output_shape.element_count()?)?;
+            param32(weight_shape.element_count()?)?;
             self.device.dispatch(
                 Kernel::Gemv,
                 &[&destination, &x, &w, &w],
-                &params(&[param32(output_width)?, param32(inner)?, param32(lanes)?]),
-                flat_grid(gemv_tiles(output_width, lanes))?,
+                &params(&[
+                    param32(output_width)?,
+                    param32(inner)?,
+                    param32(lanes)?,
+                    param32(tiles)?,
+                    param32(rows)?,
+                ]),
+                grid,
             )
         } else {
             let max = u64::from(MAX_WGS_PER_DIM);

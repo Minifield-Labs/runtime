@@ -1,6 +1,7 @@
 //! The shared layer recorder. Only sequence mixing differs between causal and
 //! complete passes. Activations are indices into the current submission's arena.
 
+use super::verification::Saved;
 use super::{
     ExecutorError, InferenceOps, LayerCache, LayerKind, LayerWeightRole as Role, ModelContext,
     ModelTypedWeights, ModelWeightRole, NormStyle, PrefixStorage, Rc, RectCopy2d, ResolvedWeight,
@@ -11,6 +12,51 @@ use super::{
     storage::overwrite_cache,
 };
 use crate::sequence::work::Pass;
+use minifield_engine_api::{DecodeBatchOps, PackedHeadSpec, VerificationStatus};
+
+// A causal-only backend need not implement any verification kernels. Capture
+// just the qualified operations when constructing a verification recorder.
+macro_rules! decode_ops {
+    ($backend:ident; $($name:ident => $method:ident($($ty:ty),*);)*) => {
+        #[allow(clippy::type_complexity)]
+        pub(super) struct DecodeOps<'a, $backend: InferenceOps> {
+            pub(super) status: &'a mut VerificationStatus,
+            pub(super) saved: &'a mut [Saved],
+            $(pub(super) $name: fn(&$backend, $($ty,)* &mut VerificationStatus) -> Result<()>,)*
+        }
+        impl<'a, $backend: DecodeBatchOps> DecodeOps<'a, $backend> {
+            fn new(status: &'a mut VerificationStatus, saved: &'a mut [Saved]) -> Self {
+                Self { status, saved, $($name: $backend::$method,)* }
+            }
+        }
+    };
+}
+
+decode_ops! { B;
+    linear => verify_linear(&mut B::Buffer, &B::Buffer, &B::Buffer);
+    packed_linear => verify_packed_linear(&mut B::Buffer, &B::Buffer, &B::Buffer, &B::Buffer);
+    packed_linear_pair => verify_packed_linear_pair(&mut B::Buffer, &mut B::Buffer, &B::Buffer, &B::Buffer, &B::Buffer, &B::Buffer, &B::Buffer);
+    packed_swiglu_linear => verify_packed_swiglu_linear(&mut B::Buffer, &B::Buffer, &B::Buffer, &B::Buffer, &B::Buffer);
+    swiglu => verify_swiglu(&mut B::Buffer, &B::Buffer, &B::Buffer);
+    row_rms_norm => verify_row_rms_norm(&mut B::Buffer, &B::Buffer, &B::Buffer, f32);
+    add_row_rms_norm => verify_add_row_rms_norm(&mut B::Buffer, &mut B::Buffer, &B::Buffer, &B::Buffer, &B::Buffer, f32);
+    rms_norm_add => verify_rms_norm_add(&mut B::Buffer, &B::Buffer, &B::Buffer, &B::Buffer, f32);
+    sigmoid_gate_heads => verify_sigmoid_gate_heads(&mut B::Buffer, &B::Buffer, &B::Buffer, PackedHeadSpec);
+    qk_norm_rope => verify_qk_norm_rope(&mut B::Buffer, &mut B::Buffer, &B::Buffer, &B::Buffer, &B::Buffer, &B::Buffer, &[u64], RotarySpec, PackedHeadSpec, f32);
+    split_half_rotary => verify_split_half_rotary(&mut B::Buffer, &B::Buffer, &[u64], RotarySpec);
+    causal_gqa => verify_causal_gqa(&mut B::Buffer, &B::Buffer, &B::Buffer, &B::Buffer, &mut B::Buffer, &mut B::Buffer, &mut u64, GqaSpec);
+    gated_short_convolution => verify_gated_short_convolution(&mut B::Buffer, &B::Buffer, &B::Buffer, &mut B::Buffer, GatedShortConvSpec);
+}
+
+macro_rules! dispatch {
+    ($ops:expr, $backend:ident, $method:ident, $($arg:expr),+ $(,)?) => {
+        match $ops.as_mut() {
+            Some(ops) => (ops.$method)($backend, $($arg,)+ ops.status),
+            None => $backend.$method($($arg),+),
+        }
+    };
+}
+pub(super) use dispatch;
 use minifield_engine_api::{EncoderOps, EncoderSegments, GatedShortConvSpec, GqaSpec, RotarySpec};
 
 pub(crate) const LAYERS_PER_STEP: usize = 4;
@@ -65,6 +111,7 @@ pub(super) struct Recorder<'a, B: InferenceOps> {
     context: Option<&'a ModelContext<B>>,
     scratch: &'a mut Scratch<B::Buffer>,
     mode: Mode<'a, B>,
+    verification: Option<DecodeOps<'a, B>>,
     rows: u64,
 }
 
@@ -106,6 +153,7 @@ pub(crate) fn encode_tokens<B: EncoderOps>(
         backend,
         weights,
         context: None,
+        verification: None,
         scratch,
         mode: Mode::Complete {
             segments,
@@ -139,6 +187,7 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
             weights: &context.weights,
             context: Some(context),
             scratch,
+            verification: None,
             mode: Mode::Causal {
                 layers: &mut state.layers,
                 positions,
@@ -159,9 +208,39 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
             weights: &context.weights,
             context: Some(context),
             scratch,
+            verification: None,
             mode: Mode::Complete { segments, ops },
             rows: segments.ids().len() as u64,
         }
+    }
+
+    pub(super) fn verify(
+        mut self,
+        cursor: &mut Option<LayerCursor>,
+        ids: &[TokenId],
+        status: &'a mut VerificationStatus,
+        saved: &'a mut [Saved],
+    ) -> Result<Option<usize>>
+    where
+        B: DecodeBatchOps,
+    {
+        self.verification = Some(DecodeOps::new(status, saved));
+        let Some(normalized) = self.advance(
+            cursor,
+            Input::Tokens(TokenIds::Host(ids)),
+            true,
+            LAYERS_PER_STEP,
+        )?
+        else {
+            return Ok(None);
+        };
+        let scores = self.project(
+            normalized,
+            shape(self.rows, u64::from(self.weights.output_width()))?,
+            self.weights.output_role(),
+        )?;
+        self.scratch.release(normalized)?;
+        Ok(Some(scores))
     }
 
     fn normalize(
@@ -173,7 +252,15 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
     ) -> Result<usize> {
         let weight = self.weights.buffer_for(role)?;
         compute(self.backend, self.scratch, extent, |b, out, s| {
-            b.row_rms_norm(out, s.buffer(x)?, weight, epsilon)
+            dispatch!(
+                self.verification,
+                b,
+                row_rms_norm,
+                out,
+                s.buffer(x)?,
+                weight,
+                epsilon
+            )
         })
     }
 
@@ -293,7 +380,10 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
                     self.scratch,
                     [extent; 2],
                     |b, sum, normalized, s| {
-                        b.add_row_rms_norm(
+                        dispatch!(
+                            self.verification,
+                            b,
+                            add_row_rms_norm,
                             sum,
                             normalized,
                             s.buffer(residual)?,
@@ -307,7 +397,10 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
             NormStyle::SandwichNorm => {
                 let weight = self.weights.buffer_for(post)?;
                 let sum = compute(self.backend, self.scratch, extent, |b, out, s| {
-                    b.rms_norm_add(
+                    dispatch!(
+                        self.verification,
+                        b,
+                        rms_norm_add,
                         out,
                         s.buffer(residual)?,
                         s.buffer(branch)?,
@@ -326,7 +419,7 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
     fn project(&mut self, input: usize, extent: Shape, role: ModelWeightRole) -> Result<usize> {
         let weight = self.weights.resolve(role)?;
         compute(self.backend, self.scratch, extent, |b, out, s| {
-            linear(b, out, s.buffer(input)?, &weight)
+            linear(b, out, s.buffer(input)?, &weight, &mut self.verification)
         })
     }
 
@@ -353,7 +446,10 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
                             scales: other_scales,
                         },
                     ) if self.weights.role_quant(first) == self.weights.role_quant(second) => {
-                        backend.packed_linear_pair(
+                        dispatch!(
+                            self.verification,
+                            backend,
+                            packed_linear_pair,
                             left,
                             right,
                             input,
@@ -364,8 +460,8 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
                         )
                     }
                     (a, b) => {
-                        linear(backend, left, input, &a)?;
-                        linear(backend, right, input, &b)
+                        linear(backend, left, input, &a, &mut self.verification)?;
+                        linear(backend, right, input, &b, &mut self.verification)
                     }
                 }
             },
@@ -402,14 +498,30 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
                     let history = Rc::get_mut(history).ok_or(ExecutorError::BackendFailure(
                         "shared convolution destination",
                     ))?;
-                    b.gated_short_convolution(out, input, kernel, &mut history.buffer, spec)
+                    dispatch!(
+                        self.verification,
+                        b,
+                        gated_short_convolution,
+                        out,
+                        input,
+                        kernel,
+                        &mut history.buffer,
+                        spec
+                    )
                 }
                 Mode::Complete { segments, ops } => {
                     (ops.convolution)(b, out, input, kernel, segments, spec)
                 }
             }
         })?;
-        self.scratch.release(projection)?;
+        if let Some(ops) = &mut self.verification
+            && self.rows > 1
+            && config.conv_width != Some(1)
+        {
+            ops.saved[index] = Saved::Conv(projection);
+        } else {
+            self.scratch.release(projection)?;
+        }
         let output = self.project(mixed, extent, layer_role(index, Role::ConvOutProjection))?;
         self.scratch.release(mixed)?;
         Ok(output)
@@ -454,6 +566,7 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
                 self.backend,
                 self.scratch,
                 &mut layers[index],
+                (&mut self.verification, index),
                 projected,
                 query_shape,
                 spec,
@@ -472,8 +585,14 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
                 })?
             }
         };
-        for slot in projected {
-            self.scratch.release(slot)?;
+        self.scratch.release(rotated_query)?;
+        if !self
+            .verification
+            .as_ref()
+            .is_some_and(|ops| matches!(ops.saved[index], Saved::Sliding(..)))
+        {
+            self.scratch.release(rotated_key)?;
+            self.scratch.release(value)?;
         }
         if config.attention_gate {
             let head_logits = self.project(
@@ -482,7 +601,10 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
                 layer_role(index, Role::AttentionGate),
             )?;
             let gated = compute(self.backend, self.scratch, query_shape, |b, out, s| {
-                b.sigmoid_gate_heads(
+                dispatch!(
+                    self.verification,
+                    b,
+                    sigmoid_gate_heads,
                     out,
                     s.buffer(attended)?,
                     s.buffer(head_logits)?,
@@ -524,7 +646,10 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
             [query_shape, kv_shape],
             |backend, query_out, key_out, s| {
                 if config.qk_norm {
-                    backend.qk_norm_rope(
+                    dispatch!(
+                        self.verification,
+                        backend,
+                        qk_norm_rope,
                         query_out,
                         key_out,
                         s.buffer(query)?,
@@ -538,8 +663,19 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
                         config.block_norm_epsilon,
                     )
                 } else {
-                    backend.split_half_rotary(query_out, s.buffer(query)?, positions, rope)?;
-                    backend.split_half_rotary(
+                    dispatch!(
+                        self.verification,
+                        backend,
+                        split_half_rotary,
+                        query_out,
+                        s.buffer(query)?,
+                        positions,
+                        rope
+                    )?;
+                    dispatch!(
+                        self.verification,
+                        backend,
+                        split_half_rotary,
                         key_out,
                         s.buffer(key)?,
                         positions,
@@ -605,15 +741,38 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
         let output = match self.weights.resolve(down)? {
             ResolvedWeight::Packed { codes, scales } => {
                 compute(self.backend, self.scratch, hidden, |b, out, s| {
-                    b.packed_swiglu_linear(out, s.buffer(gate)?, s.buffer(up)?, codes, scales)
+                    dispatch!(
+                        self.verification,
+                        b,
+                        packed_swiglu_linear,
+                        out,
+                        s.buffer(gate)?,
+                        s.buffer(up)?,
+                        codes,
+                        scales
+                    )
                 })?
             }
             ResolvedWeight::Dense(weight) => {
                 let activated = compute(self.backend, self.scratch, extent, |b, out, s| {
-                    b.swiglu(out, s.buffer(gate)?, s.buffer(up)?)
+                    dispatch!(
+                        self.verification,
+                        b,
+                        swiglu,
+                        out,
+                        s.buffer(gate)?,
+                        s.buffer(up)?
+                    )
                 })?;
                 let output = compute(self.backend, self.scratch, hidden, |b, out, s| {
-                    b.linear(out, s.buffer(activated)?, weight)
+                    dispatch!(
+                        self.verification,
+                        b,
+                        linear,
+                        out,
+                        s.buffer(activated)?,
+                        weight
+                    )
                 })?;
                 self.scratch.release(activated)?;
                 output
@@ -630,11 +789,22 @@ fn linear<B: InferenceOps>(
     output: &mut B::Buffer,
     input: &B::Buffer,
     weight: &ResolvedWeight<'_, B::Buffer>,
+    verification: &mut Option<DecodeOps<'_, B>>,
 ) -> Result<()> {
     match weight {
-        ResolvedWeight::Dense(weight) => backend.linear(output, input, weight),
+        ResolvedWeight::Dense(weight) => {
+            dispatch!(verification, backend, linear, output, input, weight)
+        }
         ResolvedWeight::Packed { codes, scales } => {
-            backend.packed_linear(output, input, codes, scales)
+            dispatch!(
+                verification,
+                backend,
+                packed_linear,
+                output,
+                input,
+                codes,
+                scales
+            )
         }
     }
 }
@@ -697,6 +867,7 @@ pub(super) fn score<B: InferenceOps>(
         &mut logits.buffer,
         scratch.buffer(last)?,
         &context.weights.resolve(context.weights.output_role())?,
+        &mut None,
     )?;
     if rows > 1 {
         scratch.release(last)?;

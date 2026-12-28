@@ -1,5 +1,6 @@
 //! Attention convolution operation admission and dispatch.
 
+use super::dispatch::ReductionOrder;
 use super::{
     BufferAccess, ExecutorError, GatedShortConvSpec, GqaSpec, Kernel, MAX_WGS_PER_DIM,
     OperationKind, Result, Shape, WgpuBackend, WgpuBuffer, element_groups, flat_grid, param32,
@@ -198,7 +199,6 @@ impl WgpuBackend {
     /// rolling U history. The kernel pair stages `history ∥ (B*V)` in scratch,
     /// convolves depthwise, then assembles the new history in the tail of the
     /// same scratch so every buffer copy stays non-overlapping.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn gated_short_convolution(
         &self,
         output: &mut WgpuBuffer,
@@ -206,6 +206,26 @@ impl WgpuBackend {
         kernel: &WgpuBuffer,
         history: &mut WgpuBuffer,
         spec: GatedShortConvSpec,
+    ) -> Result<()> {
+        self.convolution_ordered(
+            output,
+            projection,
+            kernel,
+            history,
+            spec,
+            ReductionOrder::Ordinary,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn convolution_ordered(
+        &self,
+        output: &mut WgpuBuffer,
+        projection: &WgpuBuffer,
+        kernel: &WgpuBuffer,
+        history: &mut WgpuBuffer,
+        spec: GatedShortConvSpec,
+        order: ReductionOrder,
     ) -> Result<()> {
         self.check_operation(OperationKind::GatedShortConvolution)?;
         self.check_f32_buffer(projection)?;
@@ -325,6 +345,7 @@ impl WgpuBackend {
                     param32(hidden)?,
                     param32(width)?,
                     param32(projection_width)?,
+                    u32::from(order == ReductionOrder::Decode && history_rows > 0),
                 ]),
                 flat_grid(element_groups(token_elems))?,
             )

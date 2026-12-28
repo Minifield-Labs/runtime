@@ -268,6 +268,12 @@ impl Geometry {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum ProjectionOrder {
+    Ordinary,
+    Decode,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Plan {
     Scalar(Kernel),
@@ -300,6 +306,10 @@ impl Plan {
         {
             return Self::Tile8(mode.tiled_kernel(), grid);
         }
+        Self::decode(mode, [tokens, rows, width], gemv_caps)
+    }
+
+    fn decode(mode: Mode, [tokens, rows, width]: [u64; 3], gemv_caps: PipelineCaps) -> Self {
         if gemv_caps.admits_gemv()
             && width % SCALE_GROUP == 0
             && let Some(groups) = gemv_groups(tokens, rows, width)
@@ -313,6 +323,7 @@ impl Plan {
 impl Device {
     pub(crate) fn dispatch_packed(
         &self,
+        order: ProjectionOrder,
         mode: Mode,
         shape: [u64; 3],
         buffers: &[&MetalBuffer],
@@ -321,10 +332,20 @@ impl Device {
         let [tokens, rows, width] = shape;
         // Validation of every tensor, alias and parameter precedes this helper.
         // Limits were queried from these exact pipeline objects at construction.
-        let mma_caps = self.raw.pipeline_caps(mode.mma_kernel())?;
-        let tile8_caps = self.raw.pipeline_caps(mode.tiled_kernel())?;
         let gemv_caps = self.raw.pipeline_caps(mode.gemv_kernel())?;
-        match Plan::select(mode, tokens, rows, width, mma_caps, tile8_caps, gemv_caps) {
+        let plan = match order {
+            ProjectionOrder::Ordinary => Plan::select(
+                mode,
+                tokens,
+                rows,
+                width,
+                self.raw.pipeline_caps(mode.mma_kernel())?,
+                self.raw.pipeline_caps(mode.tiled_kernel())?,
+                gemv_caps,
+            ),
+            ProjectionOrder::Decode => Plan::decode(mode, shape, gemv_caps),
+        };
+        match plan {
             Plan::Scalar(kernel) => self.dispatch(kernel, buffers, words, product(tokens, rows)?),
             Plan::Gemv(kernel, groups) => {
                 self.encode(kernel, buffers, words, Geometry::Gemv(groups))
@@ -374,6 +395,47 @@ mod tests {
             max_threads: 256,
             static_bytes: PAIR_SHARED_BYTES,
             device_threadgroup_bytes: PAIR_SHARED_BYTES,
+        }
+    }
+
+    #[test]
+    fn verification_uses_real_extents_and_honors_gemv_limits() {
+        let limited = PipelineCaps {
+            max_threads: GEMV_THREADS - 1,
+            ..caps()
+        };
+        for mode in [
+            Mode::Single,
+            Mode::InputSwiGlu,
+            Mode::Pair,
+            Mode::PairSwiGlu,
+        ] {
+            for tokens in [1, 7, 8, 9, 16] {
+                for rows in [3, 33, 42030] {
+                    let shape = [tokens, rows, 384];
+                    assert_eq!(
+                        Plan::decode(mode, shape, caps()),
+                        Plan::Gemv(
+                            mode.gemv_kernel(),
+                            [
+                                usize::try_from(rows.div_ceil(16)).expect("grid"),
+                                usize::try_from(tokens).expect("tokens"),
+                                1
+                            ]
+                        )
+                    );
+                    assert_eq!(
+                        Plan::decode(mode, shape, limited),
+                        Plan::Scalar(mode.scalar_kernel())
+                    );
+                }
+            }
+            for shape in [[0, 1, 128], [8, 33, 127], [16, 1, 1 << 28]] {
+                assert_eq!(
+                    Plan::decode(mode, shape, caps()),
+                    Plan::Scalar(mode.scalar_kernel())
+                );
+            }
         }
     }
 

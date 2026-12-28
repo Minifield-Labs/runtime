@@ -188,6 +188,8 @@ For F32 full attention, a single token prefill can group newly written pages int
 
 Specialized plaintext, browser and evaluation hosts can instead use idle executor, classifier or pointer views on a session opened at resident capacity. Their explicit prefixes and completions use `poll_step`, not the stepped session cursor. Don't mix these modes. Greedy plaintext generation can stop after sampling its last output without another append. Choice scoring reads selected columns; cached classification branches from one immutable base.
 
+[Suffix verification](../crates/text-generation/README.md#token-generation-with-suffix-verification) scores a pending input and up to 15 proposed continuations in one causal pass. Only the accepted input prefix is committed. A rejected draft and everything after it stay out of the published history and cache. Restoring a checkpoint doesn't undo the work charged for scoring those rows. Packed causal attention can't isolate errors by row, so generation uses ordinary single-token appends without changing precision. Compare with serial decoding under the same KV precision and prompt boundary.
+
 ## Execution policy and limits
 
 `KvOptions` selects causal attention storage independently of weight formats. `SequenceExecutor`, `SequenceClassifier` and `BundleLoadTask` accept it through `new_with_kv_options`. Existing constructors default to `KvPrecision::F32`. A resident graph shares the policy across opens, not the mutable state. Complete encoders and short convolution are unchanged.

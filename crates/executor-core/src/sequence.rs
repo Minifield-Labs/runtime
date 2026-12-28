@@ -21,7 +21,7 @@ pub use executor::{
     AppendChoiceTask, CachedClassifyTask, ChoiceLogitsTask, ClassifierCacheStats, ForwardOutput,
     ForwardTask, LogitsTask, PrefillChoiceTask, PrefixTask, ScoreTask, SequenceClassifier,
     SequenceExecutionLimits, SequenceExecutionOptions, SequenceExecutor, SequenceLut2Mode,
-    SequenceOutput, SequencePrefix,
+    SequenceOutput, SequencePrefix, VerifiedBatch, VerifyCommit, VerifyReadout, VerifyTask,
 };
 pub use weights::{
     LayerWeightRole, ModelLoadRequest, ModelTypedWeights, ModelWeightLoadTask, ModelWeightPlan,

@@ -9,7 +9,22 @@ description = "Portable greedy plaintext generation over Minifield token executo
 
 [dependencies]
 minifield-engine-api = { path = "../engine-api" }
+minifield-executor-core = { path = "../executor-core" }
 minifield-text-tokenizer = { path = "../text-tokenizer" }
+
+[dev-dependencies]
+minifield-backend-cpu = { path = "../backend-cpu" }
+serde_json = "=1.0.140"
+sha2 = "=0.10.9"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+minifield-backend-wgpu = { path = "../backend-wgpu" }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+minifield-backend-metal = { path = "../backend-metal" }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+minifield-backend-cuda = { path = "../backend-cuda" }
 
 [lints]
 workspace = true

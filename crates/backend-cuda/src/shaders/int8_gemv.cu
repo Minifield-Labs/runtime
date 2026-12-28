@@ -121,7 +121,15 @@ __device__ __forceinline__ void int8_gemv_body(
     float* a, float* b, const int4* x, const float* sx,
     const int4* wa, const float* sa, const int4* wb, const float* sb, Params p
 ) {
-    switch (p.v[0]) {
+    // Verification uses decode arithmetic across all rows, including a short final tile.
+    const unsigned first = 4u * blockIdx.y;
+    const unsigned long long offset = (unsigned long long)first * p.v[1];
+    const unsigned long long group = (unsigned long long)first * (p.v[2] / 128u);
+    a += offset;
+    if (Pair) b += offset;
+    x += group * 8;
+    sx += group;
+    switch (p.v[0] - first) {
         case 1: return int8_gemv_tile<Pair,1>(a,b,x,sx,wa,sa,wb,sb,p);
         case 2: return int8_gemv_tile<Pair,2>(a,b,x,sx,wa,sa,wb,sb,p);
         case 3: return int8_gemv_tile<Pair,3>(a,b,x,sx,wa,sa,wb,sb,p);

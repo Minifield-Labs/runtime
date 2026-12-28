@@ -1,6 +1,6 @@
 // Attention and gated short convolution operations.
 
-use super::{CpuBackend, CpuBuffer};
+use super::{CpuBackend, CpuBuffer, dispatch::RowErrors};
 use minifield_engine_api::{
     Conv2dStride2Spec, ExecutorError, GatedShortConvSpec, GqaSpec, OperationKind, Result, Shape,
 };
@@ -18,6 +18,32 @@ impl CpuBackend {
         value_cache: &mut CpuBuffer,
         cache_len: &mut u64,
         spec: GqaSpec,
+    ) -> Result<()> {
+        self.causal_gqa_with_errors(
+            output,
+            query,
+            key,
+            value,
+            key_cache,
+            value_cache,
+            cache_len,
+            spec,
+            &mut RowErrors::eager(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub(super) fn causal_gqa_with_errors(
+        &self,
+        output: &mut CpuBuffer,
+        query: &CpuBuffer,
+        key: &CpuBuffer,
+        value: &CpuBuffer,
+        key_cache: &mut CpuBuffer,
+        value_cache: &mut CpuBuffer,
+        cache_len: &mut u64,
+        spec: GqaSpec,
+        errors: &mut RowErrors<'_>,
     ) -> Result<()> {
         self.check_operation(OperationKind::GroupedQueryAttention)?;
         self.check_f32_buffer(query)?;
@@ -101,7 +127,7 @@ impl CpuBackend {
                     })?),
                 None => 0,
             };
-            for query_head in 0..query_heads {
+            'heads: for query_head in 0..query_heads {
                 let kv_head = query_head / group_size;
                 let query_start = token
                     .checked_mul(query_width)
@@ -109,7 +135,7 @@ impl CpuBackend {
                     .ok_or(ExecutorError::Overflow("GQA query offset overflows usize"))?;
                 let mut maximum = f32::NEG_INFINITY;
                 for key_index in start..visible {
-                    maximum = maximum.max(Self::gqa_score(
+                    let score = Self::gqa_score(
                         query,
                         key,
                         key_cache,
@@ -120,7 +146,13 @@ impl CpuBackend {
                         kv_width,
                         head_dim,
                         scale,
-                    )?);
+                    );
+                    // Later passes repeat the same dot on immutable operands.
+                    if !score.is_finite() {
+                        errors.reject(token, "GQA score is non-finite")?;
+                        continue 'heads;
+                    }
+                    maximum = maximum.max(score);
                 }
                 let mut denominator = 0.0_f32;
                 for key_index in start..visible {
@@ -135,13 +167,12 @@ impl CpuBackend {
                         kv_width,
                         head_dim,
                         scale,
-                    )?;
+                    );
                     denominator += (score - maximum).exp();
                 }
                 if !denominator.is_finite() || denominator <= 0.0 {
-                    return Err(ExecutorError::BackendFailure(
-                        "GQA softmax denominator is invalid",
-                    ));
+                    errors.reject(token, "GQA softmax denominator is invalid")?;
+                    continue 'heads;
                 }
                 for dimension in 0..head_dim {
                     let mut weighted = 0.0_f32;
@@ -157,7 +188,7 @@ impl CpuBackend {
                             kv_width,
                             head_dim,
                             scale,
-                        )?;
+                        );
                         let probability = (score - maximum).exp() / denominator;
                         let value_at_key = if key_index < initial_len {
                             value_cache.values
@@ -170,7 +201,8 @@ impl CpuBackend {
                         weighted += probability * value_at_key;
                     }
                     if !weighted.is_finite() {
-                        return Err(ExecutorError::BackendFailure("GQA output is non-finite"));
+                        errors.reject(token, "GQA output is non-finite")?;
+                        weighted = 0.;
                     }
                     staged[token * query_width + query_head * head_dim + dimension] = weighted;
                 }
@@ -205,7 +237,7 @@ impl CpuBackend {
         kv_width: usize,
         head_dim: usize,
         scale: f32,
-    ) -> Result<f32> {
+    ) -> f32 {
         let mut dot = 0.0_f32;
         for dimension in 0..head_dim {
             let key_value = if key_index < initial_len {
@@ -215,11 +247,7 @@ impl CpuBackend {
             };
             dot += query.values[query_start + dimension] * key_value;
         }
-        let score = dot * scale;
-        if !score.is_finite() {
-            return Err(ExecutorError::BackendFailure("GQA score is non-finite"));
-        }
-        Ok(score)
+        dot * scale
     }
 
     /// Apply B*V gated short convolution and update its old-to-new rolling U history.
@@ -231,6 +259,26 @@ impl CpuBackend {
         kernel: &CpuBuffer,
         history: &mut CpuBuffer,
         spec: GatedShortConvSpec,
+    ) -> Result<()> {
+        self.gated_short_convolution_with_errors(
+            output,
+            projection,
+            kernel,
+            history,
+            spec,
+            &mut RowErrors::eager(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub(super) fn gated_short_convolution_with_errors(
+        &self,
+        output: &mut CpuBuffer,
+        projection: &CpuBuffer,
+        kernel: &CpuBuffer,
+        history: &mut CpuBuffer,
+        spec: GatedShortConvSpec,
+        errors: &mut RowErrors<'_>,
     ) -> Result<()> {
         self.check_operation(OperationKind::GatedShortConvolution)?;
         self.check_f32_buffer(projection)?;
@@ -289,11 +337,10 @@ impl CpuBackend {
             let token = index / hidden;
             let channel = index - token * hidden;
             let base = token * projection_width + channel;
-            let gate = projection.values[base] * projection.values[base + 2 * hidden];
+            let mut gate = projection.values[base] * projection.values[base + 2 * hidden];
             if !gate.is_finite() {
-                return Err(ExecutorError::BackendFailure(
-                    "short convolution gate product is non-finite",
-                ));
+                errors.reject(token, "short convolution gate product is non-finite")?;
+                gate = 0.;
             }
             *destination = gate;
         }
@@ -318,11 +365,11 @@ impl CpuBackend {
                     };
                     total += kernel.values[channel * width + tap] * u_value;
                 }
-                let result = total * projection.values[token * projection_width + hidden + channel];
+                let mut result =
+                    total * projection.values[token * projection_width + hidden + channel];
                 if !result.is_finite() {
-                    return Err(ExecutorError::BackendFailure(
-                        "short convolution output is non-finite",
-                    ));
+                    errors.reject(token, "short convolution output is non-finite")?;
+                    result = 0.;
                 }
                 produced[token * hidden + channel] = result;
             }

@@ -9,6 +9,20 @@ use super::{
 };
 use minifield_engine_api::{BackendCapabilities, DType, OperationKind as Op};
 
+impl<B: minifield_engine_api::DecodeBatchOps> SequenceExecutor<B> {
+    /// Whether verification can report numerical errors at the first failing
+    /// row. Packed causal KV operations report only whole-batch failures.
+    #[must_use]
+    pub fn supports_batched_verification(&self) -> bool {
+        self.context.kv.precision == crate::KvPrecision::F32
+            || self
+                .config()
+                .layers
+                .iter()
+                .all(|kind| *kind == LayerKind::ShortConv)
+    }
+}
+
 impl<B: InferenceOps> SequenceExecutor<B> {
     pub fn new(
         backend: B,

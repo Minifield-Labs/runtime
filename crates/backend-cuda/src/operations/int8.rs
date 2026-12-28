@@ -25,7 +25,7 @@ pub(super) fn grid(rows: u64, tokens: u64) -> Result<[u32; 3]> {
     if blocks > i32::MAX as u64 || tokens > u64::from(u16::MAX) {
         return Err(ExecutorError::ResourceLimit("CUDA INT8 grid exceeds limit"));
     }
-    Ok([p(blocks)?, 1, 1])
+    Ok([p(blocks)?, p(tokens.div_ceil(4))?, 1])
 }
 
 fn mma_grid(rows: u64, tokens: u64) -> Result<[u32; 3]> {
@@ -39,8 +39,13 @@ fn mma_grid(rows: u64, tokens: u64) -> Result<[u32; 3]> {
     Ok([p(columns)?, p(tiles)?, 1])
 }
 
-pub(super) fn consumer(rows: u64, tokens: u64, pair: bool) -> Result<(Kernel, [u32; 3])> {
-    let (single, paired, extent) = if tokens >= 16 {
+pub(super) fn consumer(
+    rows: u64,
+    tokens: u64,
+    selected: u64,
+    pair: bool,
+) -> Result<(Kernel, [u32; 3])> {
+    let (single, paired, extent) = if selected >= 16 {
         (
             Kernel::Int8LinearMma,
             Kernel::Int8PairMma,
@@ -134,6 +139,14 @@ mod tests {
         }
         assert!(admit(enabled, (9, 0), 4, 384, int, int));
         assert_eq!(grid(17, 4)?, [5, 1, 1]);
+        assert_eq!(
+            consumer(17, 16, 1, true)?,
+            (Kernel::Int8PairDp4a, [5, 4, 1])
+        );
+        assert_eq!(
+            consumer(17, 5, 1, false)?,
+            (Kernel::Int8LinearDp4a, [5, 2, 1])
+        );
         assert!(grid(u64::MAX, 1).is_err());
         assert!(grid(1, 65536).is_err());
         assert!(product(128, u64::MAX).is_err());

@@ -420,9 +420,48 @@ fn assert_packed_launch(before: &CudaGraphStats, after: &CudaGraphStats, capture
     assert_eq!(after.inventory["argmax_rows"], 1);
 }
 
+fn exact_scores(expected: &[f32], got: &[f32]) {
+    close(expected, got);
+    for (i, (a, b)) in expected.iter().zip(got).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "logit {i}");
+    }
+}
+
+fn continue_branch(
+    gpu: &Device,
+    exec: &mut SequenceExecutor<CudaBackend>,
+    direct: &mut SequenceExecutor<CudaBackend>,
+    mut got: SequencePrefix<CudaBackend>,
+    mut expected: SequencePrefix<CudaBackend>,
+    replay: bool,
+) -> minifield_engine_api::Result<()> {
+    for step in 0..=3 {
+        assert_eq!(got.token_history(), expected.token_history());
+        assert_eq!(exec.sampled_token(&got)?, direct.sampled_token(&expected)?);
+        exact_scores(
+            &finish(direct.next_logits(&expected)?),
+            &finish(exec.next_logits(&got)?),
+        );
+        if step == 3 {
+            break;
+        }
+        let prior = gpu.borrow().graph_stats();
+        got = finish(exec.append_argmax(got)?);
+        let after = gpu.borrow().graph_stats();
+        if replay {
+            assert_packed_launch(&prior, &after, step == 0);
+        } else {
+            assert_eager(&prior, &after);
+        }
+        expected = finish(direct.append_argmax(expected)?);
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires native CUDA with graph support"]
-fn paged_kv_declines_graph_and_restores_snapshot_branches() -> minifield_engine_api::Result<()> {
+fn paged_kv_declines_graph_and_restores_verified_branches() -> minifield_engine_api::Result<()> {
+    use minifield_executor_core::VerifyReadout;
     let assets = Assets::geometry(WeightFormat::Int8V1, 64, Some(5), false, None);
     let prompt: Vec<_> = (0..63).map(|i| (i * 17) % 128).collect();
     let options = CudaOptions {
@@ -471,7 +510,7 @@ fn paged_kv_declines_graph_and_restores_snapshot_branches() -> minifield_engine_
             }
             base = finish(direct.append_argmax(base)?);
             assert_eq!(p.token_history(), base.token_history());
-            close(
+            exact_scores(
                 &finish(direct.next_logits(&base)?),
                 &finish(exec.next_logits(&p)?),
             );
@@ -503,7 +542,7 @@ fn paged_kv_declines_graph_and_restores_snapshot_branches() -> minifield_engine_
             // A known-token chunk appends one row at a time, even at the MMA
             // threshold. Compare with separate eager appends from the same base.
             let prior = gpu.borrow().graph_stats();
-            let mut got = finish(exec.append_known(&restored, TokenChunk::all(&ids))?);
+            let got = finish(exec.append_known(&restored, TokenChunk::all(&ids))?);
             assert_eager(&prior, &gpu.borrow().graph_stats());
             let launches = gpu.borrow().dispatch_counts();
             if sm >= (8, 6) {
@@ -516,29 +555,88 @@ fn paged_kv_declines_graph_and_restores_snapshot_branches() -> minifield_engine_
                 let input = TokenChunk::all(std::slice::from_ref(token));
                 expected = finish(direct.append_known(&expected, input)?);
             }
-            for _ in 0..3 {
-                assert_eq!(got.token_history(), expected.token_history());
-                assert_eq!(exec.sampled_token(&got)?, direct.sampled_token(&expected)?);
-                close(
-                    &finish(direct.next_logits(&expected)?),
-                    &finish(exec.next_logits(&got)?),
-                );
-                let prior = gpu.borrow().graph_stats();
-                got = finish(exec.append_argmax(got)?);
-                assert_eager(&prior, &gpu.borrow().graph_stats());
-                expected = finish(direct.append_argmax(expected)?);
-            }
-            assert_eq!(got.token_history(), expected.token_history());
+            // The snapshot still pins the same append-compatible pools.
+            continue_branch(&gpu, exec, direct, got, expected, false)?;
             assert_eq!(snapshot.token_history(), base.token_history());
             assert_eq!(saved, finish(exec.next_logits(&snapshot)?));
         }
-        drop(snapshot);
+
+        // Keep the first greedy sibling live. Every subsequent branch from
+        // the snapshot must detach both pools before writing the same row.
+        let restored = exec.restore_state(&snapshot)?;
+        let original = direct.restore_state(&base)?;
+        let prior = gpu.borrow().graph_stats();
+        let sibling = finish(exec.append_argmax(restored)?);
+        assert_eager(&prior, &gpu.borrow().graph_stats());
+        let other = finish(direct.append_argmax(original)?);
+        let sibling_scores = finish(direct.next_logits(&other)?);
+        assert_eq!(sibling.token_history(), other.token_history());
+        exact_scores(&sibling_scores, &finish(exec.next_logits(&sibling)?));
+
+        let restored = exec.restore_state(&snapshot)?;
+        let original = direct.restore_state(&base)?;
+        let prior = gpu.borrow().graph_stats();
+        let got = finish(exec.append_argmax(restored)?);
+        assert_eager(&prior, &gpu.borrow().graph_stats());
+        let expected = finish(direct.append_argmax(original)?);
+        continue_branch(&gpu, exec, direct, got, expected, replay)?;
+        for (rows, keep) in [(7, 2), (16, 11), (16, 16)] {
+            let ids: Vec<_> = (0..rows).map(|i| (i * 19 + 7) % 128).collect();
+            let restored = exec.restore_state(&snapshot)?;
+            let mut expected = direct.restore_state(&base)?;
+            gpu.borrow().reset_dispatch_counts();
+            let prior = gpu.borrow().graph_stats();
+            let got = if packed {
+                // Packed caches cannot report a row-local numerical failure. Refusal
+                // must be side-effect free, with the same eager branch still usable.
+                assert!(matches!(
+                    exec.verify_tokens(&restored, &ids, VerifyReadout::Scores),
+                    Err(ExecutorError::Unsupported(_))
+                ));
+                assert!(gpu.borrow().dispatch_counts().is_empty());
+                assert_eq!(saved, finish(exec.next_logits(&restored)?));
+                let mut branch = restored;
+                for token in &ids[..keep] {
+                    let input = TokenChunk::all(std::slice::from_ref(token));
+                    branch = finish(exec.append_known(&branch, input)?);
+                    expected = finish(direct.append_known(&expected, input)?);
+                }
+                branch
+            } else {
+                let batch = finish(exec.verify_tokens(&restored, &ids, VerifyReadout::Scores)?);
+                let launches = gpu.borrow().dispatch_counts();
+                if sm >= (8, 6) {
+                    assert!(launches.contains_key("int8_pair_dp4a"));
+                    assert!(launches.contains_key("int8_linear_dp4a"));
+                }
+                assert!(!launches.contains_key("int8_pair_mma"));
+                assert!(!launches.contains_key("int8_linear_mma"));
+                for (i, token) in ids[..keep].iter().enumerate() {
+                    expected = finish(direct.append_known(&expected, TokenChunk::all(&[*token]))?);
+                    exact_scores(&finish(direct.next_logits(&expected)?), batch.scores(i)?);
+                }
+
+                finish(exec.commit_verified(batch, keep)?)
+            };
+            assert_eager(&prior, &gpu.borrow().graph_stats());
+            continue_branch(&gpu, exec, direct, got, expected, replay)?;
+            assert_eq!(snapshot.token_history(), base.token_history());
+            assert_eq!(saved, finish(exec.next_logits(&snapshot)?));
+            assert_eq!(sibling.token_history(), other.token_history());
+            exact_scores(&sibling_scores, &finish(exec.next_logits(&sibling)?));
+        }
+        drop((snapshot, sibling));
         let after = gpu.borrow().graph_stats();
-        let captures = u64::from(replay);
+        // Two original steps, then three steps on each of four private branches.
+        let captures = 5 * u64::from(replay);
+        let hits = 9 * u64::from(replay);
         assert_eq!(after.captures - before.captures, captures);
-        assert_eq!(after.hits - before.hits, captures);
-        assert_eq!(after.launches - before.launches, 2 * captures);
-        assert_eq!(after.control_updates - before.control_updates, 2 * captures);
+        assert_eq!(after.hits - before.hits, hits);
+        assert_eq!(after.launches - before.launches, captures + hits);
+        assert_eq!(
+            after.control_updates - before.control_updates,
+            captures + hits
+        );
         assert_eq!(after.destroyed - before.destroyed, captures);
         assert_eq!(after.live_executables, 0);
         assert!(after.direct_launches > before.direct_launches);

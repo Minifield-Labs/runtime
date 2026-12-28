@@ -29,7 +29,8 @@ impl Default for Sampling {
 }
 
 impl Sampling {
-    pub(crate) fn validate(&self, vocab: usize, max_tokens: u64) -> Result<()> {
+    /// Validate the policy against a token vocabulary and request context before generation.
+    pub fn validate(&self, vocab: usize, max_tokens: u64) -> Result<()> {
         if self.rep_window as u64 > max_tokens {
             return Err(ExecutorError::InvalidArgument(
                 "repetition window exceeds the session context",
@@ -57,9 +58,10 @@ impl Sampling {
         Ok(())
     }
 
-    /// History is chronological, for a single vocabulary (one book or the token stream).
-    /// Do not mutate raw scores: an advancing logits request publishes those exact values.
-    pub(crate) fn sample(
+    /// Sample one score row with chronological history for a single vocabulary.
+    /// Call [`Self::validate`] for the request limits and apply the seed to `rng`
+    /// once at request start. This operation never reseeds or modifies the scores.
+    pub fn sample(
         &self,
         logits: &[f32],
         history: impl DoubleEndedIterator<Item = u32>,
@@ -68,6 +70,12 @@ impl Sampling {
         if logits.is_empty() {
             return Err(ExecutorError::InvalidShape(
                 "cannot sample an empty vocabulary",
+            ));
+        }
+        self.validate_distribution(logits.len())?;
+        if u32::try_from(logits.len()).is_err() {
+            return Err(ExecutorError::InvalidShape(
+                "vocabulary exceeds token ID range",
             ));
         }
         let mut recent = HashSet::new();

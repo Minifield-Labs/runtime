@@ -1,10 +1,21 @@
 //! Packed operation admission and dispatch.
 
+use super::dispatch::ReductionOrder;
 use super::{
     CodeLayout, DType, ExecutorError, Kernel, OperationKind, PackedStreamFormat, Result, Shape,
     TokenIds, WgpuBackend, WgpuBuffer, element_groups, flat_grid, gemv_lanes, gemv_tiles, param32,
     params,
 };
+
+// Verification changes the selector's row count, not the grid or buffer extents.
+impl ReductionOrder {
+    fn projection_rows(self, rows: u64) -> u64 {
+        match self {
+            Self::Ordinary => rows,
+            Self::Decode => 1,
+        }
+    }
+}
 
 impl WgpuBackend {
     /// Validate packed weight operands and return (rows, inner weight width,
@@ -66,13 +77,24 @@ impl WgpuBackend {
     /// Packed linear: input [m, k] times the dequantized weight [n, k]
     /// carried as canonical ternary, NF4, or signed INT8 codes and group-128
     /// scales. Dispatch selects GEMV or a shared-memory GEMM tile.
-    #[allow(clippy::too_many_lines)] // Keep admission and the 3 dispatch parameter layouts together.
     pub fn packed_linear(
         &self,
         output: &mut WgpuBuffer,
         input: &WgpuBuffer,
         codes: &WgpuBuffer,
         scales: &WgpuBuffer,
+    ) -> Result<()> {
+        self.packed_linear_ordered(output, input, codes, scales, ReductionOrder::Ordinary)
+    }
+
+    #[allow(clippy::too_many_lines)] // Keep admission and the 3 dispatch parameter layouts together.
+    pub(super) fn packed_linear_ordered(
+        &self,
+        output: &mut WgpuBuffer,
+        input: &WgpuBuffer,
+        codes: &WgpuBuffer,
+        scales: &WgpuBuffer,
+        order: ReductionOrder,
     ) -> Result<()> {
         self.check_operation(OperationKind::PackedLinear)?;
         self.check_f32_buffer(input)?;
@@ -115,7 +137,8 @@ impl WgpuBackend {
         // Multi-token tiles amortize each decode across the input tile;
         // ternary/NF4 keep their qualified short-row kernels below 96 rows.
         // INT8 uses the 64x32 K16 GEMM baseline for every row count.
-        if rows >= 96 || format == PackedStreamFormat::Int8V1 {
+        let selection_rows = order.projection_rows(rows);
+        if selection_rows >= 96 || format == PackedStreamFormat::Int8V1 {
             let kernel = match format {
                 PackedStreamFormat::Nf4V1 => Kernel::PackedGemmNf4,
                 PackedStreamFormat::Int8V1 => Kernel::PackedGemmInt8,
@@ -138,7 +161,7 @@ impl WgpuBackend {
                 flat_grid(groups)?,
             );
         }
-        if format == PackedStreamFormat::Nf4V1 && rows > 1 {
+        if format == PackedStreamFormat::Nf4V1 && selection_rows > 1 {
             let m_tiles = rows.div_ceil(8);
             let mt_workgroups = m_tiles.checked_mul(tiles).ok_or(ExecutorError::Overflow(
                 "packed linear workgroup count overflows u64",
@@ -177,7 +200,7 @@ impl WgpuBackend {
                 param32(lanes)?,
                 param32(tiles)?,
                 vec_ok,
-                0,
+                param32(rows)?,
                 0,
                 0,
             ]),
@@ -241,7 +264,6 @@ impl WgpuBackend {
     /// computes both output elements, halving dispatches for projection pairs
     /// that share an activation (K/V, gate/up).
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_lines)]
     pub fn packed_linear_pair(
         &self,
         out_a: &mut WgpuBuffer,
@@ -251,6 +273,30 @@ impl WgpuBackend {
         scales_a: &WgpuBuffer,
         codes_b: &WgpuBuffer,
         scales_b: &WgpuBuffer,
+    ) -> Result<()> {
+        self.packed_linear_pair_ordered(
+            out_a,
+            out_b,
+            input,
+            codes_a,
+            scales_a,
+            codes_b,
+            scales_b,
+            ReductionOrder::Ordinary,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub(super) fn packed_linear_pair_ordered(
+        &self,
+        out_a: &mut WgpuBuffer,
+        out_b: &mut WgpuBuffer,
+        input: &WgpuBuffer,
+        codes_a: &WgpuBuffer,
+        scales_a: &WgpuBuffer,
+        codes_b: &WgpuBuffer,
+        scales_b: &WgpuBuffer,
+        order: ReductionOrder,
     ) -> Result<()> {
         self.check_operation(OperationKind::PackedLinearPair)?;
         self.check_f32_buffer(input)?;
@@ -304,7 +350,8 @@ impl WgpuBackend {
         // `x4` rebinds the activation as vec4 for 128-bit loads when the inner
         // dimension is 4-aligned; the kernel flag falls back to scalar reads.
         let vec_ok = u32::from(inner % 4 == 0);
-        if rows >= 96 || format == PackedStreamFormat::Int8V1 {
+        let selection_rows = order.projection_rows(rows);
+        if selection_rows >= 96 || format == PackedStreamFormat::Int8V1 {
             let kernel = match format {
                 PackedStreamFormat::Nf4V1 => Kernel::PackedGemmPairNf4,
                 PackedStreamFormat::Int8V1 => Kernel::PackedGemmPairInt8,
@@ -329,7 +376,7 @@ impl WgpuBackend {
                 flat_grid(groups)?,
             );
         }
-        if format == PackedStreamFormat::Nf4V1 && rows > 1 {
+        if format == PackedStreamFormat::Nf4V1 && selection_rows > 1 {
             let m_tiles = rows.div_ceil(8);
             let mt_workgroups = m_tiles.checked_mul(tiles).ok_or(ExecutorError::Overflow(
                 "packed linear pair workgroup count overflows u64",
@@ -368,7 +415,7 @@ impl WgpuBackend {
                 param32(lanes)?,
                 param32(tiles)?,
                 vec_ok,
-                0,
+                param32(rows)?,
                 0,
                 0,
             ]),
@@ -379,7 +426,6 @@ impl WgpuBackend {
     /// Packed linear over an on-the-fly `SiLU(gate) * up` activation:
     /// ternary, NF4, and signed INT8 decode from codes width. The down projection consumes
     /// the activation without a materialized intermediate tensor.
-    #[allow(clippy::too_many_lines)] // Keep admission and finite dispatch choices together.
     pub fn packed_swiglu_linear(
         &self,
         output: &mut WgpuBuffer,
@@ -387,6 +433,19 @@ impl WgpuBackend {
         up: &WgpuBuffer,
         codes: &WgpuBuffer,
         scales: &WgpuBuffer,
+    ) -> Result<()> {
+        self.packed_swiglu_linear_ordered(output, gate, up, codes, scales, ReductionOrder::Ordinary)
+    }
+
+    #[allow(clippy::too_many_lines)] // Keep admission and finite dispatch choices together.
+    pub(super) fn packed_swiglu_linear_ordered(
+        &self,
+        output: &mut WgpuBuffer,
+        gate: &WgpuBuffer,
+        up: &WgpuBuffer,
+        codes: &WgpuBuffer,
+        scales: &WgpuBuffer,
+        order: ReductionOrder,
     ) -> Result<()> {
         self.check_operation(OperationKind::PackedSwigluLinear)?;
         self.check_f32_buffer(gate)?;
@@ -426,7 +485,8 @@ impl WgpuBackend {
         // `gate4`/`up4` rebind the operands as vec4 when the inner dimension is
         // 4-aligned; the kernel flag falls back to scalar reads.
         let vec_ok = u32::from(inner % 4 == 0);
-        if rows >= 96 || format == PackedStreamFormat::Int8V1 {
+        let selection_rows = order.projection_rows(rows);
+        if selection_rows >= 96 || format == PackedStreamFormat::Int8V1 {
             let kernel = match format {
                 PackedStreamFormat::Nf4V1 => Kernel::PackedSwigluGemmNf4,
                 PackedStreamFormat::Int8V1 => Kernel::PackedSwigluGemmInt8,
@@ -451,7 +511,7 @@ impl WgpuBackend {
                 flat_grid(groups)?,
             );
         }
-        if format == PackedStreamFormat::Nf4V1 && rows > 1 {
+        if format == PackedStreamFormat::Nf4V1 && selection_rows > 1 {
             let m_tiles = rows.div_ceil(8);
             let mt_workgroups = m_tiles.checked_mul(tiles).ok_or(ExecutorError::Overflow(
                 "packed SwiGLU workgroup count overflows u64",
@@ -490,7 +550,7 @@ impl WgpuBackend {
                 param32(lanes)?,
                 param32(tiles)?,
                 vec_ok,
-                0,
+                param32(rows)?,
                 0,
                 0,
             ]),

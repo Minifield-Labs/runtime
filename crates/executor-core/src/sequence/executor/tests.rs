@@ -58,7 +58,7 @@ fn embeddings(ids: &[u32]) -> Vec<f32> {
 }
 
 // Same three-layer hybrid and numerical operands for both token and continuous passes.
-fn hybrid(window: u32) -> SequenceExecutor<CpuBackend> {
+pub(super) fn hybrid(window: u32) -> SequenceExecutor<CpuBackend> {
     with_stack(window, 1)
 }
 
@@ -100,7 +100,7 @@ fn configured_with_limits(
     )
 }
 
-fn stack(
+pub(super) fn stack(
     window: u32,
     repeats: usize,
     dim: u32,
@@ -108,6 +108,10 @@ fn stack(
     kv: crate::KvOptions,
 ) -> SequenceExecutor<CpuBackend> {
     build_stack(window, 3 * repeats, capacity, (3, 4, dim), RESOURCES, kv)
+}
+
+pub(super) fn conv_only() -> SequenceExecutor<CpuBackend> {
+    build_stack(3, 1, 64, (3, 4, 4), RESOURCES, crate::KvOptions::default())
 }
 
 fn build_stack(
@@ -298,7 +302,7 @@ fn dense_asset(plan: &ModelWeightPlan) -> Vec<u8> {
     bytes
 }
 
-fn ready<C: InferenceCompletion>(mut task: C) -> C::Output {
+pub(super) fn ready<C: InferenceCompletion>(mut task: C) -> C::Output {
     for _ in 0..100 {
         if let CompletionPoll::Ready(result) = task.poll_step() {
             assert!(matches!(

@@ -12,6 +12,8 @@ minifield-engine-api = { path = "../engine-api" }
 
 [dev-dependencies]
 minifield-backend-cpu = { path = "../backend-cpu" }
+minifield-executor-core = { path = "../executor-core" }
+serde_json = "=1.0.140"
 
 # The only unsafe operations are the reviewed CUDA Driver/NVRTC FFI bridge and
 # checked pinned-host readback access. Other modules keep the safe-code policy.

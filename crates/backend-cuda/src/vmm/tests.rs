@@ -236,6 +236,36 @@ mod hardware {
 
     #[test]
     #[ignore = "requires isolated CUDA VMM hardware"]
+    fn greedy_graph_packed_pin_rollback_preserves_earlier_batch() -> Result<()> {
+        let gpu = CudaBackend::new(6, LIMITS)?;
+        let a = gpu.reserve_kv(layout()?, OPTIONS)?;
+        let b = gpu.reserve_kv(layout()?, OPTIONS)?;
+        gpu.resize_kv(&a, 65)?;
+        gpu.resize_kv(&b, 2)?;
+        gpu.kv_table(&a, 1)?;
+        let first = gpu
+            .graph_binding(&a, 1, 1)?
+            .ok_or(ExecutorError::WrongBackend)?;
+        let second = gpu
+            .graph_binding(&b, 1, 1)?
+            .ok_or(ExecutorError::WrongBackend)?;
+        gpu.resize_kv(&b, 0)?;
+        let result = gpu.with_kv_pins(|| {
+            first.pin(&gpu)?;
+            second.pin(&gpu)
+        });
+        assert!(result.is_err());
+        assert_eq!(gpu.device.batch_kv.borrow().len(), 1);
+        gpu.resize_kv(&a, 0)?;
+        assert_eq!(gpu.kv_stats(&a)?.physical_bytes, CHUNK);
+        assert_eq!(gpu.kv_stats(&a)?.table_bytes, 24);
+        gpu.device.batch_kv.borrow_mut().clear();
+        assert_eq!(cache(&gpu), 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires isolated CUDA VMM hardware"]
     fn competing_contexts_observe_one_floor() {
         let (left_tx, left_rx) = channel();
         let (right_tx, right_rx) = channel();

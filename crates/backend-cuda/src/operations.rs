@@ -1,13 +1,17 @@
 //! Checked finite CUDA operations.
 
+mod greedy;
+mod int8;
+
 use crate::{
     Bucket, CudaBackend, CudaBuffer, CudaFence, CudaFenceRetirement, CudaReadback, ReadbackStaging,
     encode_words, kernels::Kernel, p, product,
 };
 use minifield_engine_api::{
     AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, Conv2dStride2Spec, DType,
-    ExecutorError, FenceRetirement, GatedShortConvSpec, GqaSpec, InferenceOps, PackedHeadSpec,
-    RectCopy2d, ResourceReport, Result, RotarySpec, Shape, TokenId, TokenIds,
+    ExecutorError, FenceRetirement, GatedShortConvSpec, GqaSpec, GreedyDecision, GreedyStep,
+    InferenceOps, PackedHeadSpec, RectCopy2d, ResourceReport, Result, RotarySpec, Shape, TokenId,
+    TokenIds,
 };
 use std::rc::Rc;
 
@@ -209,12 +213,44 @@ impl CudaBackend {
         tokens: u64,
         rows: u64,
         width: u64,
-        buffers: &[&CudaBuffer],
-        words: &[u32],
+        buffers: [&CudaBuffer; 5],
+        format: Format,
+        fused: bool,
     ) -> Result<()> {
         if tokens == 0 || rows == 0 {
             return Ok(());
         }
+        let info = self.device_info();
+        let words = &[
+            p(tokens)?,
+            p(rows)?,
+            p(width)?,
+            format.id(),
+            u32::from(fused),
+        ];
+        if int8::admit(
+            self.options,
+            (info.compute_major, info.compute_minor),
+            tokens,
+            width,
+            format,
+            format,
+        ) {
+            let (kernel, grid) = int8::consumer(rows, tokens, false)?;
+            let [output, input, codes, scales, up] = buffers;
+            let (bytes, xs) = self.quantize_int8(tokens, width, input, up, fused)?;
+            self.device.launch(
+                kernel,
+                &[output, &bytes, &xs, codes, scales],
+                words,
+                grid,
+                [128, 1, 1],
+                0,
+            )?;
+            self.device.int8_scratch.replace(Some((bytes, xs)));
+            return Ok(());
+        }
+        let buffers = &buffers;
         if tokens >= 8 && width % 128 == 0 {
             return self.device.launch(
                 Kernel::PackedLinearMma,
@@ -254,12 +290,45 @@ impl CudaBackend {
         tokens: u64,
         rows: u64,
         width: u64,
-        buffers: &[&CudaBuffer],
-        words: &[u32],
+        buffers: [&CudaBuffer; 7],
+        formats: [Format; 2],
+        fused: bool,
     ) -> Result<()> {
         if tokens == 0 || rows == 0 {
             return Ok(());
         }
+        let info = self.device_info();
+        let words = &[
+            p(tokens)?,
+            p(rows)?,
+            p(width)?,
+            formats[0].id(),
+            formats[1].id(),
+            u32::from(fused),
+        ];
+        if int8::admit(
+            self.options,
+            (info.compute_major, info.compute_minor),
+            tokens,
+            width,
+            formats[0],
+            formats[1],
+        ) {
+            let (kernel, grid) = int8::consumer(rows, tokens, true)?;
+            let [output, other, input, ca, sa, cb, sb] = buffers;
+            let (bytes, xs) = self.quantize_int8(tokens, width, input, input, false)?;
+            self.device.launch(
+                kernel,
+                &[output, other, &bytes, &xs, ca, sa, cb, sb],
+                words,
+                grid,
+                [128, 1, 1],
+                0,
+            )?;
+            self.device.int8_scratch.replace(Some((bytes, xs)));
+            return Ok(());
+        }
+        let buffers = &buffers;
         if tokens >= 8 && width % 128 == 0 {
             return self.device.launch(
                 Kernel::PackedPairMma,
@@ -415,7 +484,7 @@ impl CudaBackend {
     fn stage_rotary_table(
         &self,
         tokens: u64,
-        positions: &[u64],
+        positions: impl Iterator<Item = u64>,
         spec: RotarySpec,
     ) -> Result<CudaBuffer> {
         let half = u64::from(spec.heads().head_dim() / 2);
@@ -432,7 +501,7 @@ impl CudaBackend {
         let rotary_half = spec.rotary_dim() / 2;
         let half_usize = usize::try_from(half)
             .map_err(|_| ExecutorError::ResourceLimit("CUDA rotary half exceeds address space"))?;
-        for (token, &position) in positions.iter().enumerate() {
+        for (token, position) in positions.enumerate() {
             #[allow(clippy::cast_precision_loss)]
             let position_f32 = position as f32;
             if !position_f32.is_finite() {
@@ -482,6 +551,14 @@ impl CudaBackend {
         let width = s.dim(1)?;
         self.output(output, Shape::new(&[rows])?)?;
         Self::distinct(output, &[input])?;
+        if self.graph_control().is_some() {
+            if rows != 1 || mask.is_some() {
+                return Err(ExecutorError::InvalidArgument(
+                    "CUDA graph requires unmasked single-row argmax",
+                ));
+            }
+            self.graph_sample(output)?;
+        }
         let staged_mask = if let Some(mask) = mask {
             if u64::try_from(mask.len())
                 .map_err(|_| ExecutorError::Overflow("CUDA mask count overflows"))?
@@ -562,6 +639,18 @@ impl InferenceOps for CudaBackend {
         Some(self)
     }
 
+    fn try_greedy_step<F>(
+        &mut self,
+        step: GreedyStep<'_>,
+        sampled: &mut Self::Buffer,
+        record: F,
+    ) -> Result<GreedyDecision>
+    where
+        F: FnOnce(&mut Self, &mut Self::Buffer) -> Result<()>,
+    {
+        self.graph_step(step, sampled, record)
+    }
+
     fn identity(&self) -> BackendIdentity {
         self.device.identity.get()
     }
@@ -597,11 +686,14 @@ impl InferenceOps for CudaBackend {
     }
 
     fn advance_generation(&mut self) -> Result<()> {
+        self.device.reject_trace()?;
         let mut identity = self.identity();
         identity.generation = identity
             .generation
             .checked_add(1)
             .ok_or(ExecutorError::Overflow("CUDA generation exhausted"))?;
+        self.device.invalidate_graph();
+        self.device.int8_scratch.take();
         self.device.identity.set(identity);
         Ok(())
     }
@@ -696,6 +788,7 @@ impl InferenceOps for CudaBackend {
     }
 
     fn copy(&self, output: &mut CudaBuffer, input: &CudaBuffer) -> Result<()> {
+        self.device.reject_trace()?;
         self.check(input, input.descriptor.layout.dtype())?;
         self.check(output, input.descriptor.layout.dtype())?;
         if Self::shape(input) != Self::shape(output) {
@@ -772,6 +865,16 @@ impl InferenceOps for CudaBackend {
         Self::distinct(output, &[table])?;
         let selectors = self.ids(&ids, o.dim(0)?, s.dim(0)?)?;
         Self::distinct(output, &[selectors.buffer()])?;
+        if let Some(control) = self.graph_control() {
+            self.graph_sample(selectors.buffer())?;
+            p(s.element_count()?)?;
+            return self.device.dispatch(
+                Kernel::GreedyGather,
+                &[output, table, &control],
+                &[1, p(s.dim(1)?)?, p(s.dim(0)?)?],
+                o.element_count()?,
+            );
+        }
         self.device.dispatch(
             Kernel::Gather,
             &[output, table, selectors.buffer()],
@@ -833,6 +936,16 @@ impl InferenceOps for CudaBackend {
         Self::distinct(output, &[codes, scales])?;
         let selectors = self.ids(&ids, o.dim(0)?, rows)?;
         Self::distinct(output, &[selectors.buffer()])?;
+        if let Some(control) = self.graph_control() {
+            self.graph_sample(selectors.buffer())?;
+            p(Self::shape(codes).element_count()?)?;
+            return self.device.dispatch(
+                Kernel::GreedyPackedGather,
+                &[output, codes, scales, &control],
+                &[1, p(width)?, p(rows)?, format.id()],
+                Self::shape(codes).dim(1)?,
+            );
+        }
         self.device.dispatch(
             Kernel::PackedGather,
             &[output, codes, scales, selectors.buffer()],
@@ -853,8 +966,9 @@ impl InferenceOps for CudaBackend {
             tokens,
             rows,
             width,
-            &[output, input, codes, scales, input],
-            &[p(tokens)?, p(rows)?, p(width)?, format.id(), 0],
+            [output, input, codes, scales, input],
+            format,
+            false,
         )
     }
 
@@ -881,15 +995,9 @@ impl InferenceOps for CudaBackend {
             tokens,
             rows,
             width,
-            &[out_a, out_b, input, ca, sa, cb, sb],
-            &[
-                p(tokens)?,
-                p(rows)?,
-                p(width)?,
-                format_a.id(),
-                other.3.id(),
-                0,
-            ],
+            [out_a, out_b, input, ca, sa, cb, sb],
+            [format_a, other.3],
+            false,
         )
     }
 
@@ -911,8 +1019,9 @@ impl InferenceOps for CudaBackend {
             tokens,
             rows,
             width,
-            &[output, gate, codes, scales, up],
-            &[p(tokens)?, p(rows)?, p(width)?, format.id(), 1],
+            [output, gate, codes, scales, up],
+            format,
+            true,
         )
     }
 
@@ -937,15 +1046,9 @@ impl InferenceOps for CudaBackend {
             tokens,
             rows,
             width,
-            &[output, output, input, ca, sa, cb, sb],
-            &[
-                p(tokens)?,
-                p(rows)?,
-                p(width)?,
-                format_a.id(),
-                format_b.id(),
-                1,
-            ],
+            [output, output, input, ca, sa, cb, sb],
+            [format_a, format_b],
+            true,
         )
     }
 
@@ -1046,7 +1149,6 @@ impl InferenceOps for CudaBackend {
         if tokens == 0 {
             return Ok(());
         }
-        let staged = self.stage_rotary_table(tokens, positions, rope)?;
         let total_heads = u64::from(rope.heads().heads()) + u64::from(key_heads.heads());
         let head_dim = rope.heads().head_dim();
         let words = [
@@ -1056,18 +1158,49 @@ impl InferenceOps for CudaBackend {
             head_dim,
             epsilon.to_bits(),
         ];
+        if let Some(control) = self.graph_control() {
+            p(Self::shape(query).element_count()?)?;
+            p(Self::shape(key).element_count()?)?;
+            let (table, capacity) = self.greedy_rotary_table(positions, rope)?;
+            let buffers: [&CudaBuffer; 8] = [
+                &*query_out,
+                &*key_out,
+                query,
+                key,
+                query_weight,
+                key_weight,
+                &table,
+                &control,
+            ];
+            let params = [1, words[1], words[2], head_dim, epsilon.to_bits(), capacity];
+            if matches!(head_dim, 32 | 64 | 96 | 128) {
+                return self.device.launch(
+                    Kernel::GreedyQkNormRopeWarp,
+                    &buffers,
+                    &params,
+                    [p(total_heads)?, 1, 1],
+                    [32, 1, 1],
+                    0,
+                );
+            }
+            return self
+                .device
+                .dispatch(Kernel::GreedyQkNormRope, &buffers, &params, total_heads);
+        }
+        let staged = self.stage_rotary_table(tokens, positions.iter().copied(), rope)?;
+        let buffers = [
+            &*query_out,
+            &*key_out,
+            query,
+            key,
+            query_weight,
+            key_weight,
+            &staged,
+        ];
         if matches!(head_dim, 32 | 64 | 96 | 128) {
             return self.device.launch(
                 Kernel::QkNormRopeWarp,
-                &[
-                    query_out,
-                    key_out,
-                    query,
-                    key,
-                    query_weight,
-                    key_weight,
-                    &staged,
-                ],
+                &buffers,
                 &words,
                 [p(total_heads)?, p(tokens)?, 1],
                 [32, 1, 1],
@@ -1076,15 +1209,7 @@ impl InferenceOps for CudaBackend {
         }
         self.device.dispatch(
             Kernel::QkNormRope,
-            &[
-                query_out,
-                key_out,
-                query,
-                key,
-                query_weight,
-                key_weight,
-                &staged,
-            ],
+            &buffers,
             &words,
             product(tokens, total_heads)?,
         )
@@ -1223,7 +1348,18 @@ impl InferenceOps for CudaBackend {
         if tokens == 0 {
             return Ok(());
         }
-        let staged = self.stage_rotary_table(tokens, positions, spec)?;
+        if let Some(control) = self.graph_control() {
+            p(Self::shape(input).element_count()?)?;
+            let (table, capacity) = self.greedy_rotary_table(positions, spec)?;
+            let heads = spec.heads();
+            return self.device.dispatch(
+                Kernel::GreedyRotary,
+                &[output, input, &table, &control],
+                &[1, heads.heads(), heads.head_dim(), capacity],
+                product(u64::from(heads.heads()), u64::from(heads.head_dim() / 2))?,
+            );
+        }
+        let staged = self.stage_rotary_table(tokens, positions.iter().copied(), spec)?;
         self.device.dispatch(
             Kernel::Rotary,
             &[output, input, &staged],
@@ -1279,6 +1415,26 @@ impl InferenceOps for CudaBackend {
         Self::distinct(key_cache, &[query, key, value, value_cache])?;
         Self::distinct(value_cache, &[query, key, value])?;
         if tokens == 0 {
+            return Ok(());
+        }
+        if let Some(control) = self.graph_control() {
+            if tokens != 1 {
+                return Err(ExecutorError::InvalidShape(
+                    "CUDA graph requires one KV row",
+                ));
+            }
+            self.greedy_attention(
+                output,
+                query,
+                key,
+                value,
+                key_cache,
+                value_cache,
+                &control,
+                *cache_len,
+                spec,
+            )?;
+            *cache_len = total;
             return Ok(());
         }
         self.copy_rect_2d(

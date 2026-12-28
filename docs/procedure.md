@@ -89,6 +89,36 @@ done
 
 Record the driver, device, requested ordinal, actual reported backend, test count and exit statuses. Require eight finite scores per run, a nonconstant CPU result, equal first argmax and `abs(gpu - cpu) <= 2e-5 + 2e-5 * abs(cpu)` per score. Repeat with `--backend cuda:9999`: require failure, a diagnostic on stderr and no prediction on stdout. The telemetry opt-out applies only to the standalone binary.
 
+### Optional CUDA projections and graph replay
+
+On a Linux CUDA host, compare the default kernels with each opt-in mode:
+
+```sh
+for mode in dp4a mma graph combined; do
+  cargo +1.89.0 run --locked --release -p minifield-backend-cuda --example cuda_ampere -- \
+    --compare "$mode" --warmups 2 --cycles 7 --prompt 128 --steps 16
+done
+cargo +1.89.0 test --locked -p minifield-backend-cuda --test parity greedy:: -- \
+  --ignored --nocapture --test-threads=1
+```
+
+`CudaOptions::int8_decode` selects DP4A for one to four rows on `sm_86` or newer. `int8_prefill` selects signed MMA for at least 16 rows on `sm_80` or newer. Both quantize activations for eligible group-128 INT8 projections and can change near ties. Inspect actual dispatches, not just the requested mode. These switches and `decode_graph` default off, independently of the server's KV precision.
+
+`graph` and `combined` use F32 copy-on-write attention pages. Require eager fallback with no captures or replays and `model.timed=false`. Don't report fallback timing as graph throughput. The `greedy::` hardware tests also cover stable storage, the dense split-K boundary, static allocation and snapshot branches.
+
+For packed replay, use a Linux RTX A4000 with CUDA virtual memory support. Compare the same synthetic short convolution, full attention and sliding attention model with `Int8G64` KV in both arms. Only `decode_graph` changes.
+
+```sh
+for steps in 65 80; do
+  cargo +1.89.0 run --locked --release -p minifield-backend-cuda --example cuda_ampere -- \
+    --compare packed --warmups 2 --cycles 5 --steps "$steps" || exit 1
+done
+```
+
+Each invocation prints one JSON object. With automatic prompts of 910 and 890 tokens respectively, decode crosses a 32-token window boundary and one 2 MiB increase in full-cache backing. In `model.correctness`, check every generated token and every finite vocabulary score for exact equality. Step numbers start at one. Require captures on the first step and at the observed increase, one graph launch and control update per step, hits on all other steps and no direct launches in the replay arm. An eager fallback doesn't qualify.
+
+`model.warmup` and `model.pairs` alternate arm order with fresh sessions. `decode_s` measures completed decode only, including capture and growth but excluding prefill and score inspection. Report the median and spread of `steps / decode_s` and the median paired packed/default throughput ratio from `model.summary`. The separate steady rates omit the same two capture steps from both arms. No speed threshold applies.
+
 ## Four measurements
 
 **Encoding conformance:** known bytes, layout order, scale rounding, codebook values, reserved codes, dimensions, malformed headers. Use hand-defined fixtures and independently decoded values.

@@ -1,5 +1,7 @@
 //! Shared staged submission and causal prefix publication.
 
+use minifield_engine_api::GreedyDecision;
+
 use super::{
     CompletionPoll, ExecutorError, FenceRetirement, InferenceCompletion, InferenceOps, LayerCache,
     ModelContext, PrefixStorage, Rc, Result, SequencePrefix, Tensor, TokenId, TokenIds,
@@ -76,17 +78,33 @@ impl<B: InferenceOps> Submission<B> {
         };
         self.context.validate_prefix(&source)?;
         if copy == CopyState::Argmax
+            && rows == 1
             && source.storage.layers.iter().all(|layer| match layer {
                 LayerCache::Conv { history } => Rc::strong_count(history) == 1,
                 LayerCache::Attention { .. } => true,
-                // A packed append must stage a fresh range reservation.
-                LayerCache::Packed(_) => false,
+                LayerCache::Packed(layer) => layer.exclusive_append(),
             })
         {
             // The owned greedy path alone may reuse storage, and only if no
             // snapshot, sibling task or other view can observe those writes.
             match Rc::try_unwrap(source.storage) {
                 Ok(mut state) => {
+                    if self.context.kv.precision == crate::KvPrecision::Int8G64 {
+                        let backend = self.context.borrow_backend()?;
+                        let mut groups = super::kv::Groups::new();
+                        for (layer, &kind) in
+                            state.layers.iter_mut().zip(&self.context.config().layers)
+                        {
+                            if let LayerCache::Packed(prior) = layer {
+                                *prior = groups.stage_exclusive(
+                                    &self.context,
+                                    &*backend,
+                                    kind,
+                                    prior,
+                                )?;
+                            }
+                        }
+                    }
                     if state
                         .next_logits
                         .as_ref()
@@ -461,6 +479,27 @@ impl<B: InferenceOps> PrefixTask<B> {
                 }
             }
             Action::Argmax => {
+                if task.source.is_none() && self.mask.is_none() && !state.continuous {
+                    match super::greedy::try_step(
+                        &task.context,
+                        &mut *backend,
+                        state,
+                        &mut task.scratch,
+                    )? {
+                        GreedyDecision::Rejected(error) => {
+                            // Exclusive prepare didn't copy anything and the
+                            // backend never enqueued work. A retirement fence
+                            // could itself fail the same admission limit.
+                            task.phase = Phase::Staged;
+                            return Err(error);
+                        }
+                        GreedyDecision::Declined => {}
+                        GreedyDecision::Recorded | GreedyDecision::Replayed => {
+                            drop(backend);
+                            return task.submit();
+                        }
+                    }
+                }
                 let (token, sample) = if let Some(source) = &task.source {
                     (source.storage.sampled_id, source.storage.sampled.as_ref())
                 } else {

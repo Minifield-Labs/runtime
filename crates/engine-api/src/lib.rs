@@ -13,6 +13,7 @@ mod assets;
 mod backend;
 mod encoder;
 mod error;
+mod greedy;
 mod inference;
 mod kv;
 mod resources;
@@ -31,6 +32,7 @@ pub use backend::{
 };
 pub use encoder::{EncoderOps, EncoderSegments};
 pub use error::{ExecutorError, Result};
+pub use greedy::{GreedyDecision, GreedyStep};
 pub use inference::{InferenceOps, TokenIds};
 pub use kv::{
     KV_GROUP_SIZE, KV_PAGE_ROWS, KvBacking, KvLayout, KvOffsets, KvOps, KvOptions, KvPrecision,

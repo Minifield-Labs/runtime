@@ -279,7 +279,7 @@ extern "C" __global__ void rms_norm_add_warp(
 // Params: [tokens, q_heads, kv_heads, head_dim, epsilon_bits].
 // Grid: (q_heads + kv_heads, tokens, 1), Block: (32, 1, 1).
 // Zero SMEM, zero barriers for D in {32, 64, 96, 128} with full & partial zero-tail RoPE.
-extern "C" __global__ void qk_norm_rope_warp(
+__device__ __forceinline__ void qk_norm_rope_warp_impl(
     float* query_out,
     float* key_out,
     const float* query,
@@ -287,9 +287,9 @@ extern "C" __global__ void qk_norm_rope_warp(
     const float* q_weight,
     const float* k_weight,
     const float* table,
+    unsigned int table_rows,
     Params p
 ) {
-    unsigned int tokens = p.v[0];
     unsigned int q_heads = p.v[1];
     unsigned int kv_heads = p.v[2];
     unsigned int head_dim = p.v[3];
@@ -307,7 +307,7 @@ extern "C" __global__ void qk_norm_rope_warp(
 
     unsigned int half_dim = head_dim >> 1;
     unsigned int table_base = token * half_dim;
-    unsigned int sin_offset = tokens * half_dim;
+    unsigned int sin_offset = table_rows * half_dim;
 
     if (head_dim == 64u) {
         float x0 = row_in[lane];
@@ -380,6 +380,19 @@ extern "C" __global__ void qk_norm_rope_warp(
         row_out[lane + 32u] = n0b * cb - n1b * sb;
         row_out[lane + 96u] = n1b * cb + n0b * sb;
     }
+}
+
+extern "C" __global__ void qk_norm_rope_warp(
+    float* query_out,
+    float* key_out,
+    const float* query,
+    const float* key,
+    const float* q_weight,
+    const float* k_weight,
+    const float* table,
+    Params p
+) {
+    qk_norm_rope_warp_impl(query_out, key_out, query, key, q_weight, k_weight, table, p.v[0], p);
 }
 
 // Params: [hidden, width]. Fused T=1 in-place causal gated short-conv + history shift.

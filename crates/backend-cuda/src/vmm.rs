@@ -1,6 +1,6 @@
 //! CUDA packed-cache backing. VA is reserved at slot creation; only physical
 //! mappings and the immutable device page table enter the resource ledger.
-use crate::{Accounting, Bucket, CudaBackend, CudaBuffer, bridge};
+use crate::{Accounting, Bucket, CudaBackend, CudaBuffer, Device, bridge};
 use minifield_engine_api::{
     AllocationClass, DType, ExecutorError, KvBacking, KvLayout, KvOptions, KvSlot, KvStats, Result,
     Shape,
@@ -206,6 +206,7 @@ impl CudaBackend {
         options: KvOptions,
         enable: bool,
     ) -> Result<KvSlot> {
+        self.device.reject_trace()?;
         options.validate_packed()?;
         let memory = self
             .device
@@ -232,6 +233,8 @@ impl CudaBackend {
     }
 
     pub(crate) fn kv_storage<'a>(&self, slot: &'a KvSlot) -> Result<&'a Rc<Storage>> {
+        // Recording may use only the tables pinned before entering the trace.
+        self.device.reject_trace()?;
         let lease = self.device.lease.with_identity(self.device.identity.get());
         let storage = slot.storage::<Rc<Storage>>(&lease)?;
         let state = storage.state.borrow();
@@ -280,6 +283,99 @@ impl CudaBackend {
     }
 }
 
+/// A VA owner can eventually reuse a host address, but not the allocation ID
+/// of the immutable device table retained by a live executable.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) struct GraphKey {
+    pub storage: usize,
+    pub layout: KvLayout,
+    pub table: u64,
+    pub physical: u64,
+}
+
+/// The authority must be the exact reference stored inside the borrowed slot.
+/// Neither the slot nor its storage is kept in the executable.
+pub(super) struct GraphBinding<'a> {
+    pub slot: &'a KvSlot,
+    pub storage: &'a Rc<Storage>,
+    pub key: GraphKey,
+}
+
+impl GraphBinding<'_> {
+    /// Retain the entire observed mapping through this submission's retirement.
+    pub fn pin(&self, gpu: &CudaBackend) -> Result<()> {
+        let mut state = self.storage.state.borrow_mut();
+        if state.physical != self.key.physical
+            || state.table.as_ref().map(|t| t.descriptor.allocation) != Some(self.key.table)
+        {
+            return Err(ExecutorError::BackendFailure(
+                "CUDA KV graph binding changed",
+            ));
+        }
+        gpu.pin_mapping(self.storage, &mut state, self.key.physical)
+    }
+
+    /// Borrow the pinned allocation for node recording without uploading descriptors.
+    pub fn table(&self) -> Result<CudaBuffer> {
+        self.storage.state.borrow().table_handle()
+    }
+}
+
+impl State {
+    fn table_handle(&self) -> Result<CudaBuffer> {
+        let table = self
+            .table
+            .as_ref()
+            .ok_or(ExecutorError::BackendFailure("missing CUDA KV page table"))?;
+        Ok(CudaBuffer {
+            graph: None,
+            descriptor: table.descriptor,
+            lease: table.lease.clone(),
+            allocation: Rc::clone(&table.allocation),
+        })
+    }
+}
+
+impl CudaBackend {
+    /// Snapshot only after growth and reap. A valid static pool stays eager.
+    pub(super) fn graph_binding<'a>(
+        &self,
+        slot: &'a KvSlot,
+        first: u32,
+        position: u32,
+    ) -> Result<Option<GraphBinding<'a>>> {
+        let storage = self.kv_storage(slot)?;
+        let state = storage.state.borrow();
+        let required = (position + 1).min(state.layout.capacity());
+        if state.rows < required {
+            return Err(ExecutorError::OutOfBounds("CUDA KV graph row unbacked"));
+        }
+        slot.validate_history(first, position)?;
+        let table = state
+            .table
+            .as_ref()
+            .ok_or(ExecutorError::BackendFailure("missing CUDA KV page table"))?;
+        self.check(table, DType::U8)?;
+        if state.physical < state.layout.bytes_for_rows(required)?
+            || table.allocation.bytes < u64::from(required.div_ceil(64)) * 8
+        {
+            return Err(ExecutorError::BackendFailure(
+                "incomplete CUDA KV graph mapping",
+            ));
+        }
+        Ok(state.memory.is_virtual().then_some(GraphBinding {
+            slot,
+            storage,
+            key: GraphKey {
+                storage: Rc::as_ptr(storage) as usize,
+                layout: state.layout,
+                table: table.descriptor.allocation,
+                physical: state.physical,
+            },
+        }))
+    }
+}
+
 // A pending operation owns its original physical high water independently
 // of the caller's current logical extent. Never hold a Device (cycle) here.
 pub(crate) struct Pin {
@@ -303,14 +399,20 @@ impl Drop for Pin {
     }
 }
 
-impl CudaBackend {
-    // Only wrap preparation and the first enqueue. A failed preparation must
-    // not keep new mappings live or release pins for earlier stream work.
-    pub(crate) fn with_kv_pins<T>(&self, record: impl FnOnce() -> Result<T>) -> Result<T> {
-        let checkpoint = self.device.batch_kv.borrow().len();
+impl Device {
+    /// Roll back preparation errors without releasing pins for earlier stream work.
+    pub(super) fn prepare_kv<T>(&self, record: impl FnOnce() -> Result<T>) -> Result<T> {
+        let checkpoint = self.batch_kv.borrow().len();
         record().inspect_err(|_| {
-            self.device.batch_kv.borrow_mut().truncate(checkpoint);
+            self.batch_kv.borrow_mut().truncate(checkpoint);
         })
+    }
+}
+
+impl CudaBackend {
+    // Only wrap preparation and the first eager enqueue.
+    pub(crate) fn with_kv_pins<T>(&self, record: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.device.prepare_kv(record)
     }
 
     fn pin_kv<'a>(&self, slot: &'a KvSlot, required: u32) -> Result<&'a Rc<Storage>> {
@@ -320,6 +422,11 @@ impl CudaBackend {
             return Err(ExecutorError::OutOfBounds("CUDA KV unbacked range"));
         }
         let bytes = state.target(required)?;
+        self.pin_mapping(storage, &mut state, bytes)?;
+        Ok(storage)
+    }
+
+    fn pin_mapping(&self, storage: &Rc<Storage>, state: &mut State, bytes: u64) -> Result<()> {
         let mut batch = self.device.batch_kv.borrow_mut();
         batch
             .try_reserve(1)
@@ -335,20 +442,11 @@ impl CudaBackend {
             _table: allocation,
             bytes,
         });
-        Ok(storage)
+        Ok(())
     }
 
     pub(crate) fn kv_table(&self, slot: &KvSlot, required: u32) -> Result<CudaBuffer> {
-        let state = self.pin_kv(slot, required)?.state.borrow();
-        let table = state
-            .table
-            .as_ref()
-            .ok_or(ExecutorError::BackendFailure("missing CUDA KV page table"))?;
-        Ok(CudaBuffer {
-            descriptor: table.descriptor,
-            lease: table.lease.clone(),
-            allocation: Rc::clone(&table.allocation),
-        })
+        self.pin_kv(slot, required)?.state.borrow().table_handle()
     }
 
     pub(crate) fn kv_table_words(&self, table: &CudaBuffer) -> Result<[u32; 2]> {

@@ -727,7 +727,27 @@ pub(super) fn append_tokens<B: InferenceOps>(
         score(context, backend, state, scratch, normalized, 1)?;
     }
     scratch.release(normalized)?;
-    if !scratch.discard_cache {
+    finish_append(
+        context,
+        state,
+        tokens,
+        length,
+        produce_logits,
+        scratch.discard_cache,
+    )
+}
+
+pub(super) fn finish_append<B: InferenceOps>(
+    context: &ModelContext<B>,
+    state: &mut PrefixStorage<B>,
+    tokens: &[TokenId],
+    length: u64,
+    produce_logits: bool,
+    discard_cache: bool,
+) -> Result<()> {
+    let base = state.length;
+    let rows = tokens.len() as u64;
+    if !discard_cache {
         state.tokens_mut()?.extend_from_slice(tokens);
         state.length = length;
     }

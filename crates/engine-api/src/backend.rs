@@ -103,6 +103,9 @@ pub enum OperationKind {
     Gelu,
     Silu,
     Conv2dStride2,
+    ScaledAdd,
+    CrossAttention,
+    CenteredGluConvolution,
 }
 
 impl OperationKind {

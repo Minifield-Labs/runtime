@@ -249,7 +249,11 @@ enum LayerCache<B: InferenceOps> {
     Packed(kv::Layer<B>),
 }
 
+type MemoryLayer<B> = [Rc<Tensor<B>>; 2];
+
 struct PrefixStorage<B: InferenceOps> {
+    // Immutable projected source rows. They never advance the decoder position.
+    memory: Vec<MemoryLayer<B>>,
     length: u64,
     history: Rc<Vec<TokenId>>,
     continuous: bool,
@@ -263,12 +267,22 @@ struct PrefixStorage<B: InferenceOps> {
 }
 
 impl<B: InferenceOps> PrefixStorage<B> {
+    fn source_length(&self) -> Result<u64> {
+        self.memory
+            .first()
+            .map_or(Ok(0), |pair| pair[0].shape.dim(0))
+    }
+
     fn into_buffers(
         self,
         context: &ModelContext<B>,
         shared: &mut pages::Retained<B>,
     ) -> Vec<B::Buffer> {
         let mut values = Vec::new();
+        for [key, value] in self.memory {
+            shared.retire_tensor(key, &mut values);
+            shared.retire_tensor(value, &mut values);
+        }
         for layer in self.layers {
             match layer {
                 LayerCache::Conv { history } => shared.retire_tensor(history, &mut values),

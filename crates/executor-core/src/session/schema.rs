@@ -15,6 +15,7 @@ use crate::{
         config::{config_object, parse_sequence_object},
         encoder::{parse_encoder_object, parse_pointer_width},
         push, push_matmul,
+        weights::Branches,
     },
 };
 
@@ -311,8 +312,16 @@ impl<'a> Planner<'a> {
         let audio = optional_object(object, "audio")?;
         let predictor = optional_object(object, "predictor")?;
         let codec = optional_object(object, "codec")?;
+        let cross = object.contains_key("cross_attention");
+        if object.contains_key("expanded_block")
+            || cross && (predictor.is_some() || codec.is_some())
+        {
+            return Err(ExecutorError::InvalidArgument(
+                "invalid additional sequence branches",
+            ));
+        }
         let root = if object.contains_key("pointer_head") {
-            if audio.is_some() || predictor.is_some() || codec.is_some() {
+            if cross || audio.is_some() || predictor.is_some() || codec.is_some() {
                 return Err(ExecutorError::InvalidArgument(
                     "pointer input cannot feed media components",
                 ));
@@ -343,9 +352,7 @@ impl<'a> Planner<'a> {
         };
         let (audio, predictor, codec) = if let RootPlan::Sequence(plan) = &root {
             let config = plan.config();
-            let audio = audio
-                .map(|fields| self.audio(fields, config.hidden_size))
-                .transpose()?;
+            let audio = self.plan_audio(audio, plan)?;
             let predictor = predictor
                 .map(|fields| self.predictor(fields, config.hidden_size))
                 .transpose()?;
@@ -419,7 +426,14 @@ impl<'a> Planner<'a> {
         } else if config.num_labels.is_some() {
             return Err(ExecutorError::MissingRequiredTensor);
         }
-        ModelWeightPlan::for_component(config, "", self.format, &self.overrides)
+        let branches = match optional_object(object, "cross_attention")? {
+            None => Branches::Standard,
+            Some(fields) => Branches::Cross {
+                source_width: positive(fields, "source_width")?,
+                kv_heads: positive(fields, "num_key_value_heads")?,
+            },
+        };
+        ModelWeightPlan::build(config, "", self.format, &self.overrides, true, branches)
     }
 
     fn nested(&self, object: &Object, prefix: &str) -> Result<ModelWeightPlan> {
@@ -433,7 +447,31 @@ impl<'a> Planner<'a> {
                 "media sequences consume and produce continuous rows only",
             ));
         }
-        ModelWeightPlan::for_component(config, prefix, self.format, &self.overrides)
+        if object.contains_key("cross_attention") {
+            return Err(ExecutorError::InvalidArgument("nested cross attention"));
+        }
+        let branches = match optional_object(object, "expanded_block")? {
+            None => Branches::Standard,
+            Some(fields) if prefix == "audio.sequence." && cache_mode(object)? == Some(false) => {
+                let scalar = |name| {
+                    fields
+                        .get(name)
+                        .and_then(|value| f32::deserialize(value).ok())
+                        .ok_or(ExecutorError::InvalidArgument(name))
+                };
+                Branches::Expanded {
+                    width: positive(fields, "kernel_size")?,
+                    epsilon: scalar("batch_norm_eps")?,
+                    ffn_scale: scalar("ffn_residual_scale")?,
+                }
+            }
+            Some(_) => {
+                return Err(ExecutorError::InvalidArgument(
+                    "expanded blocks require a complete encoder",
+                ));
+            }
+        };
+        ModelWeightPlan::build(config, prefix, self.format, &self.overrides, true, branches)
     }
 
     fn dense<const N: usize>(&mut self, name: &str, shape: [u32; N]) -> Result<()> {
@@ -473,6 +511,28 @@ impl<'a> Planner<'a> {
             self.dense(&bias, [output])?;
         }
         Ok(())
+    }
+
+    fn plan_audio(
+        &mut self,
+        audio: Option<&Object>,
+        plan: &ModelWeightPlan,
+    ) -> Result<Option<AudioConfig>> {
+        let Branches::Cross { source_width, .. } = plan.branches else {
+            return audio
+                .map(|fields| self.audio(fields, plan.config().hidden_size))
+                .transpose();
+        };
+        let source = audio.ok_or(ExecutorError::InvalidArgument(
+            "missing cross attention source",
+        ))?;
+        let config = self.audio(source, source_width)?;
+        if config.causal || config.sequence.is_none() {
+            return Err(ExecutorError::InvalidArgument(
+                "cross attention requires a complete audio sequence",
+            ));
+        }
+        Ok(Some(config))
     }
 
     fn audio(&mut self, fields: &Object, root_width: u32) -> Result<AudioConfig> {

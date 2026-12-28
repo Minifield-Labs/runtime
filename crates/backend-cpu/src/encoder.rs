@@ -6,36 +6,47 @@ use minifield_engine_api::{
     Shape,
 };
 
-impl EncoderOps for CpuBackend {
+impl CpuBackend {
     #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
-    fn bidirectional_gqa(
+    pub(super) fn complete_attention(
         &self,
         output: &mut CpuBuffer,
         query: &CpuBuffer,
         key: &CpuBuffer,
         value: &CpuBuffer,
-        segments: &EncoderSegments,
+        segments: Option<&EncoderSegments>,
         spec: GqaSpec,
     ) -> Result<()> {
-        self.check_operation(OperationKind::GroupedQueryAttention)?;
+        self.check_operation(if segments.is_some() {
+            OperationKind::GroupedQueryAttention
+        } else {
+            OperationKind::CrossAttention
+        })?;
         self.check_f32_buffer(query)?;
         self.check_f32_buffer(key)?;
         self.check_f32_buffer(value)?;
         let shape = query.descriptor.layout.shape();
         let rows = spec.query_heads().validate_packed(shape)?;
-        segments.validate_tokens(rows)?;
-        if spec
+        let memory = spec
             .key_value_heads()
-            .validate_packed(key.descriptor.layout.shape())?
-            != rows
-            || key.descriptor.layout.shape() != value.descriptor.layout.shape()
-        {
+            .validate_packed(key.descriptor.layout.shape())?;
+        if let Some(labels) = segments {
+            labels.validate_tokens(rows)?;
+            labels.validate_tokens(memory)?;
+        } else if memory == 0 || spec.window_size().is_some() {
+            return Err(ExecutorError::InvalidShape(
+                "cross attention requires full, nonempty memory",
+            ));
+        }
+        if key.descriptor.layout.shape() != value.descriptor.layout.shape() {
             return Err(ExecutorError::InvalidShape(
                 "encoder GQA token counts differ",
             ));
         }
         self.check_output_shape(output, shape)?;
-        let tokens = usize::try_from(rows)
+        let queries = usize::try_from(rows)
+            .map_err(|_| ExecutorError::Overflow("query rows exceed usize"))?;
+        let tokens = usize::try_from(memory)
             .map_err(|_| ExecutorError::Overflow("encoder rows exceed usize"))?;
         let heads = usize::try_from(spec.query_heads().heads())
             .map_err(|_| ExecutorError::Overflow("encoder heads exceed usize"))?;
@@ -66,14 +77,17 @@ impl EncoderOps for CpuBackend {
         let mut storage = self.stage_f32(staging_elements)?;
         storage.resize(staging_elements, 0.0);
         let (staged, scores) = storage.split_at_mut(query.values.len());
-        for token in 0..tokens {
-            let segment = segments.ids()[token];
+        for token in 0..queries {
+            let segment = segments.map_or(1, |s| s.ids()[token]);
             if segment == 0 {
                 continue;
             }
-            let start = (token + 1).saturating_sub(window);
-            let end = token.saturating_add(window).min(tokens);
-            let visible = (start..end).filter(|&other| segments.ids()[other] == segment);
+            let range = if segments.is_some() {
+                (token + 1).saturating_sub(window)..token.saturating_add(window).min(tokens)
+            } else {
+                0..tokens
+            };
+            let visible = range.filter(|&other| segments.is_none_or(|s| s.ids()[other] == segment));
             for head in 0..heads {
                 let q_offset = token * query_width + head * dim;
                 let kv_head = head / group;
@@ -120,6 +134,79 @@ impl EncoderOps for CpuBackend {
             }
         }
         output.values.copy_from_slice(staged);
+        Ok(())
+    }
+}
+
+impl EncoderOps for CpuBackend {
+    fn bidirectional_gqa(
+        &self,
+        output: &mut CpuBuffer,
+        query: &CpuBuffer,
+        key: &CpuBuffer,
+        value: &CpuBuffer,
+        segments: &EncoderSegments,
+        spec: GqaSpec,
+    ) -> Result<()> {
+        self.complete_attention(output, query, key, value, Some(segments), spec)
+    }
+
+    fn centered_glu_convolution(
+        &self,
+        output: &mut CpuBuffer,
+        projection: &CpuBuffer,
+        kernel: &CpuBuffer,
+        parameters: &CpuBuffer,
+        segments: &EncoderSegments,
+        epsilon: f32,
+    ) -> Result<()> {
+        self.check_operation(OperationKind::CenteredGluConvolution)?;
+        for b in [projection, kernel, parameters] {
+            self.check_f32_buffer(b)?;
+        }
+        let filter = kernel.descriptor.layout.shape();
+        let shape = segments.glu_convolution_shape(
+            projection.descriptor.layout.shape(),
+            filter,
+            parameters.descriptor.layout.shape(),
+            epsilon,
+        )?;
+        let taps = filter.dim(1)?;
+        self.check_output_shape(output, shape)?;
+        let hidden = filter.dim(0)?;
+        let h = usize::try_from(hidden).map_err(|_| ExecutorError::Overflow("GLU width"))?;
+        let width = usize::try_from(taps).map_err(|_| ExecutorError::Overflow("GLU taps"))?;
+        let p = &parameters.values;
+        let mut staged = self.stage_f32(output.values.len())?;
+        staged.resize(output.values.len(), 0.0);
+        for (t, &segment) in segments.ids().iter().enumerate() {
+            if segment == 0 {
+                continue;
+            }
+            for c in 0..h {
+                let dst = &mut staged[t * h + c];
+                let mut sum = p[c];
+                for tap in 0..width {
+                    let Some(source) = (t + tap).checked_sub(width / 2) else {
+                        continue;
+                    };
+                    if segments.ids().get(source) != Some(&segment) {
+                        continue;
+                    }
+                    let start = source * 2 * h + c;
+                    let x =
+                        projection.values[start] / (1.0 + (-projection.values[start + h]).exp());
+                    sum += x * kernel.values[c * width + tap];
+                }
+                let y = (sum - p[h + c]) / (p[2 * h + c] + epsilon).sqrt() * p[3 * h + c]
+                    + p[4 * h + c];
+                *dst = y / (1.0 + (-y).exp());
+                if !dst.is_finite() {
+                    return Err(ExecutorError::BackendFailure("non-finite GLU convolution"));
+                }
+            }
+        }
+        output.values.copy_from_slice(&staged);
         Ok(())
     }
 

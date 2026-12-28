@@ -668,7 +668,7 @@ fn short_conv_and_encoder_ops_match_cpu() {
         close(&ch, &gh);
     }
 
-    // EncoderOps: bidirectional_gqa & centered_gated_convolution with multi-segment + padding.
+    // Complete encoder branches with multiple segments and padding.
     let segs = EncoderSegments::new(vec![1, 1, 1, 0, 2, 2]).expect("segs");
     let gqa = GqaSpec::new(4, 2, 32).expect("gqa");
     let conv = GatedShortConvSpec::new(64, 5).expect("conv");
@@ -705,14 +705,39 @@ fn short_conv_and_encoder_ops_match_cpu() {
                 .expect("co");
             $b.centered_gated_convolution(&mut co, &proj, &ker, &segs, conv)
                 .expect("centered");
-            (read($b, &ao), read($b, &co))
+            let params = $b
+                .upload_f32(Shape::new(&[5, 64]).expect("params"), &[0.5; 320])
+                .expect("params");
+            let mut gated = $b
+                .allocate_f32(Shape::new(&[6, 64]).expect("shape"))
+                .expect("gated");
+            $b.centered_glu_convolution(&mut gated, &q, &ker, &params, &segs, 1e-5)
+                .expect("GLU");
+            let mut sum = $b
+                .allocate_f32(Shape::new(&[6, 64]).expect("shape"))
+                .expect("sum");
+            $b.scaled_add(&mut sum, &co, &gated, 0.5).expect("residual");
+            let shape = Shape::new(&[2, 128]).expect("short query");
+            let query = $b.upload_f32(shape, &q_v[..256]).expect("query");
+            let mut cross = $b.allocate_f32(shape).expect("cross output");
+            $b.cross_gqa(&mut cross, &query, &k, &sum, gqa)
+                .expect("cross");
+            [
+                read($b, &ao),
+                read($b, &co),
+                read($b, &gated),
+                read($b, &sum),
+                read($b, &cross),
+            ]
         }};
     }
 
-    let (ca, cc) = run_enc!(&mut cpu);
-    let (ga, gc) = run_enc!(&mut gpu);
-    close(&ca, &ga);
-    close(&cc, &gc);
+    let expected = run_enc!(&mut cpu);
+    let actual = run_enc!(&mut gpu);
+    assert_eq!(&expected[2][192..256], &[0.0; 64]);
+    for (cpu, gpu) in expected.iter().zip(actual) {
+        close(cpu, &gpu);
+    }
 }
 
 #[test]

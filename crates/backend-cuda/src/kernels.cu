@@ -50,7 +50,7 @@ __device__ __forceinline__ float decode_weight(
     return decoded * scales[row * (width / 128u) + column / 128u];
 }
 
-// Params: [elements, operation: 0=add, 1=multiply, 2=SwiGLU].
+// Params: [elements, operation: 0=add, 1=multiply, 2=SwiGLU, 3=scaled add, scale].
 extern "C" __global__ void elementwise(
     float* out,
     const float* a,
@@ -61,7 +61,8 @@ extern "C" __global__ void elementwise(
     if (index >= p.v[0]) return;
     if (p.v[1] == 0u) out[index] = a[index] + b[index];
     else if (p.v[1] == 1u) out[index] = a[index] * b[index];
-    else out[index] = silu_fn(a[index]) * b[index];
+    else if (p.v[1] == 2u) out[index] = silu_fn(a[index]) * b[index];
+    else out[index] = a[index] + __uint_as_float(p.v[2]) * b[index];
 }
 
 // Params: [rows,columns,dest_row,dest_stride,dest_col,source_row,source_stride,source_col].
@@ -469,6 +470,8 @@ struct AttentionBounds {
 };
 
 __device__ __forceinline__ AttentionBounds attention_bounds(unsigned int token, const Params& p) {
+    // Cross attention has independent source and target lengths.
+    if (p.v[6] == 2u) return {0u, p.v[4]};
     // The validated cache offset plus query length fits in key_tokens.
     unsigned int causal_end = p.v[5] + token + 1u;
     unsigned int window = p.v[7];
@@ -501,7 +504,7 @@ __device__ __forceinline__ void attention_impl(
     unsigned int token = row / heads;
     unsigned int head = row % heads;
     unsigned int kv_head = head / (heads / kv_heads);
-    bool bidirectional = p.v[6] != 0u;
+    bool bidirectional = p.v[6] == 1u;
     AttentionBounds bounds = attention_bounds(token, p);
     if (bidirectional && segments[token] == 0u) {
         for (unsigned int column = 0u; column < dimension; column++) {
@@ -551,6 +554,30 @@ extern "C" __global__ void attention(
     Params p
 ) {
     attention_impl(out, query, key, value, scores, segments, p);
+}
+
+// Params: [tokens,hidden,width,epsilon]. Channels are contiguous within time.
+extern "C" __global__ void centered_glu_conv(
+    float* out, const float* projection, const float* kernel,
+    const float* params, const unsigned int* segments, Params p
+) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int time = p.v[0], h = p.v[1], width = p.v[2];
+    if (i >= time * h) return;
+    unsigned int t = i / h, c = i % h;
+    unsigned int segment = segments[t];
+    if (!segment) { out[i] = 0.0f; return; }
+    float sum = params[c];
+    for (unsigned int tap = 0; tap < width; ++tap) {
+        // Negative coordinates wrap above the checked row count.
+        unsigned int source = t + tap - width / 2u;
+        if (source >= time || segments[source] != segment) continue;
+        unsigned int j = source * 2u * h + c;
+        float x = projection[j] * sigmoid_fn(projection[j + h]);
+        sum += x * kernel[c * width + tap];
+    }
+    float norm = (sum - params[h + c]) * rsqrtf(params[2u * h + c] + __uint_as_float(p.v[3]));
+    out[i] = silu_fn(norm * params[3u * h + c] + params[4u * h + c]);
 }
 
 // Params: [tokens,hidden,width].

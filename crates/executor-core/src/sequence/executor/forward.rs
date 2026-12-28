@@ -48,11 +48,21 @@ enum Source {
 enum Mixing<B: InferenceOps> {
     Causal {
         positions: Vec<u64>,
+        source_rows: Option<std::sync::Arc<Vec<f32>>>,
     },
     Complete {
         segments: EncoderSegments,
         ops: CompleteOps<B>,
     },
+}
+
+impl<B: InferenceOps> Mixing<B> {
+    fn take_memory(&mut self) -> Option<std::sync::Arc<Vec<f32>>> {
+        match self {
+            Self::Causal { source_rows, .. } => source_rows.take(),
+            Self::Complete { .. } => None,
+        }
+    }
 }
 
 struct Request<B: InferenceOps> {
@@ -95,6 +105,12 @@ impl<B: InferenceOps> ModelContext<B> {
             .any(|&kind| kind != LayerKind::ShortConv);
         let conv = config.layers.contains(&LayerKind::ShortConv);
         let mut width = if conv { hidden * 3 } else { hidden };
+        if matches!(
+            self.weights.branches,
+            crate::sequence::weights::Branches::Expanded { .. }
+        ) {
+            width = width.max(2 * hidden);
+        }
         if attention {
             width = width.max(u64::from(config.attention_heads) * u64::from(config.head_dim));
         }
@@ -212,6 +228,7 @@ impl<B: InferenceOps> SequenceExecutor<B> {
                 source,
                 mixing: Mixing::Causal {
                     positions: positions(self.config(), base, rows)?,
+                    source_rows: None,
                 },
             }),
             requested,
@@ -278,6 +295,19 @@ impl<B: InferenceOps> SequenceExecutor<B> {
 }
 
 impl<B: InferenceOps> ForwardTask<B> {
+    /// Condition the first prompt on the output of a complete encoder.
+    pub(crate) fn condition(&mut self, rows: std::sync::Arc<Vec<f32>>) -> Result<()> {
+        let Some(Request {
+            mixing: Mixing::Causal { source_rows, .. },
+            ..
+        }) = self.request.as_mut()
+        else {
+            return Err(ExecutorError::InvalidArgument("expected causal decoder"));
+        };
+        *source_rows = Some(rows);
+        Ok(())
+    }
+
     /// Only rows from this unpublished token prefill may be repacked together.
     pub(crate) fn set_prefill_start(&mut self, start: u64) {
         self.submission.scratch.prefill_start = Some(start);
@@ -288,16 +318,16 @@ impl<B: InferenceOps> ForwardTask<B> {
         task.context.validate_backend()?;
         task.recording();
         let mut backend = task.context.borrow_backend()?;
-        let request = self
-            .request
-            .as_mut()
-            .ok_or(ExecutorError::CompletionConsumed)?;
+        let Some(request) = self.request.as_mut() else {
+            return Err(ExecutorError::CompletionConsumed);
+        };
         let input = match &request.source {
             Source::Tokens(ids) => Input::Tokens(TokenIds::Host(ids)),
             Source::Embeddings(rows) => Input::Embeddings(rows),
         };
+        let memory = request.mixing.take_memory();
         let mut recorder = match &request.mixing {
-            Mixing::Causal { positions } => Recorder::causal(
+            Mixing::Causal { positions, .. } => Recorder::causal(
                 &task.context,
                 &mut *backend,
                 &mut task.scratch,
@@ -315,6 +345,9 @@ impl<B: InferenceOps> ForwardTask<B> {
                 ops,
             ),
         };
+        if let Some(rows) = memory {
+            recorder.prepare_memory(&rows)?;
+        }
         let output = recorder.advance(
             &mut self.cursor,
             input,
@@ -361,6 +394,7 @@ impl<B: InferenceOps> ForwardTask<B> {
                     state.length = task.context.checked_length(base, self.rows)?;
                     Pass::Causal {
                         base,
+                        source_rows: state.source_length()?,
                         all_rows: self.requested.hidden(),
                         scores: self
                             .requested
@@ -374,7 +408,7 @@ impl<B: InferenceOps> ForwardTask<B> {
                 },
             };
             let mut work = task.context.work.get();
-            work.record(task.context.config(), self.rows, pass);
+            work.record(&task.context.weights, self.rows, pass);
             task.context.work.set(work);
             self.request = None;
         }

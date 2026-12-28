@@ -17,6 +17,13 @@ use minifield_engine_api::{
 use std::rc::Rc;
 
 #[derive(Clone, Copy)]
+pub(crate) enum AttentionMode {
+    Causal = 0,
+    Segmented = 1,
+    Cross = 2,
+}
+
+#[derive(Clone, Copy)]
 enum Format {
     Ternary,
     Nf4,
@@ -478,7 +485,7 @@ impl CudaBackend {
         key_tokens: u64,
         offset: u64,
         spec: GqaSpec,
-        bidirectional: bool,
+        mode: AttentionMode,
     ) -> Result<()> {
         let heads = u64::from(spec.query_heads().heads());
         let rows = product(tokens, heads)?;
@@ -494,7 +501,7 @@ impl CudaBackend {
                 kv_heads,
                 p(key_tokens)?,
                 p(offset)?,
-                u32::from(bidirectional),
+                mode as u32,
                 window,
             ];
             return self.device.launch(
@@ -506,6 +513,8 @@ impl CudaBackend {
                 0,
             );
         }
+        // The scalar attention fallback addresses each score with a 32-bit index.
+        p(product(rows, key_tokens)?)?;
         let scores = self.new_scratch(Shape::new(&[rows, key_tokens])?)?;
         let words = [
             p(tokens)?,
@@ -514,7 +523,7 @@ impl CudaBackend {
             spec.key_value_heads().heads(),
             p(key_tokens)?,
             p(offset)?,
-            u32::from(bidirectional),
+            mode as u32,
             window,
         ];
         self.device.dispatch(
@@ -964,7 +973,7 @@ impl CudaBackend {
             total,
             *cache_len,
             spec,
-            false,
+            AttentionMode::Causal,
         )?;
         if let Some((kv_heads, group_size, head_dim)) = split {
             // Every admitted length has ceil(length / 32) >= 8, the decode split cap.
@@ -1744,6 +1753,61 @@ impl InferenceOps for CudaBackend {
         let n = self.equal(output, left, right)?;
         self.device
             .dispatch(Kernel::Elementwise, &[output, left, right], &[p(n)?, 0], n)
+    }
+
+    fn scaled_add(
+        &self,
+        output: &mut CudaBuffer,
+        left: &CudaBuffer,
+        right: &CudaBuffer,
+        scale: f32,
+    ) -> Result<()> {
+        if !scale.is_finite() {
+            return Err(ExecutorError::InvalidArgument("non-finite residual scale"));
+        }
+        let n = self.equal(output, left, right)?;
+        self.device.dispatch(
+            Kernel::Elementwise,
+            &[output, left, right],
+            &[p(n)?, 3, scale.to_bits()],
+            n,
+        )
+    }
+
+    fn cross_gqa(
+        &self,
+        output: &mut CudaBuffer,
+        query: &CudaBuffer,
+        key: &CudaBuffer,
+        value: &CudaBuffer,
+        spec: GqaSpec,
+    ) -> Result<()> {
+        for buf in [query, key, value] {
+            self.check(buf, DType::F32)?;
+            p(Self::shape(buf).element_count()?)?;
+        }
+        let rows = spec.query_heads().validate_packed(Self::shape(query))?;
+        let memory = spec.key_value_heads().validate_packed(Self::shape(key))?;
+        if memory == 0 || Self::shape(key) != Self::shape(value) || spec.window_size().is_some() {
+            return Err(ExecutorError::InvalidShape(
+                "cross attention requires full, nonempty memory",
+            ));
+        }
+        self.output(output, Self::shape(query))?;
+        Self::distinct(output, &[query, key, value])?;
+        // Unsegmented attention never reads the segment binding.
+        self.attention(
+            output,
+            query,
+            key,
+            value,
+            query,
+            rows,
+            memory,
+            0,
+            spec,
+            AttentionMode::Cross,
+        )
     }
 
     fn multiply(

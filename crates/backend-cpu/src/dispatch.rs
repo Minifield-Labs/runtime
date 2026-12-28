@@ -159,6 +159,37 @@ impl InferenceOps for CpuBackend {
         CpuBackend::add(self, output, left, right)
     }
 
+    fn scaled_add(
+        &self,
+        output: &mut CpuBuffer,
+        left: &CpuBuffer,
+        right: &CpuBuffer,
+        scale: f32,
+    ) -> Result<()> {
+        if !scale.is_finite() {
+            return Err(ExecutorError::InvalidArgument("non-finite residual scale"));
+        }
+        self.elementwise(
+            output,
+            left,
+            right,
+            minifield_engine_api::OperationKind::ScaledAdd,
+            |a, b| a + b * scale,
+            &mut RowErrors::eager(),
+        )
+    }
+
+    fn cross_gqa(
+        &self,
+        output: &mut CpuBuffer,
+        query: &CpuBuffer,
+        key: &CpuBuffer,
+        value: &CpuBuffer,
+        spec: GqaSpec,
+    ) -> Result<()> {
+        self.complete_attention(output, query, key, value, None, spec)
+    }
+
     fn multiply(
         &self,
         output: &mut Self::Buffer,

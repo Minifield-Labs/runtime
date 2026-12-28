@@ -1,6 +1,9 @@
 //! Content-free work accounting for recorded sequence passes.
 
-use super::{LayerKind, SequenceModelConfig};
+use super::{
+    LayerKind, SequenceModelConfig,
+    weights::{Branches, ModelTypedWeights},
+};
 use minifield_engine_api::EncoderSegments;
 
 /// Dense-equivalent matrix, attention and convolution work. A multiply-add counts
@@ -23,6 +26,7 @@ pub(super) enum Pass<'a> {
     },
     Causal {
         base: u64,
+        source_rows: u64,
         all_rows: bool,
         scores: Option<u32>,
     },
@@ -55,6 +59,44 @@ fn segment_pairs(segments: &EncoderSegments, window: u64) -> (u128, u128) {
     (full, sliding)
 }
 
+fn branch_work<T>(weights: &ModelTypedWeights<T>, count: u128, pass: Pass<'_>) -> u128 {
+    let config = weights.config();
+    let hidden = u128::from(config.hidden_size);
+    let intermediate = u128::from(config.effective_intermediate_size);
+    let query = u128::from(config.attention_heads) * u128::from(config.head_dim);
+    let mut bridge = 0_u128;
+    // Count the extra MLP and both pointwise projections on complete
+    // segments. For cross attention the bridge and source K/V run only once.
+    let extra = match (weights.branches, pass) {
+        (Branches::Expanded { width, .. }, Pass::Complete { .. }) => (6 * (intermediate + hidden)
+            + 2 * u128::from(width))
+        .saturating_mul(hidden)
+        .saturating_mul(count),
+        (
+            Branches::Cross {
+                source_width,
+                kv_heads,
+            },
+            Pass::Causal {
+                base, source_rows, ..
+            },
+        ) => {
+            let source = u128::from(source_rows);
+            let mut layer = (4 * query)
+                .saturating_mul(count)
+                .saturating_mul(hidden + source);
+            if base == 0 {
+                bridge = (2 * u128::from(source_width) * hidden).saturating_mul(source);
+                let width = u128::from(kv_heads) * u128::from(config.head_dim);
+                layer = layer.saturating_add((4 * width * hidden).saturating_mul(source));
+            }
+            layer
+        }
+        _ => 0,
+    };
+    bridge.saturating_add(extra.saturating_mul(config.layers.len() as u128))
+}
+
 impl InferenceWork {
     /// Difference from an earlier snapshot of this same executor.
     #[must_use]
@@ -74,7 +116,8 @@ impl InferenceWork {
         self.estimated_flops = self.estimated_flops.saturating_add(flops);
     }
 
-    pub(super) fn record(&mut self, config: &SequenceModelConfig, rows: u64, pass: Pass<'_>) {
+    pub(super) fn record<T>(&mut self, weights: &ModelTypedWeights<T>, rows: u64, pass: Pass<'_>) {
+        let config = weights.config();
         let count = u128::from(rows);
         let hidden = u128::from(config.hidden_size);
         let heads = u128::from(config.attention_heads);
@@ -95,6 +138,7 @@ impl InferenceWork {
                 base,
                 all_rows,
                 scores,
+                ..
             } => (
                 (
                     causal_pairs(base, rows, u64::MAX),
@@ -115,6 +159,7 @@ impl InferenceWork {
                 }),
             ),
         };
+        flops = flops.saturating_add(branch_work(weights, count, pass));
         for (index, kind) in config.layers.iter().enumerate() {
             let mixing = match kind {
                 LayerKind::ShortConv => (8 * hidden

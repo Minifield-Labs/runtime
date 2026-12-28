@@ -122,6 +122,7 @@ impl<B: EncoderOps> State<B> {
         self.mel = None;
         let payload = Arc::make_mut(&mut self.payload);
         payload.mel_frames = None;
+        payload.source_rows = None;
         if !result.scores.is_empty() {
             payload.scores = Arc::new(result.scores);
         }

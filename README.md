@@ -24,6 +24,13 @@ printf '%s\n' '[[0,1],[2,3]]' | minifield-infer --model-dir ./decoder \
 
 `--input mel` takes time-major model features, not a recording. `--output logits` returns vocabulary scores, `classes` returns class scores and `pcm` writes the same signed 16-bit little-endian mono samples as the WAV data. The requested pairing must exist in the bundle. Diagnostics go to stderr. CUDA-enabled Linux binaries accept `--backend cuda` or `cuda:N` and don't substitute another backend.
 
+For a [conditioned decoder](docs/architecture.md#conditioned-generation), supply a JSON pair of mel rows and explicit prompt IDs. The host prepares features, builds the prompt and decodes the generated IDs.
+
+```sh
+minifield-infer --model-dir ./conditioned --input mel-tokens --output tokens \
+  --max-output-tokens 128 < request.json
+```
+
 For example, score mel features with a sequence GGUF and a matching media companion:
 
 ```sh

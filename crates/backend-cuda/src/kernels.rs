@@ -81,11 +81,12 @@ pub(crate) enum Kernel {
     BitplaneFinal = 74,
     BitplaneLinear = 75,
     BitplaneGather = 76,
+    CenteredGluConv = 77,
 }
 
 impl Kernel {
     #[cfg(any(target_os = "linux", test))]
-    pub(crate) const ALL: [Self; 77] = [
+    pub(crate) const ALL: [Self; 78] = [
         Self::Elementwise,
         Self::RectCopy,
         Self::Gather,
@@ -163,6 +164,7 @@ impl Kernel {
         Self::BitplaneFinal,
         Self::BitplaneLinear,
         Self::BitplaneGather,
+        Self::CenteredGluConv,
     ];
 
     pub(crate) const fn name(self) -> &'static str {
@@ -244,6 +246,7 @@ impl Kernel {
             Self::BitplaneFinal => "bitplane_final",
             Self::BitplaneLinear => "bitplane_linear",
             Self::BitplaneGather => "bitplane_gather",
+            Self::CenteredGluConv => "centered_glu_conv",
         }
     }
 }

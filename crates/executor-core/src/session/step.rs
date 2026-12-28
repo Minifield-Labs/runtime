@@ -135,6 +135,15 @@ impl<B: EncoderOps> Prefill<B> {
 
     fn mel(graph: &Graph<B>, state: &State<B>, max: u64, frames: Vec<Vec<f32>>) -> Result<Self> {
         let encoder = graph.audio.as_ref().ok_or(UNAVAILABLE)?;
+        if graph
+            .root()
+            .is_some_and(SequenceExecutor::uses_source_memory)
+            && state.prefix.is_some()
+        {
+            return Err(ExecutorError::InvalidArgument(
+                "cannot change source after decoder prompt",
+            ));
+        }
         checked_rows(&frames, encoder.mel_bins() as usize)?;
         if encoder.is_direct() {
             let end = checked_end(state.position, frames.len() as u64, max)?;
@@ -276,6 +285,18 @@ impl<B: EncoderOps> Prefill<B> {
         let root = graph.root().ok_or(UNAVAILABLE)?;
         let Some(task) = &mut self.task else {
             self.issue(graph, root)?;
+            if root.uses_source_memory()
+                && let Source::Embeddings(rows) = &mut self.source
+            {
+                // Unlike concatenated features these rows never enter causal attention.
+                // Commit only after the complete encoder and any projection have finished.
+                let payload = Arc::make_mut(&mut state.payload);
+                payload.source_rows = Some(Arc::new(std::mem::take(rows).collect()));
+                payload.mel_frames = self.retained_frames.take();
+                state.mel = self.mel.take();
+                state.position = self.position;
+                return Ok(Some(SessionStep::Prefilled));
+            }
             if matches!(self.source, Source::Tokens(_) | Source::Shared { .. })
                 && let Some(task) = &mut self.task
             {
@@ -284,6 +305,11 @@ impl<B: EncoderOps> Prefill<B> {
                     .prefix
                     .as_ref()
                     .map_or(0, SequencePrefix::logical_length);
+                if self.prefix.is_none()
+                    && let Some(rows) = &state.payload.source_rows
+                {
+                    task.condition(Arc::clone(rows))?;
+                }
                 task.set_prefill_start(start);
             }
             return Ok(None);
@@ -780,6 +806,63 @@ impl<B: EncoderOps> Operation<B> {
 }
 
 impl<B: EncoderOps> Session<B> {
+    fn token_prefill(&self, ids: Vec<u32>) -> Result<Job<B>> {
+        let root = self.graph.root().ok_or(UNAVAILABLE)?;
+        let vocab = root.config().vocab_size;
+        if ids.is_empty() || vocab == 0 {
+            return Err(CONDITIONING);
+        }
+        let position = self.position();
+        let end = checked_end(position, ids.len() as u64, self.limits.max_tokens)?;
+        if ids.iter().any(|&id| id >= vocab) {
+            return Err(ExecutorError::OutOfBounds("token outside vocabulary"));
+        }
+        if root.uses_source_memory()
+            && self.state.prefix.is_none()
+            && self.state.payload.source_rows.is_none()
+        {
+            return Err(CONDITIONING);
+        }
+        // Matching prompt IDs alone say nothing about encoded source content.
+        let sharing = self
+            .domain
+            .as_ref()
+            .filter(|_| !root.uses_source_memory())
+            .and_then(|domain| {
+                let epoch = root.policy_epoch();
+                let eligible = position == 0
+                    || self
+                        .state
+                        .record
+                        .as_ref()
+                        .is_some_and(|r| r.matches_policy(&epoch));
+                eligible.then_some((domain, epoch))
+            });
+        Ok(if let Some((domain, epoch)) = sharing {
+            if let Some(record) = domain.lookup(&self.state, &ids, &epoch) {
+                Job::Hit { record, ids, end }
+            } else {
+                let source = Source::Shared {
+                    domain: Rc::clone(domain),
+                    ids,
+                    epoch,
+                    offset: 0,
+                };
+                Job::Root(Box::new(Prefill::new(
+                    source,
+                    self.state.prefix.clone(),
+                    end,
+                )))
+            }
+        } else {
+            Job::Root(Box::new(Prefill::new(
+                Source::Tokens(ids.into_iter()),
+                self.state.prefix.clone(),
+                end,
+            )))
+        })
+    }
+
     /// Admit one atomic prefill. No model work is recorded before the first poll.
     pub fn prefill(&mut self, input: InputChunk) -> Result<()> {
         self.check_idle()?;
@@ -787,52 +870,12 @@ impl<B: EncoderOps> Session<B> {
         let max = self.limits.max_tokens;
         let position = self.position();
         let job = match input {
-            InputChunk::Tokens(ids) => {
-                let root = graph.root().ok_or(UNAVAILABLE)?;
-                let vocab = root.config().vocab_size;
-                if ids.is_empty() || vocab == 0 {
-                    return Err(CONDITIONING);
-                }
-                let end = checked_end(position, ids.len() as u64, max)?;
-                if ids.iter().any(|&id| id >= vocab) {
-                    return Err(ExecutorError::OutOfBounds("token outside vocabulary"));
-                }
-                let sharing = self.domain.as_ref().and_then(|domain| {
-                    let epoch = root.policy_epoch();
-                    let eligible = position == 0
-                        || self
-                            .state
-                            .record
-                            .as_ref()
-                            .is_some_and(|r| r.matches_policy(&epoch));
-                    eligible.then_some((domain, epoch))
-                });
-                if let Some((domain, epoch)) = sharing {
-                    if let Some(record) = domain.lookup(&self.state, &ids, &epoch) {
-                        Job::Hit { record, ids, end }
-                    } else {
-                        let source = Source::Shared {
-                            domain: Rc::clone(domain),
-                            ids,
-                            epoch,
-                            offset: 0,
-                        };
-                        Job::Root(Box::new(Prefill::new(
-                            source,
-                            self.state.prefix.clone(),
-                            end,
-                        )))
-                    }
-                } else {
-                    Job::Root(Box::new(Prefill::new(
-                        Source::Tokens(ids.into_iter()),
-                        self.state.prefix.clone(),
-                        end,
-                    )))
-                }
-            }
+            InputChunk::Tokens(ids) => self.token_prefill(ids)?,
             InputChunk::Embeddings(rows) => {
                 let root = graph.root().ok_or(UNAVAILABLE)?;
+                if root.uses_source_memory() {
+                    return Err(UNAVAILABLE);
+                }
                 let end = checked_end(position, rows.len() as u64, max)?;
                 checked_rows(&rows, root.config().hidden_size as usize)?;
                 Job::Root(Box::new(Prefill::new(

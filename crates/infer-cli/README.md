@@ -58,15 +58,22 @@ without reading stdin or sending telemetry, run `minifield-infer --clear-kernel-
 
 ## Input and output
 
-`--input text|tokens|mel|codes` and `--output text|logits|classes|pcm|wav` both default to
+`--input text|tokens|mel|mel-tokens|codes` and `--output text|tokens|logits|classes|pcm|wav` both default to
 `text`. Text input is strict UTF-8 with whitespace preserved. Numeric input is exactly one
 nonempty JSON array, with no surrounding object:
 
 - `tokens`: `[id, ...]`, unsigned IDs in the model vocabulary.
 - `mel`: `[[feature, ...], ...]`, one time-ordered row of finite numbers per frame, with the
   declared mel width. Supply model features, not waveform samples.
+- `mel-tokens` takes a pair `[frames, ids]`. For example, `[[[0.2, 0.3], [0.1, 0.4]], [1, 4]]`
+  supplies two frames of width two, followed by a two-token decoder prompt. Both arrays
+  must be nonempty. This is equivalent to sequential mel and token prefills on one session.
 - `codes`: `[[index, ...], ...]`, one time-ordered row of unsigned indices per frame, one per
   codebook in book order, each below the codec's codebook size. Choose `pcm` or `wav`.
+
+`--output tokens` writes a JSON array of newly generated greedy IDs, including any emitted
+EOS. When both sides are numeric the host handles the tokenizer. Set `--max-output-tokens`
+for the desired generation bound.
 
 `text` uses greedy generation, stops on the configured EOS if present and skips special
 tokens during UTF-8 decoding. `logits` and `classes` return one flat JSON array of raw

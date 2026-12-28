@@ -209,7 +209,7 @@ impl<B: DecodeBatchOps> Branch<B> {
                     return Ok(None);
                 };
                 let mut work = context.work.get();
-                work.record(context.config(), rows, Pass::Verification { base });
+                work.record(&context.weights, rows, Pass::Verification { base });
                 context.work.set(work);
                 self.logits = Some(logits);
                 self.read_slot = Some(match self.readout {

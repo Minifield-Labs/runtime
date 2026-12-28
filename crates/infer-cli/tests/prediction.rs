@@ -258,6 +258,18 @@ fn direct_mel_takes_time_major_features_and_never_counts_them_as_tokens() {
     close(&scores(&bytes), &scores(&reference));
     assert!(record["execution"]["tokens"]["input"].is_null());
     assert_eq!(record["execution"]["tokens"]["output"], 0);
+    let paired = fixture.options("--input mel-tokens --output tokens --max-output-tokens 2");
+    let payload = serde_json::to_vec(&(&rows[..2], [4])).expect("prompt");
+    let (_, from_pair, record) = run(&paired, &payload);
+    let ids = fixture.options("--input tokens --output tokens --max-output-tokens 2");
+    let (_, from_ids, _) = run(&ids, TOKENS);
+    assert_eq!(from_pair, from_ids);
+    assert_eq!(record["execution"]["tokens"]["input"], 1);
+    reject(&paired, b"[[],[]]");
+    reject(
+        &paired,
+        &serde_json::to_vec(&(&rows, [u32::MAX])).expect("invalid ID"),
+    );
     let mut invalid = rows;
     invalid[1].pop();
     reject(&mel, &serde_json::to_vec(&invalid).expect("ragged"));

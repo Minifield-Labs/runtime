@@ -461,6 +461,32 @@ pub trait InferenceOps {
         left: &Self::Buffer,
         right: &Self::Buffer,
     ) -> Result<()>;
+    /// Equal shapes. Compute left + scale * right with a finite scale.
+    fn scaled_add(
+        &self,
+        output: &mut Self::Buffer,
+        left: &Self::Buffer,
+        right: &Self::Buffer,
+        scale: f32,
+    ) -> Result<()> {
+        let _ = (output, left, right, scale);
+        Err(ExecutorError::Unsupported("scaled addition is unsupported"))
+    }
+
+    /// Each query attends to every row of immutable, nonempty K/V memory.
+    /// Query and memory lengths are independent. No rotary or window is applied.
+    fn cross_gqa(
+        &self,
+        output: &mut Self::Buffer,
+        query: &Self::Buffer,
+        key: &Self::Buffer,
+        value: &Self::Buffer,
+        spec: GqaSpec,
+    ) -> Result<()> {
+        let _ = (output, query, key, value, spec);
+        Err(ExecutorError::Unsupported("cross attention is unsupported"))
+    }
+
     fn multiply(
         &self,
         output: &mut Self::Buffer,

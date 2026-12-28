@@ -35,9 +35,11 @@ async function qualify() {
     ["WebDemo", ["generate", "generate_json", "warm_tools", "choose", "free"]],
     ["WebClassifier", ["classify", "classify_cached", "free"]],
     ["WebPointerEncoder", ["tokenize", "predict", "free"]],
+    ["WebTokenizer", ["tokenize", "free"]],
     ["load", []],
     ["load_classifier", []],
     ["load_pointer_encoder", []],
+    ["load_tokenizer", []],
     ["configure_telemetry", []],
     ["flush_telemetry", []],
   ]) {

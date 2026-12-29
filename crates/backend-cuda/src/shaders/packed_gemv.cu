@@ -603,9 +603,16 @@ extern "C" __global__ void dense_linear_gemv(
     unsigned int width4 = width >> 2;
 
     unsigned int token = blockIdx.y;
+    unsigned int tile = blockIdx.x;
+    if (gridDim.y > 1u) {
+        // Group blocks reading the same weight tile so nearby tokens can share L2.
+        const unsigned long long block = (unsigned long long)blockIdx.y * gridDim.x + blockIdx.x;
+        tile = block / gridDim.y;
+        token = block % gridDim.y;
+    }
     unsigned int warp = threadIdx.x >> 5;
     unsigned int lane = threadIdx.x & 31u;
-    unsigned int row_base = blockIdx.x * 16u + warp * 4u;
+    unsigned int row_base = tile * 16u + warp * 4u;
     if (row_base >= rows) return;
 
     unsigned int r0 = row_base;

@@ -21,6 +21,7 @@ mod step;
 mod tests;
 
 pub use crate::codec::Sampling;
+pub use crate::sequence::executor::MAX_DECODE_BATCH;
 pub use load::BundleLoadTask;
 pub use resident::ResidentModel;
 pub use state::Session;

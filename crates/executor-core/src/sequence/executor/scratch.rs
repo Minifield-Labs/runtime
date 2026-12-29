@@ -78,6 +78,19 @@ impl<Buffer> Scratch<Buffer> {
         Ok(())
     }
 
+    // After a confirmed fence, only queued readout sources must survive.
+    // Remap their indices as we compact in place, without allocating new slots.
+    pub(super) fn retain_confirmed(&mut self, mut keep: impl FnMut(usize, usize) -> bool) {
+        let mut old = 0;
+        let mut new = 0;
+        self.slots.retain(|_| {
+            let retained = keep(old, new);
+            old += 1;
+            new += usize::from(retained);
+            retained
+        });
+    }
+
     pub(crate) fn clear(&mut self) {
         self.slots.clear();
         self.memory = None;

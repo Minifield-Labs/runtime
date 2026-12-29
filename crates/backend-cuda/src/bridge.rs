@@ -999,13 +999,24 @@ mod unsupported {
         pub(crate) fn resize(&mut self, _bytes: u64) -> Result<()> {
             Err(ExecutorError::Unsupported("native CUDA requires Linux"))
         }
-        pub(crate) fn table(&self, _pages: u32, _stride: u64) -> Result<Vec<u8>> {
+        pub(crate) fn append_pages(
+            &self,
+            _data: &mut Vec<u8>,
+            _pages: u64,
+            _stride: u64,
+        ) -> Result<()> {
             Err(ExecutorError::Unsupported("native CUDA requires Linux"))
         }
         pub(crate) fn quarantined(&self) -> bool {
             true
         }
-        pub(crate) fn copy_from(&self, _source: &Self, _offset: u64, _bytes: u64) -> Result<()> {
+        pub(crate) fn copy_from(
+            &self,
+            _source: &Self,
+            _src_offset: u64,
+            _dst_offset: u64,
+            _bytes: u64,
+        ) -> Result<()> {
             Err(ExecutorError::Unsupported("native CUDA requires Linux"))
         }
     }

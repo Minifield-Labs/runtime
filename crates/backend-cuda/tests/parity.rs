@@ -615,7 +615,11 @@ fn segmented_windows_match_independent_means_on_scalar_and_flash_paths() {
     let segments = EncoderSegments::new(vec![3, 3, 3, 3, 4, 4, 4, 0]).expect("segments");
     let values = [2.0, 4.0, 12.0, 20.0, 30.0, 60.0, 120.0, f32::NAN];
     let full = [9.5, 9.5, 9.5, 9.5, 70.0, 70.0, 70.0, 0.0];
-    for (dim, kernel) in [(3_u32, "attention"), (32, "attention_flash_warp")] {
+    for (dim, kernel) in [
+        (3_u32, "attention"),
+        (32, "attention_flash_warp"),
+        (160, "attention_flash_warp"),
+    ] {
         let width = dim as usize;
         let query_shape = Shape::new(&[8, 2 * u64::from(dim)]).expect("query shape");
         let kv_shape = Shape::new(&[8, u64::from(dim)]).expect("KV shape");
@@ -1036,13 +1040,14 @@ fn splitk_flash_decoding_and_large_vocab_argmax_match_cpu() {
     let mut cpu = CpuBackend::new(6, limits());
     let mut gpu = cuda();
 
-    // 1. T=1 long-context Split-K FlashDecoding (visible >= 256) for D in {32, 64, 96, 128}
+    // 1. T=1 long-context Split-K FlashDecoding (visible >= 256) for all flash widths
     //    both full causal (visible=300) and sliding-window (W=256, visible=300 -> start=44, effective=256).
     for (q_heads, kv_heads, head_dim, window) in [
         (8_u32, 4_u32, 32_u32, None),
         (8, 2, 64, Some(256_u32)),
         (8, 4, 96, None),
         (16, 4, 128, Some(256)),
+        (3, 3, 160, None),
     ] {
         let base = GqaSpec::new(q_heads, kv_heads, head_dim).expect("gqa");
         let spec = match window {

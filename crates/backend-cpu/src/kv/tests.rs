@@ -90,14 +90,17 @@ fn compare(actual: &[f32], expected: &[f32], abs: f32, rel: f32) {
     }
 }
 
+fn packed() -> KvOptions {
+    KvOptions {
+        precision: KvPrecision::Int8G64,
+        ..KvOptions::default()
+    }
+}
+
 fn slot(cpu: &CpuBackend, layout: KvLayout) -> Result<KvSlot> {
-    cpu.kv_ops().expect("CPU packed support").reserve(
-        layout,
-        KvOptions {
-            precision: KvPrecision::Int8G64,
-            ..KvOptions::default()
-        },
-    )
+    cpu.kv_ops()
+        .expect("CPU packed support")
+        .reserve(layout, packed())
 }
 
 fn write(slot: &KvSlot, start: u32, input_offset: u32) -> KvWrite<'_> {
@@ -120,6 +123,252 @@ fn read(slot: &KvSlot, start: u32) -> KvRead<'_> {
         query_offset: 0,
         output_offset: 0,
     }
+}
+
+// One row of scratch per stream keeps the measured peak independent of history length.
+#[allow(clippy::cast_precision_loss)]
+fn seed(cpu: &mut CpuBackend, slot: &KvSlot, rows: std::ops::Range<u32>, tag: u32) -> Result<()> {
+    let shape = Shape::new(&[1, 64])?;
+    let mut keys = cpu.allocate_f32(shape)?;
+    let mut values = cpu.allocate_f32(shape)?;
+    for start in rows {
+        for layer in 0..slot.layout().layers() {
+            let x = (1 + start + 7 * layer + 13 * tag) as f32;
+            keys.values.fill(x / 512.0);
+            values.values.fill(-x);
+            values.values[start as usize % 64] = x * 2.0;
+            cpu.kv_append_int8(
+                KvWrite {
+                    layer,
+                    ..write(slot, start, 0)
+                },
+                &keys,
+                &values,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn attend(cpu: &mut CpuBackend, slot: &KvSlot, last: u32) -> Result<Vec<f32>> {
+    let shape = Shape::new(&[1, 64])?;
+    let mut q = cpu.allocate_f32(shape)?;
+    q.values.fill(0.25);
+    let mut out = cpu.allocate_f32(shape)?;
+    let mut result = Vec::new();
+    for layer in 0..slot.layout().layers() {
+        cpu.causal_gqa_int8(
+            &mut out,
+            &q,
+            KvRead {
+                layer,
+                ..read(slot, last)
+            },
+            GqaSpec::new(1, 1, 64)?,
+        )?;
+        result.extend_from_slice(out.as_slice());
+    }
+    Ok(result)
+}
+
+fn replay(layout: KvLayout, segments: &[(u32, u32)]) -> Result<Vec<f32>> {
+    let mut cpu = backend(1 << 20);
+    let serial = slot(&cpu, layout)?;
+    cpu.resize(&serial, layout.capacity())?;
+    let mut start = 0;
+    for &(end, tag) in segments {
+        seed(&mut cpu, &serial, start..end, tag)?;
+        start = end;
+    }
+    attend(&mut cpu, &serial, start - 1)
+}
+
+#[test]
+fn kv_branch_only_private_suffix_is_charged() -> Result<()> {
+    let layout = KvLayout::new(195, 2, 1, 64)?;
+    let page = layout.page_bytes();
+    let limit = 4 * page + 2 * 64 * 4;
+    for base in [128, 130] {
+        let mut cpu = backend(limit);
+        let root = slot(&cpu, layout)?;
+        cpu.resize(&root, base)?;
+        seed(&mut cpu, &root, 0..base, 0)?;
+        let before = cpu.resource_report().cache_bytes;
+        let fork = root.clone();
+        assert_eq!(cpu.resource_report().total_owned_bytes()?, before);
+        let end = base + 1;
+        cpu.resize(&root, end)?;
+        seed(&mut cpu, &root, base..end, 1)?;
+        assert_eq!(cpu.resource_report().cache_bytes, 3 * page);
+        let child = cpu.reserve_branch(&fork, base, packed())?;
+        drop(fork);
+        assert_eq!(child.backed_rows(), 128);
+        assert!(child.validate_history(0, 128).is_err());
+        assert_eq!(cpu.resource_report().cache_bytes, 3 * page);
+        cpu.resize(&child, end)?;
+        cpu.copy_range(&root, &child, 0, base)?;
+        seed(&mut cpu, &child, base..end, 2)?;
+        assert_eq!(cpu.stats(&child)?.payload_bytes, 3 * page);
+        assert_eq!(cpu.resource_report().cache_bytes, 4 * page);
+        assert_eq!(cpu.resource_report().total_owned_bytes()?, 4 * page);
+        assert_eq!(cpu.peak_accounted_bytes(), limit);
+        assert_eq!(
+            attend(&mut cpu, &root, base)?,
+            replay(layout, &[(base, 0), (base + 1, 1)])?
+        );
+        drop(root);
+        assert_eq!(cpu.resource_report().cache_bytes, 3 * page);
+        assert_eq!(
+            attend(&mut cpu, &child, base)?,
+            replay(layout, &[(base, 0), (base + 1, 2)])?
+        );
+        drop(child);
+        assert_eq!(cpu.resource_report().total_owned_bytes()?, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn kv_branch_growth_one_byte_short_is_retryable() -> Result<()> {
+    let layout = KvLayout::new(195, 2, 1, 64)?;
+    let page = layout.page_bytes();
+    let mut cpu = backend(4 * page + 3);
+    let root = slot(&cpu, layout)?;
+    cpu.resize(&root, 130)?;
+    seed(&mut cpu, &root, 0..130, 0)?;
+    let child = cpu.reserve_branch(&root, 130, packed())?;
+    let held = cpu.allocate_f32(Shape::new(&[1])?)?;
+    assert!(cpu.resize(&child, 131).is_err());
+    assert_eq!(child.backed_rows(), 128);
+    assert_eq!(cpu.resource_report().cache_bytes, 3 * page);
+    drop(held);
+    cpu.resize(&child, 131)?;
+    cpu.copy_range(&root, &child, 0, 130)?;
+    drop(root);
+    assert_eq!(attend(&mut cpu, &child, 129)?, replay(layout, &[(130, 0)])?);
+    Ok(())
+}
+
+#[test]
+fn kv_branch_nested_pages_survive_restored_root_and_intermediate_drop() -> Result<()> {
+    let layout = KvLayout::new(195, 2, 1, 64)?;
+    let page = layout.page_bytes();
+    let mut cpu = backend(1 << 20);
+    let root = slot(&cpu, layout)?;
+    cpu.resize(&root, 130)?;
+    seed(&mut cpu, &root, 0..130, 0)?;
+    let child = cpu.reserve_branch(&root, 130, packed())?;
+    cpu.resize(&child, 194)?;
+    cpu.copy_range(&root, &child, 0, 130)?;
+    seed(&mut cpu, &child, 130..194, 1)?;
+    let grand = cpu.reserve_branch(&child, 194, packed())?;
+    cpu.resize(&grand, 195)?;
+    cpu.copy_range(&child, &grand, 0, 194)?;
+    seed(&mut cpu, &grand, 194..195, 2)?;
+    assert_eq!(cpu.resource_report().cache_bytes, 6 * page);
+    let expected = replay(layout, &[(130, 0), (194, 1), (195, 2)])?;
+    assert_eq!(attend(&mut cpu, &grand, 194)?, expected);
+    assert!(seed(&mut cpu, &root, 127..128, 3).is_err());
+    assert!(seed(&mut cpu, &child, 191..192, 3).is_err());
+    drop(child);
+    assert_eq!(cpu.resource_report().cache_bytes, 5 * page);
+    assert!(seed(&mut cpu, &root, 127..128, 3).is_err());
+    cpu.resize(&root, 31)?;
+    let restored = slot(&cpu, layout)?;
+    cpu.resize(&restored, 32)?;
+    cpu.copy_range(&root, &restored, 0, 31)?;
+    seed(&mut cpu, &restored, 31..32, 3)?;
+    drop(root);
+    assert_eq!(
+        attend(&mut cpu, &restored, 31)?,
+        replay(layout, &[(31, 0), (32, 3)])?
+    );
+    drop(restored);
+    assert_eq!(cpu.resource_report().cache_bytes, 4 * page);
+    assert_eq!(attend(&mut cpu, &grand, 194)?, expected);
+    drop(grand);
+    assert_eq!(cpu.resource_report().total_owned_bytes()?, 0);
+    Ok(())
+}
+
+#[test]
+fn kv_branch_partial_page_stays_protected_on_regrowth() -> Result<()> {
+    let layout = KvLayout::new(195, 2, 1, 64)?;
+    let mut cpu = backend(1 << 20);
+    let root = slot(&cpu, layout)?;
+    cpu.resize(&root, 130)?;
+    seed(&mut cpu, &root, 0..130, 0)?;
+    let child = cpu.reserve_branch(&root, 128, packed())?;
+    cpu.copy_range(&root, &child, 0, 128)?;
+    cpu.resize(&child, 65)?;
+    cpu.resize(&child, 128)?;
+    child.validate_history(0, 65)?;
+    assert!(child.validate_history(0, 66).is_err());
+    let shape = Shape::new(&[1, 64])?;
+    let k = cpu.allocate_f32(shape)?;
+    let v = cpu.allocate_f32(shape)?;
+    for pos in [65, 127] {
+        for target in [&child, &root] {
+            let protected = write(target, pos, 0);
+            assert!(cpu.kv_append_int8(protected, &k, &v).is_err());
+            let batch = [write(&root, 129, 0), protected];
+            assert!(cpu.kv_append_int8_indirect(&batch, &k, &v).is_err());
+        }
+        assert!(cpu.copy_range(&root, &child, pos, 1).is_err());
+    }
+    let fresh = cpu.reserve_branch(&child, 65, packed())?;
+    cpu.resize(&fresh, 66)?;
+    cpu.copy_range(&child, &fresh, 0, 65)?;
+    seed(&mut cpu, &fresh, 65..66, 1)?;
+    assert_eq!(
+        attend(&mut cpu, &fresh, 65)?,
+        replay(layout, &[(65, 0), (66, 1)])?
+    );
+    assert_eq!(attend(&mut cpu, &root, 129)?, replay(layout, &[(130, 0)])?);
+    let pin = child.share_pin().expect("imported prefix");
+    drop(child);
+    assert!(cpu.kv_append_int8(write(&root, 127, 0), &k, &v).is_err());
+    drop(pin);
+    cpu.kv_append_int8(write(&root, 127, 0), &k, &v)?;
+    Ok(())
+}
+
+#[test]
+fn kv_branch_ring_copies_only_wrapped_history() -> Result<()> {
+    let mut cpu = backend(1 << 20);
+    let layout = KvLayout::new(65, 2, 1, 64)?.with_circular();
+    let root = slot(&cpu, layout)?;
+    let child = slot(&cpu, layout)?;
+    cpu.resize(&root, 65)?;
+    cpu.resize(&child, 65)?;
+    seed(&mut cpu, &root, 0..64, 0)?;
+    assert!(cpu.reserve_branch(&root, 64, packed()).is_err());
+    seed(&mut cpu, &root, 64..99, 0)?;
+    cpu.copy_range(&root, &child, 35, 64)?;
+    assert!(child.validate_history(34, 99).is_err());
+    seed(&mut cpu, &child, 99..100, 1)?;
+    child.validate_history(35, 100)?;
+    root.validate_history(34, 99)?;
+    let original = cpu.pages(&root)?.buffers.borrow();
+    let copied = cpu.pages(&child)?.buffers.borrow();
+    for pos in 35..99 {
+        for layer in 0..2 {
+            let row = Row::new(layout, layer, pos, 0)?;
+            for offset in row.codes {
+                assert_eq!(
+                    &original[row.page].bytes[offset..offset + 64],
+                    &copied[row.page].bytes[offset..offset + 64]
+                );
+            }
+            for offset in row.scales {
+                assert_eq!(
+                    &original[row.page].bytes[offset..offset + 2],
+                    &copied[row.page].bytes[offset..offset + 2]
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -301,7 +550,7 @@ fn copied_prefix_truncation_and_masked_suffix() -> Result<()> {
         assert_eq!(out.as_slice(), &[127.0; 64]);
     }
     // A poisoned scale outside the active window must never be used.
-    cpu.pages(&a)?.buffers.borrow_mut()[0].bytes[4096..4098]
+    private_bytes(&mut cpu.pages(&a)?.buffers.borrow_mut()[0])?[4096..4098]
         .copy_from_slice(&0x7e00_u16.to_le_bytes());
     cpu.causal_gqa_int8(
         &mut out,

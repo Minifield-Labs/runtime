@@ -168,6 +168,10 @@ pub(super) fn causal_attention<B: InferenceOps>(
                 [s.buffer(query)?, s.buffer(key)?, s.buffer(value)?],
                 extent.dim(0)?,
                 spec,
+                verification
+                    .as_mut()
+                    .filter(|ops| ops.saved.is_none())
+                    .map(|ops| &mut *ops.status),
             )
         });
     }
@@ -180,12 +184,14 @@ pub(super) fn causal_attention<B: InferenceOps>(
     let retained = spec
         .window_size()
         .map_or(total, |window| total.min(u64::from(window - 1)));
-    if let Some(ops) = verification.as_mut()
+    if let Some(saved) = verification
+        .as_mut()
+        .and_then(|ops| ops.saved.as_deref_mut())
         && rows > 1
         && retained != 0
     {
         // Keep just the projected suffix, not the entire gathered history.
-        ops.saved[index] = Saved::Sliding(key, value);
+        saved[index] = Saved::Sliding(key, value);
     }
     let capacity = pages.capacity;
     if !scratch.discard_cache && start == 0 && retained == total && total <= PAGE_ROWS.min(capacity)

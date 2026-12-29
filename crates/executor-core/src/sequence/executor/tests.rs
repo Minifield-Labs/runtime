@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
 mod cow;
+mod decode_rows;
 
 #[test]
 fn token_log_probability_keeps_normalization_when_equal_finite_logits_are_large() {
@@ -138,13 +139,40 @@ fn build_stack(
         "max_position_embeddings":capacity, "dtype":"float32"
     }))
     .expect("configuration");
+    load_stack(
+        CpuBackend::new(1, resources),
+        config,
+        capacity,
+        kv,
+        Asset::Dense,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asset {
+    Dense,
+    Signed,
+    Overflow,
+}
+
+fn load_stack<B: minifield_engine_api::InferenceOps>(
+    mut backend: B,
+    config: Vec<u8>,
+    capacity: u64,
+    kv: crate::KvOptions,
+    asset: Asset,
+) -> SequenceExecutor<B> {
     let plan = ModelWeightPlan::from_config_with_quantization(
         parse_sequence_config(&config).expect("hybrid"),
-        WeightFormat::Dense,
+        if asset == Asset::Signed {
+            WeightFormat::Int8V1
+        } else {
+            WeightFormat::Dense
+        },
         &HashMap::new(),
     )
     .expect("plan");
-    let bytes = dense_asset(&plan);
+    let bytes = stack_asset(&plan, asset);
     let size = bytes.len() as u64;
     let limits = LoaderLimits {
         max_asset_bytes: size,
@@ -152,7 +180,7 @@ fn build_stack(
         max_source_tensor_bytes: size,
         max_retained_host_bytes: size * 8,
         max_tensor_name_bytes: 1024,
-        max_tensors: 100,
+        max_tensors: 256,
         max_rank: 4,
     };
     let hash = Sha256::digest(&config).into();
@@ -167,8 +195,8 @@ fn build_stack(
     .expect("request");
     let mut loader = ModelWeightLoadTask::begin(request).expect("begin");
     let mut source = MemoryAssetProvider::new(bytes, size);
-    let mut backend = CpuBackend::new(1, resources);
-    for _ in 0..1000 {
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(60) {
         if let LoaderPoll::Ready(result) = loader.poll_step(&mut source, &mut backend) {
             return SequenceExecutor::new_with_kv_options(
                 backend,
@@ -259,8 +287,14 @@ fn kv_hybrid_wrap_fork_and_masked_decode_are_independent() {
     assert!(exec.restore_state(&base).is_err());
 }
 
-fn dense_asset(plan: &ModelWeightPlan) -> Vec<u8> {
+fn stack_asset(plan: &ModelWeightPlan, asset: Asset) -> Vec<u8> {
     let mut header = serde_json::Map::new();
+    if asset == Asset::Signed {
+        header.insert(
+            "__metadata__".into(),
+            serde_json::json!({"format":"minifield.int8.v1"}),
+        );
+    }
     let mut data = Vec::new();
     for item in &plan.generic_plan().requirements {
         if item.tied_to_role.is_some() {
@@ -271,27 +305,45 @@ fn dense_asset(plan: &ModelWeightPlan) -> Vec<u8> {
             .map(|axis| shape.dim(usize::from(axis)).expect("dimension"))
             .collect();
         let begin = data.len();
-        for i in 0..usize::try_from(shape.element_count().expect("elements")).expect("count") {
-            let value = if item.tensor_name.contains("norm") {
-                1.0
-            } else if item.tensor_name.ends_with("conv.conv.weight") {
-                0.2
-            } else {
-                matrix(
-                    i,
-                    if item.role == "token_embedding" {
-                        0.1
-                    } else {
-                        0.05
-                    },
-                )
-            };
-            data.extend(value.to_le_bytes());
-        }
+        let count = usize::try_from(shape.element_count().expect("elements")).expect("count");
+        let stream = item.role.rsplit_once('.').map(|(_, suffix)| suffix);
+        let dtype = if stream == Some("codes") {
+            for i in 0..count {
+                let code = i8::try_from((i * 7 + 3) % 13).expect("small code") - 6;
+                data.extend(code.to_le_bytes());
+            }
+            "U8"
+        } else if stream == Some("scales") {
+            for i in 0..count {
+                data.extend([0x2000_u16, 0x2400, 0x2600][i % 3].to_le_bytes());
+            }
+            "F16"
+        } else {
+            for i in 0..count {
+                let value = if item.tensor_name.contains("norm") {
+                    1.0
+                } else if asset == Asset::Overflow {
+                    decode_rows::overflow_value(&item.tensor_name, i)
+                } else if item.tensor_name.ends_with("conv.conv.weight") {
+                    0.2
+                } else {
+                    matrix(
+                        i,
+                        if item.role == "token_embedding" {
+                            0.1
+                        } else {
+                            0.05
+                        },
+                    )
+                };
+                data.extend(value.to_le_bytes());
+            }
+            "F32"
+        };
         header.insert(
             item.tensor_name.clone(),
             serde_json::json!({
-                "dtype":"F32","shape":dimensions,"data_offsets":[begin,data.len()]
+                "dtype":dtype,"shape":dimensions,"data_offsets":[begin,data.len()]
             }),
         );
     }

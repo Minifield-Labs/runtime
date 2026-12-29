@@ -3,23 +3,50 @@ use crate::{
     ExecutorError, GatedShortConvSpec, GqaSpec, InferenceOps, PackedHeadSpec, Result, RotarySpec,
 };
 
-/// Earliest eager numerical failure in a causal pass. Later inputs depend on
-/// the failing input, but earlier rows remain usable on a shorter branch.
+/// Eager numerical failures. By default a failure invalidates the causal
+/// suffix; independent decode rows instead retain their own first failure.
 #[derive(Default, Debug)]
 pub struct VerificationStatus {
     failure: Option<(usize, ExecutorError)>,
+    independent: Option<Box<[Option<ExecutorError>]>>,
 }
 
 impl VerificationStatus {
-    /// Record only row-local arithmetic errors after validating all operands.
-    pub fn record(&mut self, row: usize, error: ExecutorError) {
-        if self.failure.as_ref().is_none_or(|(first, _)| row < *first) {
-            self.failure = Some((row, error));
+    /// Track unrelated inputs with dense indices in `0..rows`.
+    #[must_use]
+    pub fn independent(rows: usize) -> Self {
+        Self {
+            failure: None,
+            independent: Some(vec![None; rows].into_boxed_slice()),
         }
     }
 
-    /// Validate the entire causal prefix ending at `row` (inclusive).
+    #[must_use]
+    pub fn is_independent(&self) -> bool {
+        self.independent.is_some()
+    }
+
+    /// Record only row-local arithmetic errors after validating all operands.
+    pub fn record(&mut self, row: usize, error: ExecutorError) -> Result<()> {
+        if let Some(rows) = &mut self.independent {
+            rows.get_mut(row)
+                .ok_or(ExecutorError::OutOfBounds("invalid independent decode row"))?
+                .get_or_insert(error);
+        } else if self.failure.as_ref().is_none_or(|(first, _)| row < *first) {
+            self.failure = Some((row, error));
+        }
+        Ok(())
+    }
+
+    /// Validate the independent row or the causal prefix ending there.
     pub fn check(&self, row: usize) -> Result<()> {
+        if let Some(rows) = &self.independent {
+            return rows
+                .get(row)
+                .ok_or(ExecutorError::OutOfBounds("invalid independent decode row"))?
+                .clone()
+                .map_or(Ok(()), Err);
+        }
         match &self.failure {
             Some((first, error)) if row >= *first => Err(error.clone()),
             _ => Ok(()),
@@ -105,6 +132,18 @@ pub trait DecodePackedOps: InferenceOps {
 /// Explicit decode-order opt-in. See [`DecodeBatchOps`] for the row error contract.
 #[allow(clippy::too_many_arguments)]
 pub trait DecodeAttentionOps: InferenceOps {
+    fn verify_cross_gqa(
+        &self,
+        output: &mut Self::Buffer,
+        query: &Self::Buffer,
+        key: &Self::Buffer,
+        value: &Self::Buffer,
+        spec: GqaSpec,
+        _status: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.cross_gqa(output, query, key, value, spec)
+    }
+
     fn verify_causal_gqa(
         &self,
         output: &mut Self::Buffer,
@@ -271,5 +310,36 @@ pub trait DecodeBatchOps:
         _status: &mut VerificationStatus,
     ) -> Result<()> {
         self.sigmoid_gate_heads(output, input, gate, heads)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn independent_rows_reject_invalid_indices_without_changing_valid_rows() -> Result<()> {
+        let mut status = VerificationStatus::independent(2);
+        let first = ExecutorError::BackendFailure("first");
+        status.record(0, first.clone())?;
+        for index in [2, usize::MAX] {
+            assert!(matches!(
+                status.record(index, ExecutorError::BackendFailure("invalid")),
+                Err(ExecutorError::OutOfBounds(_))
+            ));
+            assert!(matches!(
+                status.check(index),
+                Err(ExecutorError::OutOfBounds(_))
+            ));
+        }
+        assert_eq!(status.check(0), Err(first));
+        status.check(1)?;
+        let mut empty = VerificationStatus::independent(0);
+        assert!(matches!(
+            empty.record(0, ExecutorError::BackendFailure("invalid")),
+            Err(ExecutorError::OutOfBounds(_))
+        ));
+        assert!(matches!(empty.check(0), Err(ExecutorError::OutOfBounds(_))));
+        Ok(())
     }
 }

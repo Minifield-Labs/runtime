@@ -123,7 +123,8 @@ impl<B: EncoderOps> State<B> {
         let payload = Arc::make_mut(&mut self.payload);
         payload.mel_frames = None;
         payload.source_rows = None;
-        if !result.scores.is_empty() {
+        // A hidden-only append invalidates the previous row's scores.
+        if !result.scores.is_empty() || !payload.scores.is_empty() {
             payload.scores = Arc::new(result.scores);
         }
         if !result.hidden.is_empty() {
@@ -214,6 +215,40 @@ impl<B: EncoderOps> Session<B> {
         self.snapshots.insert(id, state);
         self.stepped = true;
         Ok(id)
+    }
+
+    /// Branch this idle session's committed state without replaying its inputs.
+    /// The child inherits the limit and prefix-sharing policy, but uses only the
+    /// stepped interface and owns its own snapshot IDs. Either cursor can close first.
+    pub fn fork(&self) -> Result<Session<B>> {
+        self.check_idle()?;
+        self.fork_state(&self.state)
+    }
+
+    /// Branch a reusable snapshot owned by this idle session without restoring it
+    /// into the parent. As with [`Self::fork`], the child starts without snapshots.
+    pub fn fork_from_snapshot(&self, id: SnapshotId) -> Result<Session<B>> {
+        self.check_idle()?;
+        let snapshot = self
+            .snapshots
+            .get(&id)
+            .ok_or(ExecutorError::InvalidArgument("unknown session snapshot"))?;
+        self.fork_state(snapshot)
+    }
+
+    fn fork_state(&self, source: &State<B>) -> Result<Self> {
+        let saved = source.checkpoint(&self.graph, Transfer::Save)?;
+        let state = saved.checkpoint(&self.graph, Transfer::Restore)?;
+        Ok(Self {
+            graph: Rc::clone(&self.graph),
+            domain: self.domain.clone(),
+            views: Views::stepped_only(),
+            limits: self.limits,
+            state,
+            pending: None,
+            snapshots: HashMap::new(),
+            stepped: true,
+        })
     }
 
     /// Validate all component leases and stage the entire replacement before swapping.

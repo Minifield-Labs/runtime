@@ -102,6 +102,7 @@ struct SharedModel<B: InferenceOps> {
     retired_kv: RefCell<Vec<Rc<kv::Pin<B>>>>,
     trims: kv::Trims<B>,
     work: Cell<super::InferenceWork>,
+    decode_batches: Cell<u64>,
     backend: Rc<RefCell<B>>,
     retirement: Rc<B::FenceRetirement>,
     weights: ModelTypedWeights<B::Buffer>,
@@ -342,6 +343,8 @@ pub struct SequenceExecutor<B: InferenceOps> {
     context: Rc<ModelContext<B>>,
 }
 
+mod batch;
+pub use batch::{BatchInput, BatchReadout, BatchSlot, DecodeBatch, MAX_DECODE_BATCH};
 mod bitplane;
 mod classifier_cache;
 mod construction;

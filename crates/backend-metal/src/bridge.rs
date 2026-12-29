@@ -15,7 +15,7 @@ mod native {
     use objc2_metal::{
         MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus,
         MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePipelineState,
-        MTLCreateSystemDefaultDevice, MTLDevice, MTLResourceOptions, MTLSize,
+        MTLCreateSystemDefaultDevice, MTLDevice, MTLResourceOptions, MTLResourceUsage, MTLSize,
     };
     use std::{cell::RefCell, collections::BTreeMap, ptr::NonNull};
 
@@ -82,7 +82,15 @@ mod native {
             self.pipelines
                 .get(&kernel)
                 .map(|pipeline| pipeline.caps)
-                .ok_or(ExecutorError::BackendFailure("Metal pipeline missing"))
+                .ok_or_else(|| {
+                    if crate::kv::KERNELS.contains(&kernel) {
+                        ExecutorError::Unsupported(
+                            "packed Metal KV requires macOS 13 and Tier 2 argument buffers",
+                        )
+                    } else {
+                        ExecutorError::BackendFailure("Metal pipeline missing")
+                    }
+                })
         }
         pub fn validate_dispatch(&self, kernel: Kernel, geometry: Geometry) -> Result<()> {
             let caps = self.pipeline_caps(kernel)?;
@@ -179,6 +187,7 @@ mod native {
             buffers: &[&Buffer],
             params: &[u32],
             geometry: Geometry,
+            pages: &[crate::kv::Access<'_>],
         ) -> Result<()> {
             let pipeline = self
                 .pipelines
@@ -195,9 +204,9 @@ mod native {
             ))?;
             encoder.setComputePipelineState(&pipeline.raw);
             // SAFETY: the finite operation's checked geometry establishes every
-            // shader access bound. Direct setBuffer bindings declare each resource
-            // to Metal, including all eight indirect destinations. The batch and
-            // retained-reference command buffer keep them alive. setBytes copies
+            // shader access bound. The batch retains the immutable directories
+            // bound directly and every page accessed through their GPU addresses.
+            // useResource declares those indirect hazards to Metal. setBytes copies
             // the immutable parameter or descriptor array before returning.
             let param_index = if kernel == Kernel::KvAppendInt8Indirect {
                 10
@@ -205,6 +214,16 @@ mod native {
                 8
             };
             unsafe {
+                for access in pages {
+                    let usage = if access.write {
+                        MTLResourceUsage::Write
+                    } else {
+                        MTLResourceUsage::Read
+                    };
+                    for page in access.pages() {
+                        encoder.useResource_usage(ProtocolObject::from_ref(&*page.raw.0), usage);
+                    }
+                }
                 for (index, buffer) in buffers.iter().enumerate() {
                     encoder.setBuffer_offset_atIndex(Some(&buffer.0), 0, index);
                 }
@@ -305,6 +324,17 @@ mod native {
         }
     }
     impl Buffer {
+        pub fn gpu_address(&self) -> Result<u64> {
+            // Only packed KV pages reach this path. Reservation requires the
+            // pipelines gated on macOS 13 and Tier 2 in library::load.
+            let address = self.0.gpuAddress();
+            if address == 0 || address.checked_add(self.0.length() as u64).is_none() {
+                return Err(ExecutorError::Unsupported(
+                    "invalid Metal buffer GPU address",
+                ));
+            }
+            Ok(address)
+        }
         pub fn read_completed(&self, length: usize, command: &Command) -> Result<Vec<u8>> {
             match command.poll() {
                 Some(Ok(())) => {}
@@ -370,6 +400,7 @@ mod unsupported {
             _: &[&Buffer],
             _: &[u32],
             _: Geometry,
+            _: &[crate::kv::Access<'_>],
         ) -> Result<()> {
             unavailable()
         }
@@ -384,6 +415,9 @@ mod unsupported {
         }
     }
     impl Buffer {
+        pub fn gpu_address(&self) -> Result<u64> {
+            unavailable()
+        }
         pub fn read_completed(&self, _: usize, _: &Command) -> Result<Vec<u8>> {
             unavailable()
         }

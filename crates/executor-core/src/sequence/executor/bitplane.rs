@@ -1,12 +1,12 @@
 //! A greedy prefix retains the normalized row, not the temporary scores
 //! used by single-row native selection. Score readers project it on demand.
 
+use super::execution::head_linear;
 use super::{
     AllocationClass, ExecutorError, InferenceOps, ModelContext, PrefixStorage, Rc, Result,
     SequencePrefix, Shape, Tensor, TokenId, allocate, sample_epilogue, shape,
     storage::overwrite_cache,
 };
-use minifield_engine_api::BitplaneHeadRef;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum TokenOutput {
@@ -39,11 +39,7 @@ impl<B: InferenceOps> ScoreBoundary<B> {
             Self::Empty => return Ok(()),
             Self::Logits(row) => (row, context.weights.output_width()),
             Self::Deferred(row) => {
-                if !context.weights.has_prepared_head() {
-                    return Err(ExecutorError::InvalidLayout(
-                        "deferred row on canonical vocabulary",
-                    ));
-                }
+                context.require_generation()?;
                 (row, context.config().hidden_size)
             }
         };
@@ -94,16 +90,20 @@ impl<B: InferenceOps> ScoreBoundary<B> {
         normalized: &B::Buffer,
         width: u64,
     ) -> Result<()> {
+        let row = self.deferred_mut(backend, width)?;
+        backend.copy(&mut row.buffer, normalized)
+    }
+
+    pub(super) fn deferred_mut(&mut self, backend: &mut B, width: u64) -> Result<&mut Tensor<B>> {
         if !matches!(self, Self::Deferred(_)) {
             *self = Self::Deferred(Rc::new(overwrite_cache(backend, shape(1, width)?)?));
         }
         let Self::Deferred(row) = self else {
             unreachable!()
         };
-        let row = Rc::get_mut(row).ok_or(ExecutorError::BackendFailure(
+        Rc::get_mut(row).ok_or(ExecutorError::BackendFailure(
             "shared deferred score destination",
-        ))?;
-        backend.copy(&mut row.buffer, normalized)
+        ))
     }
 }
 
@@ -114,12 +114,21 @@ impl<B: InferenceOps> ModelContext<B> {
         self.work.set(work);
     }
 
-    fn split_head(&self, backend: &B) -> Result<BitplaneHeadRef<'_, B::Buffer>> {
-        self.weights
-            .prepared_head(backend, self.weights.output_role())?
-            .ok_or(ExecutorError::InvalidLayout(
-                "deferred logits require prepared vocabulary weights",
-            ))
+    fn project_boundary(&self, backend: &B, output: &mut B::Buffer, row: &B::Buffer) -> Result<()> {
+        let role = self.weights.output_role();
+        if let Some(head) = self.weights.prepared_head(backend, role)? {
+            backend.bitplane_linear(output, row, head)?;
+        } else {
+            head_linear(
+                backend,
+                output,
+                row,
+                &self.weights.resolve(role)?,
+                &mut None,
+            )?;
+        }
+        self.record_projection();
+        Ok(())
     }
 
     pub(super) fn sample(
@@ -131,7 +140,18 @@ impl<B: InferenceOps> ModelContext<B> {
         let ScoreBoundary::Deferred(row) = &state.next_logits else {
             return sample_epilogue(backend, state, mask);
         };
-        let head = self.split_head(backend)?;
+        let Some(head) = self
+            .weights
+            .prepared_head(backend, self.weights.output_role())?
+        else {
+            // Resampling holds the immutable source in the submission.
+            let source = Rc::clone(row);
+            let logits = state
+                .next_logits
+                .logits_mut(backend, u64::from(self.weights.output_width()))?;
+            self.project_boundary(backend, &mut logits.buffer, &source.buffer)?;
+            return sample_epilogue(backend, state, mask);
+        };
         let sample = state
             .sampled
             .insert(overwrite_cache(backend, Shape::new(&[1])?)?);
@@ -176,12 +196,10 @@ impl<B: InferenceOps> ModelContext<B> {
                 }
                 ScoreBoundary::Logits(row) => &row.buffer,
                 ScoreBoundary::Deferred(row) => {
-                    let head = self.split_head(&*backend)?;
                     let output = projected
                         .as_mut()
                         .ok_or(ExecutorError::MissingRequiredTensor)?;
-                    backend.bitplane_linear(&mut output.buffer, &row.buffer, head)?;
-                    self.record_projection();
+                    self.project_boundary(&*backend, &mut output.buffer, &row.buffer)?;
                     &output.buffer
                 }
             };
@@ -199,7 +217,13 @@ impl<B: InferenceOps> ModelContext<B> {
                 .chain(gathered.take())
                 .map(|tensor| tensor.buffer)
                 .collect();
-            self.quarantine_unfenced(buffers, vec![prefix.clone()]);
+            match backend.fence() {
+                Ok(fence) => self.retire(fence, buffers, vec![prefix.clone()])?,
+                Err(error) => {
+                    self.quarantine_unfenced(buffers, vec![prefix.clone()]);
+                    return Err(error);
+                }
+            }
         }
         recorded
     }

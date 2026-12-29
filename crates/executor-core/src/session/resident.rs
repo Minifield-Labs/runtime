@@ -534,12 +534,23 @@ pub(super) struct Views<B: EncoderOps> {
 }
 
 impl<B: EncoderOps> Views<B> {
+    pub(super) fn stepped_only() -> Self {
+        Self {
+            view: View::SteppedOnly,
+            selected: Cell::new(false),
+        }
+    }
+
     pub(super) fn new(graph: &Graph<B>, limits: SessionLimits) -> Result<Self> {
         let view = match &graph.primary {
             // A restricted session never needs explicit views or classifier selectors.
-            _ if limits.max_tokens < graph.capabilities.max_tokens => View::SteppedOnly,
+            _ if limits.max_tokens < graph.capabilities.max_tokens => {
+                return Ok(Self::stepped_only());
+            }
             // Only a stepped session can bind encoder output to the first prompt.
-            Root::Sequence(executor) if executor.uses_source_memory() => View::SteppedOnly,
+            Root::Sequence(executor) if executor.uses_source_memory() => {
+                return Ok(Self::stepped_only());
+            }
             Root::Sequence(executor) if executor.config().num_labels.is_some() => {
                 View::Classifier(SequenceClassifier::from_executor(executor.fork_view())?)
             }

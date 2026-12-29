@@ -141,6 +141,26 @@ mod hardware {
 
     #[test]
     #[ignore = "requires isolated CUDA VMM hardware"]
+    fn abandoned_mapping_releases_only_remaining_charge() -> Result<()> {
+        let gpu = CudaBackend::new(9, LIMITS)?;
+        let idle = bridge::Device::live_vmm_objects();
+        for enable in [true, false] {
+            let owner = Mapping::reserve(&gpu, CHUNK, enable)?;
+            owner.borrow_mut().grow(&gpu.device, CHUNK)?;
+            assert!(matches!(
+                owner.borrow_mut().grow(&gpu.device, 2 * CHUNK),
+                Err(ExecutorError::OutOfBounds(_))
+            ));
+            assert_eq!(cache(&gpu), CHUNK);
+            drop(owner);
+            assert_eq!(cache(&gpu), 0);
+            assert_eq!(bridge::Device::live_vmm_objects(), idle);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires isolated CUDA VMM hardware"]
     fn rejected_growth_preserves_data_and_charge() -> Result<()> {
         let backend = CudaBackend::new(
             2,
@@ -263,6 +283,8 @@ mod hardware {
         gpu.resize_kv(&a, 0)?;
         assert_eq!(gpu.kv_stats(&a)?.physical_bytes, CHUNK);
         assert_eq!(gpu.kv_stats(&a)?.table_bytes, 24);
+        drop(a);
+        assert_eq!(cache(&gpu), CHUNK + 24);
         gpu.device.batch_kv.borrow_mut().clear();
         assert_eq!(cache(&gpu), 0);
         Ok(())

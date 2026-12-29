@@ -47,7 +47,7 @@ Prefer small, surgical, multi-modality wins over large speculative rewrites. Bef
 - **Zero model-specific logic:** Never add model names, family names, product names, or hardcoded dimensions or schedules anywhere in `runtime/`. This is enforced by `scripts/check_repository.py`. Every change must generalize to any model using those layer types or backend operations.
 - **Preserve every safety invariant:** Cancellation, memory accounting, fence retirement, snapshot/restore isolation, overlapping reader exclusivity, and error quarantine are non-negotiable. Never weaken them for speed.
 - **Keep precision honest:** Never loosen a numerical tolerance, skip a validation check, or silently trade accuracy for speed.
-  - Bit-exact or zero-drift optimizations belong on the default path.
+  - Bit-exact or zero-drift optimizations, as well as standard F32 parallel reductions (such as warp reductions and online softmax) that stay within existing F32 parity tolerances and preserve exact discrete outputs (token IDs, PCM samples, and argmax), belong on the default path. Don't keep a slow scalar fallback just to preserve `max_abs_delta = 0` against scalar summation order.
   - Lossy optimizations (quantized activations, approximate kernels) must remain explicitly opt-in or clearly documented, and must report exact logit, token, and audio deltas against `<bench-dir>/baseline/`.
 
 ## 4. Lean test hygiene
@@ -66,9 +66,13 @@ For every candidate change:
 
 1. **Run alternating matched AB/BA pairs** (at least 5 to 6 pairs, with warmups and steady cycles) on an exclusive device across all affected resident workloads.
 2. **Report full evidence honestly:** Include p50/p95 ms, faster-pair count (for example `6/6`), peak accounted bytes, `max_abs_delta`, discrete parity (exact token IDs, PCM samples, and argmax), and any cold-load or memory tradeoffs. Never hide secondary regressions.
-3. **Re-profile with the same profiler** to confirm the targeted bottleneck shrank and no new stall appeared downstream.
+3. **Re-profile with the same profiler** to confirm the targeted bottleneck shrank and no new stall appeared downstream. If an external profiler (such as `nsys`) crashes only during process teardown after capturing the request timeline and the unprofiled binary exits cleanly, note it and move on instead of burning cycles debugging profiler shutdown.
 4. **Run the repository gates:** `scripts/check.sh ci`, `scripts/check.sh wasm`, the target hardware gate (`gpu-cuda`, `gpu-metal`, or `gpu`), and the `minifield-serve` real-device gate in [docs/procedure.md](docs/procedure.md). If an unrelated gate fails (such as a single-GPU skip or a pre-existing baseline failure), reproduce it on the unmodified base commit to prove it's pre-existing, report it accurately, and never loosen a threshold.
-5. **Enforce a hard keep bar:** Keep and open a PR only for a reproducible, noise-free win (at least >= 5% end-to-end on a real workload, or >= 15% on a major stage) with zero regressions on other resident workloads and zero tolerance loosening. Otherwise revert cleanly, log a 3-line dead-end entry in `<ledger>`, and move to the next bottleneck.
+5. **Apply the keep bar and explicit tradeoff rules:**
+   - **Keep bar:** Open a PR for a reproducible, noise-free win (at least >= 5% end-to-end on a real resident workload, or >= 15% on a major stage; >= 3% is acceptable for small, zero-complexity cleanups) with zero tolerance loosening.
+   - **Separate noise from real regressions:** Don't block on run-to-run variance on unaffected resident workloads (<= 2% median or inconsistent pair direction). Block only on a consistent resident regression (> 2% median worse in >= 5/6 pairs).
+   - **Allow explicit, bounded tradeoffs:** Steady-state resident latency outranks one-time cold-load time and small evictable scratch. A modest cold-load increase (for example 5% to 10%) or small bounded scratch increase should never block a large continuous-streaming or decode speedup (for example 20% to 50%+). Document the tradeoff honestly in the PR description and mitigate it cheaply only if straightforward (such as releasing idle scratch on unload).
+   - Otherwise revert cleanly, log a 3-line dead-end entry in `<ledger>`, and move to the next bottleneck.
 
 ## 6. Stacked PR workflow and machine hygiene
 

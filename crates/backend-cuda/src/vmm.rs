@@ -126,6 +126,14 @@ impl Mapping {
     }
 }
 
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        // A provisional owner can be abandoned before a State or Guard
+        // takes responsibility. Only credit backing after a confirmed free.
+        let _ = self.trim(0);
+    }
+}
+
 struct Guard {
     owner: Owner,
     bytes: u64,

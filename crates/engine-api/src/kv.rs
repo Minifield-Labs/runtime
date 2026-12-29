@@ -10,7 +10,9 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use crate::{BackendLease, ExecutorError, GqaSpec, PackedHeadSpec, Result, Shape};
+use crate::{
+    BackendLease, ExecutorError, GqaSpec, PackedHeadSpec, Result, Shape, VerificationStatus,
+};
 
 pub const KV_PAGE_ROWS: u32 = 64;
 pub const KV_GROUP_SIZE: u32 = 64;
@@ -703,6 +705,42 @@ pub struct KvRead<'a> {
 }
 
 impl KvRead<'_> {
+    /// Ensure a decode read and its pending write name the same single row
+    /// before either operation can mutate a cache or enqueue device work.
+    pub fn validate_decode_row(self, write: KvWrite<'_>) -> Result<()> {
+        if write.rows != 1
+            || self.rows != 1
+            || write.start != self.query_start
+            || write.layer != self.layer
+            || !write.slot.same_slot(self.slot)
+        {
+            return Err(ExecutorError::InvalidArgument(
+                "mismatched packed decode row",
+            ));
+        }
+        Ok(())
+    }
+
+    /// After checking native buffer ownership, access and aliasing, validate
+    /// the pending read against the actual query and output shapes before
+    /// recording any write. Later positions use the indirect append path.
+    pub fn append_for_decode<B>(
+        self,
+        backend: &impl KvOps<B>,
+        write: KvWrite<'_>,
+        [key, value]: [&B; 2],
+        [query, output]: [Shape; 2],
+        spec: GqaSpec,
+    ) -> Result<()> {
+        self.validate_decode_row(write)?;
+        self.validate_pending_append(query, output, spec)?;
+        if write.start > 0 {
+            backend.kv_append_int8_indirect(&[write], key, value)
+        } else {
+            backend.kv_append_int8(write, key, value)
+        }
+    }
+
     pub fn validate(self, query: Shape, output: Shape, spec: GqaSpec) -> Result<()> {
         self.validate_read(query, output, spec, false)
     }
@@ -778,6 +816,19 @@ pub trait KvOps<B> {
         read: KvRead<'_>,
         spec: GqaSpec,
     ) -> Result<()>;
+    /// Append and attend one private decode row. Validate both descriptors
+    /// and all read operands before appending. Eager arithmetic errors
+    /// belong to row zero of the caller's slot-local status, not the group.
+    fn decode_int8_row(
+        &self,
+        out: &mut B,
+        qkv: [&B; 3],
+        write: KvWrite<'_>,
+        read: KvRead<'_>,
+        spec: GqaSpec,
+        status: &mut VerificationStatus,
+    ) -> Result<()>;
+
     fn stats(&self, slot: &KvSlot) -> Result<KvStats>;
 }
 

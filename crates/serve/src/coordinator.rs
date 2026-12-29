@@ -4,6 +4,8 @@
 mod scheduler;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::drive_mixed;
 
 use crate::{
     api::{Action, Config, Event, Key, Outcome, Reply, Stats, WRITER_CAPACITY, Work},
@@ -118,6 +120,7 @@ enum Kind {
     Snapshot(u64),
     Restore,
     Generate,
+    Decode(Vec<(Key, u64)>),
     Cancel,
     Close,
 }
@@ -952,7 +955,9 @@ impl Coordinator {
         let Some(ticket) = lane.flight.take() else {
             return;
         };
-        if ticket.key != key {
+        if ticket.key != key
+            || matches!(result, Ok(Outcome::Decode(_))) != matches!(ticket.kind, Kind::Decode(_))
+        {
             lane.flight = Some(ticket);
             self.lane_failed(device);
             return;
@@ -1000,6 +1005,15 @@ impl Coordinator {
                 self.session_done(source);
             }
             Kind::Generate => self.generated(key, result),
+            Kind::Decode(members) => {
+                if let Ok(Outcome::Decode(rows)) = result
+                    && self.valid_decode(device, &members, &rows)
+                {
+                    self.decoded(members, rows);
+                } else {
+                    self.lane_failed(device);
+                }
+            }
             Kind::Cancel => self.end_stream(key, ack(result), true),
             Kind::Close => {
                 self.remove_session(session);

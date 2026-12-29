@@ -883,12 +883,7 @@ fn after_feedback(model: &Model) -> Result<Vec<f32>> {
 #[test]
 fn quantized_books_repack_with_flat_or_rank_three_feedback_tables() -> Result<()> {
     let mut fixture = Fixture::wide(128).predictor_width(128);
-    for (name, (shape, values)) in &mut fixture.tensors {
-        if name == "predictor.proj_in.weight" || name.starts_with("predictor.out_embds.") {
-            // Widen the synthetic fixture's root-facing columns to one complete group.
-            *values = values.repeat(128 / shape[1]);
-            shape[1] = 128;
-        }
+    for (name, (_, values)) in &mut fixture.tensors {
         if name.starts_with("predictor.codebook_embds.")
             || name.starts_with("predictor.out_embds.")
             || name == "model.embed_tokens.weight"

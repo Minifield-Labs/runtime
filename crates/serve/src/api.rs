@@ -38,6 +38,22 @@ pub(crate) struct Work {
 }
 
 #[derive(Debug)]
+pub(crate) struct DecodeTurn {
+    pub key: Key,
+    pub session: u64,
+    pub start: Option<GenerateParams>,
+}
+
+#[derive(Debug)]
+pub(crate) struct DecodeReply {
+    pub key: Key,
+    pub session: u64,
+    pub result: Result<Outcome, Fault>,
+    // Only unfinished rows still attached to the same shared operation.
+    pub joined: bool,
+}
+
+#[derive(Debug)]
 pub(crate) enum Action {
     Load {
         model_id: String,
@@ -55,6 +71,7 @@ pub(crate) enum Action {
     },
     Prefill(InputChunk),
     Generate(GenerateParams),
+    Decode(Vec<DecodeTurn>),
     Poll,
     Snapshot,
     Restore(u64),
@@ -75,6 +92,9 @@ pub(crate) enum Outcome {
     Yielded,
     // The backend may still be waiting for an asynchronous completion.
     Pending,
+    // The next quantum can start an independent root append.
+    Backbone,
+    Decode(Vec<DecodeReply>),
     Step(SessionStep),
     Snapshot(u64),
     Ack,

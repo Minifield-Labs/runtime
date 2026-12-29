@@ -229,8 +229,9 @@ impl Fixture {
             "codebook_count":2,"codebook_size":4,"fsq_dim":2,"frame_stack":2,
             "n_fft":8,"hop_length":2,"sample_rate":8000
         });
-        self.tensor("codec.input_proj.weight", &[4, 4]);
-        self.tensor("codec.output_proj.weight", &[10, 4]);
+        let width = self.tensors["model.embed_tokens.weight"].0[1];
+        self.tensor("codec.input_proj.weight", &[width, 4]);
+        self.tensor("codec.output_proj.weight", &[10, width]);
         self
     }
 
@@ -251,7 +252,8 @@ impl Fixture {
             "codebook_count":2,"vocab_size":5,"eos_code":4,
             "reveal_schedule":[1,1], "sequence":sequence
         });
-        self.linear("predictor.proj_in", 2 * width, 4);
+        let root = self.tensors["model.embed_tokens.weight"].0[1];
+        self.linear("predictor.proj_in", 2 * width, root);
         self.tensor("predictor.mask_embd.weight", &[1, width]);
         self.tensor("predictor.head_norm.weight", &[2, width]);
         for book in 0..2 {
@@ -264,7 +266,7 @@ impl Fixture {
                 }
                 values[4 * width..].fill(0.0);
             }
-            self.tensor(&format!("predictor.out_embds.{book}.weight"), &[5, 4]);
+            self.tensor(&format!("predictor.out_embds.{book}.weight"), &[5, root]);
         }
         self
     }
@@ -290,11 +292,26 @@ impl Fixture {
                     "int8-v1" => 1,
                     _ => panic!("unknown packed test scheme"),
                 };
-                payload.resize(start + data.len() / per_byte, 0x11);
+                let scale = if *scheme == "int8-v1" {
+                    // The synthetic coefficient grid is exactly representable
+                    // with signed codes and a common F16 scale of 1/64.
+                    payload.extend(data.iter().map(|&value| {
+                        #[allow(clippy::cast_possible_truncation)]
+                        let code = (value * 64.0) as i8;
+                        if value != 0.0 {
+                            assert_eq!((f32::from(code) / 64.0).to_bits(), value.to_bits());
+                        }
+                        code.to_le_bytes()[0]
+                    }));
+                    0x2400_u16
+                } else {
+                    payload.resize(start + data.len() / per_byte, 0x11);
+                    0x2000_u16
+                };
                 let mid = payload.len();
                 header[format!("{name}.codes")] = json!({"dtype":"U8", "shape":[shape[0],shape[1]/per_byte], "data_offsets":[start,mid]});
                 for _ in 0..data.len() / 128 {
-                    payload.extend(0x2000_u16.to_le_bytes());
+                    payload.extend(scale.to_le_bytes());
                 }
                 header[format!("{name}.scales")] = json!({"dtype":"F16", "shape":[shape[0],shape[1]/128], "data_offsets":[mid,payload.len()]});
             } else if matches!(self.config["dtype"].as_str(), Some("float16" | "bfloat16")) {

@@ -217,6 +217,87 @@ fn kv_prefill_incremental_and_wrapped_gqa() {
 
 #[test]
 #[ignore = "requires real native Metal"]
+fn kv_decode_preflight_preserves_history() -> minifield_engine_api::Result<()> {
+    let mut gpu = metal();
+    let mut other = metal();
+    let cache = reserve(&gpu, KvLayout::new(64, 1, 1, 64)?);
+    let shape = matrix(1, 64);
+    let spec = GqaSpec::new(1, 1, 64)?;
+    let query = gpu.upload_f32(shape, &[0.; 64])?;
+    let narrow = gpu.allocate_f32(matrix(1, 32))?;
+    let mut foreign = other.allocate_f32(shape)?;
+    let key = gpu.upload_f32(shape, &[1.; 64])?;
+    let value = gpu.upload_f32(shape, &[127.; 64])?;
+    let mut out = gpu.allocate_f32(shape)?;
+    let ops = gpu.kv_ops().expect("packed Metal");
+    let mut status = minifield_engine_api::VerificationStatus::default();
+    let first = span(&cache, 0, 1, None);
+    let initial = write(&cache, 0, 1, 0);
+    for (q, read) in [
+        (
+            &query,
+            KvRead {
+                output_offset: 1,
+                ..first
+            },
+        ),
+        (
+            &query,
+            KvRead {
+                query_offset: 1,
+                ..first
+            },
+        ),
+        (&narrow, first),
+        (&foreign, first),
+    ] {
+        assert!(
+            ops.decode_int8_row(
+                &mut out,
+                [q, &key, &value],
+                initial,
+                read,
+                spec,
+                &mut status
+            )
+            .is_err()
+        );
+        assert!(cache.validate_history(0, 1).is_err());
+    }
+    let qkv = [&query, &key, &value];
+    assert_eq!(
+        ops.decode_int8_row(&mut foreign, qkv, initial, first, spec, &mut status),
+        Err(minifield_engine_api::ExecutorError::WrongBackend)
+    );
+    assert!(cache.validate_history(0, 1).is_err());
+    ops.decode_int8_row(&mut out, qkv, initial, first, spec, &mut status)?;
+    for (position, offset) in [(1, 1), (2, 0)] {
+        let pending = KvRead {
+            query_start: position,
+            output_offset: offset,
+            ..first
+        };
+        assert!(
+            ops.decode_int8_row(
+                &mut out,
+                qkv,
+                write(&cache, position, 1, 0),
+                pending,
+                spec,
+                &mut status
+            )
+            .is_err()
+        );
+        cache.validate_history(0, 1)?;
+        assert!(cache.validate_history(position, position + 1).is_err());
+    }
+    status.check(0)?;
+    assert_eq!(read(&gpu, &out), vec![127.; 64]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires real native Metal"]
 fn kv_indirect_slot_offsets_validation_and_abandoned_fence() {
     let mut b = metal();
     let layout = KvLayout::new(130, 1, 1, 64).expect("layout");

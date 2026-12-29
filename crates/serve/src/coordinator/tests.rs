@@ -2,10 +2,11 @@
 
 use super::scheduler::DATA_CAPACITY;
 use super::*;
-use crate::api::Stats;
+use crate::api::{DecodeReply, Stats};
 use minifield_executor_core::session::{
     GenerateParams, InputChunk, OutputChunk, OutputKind, Sampling,
 };
+use std::path::Path;
 use std::sync::mpsc::sync_channel;
 use std::time::Duration;
 
@@ -74,7 +75,7 @@ pub(super) struct Peer {
 }
 
 impl Peer {
-    fn connect(host: &mut Coordinator, id: u64) -> Self {
+    pub(super) fn connect(host: &mut Coordinator, id: u64) -> Self {
         let (writer, frames) = sync_channel(WRITER_CAPACITY);
         let (stream, socket) = UnixStream::pair().expect("socket pair");
         host.handle(Event::Connected {
@@ -144,6 +145,17 @@ impl Peer {
     }
 
     fn request_load(&self, host: &mut Coordinator, request: u64, device: Device, name: &str) {
+        self.load_path(host, request, device, name, Path::new("bundle"));
+    }
+
+    fn load_path(
+        &self,
+        host: &mut Coordinator,
+        request: u64,
+        device: Device,
+        name: &str,
+        path: &Path,
+    ) {
         self.send(
             host,
             1,
@@ -153,7 +165,7 @@ impl Peer {
                 model_id: name.to_owned(),
                 device,
                 source: LoadSource {
-                    path: "bundle".into(),
+                    path: path.into(),
                     companion: None,
                     companion_config: None,
                     repack_int8: None,
@@ -190,7 +202,7 @@ impl Peer {
         );
     }
 
-    fn open(&self, host: &mut Coordinator, request: u64, name: &str) -> u64 {
+    pub(super) fn open(&self, host: &mut Coordinator, request: u64, name: &str) -> u64 {
         self.request_open(host, request, name);
         let work = next(host, CPU);
         assert!(matches!(
@@ -252,6 +264,116 @@ impl Peer {
     }
 }
 
+fn mixed_sessions(
+    host: &mut Coordinator,
+    peer: &Peer,
+    path: &Path,
+    execute: &mut impl FnMut(Work) -> Reply,
+) -> [u64; 2] {
+    let mut drive = |host: &mut Coordinator, request| {
+        for _ in 0..1024 {
+            if !host.clients[&1].requests.contains_key(&request) {
+                let frame = peer.frame(host, request, 1);
+                return u64::from_le_bytes(frame[16..24].try_into().expect("session id"));
+            }
+            let work = next(host, CPU);
+            host.handle(Event::Completed(execute(work)))
+                .expect("control reply");
+        }
+        panic!("control did not complete");
+    };
+    peer.load_path(host, 1, CPU, "mixed", path);
+    drive(host, 1);
+    peer.request_open(host, 2, "mixed");
+    let parent = drive(host, 2);
+    peer.send(
+        host,
+        5,
+        3,
+        parent,
+        Op::Prefill(InputChunk::Tokens(vec![1, 2])),
+    );
+    drive(host, 3);
+    peer.fork(host, 4, parent, None);
+    let child = drive(host, 4);
+    assert_ne!(child, parent);
+    peer.send(host, 5, 5, child, Op::Prefill(InputChunk::Tokens(vec![3])));
+    drive(host, 5);
+    [parent, child]
+}
+
+pub(crate) fn drive_mixed(path: &Path, output: OutputKind, mut execute: impl FnMut(Work) -> Reply) {
+    let mut host = Coordinator::new(&Config {
+        socket: "unused".into(),
+        kernel_cache: Arc::default(),
+        limits: BTreeMap::from([(CPU, 64 << 20)]),
+        max_sessions: 2,
+        max_sessions_per_model: 2,
+        prefix_sharing: PrefixSharing::Isolated,
+    })
+    .expect("CPU lane");
+    let peer = Peer::connect(&mut host, 1);
+    let [parent, child] = mixed_sessions(&mut host, &peer, path, &mut execute);
+    for (request, session, output, priority) in [
+        (10, parent, output, Priority::Live),
+        (11, child, OutputKind::Tokens, Priority::Speculative),
+    ] {
+        peer.send(
+            &mut host,
+            6,
+            request,
+            session,
+            Op::Generate {
+                params: GenerateParams {
+                    output,
+                    max_steps: Some(2),
+                    sampling: Sampling::default(),
+                    advance: true,
+                    finish: false,
+                },
+                priority,
+                credits: 0,
+            },
+        );
+    }
+    assert!(poll(&mut host, CPU).is_none());
+    peer.grant(&mut host, 12, &[(10, 2), (11, 2)]);
+    peer.frame(&mut host, 12, 1);
+    let mut chunks = [0; 2];
+    let mut done = [false; 2];
+    for _ in 0..1024 {
+        let work = next(&mut host, CPU);
+        host.handle(Event::Completed(execute(work)))
+            .expect("generation reply");
+        while let Ok(frame) = peer.frames.try_recv() {
+            let mut bytes = Vec::new();
+            frame.write_to(&mut bytes).expect("encode");
+            let request = u64::from_le_bytes(bytes[8..16].try_into().expect("request id"));
+            let index = match request {
+                10 => 0,
+                11 => 1,
+                _ => panic!("unexpected request {request}"),
+            };
+            assert!(!done[index]);
+            assert_eq!(bytes[16..24], [parent, child][index].to_le_bytes());
+            match u16::from_le_bytes([bytes[6], bytes[7]]) {
+                2 => chunks[index] += 1,
+                1 => done[index] = true,
+                _ => panic!("unexpected reply {bytes:?}"),
+            }
+            host.handle(Event::Written { client: 1 })
+                .expect("return slot");
+        }
+        if done == [true; 2] {
+            break;
+        }
+    }
+    assert_eq!(done, [true; 2]);
+    assert_eq!(chunks, [2; 2]);
+    assert_eq!(host.clients[&1].slots, 0);
+    assert!(poll(&mut host, CPU).is_none());
+}
+
 fn loaded() -> Outcome {
     Outcome::Loaded {
         inputs: vec!["tokens"],
@@ -310,6 +432,16 @@ pub(super) fn step(done: bool) -> Outcome {
         chunk: Some(OutputChunk::Token(7)),
         done,
     })
+}
+
+pub(super) fn distinct_sessions() -> (Coordinator, Peer, [u64; 3]) {
+    let mut host = coordinator(&[CPU]);
+    let peer = Peer::connect(&mut host, 1);
+    let ids = ["A", "B", "C"].map(|name| {
+        peer.load(&mut host, 1, name);
+        peer.open(&mut host, 2, name)
+    });
+    (host, peer, ids)
 }
 
 pub(super) fn three_sessions() -> (Coordinator, Peer, [u64; 3]) {
@@ -407,18 +539,12 @@ fn shutdown_and_listener_failure_retire_all_workers_even_with_a_full_reply_queue
 }
 
 #[test]
-fn simultaneous_release_rotates_streams_not_models_and_preserves_partial_turns() {
+fn coalescing_simultaneous_release_rotates_streams_not_models_and_preserves_partial_turns() {
     use Priority::{Live, Speculative, Warmup};
     for (priorities, expected) in [
-        ([Live; 3], [10, 11, 12, 10, 11, 12, 10, 11, 12]),
-        (
-            [Warmup, Live, Speculative],
-            [11, 11, 11, 12, 12, 12, 10, 10, 10],
-        ),
-        (
-            [Speculative, Live, Speculative],
-            [11, 11, 11, 10, 12, 10, 12, 10, 12],
-        ),
+        ([Live; 3], [10, 12, 10, 12, 10, 12]),
+        ([Warmup, Live, Speculative], [11, 11, 11, 12, 12, 12]),
+        ([Speculative, Live, Speculative], [11, 11, 11, 12, 12, 12]),
     ] {
         let (mut host, peer, ids) = three_sessions();
         for ((id, priority), request) in ids.into_iter().zip(priorities).zip(10..) {
@@ -431,18 +557,62 @@ fn simultaneous_release_rotates_streams_not_models_and_preserves_partial_turns()
         for request in expected {
             let work = next(&mut host, CPU);
             assert_eq!(work.key.request, request);
-            if request == 11 {
-                reply(&mut host, CPU, work.key, Ok(Outcome::Pending));
-                let resumed = next(&mut host, CPU);
-                assert!(matches!(resumed.action, Action::Poll));
-                assert_eq!(resumed.key.request, request);
+            if request == 12 {
+                let count = remaining.get_mut(&request).expect("stream");
+                *count -= 1;
+                reply(&mut host, CPU, work.key, Ok(step(*count == 0)));
+                peer.frame(&mut host, request, 2);
+                if *count == 0 {
+                    peer.frame(&mut host, request, 1);
+                }
+                continue;
             }
-            let count = remaining.get_mut(&request).expect("stream");
-            *count -= 1;
-            reply(&mut host, CPU, work.key, Ok(step(*count == 0)));
-            peer.frame(&mut host, request, 2);
-            if *count == 0 {
-                peer.frame(&mut host, request, 1);
+            let Action::Decode(rows) = work.action else {
+                panic!("expected pair")
+            };
+            let order = [request, 21 - request];
+            assert_eq!(
+                rows.iter().map(|row| row.key.request).collect::<Vec<_>>(),
+                order
+            );
+            let pending = rows
+                .iter()
+                .map(|row| DecodeReply {
+                    key: row.key,
+                    session: row.session,
+                    result: Ok(Outcome::Pending),
+                    joined: true,
+                })
+                .collect();
+            reply(&mut host, CPU, work.key, Ok(Outcome::Decode(pending)));
+            let resumed = next(&mut host, CPU);
+            assert_eq!(resumed.key, work.key);
+            let Action::Decode(retry) = resumed.action else {
+                panic!("expected continuation")
+            };
+            assert_eq!(retry.len(), rows.len());
+            let replies = retry
+                .iter()
+                .zip(rows)
+                .map(|(row, first)| {
+                    assert!(row.start.is_none());
+                    assert_eq!(row.key, first.key);
+                    let count = remaining.get_mut(&row.key.request).expect("stream");
+                    *count -= 1;
+                    DecodeReply {
+                        key: row.key,
+                        session: row.session,
+                        result: Ok(step(*count == 0)),
+                        joined: false,
+                    }
+                })
+                .collect();
+            reply(&mut host, CPU, work.key, Ok(Outcome::Decode(replies)));
+            for id in order {
+                peer.frame(&mut host, id, 2);
+                if remaining[&id] == 0 {
+                    peer.frame(&mut host, id, 1);
+                }
             }
         }
         assert!(poll(&mut host, CPU).is_none());
@@ -453,7 +623,7 @@ fn simultaneous_release_rotates_streams_not_models_and_preserves_partial_turns()
 
 #[test]
 fn parked_live_does_not_block_then_preempts_and_resumes_exact_partial_turn() {
-    let (mut host, peer, [a, b, c]) = three_sessions();
+    let (mut host, peer, [a, b, c]) = distinct_sessions();
     peer.generate(&mut host, 10, a, Priority::Warmup, 1);
     peer.generate(&mut host, 11, b, Priority::Warmup, 1);
     peer.generate(&mut host, 12, c, Priority::Live, 0);

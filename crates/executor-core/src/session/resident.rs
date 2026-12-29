@@ -466,6 +466,14 @@ impl<B: EncoderOps> ResidentModel<B> {
         self.graph.capabilities()
     }
 
+    /// Shared backbone dispatches of two or more independent decode rows.
+    #[must_use]
+    pub fn decode_batches(&self) -> u64 {
+        self.graph
+            .root()
+            .map_or(0, SequenceExecutor::decode_batches)
+    }
+
     /// Release abandoned sequence storage after the host polls the shared
     /// backend's retired fences. Visit every resident on the lane, even if
     /// its last session closed while a submission was in flight.

@@ -1,4 +1,7 @@
 use super::*;
+
+#[path = "coalescing.rs"]
+mod coalescing;
 use minifield_executor_core::session::{
     BundleSource, GenerateParams, InputChunk, OutputChunk, OutputKind, Sampling, SessionStep,
 };
@@ -20,7 +23,7 @@ const WEIGHTS: &[u8] = include_bytes!(
 struct Bundle(PathBuf);
 
 impl Bundle {
-    fn new() -> io::Result<Self> {
+    fn directory() -> io::Result<Self> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let dir = PathBuf::from(format!(
             "/tmp/mf-lane-{}-{}",
@@ -28,7 +31,11 @@ impl Bundle {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        let bundle = Self(dir);
+        Ok(Self(dir))
+    }
+
+    fn new() -> io::Result<Self> {
+        let bundle = Self::directory()?;
         let mut config: serde_json::Value = serde_json::from_slice(CONFIG)?;
         config["max_position_embeddings"] = 8.into();
         fs::write(bundle.0.join("config.json"), serde_json::to_vec(&config)?)?;
@@ -129,7 +136,7 @@ impl Client {
     fn complete(&mut self, session: u64) -> Result<Outcome, Fault> {
         for _ in 0..4096 {
             match self.receive() {
-                Ok(Outcome::Yielded) => self.send(session, Action::Poll),
+                Ok(Outcome::Yielded | Outcome::Backbone) => self.send(session, Action::Poll),
                 terminal => return terminal,
             }
         }

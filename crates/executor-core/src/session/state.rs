@@ -123,7 +123,8 @@ impl<B: EncoderOps> State<B> {
         let payload = Arc::make_mut(&mut self.payload);
         payload.mel_frames = None;
         payload.source_rows = None;
-        if !result.scores.is_empty() {
+        // A hidden-only append invalidates the previous row's scores.
+        if !result.scores.is_empty() || !payload.scores.is_empty() {
             payload.scores = Arc::new(result.scores);
         }
         if !result.hidden.is_empty() {

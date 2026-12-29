@@ -131,6 +131,7 @@ impl<B: InferenceOps> SequenceExecutor<B> {
                     trims: RefCell::default(),
                     retired_kv: RefCell::new(Vec::new()),
                     work: Cell::new(crate::InferenceWork::default()),
+                    decode_batches: Cell::new(0),
                     backend,
                     weight_bytes,
                     retirement,
@@ -231,6 +232,7 @@ impl<B: InferenceOps> SequenceExecutor<B> {
     }
 
     pub(crate) fn release_retired(&self) -> Result<()> {
+        self.context.validate_backend()?;
         self.context.release_retired()
     }
 

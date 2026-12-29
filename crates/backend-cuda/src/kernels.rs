@@ -82,11 +82,23 @@ pub(crate) enum Kernel {
     BitplaneLinear = 75,
     BitplaneGather = 76,
     CenteredGluConv = 77,
+    PackedLinearGemvB2 = 78,
+    PackedLinearGemvB3 = 79,
+    PackedLinearGemvB4 = 80,
+    PackedLinearGemvK4B2 = 81,
+    PackedLinearGemvK4B3 = 82,
+    PackedLinearGemvK4B4 = 83,
+    PackedPairGemvB2 = 84,
+    PackedPairGemvB3 = 85,
+    PackedPairGemvB4 = 86,
+    PackedPairGemvK4B2 = 87,
+    PackedPairGemvK4B3 = 88,
+    PackedPairGemvK4B4 = 89,
 }
 
 impl Kernel {
     #[cfg(any(target_os = "linux", test))]
-    pub(crate) const ALL: [Self; 78] = [
+    pub(crate) const ALL: [Self; 90] = [
         Self::Elementwise,
         Self::RectCopy,
         Self::Gather,
@@ -165,6 +177,18 @@ impl Kernel {
         Self::BitplaneLinear,
         Self::BitplaneGather,
         Self::CenteredGluConv,
+        Self::PackedLinearGemvB2,
+        Self::PackedLinearGemvB3,
+        Self::PackedLinearGemvB4,
+        Self::PackedLinearGemvK4B2,
+        Self::PackedLinearGemvK4B3,
+        Self::PackedLinearGemvK4B4,
+        Self::PackedPairGemvB2,
+        Self::PackedPairGemvB3,
+        Self::PackedPairGemvB4,
+        Self::PackedPairGemvK4B2,
+        Self::PackedPairGemvK4B3,
+        Self::PackedPairGemvK4B4,
     ];
 
     pub(crate) const fn name(self) -> &'static str {
@@ -247,6 +271,18 @@ impl Kernel {
             Self::BitplaneLinear => "bitplane_linear",
             Self::BitplaneGather => "bitplane_gather",
             Self::CenteredGluConv => "centered_glu_conv",
+            Self::PackedLinearGemvB2 => "packed_linear_gemv_b2",
+            Self::PackedLinearGemvB3 => "packed_linear_gemv_b3",
+            Self::PackedLinearGemvB4 => "packed_linear_gemv_b4",
+            Self::PackedLinearGemvK4B2 => "packed_linear_gemv_k4_b2",
+            Self::PackedLinearGemvK4B3 => "packed_linear_gemv_k4_b3",
+            Self::PackedLinearGemvK4B4 => "packed_linear_gemv_k4_b4",
+            Self::PackedPairGemvB2 => "packed_pair_gemv_b2",
+            Self::PackedPairGemvB3 => "packed_pair_gemv_b3",
+            Self::PackedPairGemvB4 => "packed_pair_gemv_b4",
+            Self::PackedPairGemvK4B2 => "packed_pair_gemv_k4_b2",
+            Self::PackedPairGemvK4B3 => "packed_pair_gemv_k4_b3",
+            Self::PackedPairGemvK4B4 => "packed_pair_gemv_k4_b4",
         }
     }
 }

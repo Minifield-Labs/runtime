@@ -627,7 +627,11 @@ dependencies = [
 name = "minifield-json-grammar"
 version = "0.1.0"
 dependencies = [
+ "minifield-backend-cpu",
  "minifield-engine-api",
+ "minifield-executor-core",
+ "minifield-text-generation",
+ "serde_json",
 ]
 
 [[package]]

@@ -2,7 +2,7 @@ use crate::measure::Result;
 use minifield_executor_core::session::BundleSource;
 use serde_json::{Value, json};
 
-const PIECES: [&str; 18] = [
+pub const PIECES: [&str; 18] = [
     "{", "\"id\"", ":1", ",\"name", "\":\"", "alpha", "\",", "\"ok", "\":", "true", ",\"tags",
     "\":[", "2", ",3", ",4", "]", "}", "\n",
 ];

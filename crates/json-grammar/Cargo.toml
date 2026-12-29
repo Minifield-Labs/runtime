@@ -9,6 +9,19 @@ description = "Byte-level JSON grammar enforcer producing allowed-token bitsets 
 
 [dependencies]
 minifield-engine-api = { path = "../engine-api" }
+minifield-executor-core = { path = "../executor-core", optional = true }
+minifield-text-generation = { path = "../text-generation", optional = true }
+serde_json = { version = "=1.0.140", features = ["preserve_order"] }
+
+[features]
+verification = ["dep:minifield-executor-core", "dep:minifield-text-generation"]
+
+[[example]]
+name = "schema_decode"
+required-features = ["verification"]
+
+[dev-dependencies]
+minifield-backend-cpu = { path = "../backend-cpu" }
 
 [lints]
 workspace = true

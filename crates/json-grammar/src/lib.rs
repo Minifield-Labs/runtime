@@ -21,11 +21,15 @@ mod assistant;
 mod enforcer;
 mod json;
 mod parser;
+mod schema;
 mod tool;
 
 pub use assistant::{AssistantCallEnforcer, AssistantCallMachine};
 pub use enforcer::{Enforcer, Machine};
 pub use json::{JsonEnforcer, JsonMachine};
+pub use schema::SchemaGrammar;
+#[cfg(feature = "verification")]
+pub mod spec;
 pub use tool::{ToolCallEnforcer, ToolMachine};
 
 #[cfg(test)]

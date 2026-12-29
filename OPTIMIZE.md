@@ -34,6 +34,7 @@ Look for opportunities to share data closer to the consumer, accounting for regi
 `Global DRAM -> L1/L2 (via co-scheduling) -> Threadgroup/Shared SRAM -> Registers -> Cross-lane shuffles`
 
 - **Co-schedule consumers of the same data**: placing all `G` GQA query heads of a KV head in one threadgroup lets them share the same K/V rows while hot in L1.
+- For short batches of dense matrix-vector products, group neighboring blocks by weight tile. Varying the token first lets L2 serve repeated reads before a large matrix displaces the tile.
 - **Prefer 1-barrier redundant SIMD reductions over 2-barrier broadcasts**: after each SIMD group stores `partials[sg]` and hits one barrier, every SIMD group independently computes `simd_sum(lane < NS ? partials[lane] : 0.0)` in registers instead of waiting on a leader reduce + second barrier + broadcast.
 - **Pack multi-row reductions into one butterfly**: reducing 4 rows with butterfly halving takes 6 `simd_shuffle_xor` ops instead of 4x5 = 20, and leaves lanes `0..3` holding the 4 final sums for a coalesced store.
 

@@ -253,6 +253,8 @@ Every buffer belongs to one backend instance and generation. Stale or foreign va
 
 CUDA can keep one pinned host buffer per device for F32 readback. A successful read returns it to the scratch pool only after the event has retired and the reader has copied the result. While in use, pending bytes cover the full pinned capacity and the requested result. While idle, the pin counts as evictable scratch. Dropping the last resident weight releases any idle pin. A smaller read that can't afford the cached capacity can still request an exact-size buffer. Graph control uploads always use private storage.
 
+CUDA dense F32 GEMV assigns adjacent blocks to different tokens using the same 16 weight rows. Each block owns a distinct slice of the output. This allows cache reuse across tokens without changing the dot product order or requiring synchronization between blocks. Single-token calls use the row tile directly.
+
 ### Opt-in signed INT8 vocabulary heads
 
 `BitplaneHeadPolicy::Disabled` is the default. To opt in, set `BitplaneHeadPolicy::Auto { expected_rows: 8 }` for a workload that projects eight rows together. Count the **rows entering the greedy head**, not prompt length, context capacity or generation steps. Ordinary sequence prefill and decode score only the last position. Use `expected_rows: 1` or leave the policy disabled for that workload. Both keep canonical INT8 and use standard packed matrix-vector multiplication and reduction without splitting or screening.

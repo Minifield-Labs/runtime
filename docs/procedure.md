@@ -89,6 +89,8 @@ On Metal, require both evaluation and serving to leave the supplied kernel cache
 
 ## Native CUDA gate
 
+For dense GEMV changes, compare single-token decode and short multi-token prefill separately. In a CUDA trace, group `dense_linear_gemv` launches by grid height (token count). Check the partial final tile and the dispatch count in CUDA parity tests.
+
 Check all three hosts with `cargo +1.89.0 check --locked -p minifield-evaluation -p minifield-infer -p minifield-serve --features cuda`. On Linux with a CUDA device, run `scripts/check.sh gpu-cuda`, the CUDA server gate above and the host comparison below. Set `Q` to an empty, canonical scratch directory outside Git. This uses a generated classifier, not an external checkpoint.
 
 ```sh

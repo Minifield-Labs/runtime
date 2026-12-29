@@ -81,6 +81,9 @@ impl<B: InferenceOps> Pool<B> {
     // All surviving rows must fit in a single contiguous absolute interval.
     // This also excludes overwriting a snapshot across a physical ring wrap.
     fn available(&self, base: u32, end: u32) -> bool {
+        if base < self.slot.protected_rows() {
+            return false;
+        }
         let floor = end.saturating_sub(self.slot.layout().capacity());
         self.pins
             .borrow()
@@ -207,13 +210,27 @@ impl<B: InferenceOps> Groups<B> {
             let end = index(context.checked_length(u64::from(base), rows)?)?;
             let ops = ops(backend)?;
             let pool = match prior {
-                Some(layer) if exclusive || rows == 0 || layer.pin.pool.available(base, end) => {
+                Some(layer) if rows == 0 || layer.pin.pool.available(base, end) => {
                     Rc::clone(&layer.pin.pool)
                 }
+                _ if exclusive => {
+                    return Err(ExecutorError::InvalidArgument(
+                        "packed KV append is not exclusive",
+                    ));
+                }
                 _ => {
-                    let layout = layout(context.config(), context.limits.max_logical_tokens, kind)?;
+                    let slot = if let Some(layer) = prior
+                        && !sliding
+                        && base >= KV_PAGE_ROWS
+                    {
+                        ops.reserve_branch(layer.slot(), base, context.kv)?
+                    } else {
+                        let layout =
+                            layout(context.config(), context.limits.max_logical_tokens, kind)?;
+                        ops.reserve(layout, context.kv)?
+                    };
                     Rc::new(Pool {
-                        slot: ops.reserve(layout, context.kv)?,
+                        slot,
                         model: Rc::downgrade(&context.model),
                         pins: RefCell::new(Vec::new()),
                     })

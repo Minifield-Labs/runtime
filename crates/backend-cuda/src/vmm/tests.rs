@@ -55,6 +55,10 @@ mod hardware {
             .kv_storage(slot)?
             .state
             .borrow()
+            .local
+            .as_ref()
+            .ok_or(ExecutorError::WrongBackend)?
+            .borrow()
             .memory
             .probe(offset, value)
     }
@@ -131,6 +135,26 @@ mod hardware {
                     assert_eq!(before, after);
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires isolated CUDA VMM hardware"]
+    fn abandoned_mapping_releases_only_remaining_charge() -> Result<()> {
+        let gpu = CudaBackend::new(9, LIMITS)?;
+        let idle = bridge::Device::live_vmm_objects();
+        for enable in [true, false] {
+            let owner = Mapping::reserve(&gpu, CHUNK, enable)?;
+            owner.borrow_mut().grow(&gpu.device, CHUNK)?;
+            assert!(matches!(
+                owner.borrow_mut().grow(&gpu.device, 2 * CHUNK),
+                Err(ExecutorError::OutOfBounds(_))
+            ));
+            assert_eq!(cache(&gpu), CHUNK);
+            drop(owner);
+            assert_eq!(cache(&gpu), 0);
+            assert_eq!(bridge::Device::live_vmm_objects(), idle);
         }
         Ok(())
     }
@@ -259,7 +283,121 @@ mod hardware {
         gpu.resize_kv(&a, 0)?;
         assert_eq!(gpu.kv_stats(&a)?.physical_bytes, CHUNK);
         assert_eq!(gpu.kv_stats(&a)?.table_bytes, 24);
+        drop(a);
+        assert_eq!(cache(&gpu), CHUNK + 24);
         gpu.device.batch_kv.borrow_mut().clear();
+        assert_eq!(cache(&gpu), 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires isolated CUDA VMM hardware"]
+    fn kv_branch_floor_and_rollback() -> Result<()> {
+        use minifield_engine_api::{InferenceOps, KvOps, KvWrite};
+        let mut gpu = CudaBackend::new(7, LIMITS)?;
+        let root = gpu.reserve_kv(layout()?, OPTIONS)?;
+        gpu.resize_kv(&root, 65)?;
+        let shape = Shape::new(&[65, 1024])?;
+        let keys = gpu.allocate_f32(shape)?;
+        let values = gpu.allocate_f32(shape)?;
+        for layer in 0..root.layout().layers() {
+            gpu.kv_append_int8(
+                KvWrite {
+                    slot: &root,
+                    layer,
+                    start: 0,
+                    rows: 65,
+                    input_offset: 0,
+                },
+                &keys,
+                &values,
+            )?;
+        }
+        crate::graph_assets::finish(gpu.fence()?);
+        let storage = gpu.kv_storage(&root)?;
+        let before = cache(&gpu);
+        storage.state.borrow_mut().floor = u64::MAX;
+        assert!(matches!(
+            gpu.reserve_branch(&root, 65, OPTIONS),
+            Err(ExecutorError::ResourceLimit(_))
+        ));
+        assert_eq!(cache(&gpu), before);
+        assert_eq!(root.protected_rows(), 0);
+        storage.state.borrow_mut().floor = 0;
+        let child = gpu.reserve_branch(&root, 65, OPTIONS)?;
+        let original = gpu.kv_stats(&child)?;
+        let state = &gpu.kv_storage(&child)?.state;
+        state.borrow_mut().floor = gpu.memory_info()?.0 - CHUNK - 16 + 1;
+        assert!(matches!(
+            gpu.resize_kv(&child, 65),
+            Err(ExecutorError::ResourceLimit(_))
+        ));
+        assert_eq!(gpu.kv_stats(&child)?, original);
+        assert_eq!(cache(&gpu), before + 8);
+        state.borrow_mut().floor = 0;
+        gpu.resize_kv(&child, 65)?;
+        assert_eq!(cache(&gpu), before + CHUNK + 16);
+        gpu.resize_kv(&root, 0)?;
+        assert_eq!(cache(&gpu), 2 * CHUNK + 16);
+        drop(child);
+        assert_eq!(cache(&gpu), 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires isolated CUDA VMM hardware"]
+    fn kv_branch_rejected_regrowth_releases_rebased_reservation() -> Result<()> {
+        use minifield_engine_api::{InferenceOps, KvOps, KvWrite};
+
+        let mut gpu = CudaBackend::new(8, LIMITS)?;
+        let idle = bridge::Device::live_vmm_objects();
+        let root = gpu.reserve_kv(KvLayout::new(192, 1, 1, 64)?, OPTIONS)?;
+        gpu.resize_kv(&root, 128)?;
+        let shape = Shape::new(&[128, 64])?;
+        let keys = gpu.allocate_f32(shape)?;
+        let values = gpu.allocate_f32(shape)?;
+        gpu.kv_append_int8(
+            KvWrite {
+                slot: &root,
+                layer: 0,
+                start: 0,
+                rows: 128,
+                input_offset: 0,
+            },
+            &keys,
+            &values,
+        )?;
+        crate::graph_assets::finish(gpu.fence()?);
+        let root_only = bridge::Device::live_vmm_objects();
+        let child = gpu.reserve_branch(&root, 128, OPTIONS)?;
+        gpu.copy_range(&root, &child, 0, 128)?;
+        gpu.resize_kv(&child, 64)?;
+        let trimmed = gpu.kv_stats(&child)?;
+        assert_eq!(trimmed.virtual_bytes, 0);
+        assert_eq!(bridge::Device::live_vmm_objects(), root_only);
+        let before = cache(&gpu);
+        let state = &gpu.kv_storage(&child)?.state;
+        state.borrow_mut().floor = u64::MAX;
+        assert!(matches!(
+            gpu.resize_kv(&child, 65),
+            Err(ExecutorError::ResourceLimit(_))
+        ));
+        assert_eq!(gpu.kv_stats(&child)?, trimmed);
+        assert_eq!(bridge::Device::live_vmm_objects(), root_only);
+        assert_eq!(cache(&gpu), before);
+        assert_eq!(root.protected_rows(), 64);
+        child.validate_history(0, 64)?;
+
+        state.borrow_mut().floor = 0;
+        gpu.resize_kv(&child, 65)?;
+        assert_eq!(gpu.kv_stats(&child)?.virtual_bytes, CHUNK);
+        let live = bridge::Device::live_vmm_objects();
+        assert_eq!(live, (root_only.0 + 1, root_only.1 + 1, root_only.2 + 1));
+        gpu.resize_kv(&child, 129)?;
+        assert_eq!(bridge::Device::live_vmm_objects(), live);
+        child.validate_history(0, 64)?;
+        drop((child, root));
+        assert_eq!(bridge::Device::live_vmm_objects(), idle);
         assert_eq!(cache(&gpu), 0);
         Ok(())
     }

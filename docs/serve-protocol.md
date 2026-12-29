@@ -2,7 +2,7 @@
 
 `minifield-serve` keeps named model graphs resident. Clients send numeric inputs and request explicit outputs. There is no tokenizer, automatic BOS, text template, model discovery, or inference fallback in this protocol. See [bundle geometry and sessions](architecture.md) for the operations a bundle can expose.
 
-The [v1 schema](serve-v1.schema.json) pins decoded messages and the binary layout in `x-framing`. Its exact UTF-8 bytes are pinned by SHA-256 in [the protocol test](../crates/serve/tests/protocol.rs). Preserve this file, including whitespace. An incompatible protocol needs another version, schema and reviewed pin, not a change to v1.
+The [v1 schema](serve-v1.schema.json) pins decoded messages and the binary layout in `x-framing`. Its exact UTF-8 bytes are pinned by SHA-256 in [the protocol test](../crates/serve/tests/protocol.rs). Fork is an additive v1 extension: existing messages and framing are unchanged. Older servers may return `unsupported` for Fork. An incompatible protocol needs another version, schema and reviewed pin, not a change to v1.
 
 ## Trust and lifetime
 
@@ -21,7 +21,7 @@ This is a **trusted local interface**, not an authorization boundary. Any client
 
 Each device budget is a positive decimal byte count. The server rejects a budget before binding if `3 × BYTES + 16 MiB` would exceed the maximum u64, since the loader must represent its source and retained-data limits.
 
-Model IDs are nonempty opaque strings, unique in the server registry. A loaded model survives client disconnects until unloaded or the process stops. Each Open shares the model's weights but gets private mutable state owned by that connection. Closing or losing the connection invalidates all of its sessions and snapshots, not other clients' handles. IDs from another connection do not confer access.
+Model IDs are nonempty opaque strings, unique in the server registry. A loaded model survives client disconnects until unloaded or the process stops. Each Open or Fork shares the model's weights but gets private mutable state owned by that connection. Closing or losing the connection invalidates all of its sessions and snapshots, not other clients' handles. IDs from another connection do not confer access.
 
 The operator can set `--prefix-sharing isolated|resident` once at startup. The default, `isolated`, keeps independent opens from reusing one another's prefills. With `resident`, sessions on the same loaded model with equal limits can reuse a committed token prefill from a matching starting state, including across connections. Send identical token IDs with matching prefill boundaries. Reuse is optional, not a latency guarantee. Enable it only when all clients trust each other: timing and device byte counts can reveal matching prompts. Clients can't select the policy in a frame.
 
@@ -54,11 +54,11 @@ The schema represents this as `{"version":1,"op":3,"flags":0,"request_id":7,"ses
 
 Request IDs need not be monotonic. You may reuse an ID immediately after reading its complete terminal reply (1 or 5), including after cancellation or a recoverable error. A chunk or a reply to a separate Cancel request doesn't release the target ID. Reusing an in-flight ID is fatal. Reusing a request ID doesn't affect sessions.
 
-Replies echo op, request ID and session ID; the only exception is a successful Open, which supplies a new nonzero session ID in the header. While connected, each accepted request receives exactly one terminal. Generate may first emit zero or more chunks (2); there is no stream-start ACK. Different IDs can interleave, so demultiplex by request ID and preserve order within each stream. A successful Generate terminal is always `{}`, including after the last PCM samples.
+Replies echo op, request ID and session ID, except that successful Open and Fork replies supply a new nonzero session ID in the header. While connected, each accepted request receives exactly one terminal. Generate may first emit zero or more chunks (2); there is no stream-start ACK. Different IDs can interleave, so demultiplex by request ID and preserve order within each stream. A successful Generate terminal is always `{}`, including after the last PCM samples.
 
 ## Requests and successful replies
 
-Each row gives an example body. `S` means the session ID from a previous successful Open. The examples are independent; some need different model capabilities.
+Each row gives an example body. `S` means the session ID from a previous successful Open or Fork. The examples are independent; some need different model capabilities.
 
 | Op | Name | Session | Request | Final success |
 | ---: | --- | --- | --- | --- |
@@ -73,6 +73,7 @@ Each row gives an example body. `S` means the session ID from a previous success
 | 9 | Cancel | 0 | `{"request_id":27}` | `{}`; separate terminal on 27 |
 | 10 | Close | S | `{}` | `{}` |
 | 11 | Credit | 0 | `{"grants":[{"request_id":27,"credits":3},{"request_id":29,"credits":1}]}` | `{}` |
+| 12 | Fork | S | `{}` or `{"snapshot_id":12}` | `{}` with new `S` |
 
 ### Admission and Inspect
 
@@ -103,7 +104,7 @@ The asset ceiling is twice the device budget plus 16 MiB. It applies to the Safe
 
 A graph is published only after full validation, upload and admission. A failed load doesn't evict a resident model. Only idle models may be unloaded.
 
-Inspect returns a snapshot of the published registry without waiting for earlier requests or polling devices. A pending Load is absent. `active_sessions` counts successful opens until close completes, not pending Open reservations. Each device reports its latest counters received by the server, including from unfinished or failed work. They can lag in-flight work. To observe a mutation, wait for its successful terminal before sending Inspect. Example:
+Inspect returns a snapshot of the published registry without waiting for earlier requests or polling devices. A pending Load is absent. `active_sessions` counts successful Opens and Forks until close completes, not pending reservations. Each device reports its latest counters received by the server, including from unfinished or failed work. They can lag in-flight work. To observe a mutation, wait for its successful terminal before sending Inspect. Example:
 
 ```json
 {
@@ -134,7 +135,7 @@ The **entire** report must always fit one payload. Admission reserves compact JS
 
 ### Sessions and prefill
 
-Open requires `limits`; use `"limits":{}` for the admitted model cap. A supplied `max_tokens` is positive and cannot exceed that cap. The host ceiling is 131,072 logical tokens, further limited by the model. Context includes prior inputs and advancing generation. Both global and per-model session limits include reserved opens. Don't overlap mutations on a session. Prefill commits its whole input on success; no partial append is visible after a rejected request. Consecutive prefills can extend context.
+Open requires `limits`; use `"limits":{}` for the admitted model cap. A supplied `max_tokens` is positive and cannot exceed that cap. The host ceiling is 131,072 logical tokens, further limited by the model. Context includes prior inputs and advancing generation. Both global and per-model session limits include pending Open and Fork reservations. Either limit can cause `resource_limit`. Unload stays `busy` while any session is reserved or open. Don't overlap mutations on a session. Prefill commits its whole input on success; no partial append is visible after a rejected request. Consecutive prefills can extend context.
 
 Send exactly one of these fields. Arrays and rows are nonempty; matrices are rectangular, time-major, and must match the model width. No special IDs are inserted. The request limit is 131,072 tokens, embedding rows or code rows, or 1,048,576 mel frames. The byte cap and model or remaining context can be tighter. Excess is rejected, not clipped.
 
@@ -169,7 +170,15 @@ Omit `segments` to use a single active segment. Otherwise supply one u32 per tok
 
 Snapshot and Restore operate on an idle session. A snapshot is reusable only on its originating session; up to 64 are retained per session. Restore replaces the full cursor, including rolling state, last scores, sampler history and RNG, pending input and waveform overlap. Close cancels outstanding work at a safe yield and releases the session and its snapshots. Closed handles are never reusable.
 
-Under either policy snapshots can share immutable backing with the live cursor. This doesn't allow another session to restore the ID, even with the same prompt. Snapshots aren't serialized and don't survive shutdown.
+### Forking a session
+
+Send `(op, flags, request_id, session_id) = (12, 0, request, parent)` with `{}` for the current committed state or `{"snapshot_id":N}` for a saved state. `N` must be a nonzero u64 owned by the parent. Omit the field rather than sending `null`. Success returns `(12, 1, request, child)` with `{}`. An error returns `(12, 5, request, parent)` with the usual `{"code":"..."}` body and publishes no child.
+
+Fork requires an idle parent on the same connection. Unknown, foreign, unopened or closed sessions and missing or foreign snapshots return `not_found`. A closing parent or one with running or queued work returns `busy`, even for a saved state. This includes a generation parked without credit or still cancelling. Fork doesn't wait for that work. Once accepted, it holds the parent busy until completion; later mutations, including Close, wait behind it.
+
+The child inherits the model, device, context limit and full selected cursor without replay, including committed inputs, sampler state and decoder state. It inherits no snapshot IDs, running requests or credits. Fork leaves the parent and its saved states unchanged. Either session can advance, take snapshots, fork again or close independently.
+
+Fork works under both `isolated` and `resident` without matching prompts. Branches and snapshots can share immutable backing, but a snapshot ID is only valid for Restore or Fork on its originating session. Snapshots aren't serialized and don't survive shutdown.
 
 ### Generate and chunks
 

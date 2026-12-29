@@ -25,7 +25,7 @@ fn request(op: u8, body: &[u8]) -> Vec<u8> {
     bytes.push(op);
     bytes.extend(0_u16.to_le_bytes());
     bytes.extend(7_u64.to_le_bytes());
-    bytes.extend(u64::from(matches!(op, 5..=8 | 10)).to_le_bytes());
+    bytes.extend(u64::from(matches!(op, 5..=8 | 10 | 12)).to_le_bytes());
     let Ok(len) = u32::try_from(body.len()) else {
         panic!("test input exceeds u32")
     };
@@ -202,6 +202,67 @@ fn recovery_consumes_one_bounded_payload() -> io::Result<()> {
             Some(Ok(Request {
                 header: Header { request_id: 42, .. },
                 body: Op::Inspect
+            }))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn fork_accepts_only_an_optional_nonzero_snapshot_id() {
+    for (body, expected) in [
+        ("{}", None),
+        (r#"{"snapshot_id":1}"#, Some(1)),
+        (r#"{"snapshot_id":18446744073709551615}"#, Some(u64::MAX)),
+    ] {
+        let Ok(Op::Fork { snapshot_id }) = decode(12, body.as_bytes()) else {
+            panic!("rejected {body}")
+        };
+        assert_eq!(snapshot_id, expected);
+    }
+    for body in [
+        "[]",
+        "[1]",
+        "null",
+        "1",
+        r#"{"snapshot_id":null}"#,
+        r#"{"snapshot_id":0}"#,
+        r#"{"snapshot_id":-1}"#,
+        r#"{"snapshot_id":true}"#,
+        r#"{"snapshot_id":1.0}"#,
+        r#"{"snapshot_id":18446744073709551616}"#,
+        r#"{"snapshot_id":"1"}"#,
+        r#"{"snapshot_id":1,"snapshot_id":2}"#,
+        r#"{"limits":{}}"#,
+    ] {
+        assert!(
+            matches!(decode(12, body.as_bytes()), Err(Fault::InvalidRequest)),
+            "{body}"
+        );
+    }
+    assert!(matches!(decode(8, b"{}"), Err(Fault::InvalidRequest)));
+}
+
+#[test]
+fn fork_rejections_consume_exactly_one_frame() -> io::Result<()> {
+    for (offset, value) in [(6, 1), (8, 0), (16, 0), (29, b']')] {
+        let mut bad = request(12, b"{}");
+        bad[offset] = value;
+        bad.extend(request(12, b"{}"));
+        let mut input = bad.as_slice();
+        assert!(matches!(
+            read(&mut input)?,
+            Some(Err(Rejection {
+                code: Fault::InvalidRequest,
+                fatal: false,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            read(&mut input)?,
+            Some(Ok(Request {
+                body: Op::Fork { snapshot_id: None },
+                ..
             }))
         ));
     }

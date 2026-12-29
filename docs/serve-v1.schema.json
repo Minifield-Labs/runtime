@@ -53,7 +53,8 @@
         { "title": "Restore", "properties": { "op": { "const": 8 }, "session_id": { "$ref": "#/$defs/id" }, "payload": { "$ref": "#/$defs/snapshot" } } },
         { "title": "Cancel", "properties": { "op": { "const": 9 }, "session_id": { "const": 0 }, "payload": { "$ref": "#/$defs/cancel" } } },
         { "title": "Close", "properties": { "op": { "const": 10 }, "session_id": { "$ref": "#/$defs/id" }, "payload": { "$ref": "#/$defs/empty" } } },
-        { "title": "Credit", "properties": { "op": { "const": 11 }, "session_id": { "const": 0 }, "payload": { "$ref": "#/$defs/credit" } } }
+        { "title": "Credit", "properties": { "op": { "const": 11 }, "session_id": { "const": 0 }, "payload": { "$ref": "#/$defs/credit" } } },
+        { "title": "Fork", "properties": { "op": { "const": 12 }, "session_id": { "$ref": "#/$defs/id" }, "payload": { "$ref": "#/$defs/fork" } } }
       ]
     },
     "success": {
@@ -61,7 +62,7 @@
       "oneOf": [
         { "properties": { "op": { "enum": [1, 2, 9, 11] }, "session_id": { "const": 0 }, "payload": { "$ref": "#/$defs/empty" } } },
         { "properties": { "op": { "const": 3 }, "session_id": { "const": 0 }, "payload": { "$ref": "#/$defs/inspection" } } },
-        { "properties": { "op": { "enum": [4, 5, 6, 8, 10] }, "session_id": { "$ref": "#/$defs/id" }, "payload": { "$ref": "#/$defs/empty" } } },
+        { "properties": { "op": { "enum": [4, 5, 6, 8, 10, 12] }, "session_id": { "$ref": "#/$defs/id" }, "payload": { "$ref": "#/$defs/empty" } } },
         { "properties": { "op": { "const": 7 }, "session_id": { "$ref": "#/$defs/id" }, "payload": { "$ref": "#/$defs/snapshot" } } }
       ]
     },
@@ -286,6 +287,10 @@
     },
     "snapshot": {
       "type": "object", "additionalProperties": false, "required": ["snapshot_id"],
+      "properties": { "snapshot_id": { "$ref": "#/$defs/id" } }
+    },
+    "fork": {
+      "type": "object", "additionalProperties": false,
       "properties": { "snapshot_id": { "$ref": "#/$defs/id" } }
     },
     "cancel": {

@@ -234,13 +234,21 @@ impl Memory {
         Ok(())
     }
 
-    pub(crate) fn table(&self, pages: u32, stride: u64) -> Result<Vec<u8>> {
-        let mut data = Vec::new();
-        data.try_reserve_exact(size(8 * u64::from(pages))?).map_err(|_| ExecutorError::ResourceLimit("CUDA KV table allocation failed"))?;
-        for page in 0..u64::from(pages) {
-            data.extend_from_slice(&(self.base + page * stride).to_le_bytes());
+    fn address(&self, offset: u64, bytes: u64) -> Result<u64> {
+        let end = offset.checked_add(bytes).ok_or(ExecutorError::Overflow("CUDA KV range overflows"))?;
+        if self.quarantined() || end > self.bytes || self.base.checked_add(end).is_none() {
+            return Err(ExecutorError::OutOfBounds("CUDA KV range outside mapping"));
         }
-        Ok(data)
+        Ok(self.base + offset)
+    }
+
+    pub(crate) fn append_pages(&self, data: &mut Vec<u8>, pages: u64, stride: u64) -> Result<()> {
+        let bytes = pages.checked_mul(stride).ok_or(ExecutorError::Overflow("CUDA KV table overflows"))?;
+        let base = self.address(0, bytes)?;
+        for page in 0..pages {
+            data.extend_from_slice(&(base + page * stride).to_le_bytes());
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -261,17 +269,17 @@ impl Memory {
 }
 
 impl Memory {
-    pub(crate) fn copy_from(&self, source: &Self, offset: u64, bytes: u64) -> Result<()> {
-        let end = offset.checked_add(bytes).ok_or(ExecutorError::Overflow("CUDA KV copy overflows"))?;
-        if !Rc::ptr_eq(&self.ctx, &source.ctx) || self.base == source.base
-            || self.quarantined() || source.quarantined() || end > self.bytes || end > source.bytes {
+    pub(crate) fn copy_from(&self, source: &Self, src_offset: u64, dst_offset: u64, bytes: u64) -> Result<()> {
+        if !Rc::ptr_eq(&self.ctx, &source.ctx) || self.base == source.base {
             return Err(ExecutorError::OutOfBounds("invalid CUDA KV copy"));
         }
+        let src = source.address(src_offset, bytes)?;
+        let dst = self.address(dst_offset, bytes)?;
         self.ctx.make_current()?;
         // SAFETY: distinct live slots in the same context, both extents
         // checked above and retained until this stream's event retires.
         checked(unsafe {
-            (self.ctx.fns.cu_memcpy_dtod_async)(self.base + offset, source.base + offset, size(bytes)?, self.ctx.stream)
+            (self.ctx.fns.cu_memcpy_dtod_async)(dst, src, size(bytes)?, self.ctx.stream)
         }, "CUDA KV branch copy failed")
     }
 }

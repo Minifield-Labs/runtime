@@ -39,6 +39,10 @@ impl KvOps<CudaBuffer> for CudaBackend {
         self.reserve_kv(layout, options)
     }
 
+    fn reserve_branch(&self, src: &KvSlot, base: u32, options: KvOptions) -> Result<KvSlot> {
+        self.reserve_kv_branch(src, base, options)
+    }
+
     fn resize(&self, slot: &KvSlot, rows: u32) -> Result<()> {
         self.resize_kv(slot, rows)
     }

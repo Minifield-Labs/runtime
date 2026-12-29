@@ -1,7 +1,14 @@
 //! Optional packed causal cache contract. Dimensions and positions are in rows,
 //! storage sizes and addresses within a slot are in bytes.
 
-use std::{any::Any, cell::Cell, fmt, ops::Range, rc::Rc};
+use std::{
+    any::Any,
+    cell::{Cell, OnceCell, RefCell},
+    collections::BTreeMap,
+    fmt,
+    ops::Range,
+    rc::{Rc, Weak},
+};
 
 use crate::{BackendLease, ExecutorError, GqaSpec, PackedHeadSpec, Result, Shape};
 
@@ -196,11 +203,93 @@ pub struct KvStats {
 #[derive(Clone)]
 pub struct KvSlot(Rc<Slot>);
 
+// Only slots that actually export local pages need a registry. A run holds
+// its origin's registry, never its slot, allocation or intermediate branches.
+type Exports = Rc<RefCell<BTreeMap<u32, usize>>>;
+
+struct Run {
+    origin: Exports,
+    end: u32,
+}
+
+impl Run {
+    fn pin(origin: &Exports, end: u32) -> Self {
+        *origin.borrow_mut().entry(end).or_default() += 1;
+        Self {
+            origin: Rc::clone(origin),
+            end,
+        }
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        let mut exports = self.origin.borrow_mut();
+        if let Some(count) = exports.get_mut(&self.end) {
+            *count -= 1;
+            if *count == 0 {
+                exports.remove(&self.end);
+            }
+        }
+    }
+}
+
+/// Immutable snapshot of imported page protections. Backends retain this
+/// alongside physical storage until all queued accesses have retired.
+#[derive(Clone)]
+pub struct KvSharePin(Rc<Vec<Run>>);
+
+impl KvSharePin {
+    fn end(&self) -> u32 {
+        self.0.last().map_or(0, |run| run.end)
+    }
+
+    // Contiguous runs start at zero; each begins at its predecessor's end.
+    fn prefix(&self, end: u32) -> impl Iterator<Item = Run> + '_ {
+        self.0.iter().scan(0, move |start, run| {
+            if *start >= end {
+                return None;
+            }
+            *start = run.end;
+            Some(Run::pin(&run.origin, run.end.min(end)))
+        })
+    }
+}
+
+// Copy elision depends on the immediate source, not the physical owners
+// pinned by a submission. A trim invalidates only the removed suffix.
+struct Provenance {
+    index: Cell<usize>,
+    surviving: Cell<u32>,
+}
+
+struct Import {
+    source: Weak<Slot>,
+    provenance: Rc<Provenance>,
+    pin: KvSharePin,
+}
+
+impl Drop for Import {
+    fn drop(&mut self) {
+        if let Some(source) = self.source.upgrade() {
+            let mut borrowers = source.borrowers.borrow_mut();
+            let index = self.provenance.index.get();
+            borrowers.swap_remove(index);
+            if let Some(moved) = borrowers.get(index) {
+                moved.index.set(index);
+            }
+        }
+    }
+}
+
 struct Slot {
     lease: BackendLease,
     layout: KvLayout,
     backed: Cell<u32>,
     initialized: Vec<Cell<(u32, u32)>>,
+    exports: OnceCell<Exports>,
+    import: RefCell<Option<Import>>,
+    borrowers: RefCell<Vec<Rc<Provenance>>>,
     storage: Box<dyn Any>,
 }
 
@@ -226,6 +315,9 @@ impl KvSlot {
             layout,
             backed: Cell::new(0),
             initialized,
+            exports: OnceCell::new(),
+            import: RefCell::new(None),
+            borrowers: RefCell::new(Vec::new()),
             storage: Box::new(storage),
         })))
     }
@@ -267,12 +359,134 @@ impl KvSlot {
         self.0.backed.get()
     }
 
+    /// First writable absolute row, accounting for both imported pages and
+    /// local pages borrowed by live branches or in-flight submissions.
+    #[must_use]
+    pub fn protected_rows(&self) -> u32 {
+        let exported = self.0.exports.get().map_or(0, |exports| {
+            exports.borrow().last_key_value().map_or(0, |(&end, _)| end)
+        });
+        self.0
+            .import
+            .borrow()
+            .as_ref()
+            .map_or(exported, |import| exported.max(import.pin.end()))
+    }
+
+    /// Retain current origin protections independently of later trims or drop.
+    #[must_use]
+    pub fn share_pin(&self) -> Option<KvSharePin> {
+        self.0
+            .import
+            .borrow()
+            .as_ref()
+            .map(|import| import.pin.clone())
+    }
+
+    /// Validate a full-attention branch point on every layer and return the
+    /// number of rows in complete pages eligible for physical sharing.
+    pub fn validate_branch(&self, base: u32) -> Result<u32> {
+        if self.layout().circular || base < KV_PAGE_ROWS || base >= self.layout().capacity {
+            return Err(ExecutorError::InvalidArgument(
+                "invalid packed KV branch point",
+            ));
+        }
+        self.validate_history(0, base)?;
+        Ok(base / KV_PAGE_ROWS * KV_PAGE_ROWS)
+    }
+
+    fn compatible(&self, dst: &Self) -> Result<()> {
+        if self.same_slot(dst) || self.layout() != dst.layout() {
+            return Err(ExecutorError::InvalidArgument(
+                "KV copy needs distinct compatible slots",
+            ));
+        }
+        if !self.0.lease.same_actual_instance(&dst.0.lease)
+            || self.0.storage.as_ref().type_id() != dst.0.storage.as_ref().type_id()
+        {
+            return Err(ExecutorError::WrongBackend);
+        }
+        if self.0.lease.identity() != dst.0.lease.identity() {
+            return Err(ExecutorError::StaleBuffer);
+        }
+        Ok(())
+    }
+
+    /// Register a physically shared, page-aligned prefix on a newly backed
+    /// destination. Only its private storage may do this. No row becomes
+    /// readable until the backend publishes the full logical copy.
+    pub fn share_prefix<T: 'static>(&self, src: &Self, shared: u32, storage: &T) -> Result<()> {
+        if !self.owns(storage) {
+            return Err(ExecutorError::WrongBackend);
+        }
+        src.compatible(self)?;
+        if shared != self.backed_rows()
+            || !shared.is_multiple_of(KV_PAGE_ROWS)
+            || self.protected_rows() != 0
+            || self
+                .0
+                .initialized
+                .iter()
+                .any(|interval| interval.get() != (0, 0))
+        {
+            return Err(ExecutorError::InvalidArgument("invalid packed KV import"));
+        }
+        src.validate_branch(shared)?;
+        let inherited = src.0.import.borrow();
+        let mut runs = Vec::new();
+        let preceding = inherited.as_ref().map_or(0, |import| {
+            import.pin.0.partition_point(|run| run.end < shared)
+        });
+        runs.try_reserve_exact(preceding + 1)
+            .map_err(|_| ExecutorError::ResourceLimit("cannot allocate KV share guards"))?;
+        if let Some(import) = inherited.as_ref() {
+            runs.extend(import.pin.prefix(shared));
+        }
+        if runs.last().is_none_or(|run| run.end < shared) {
+            runs.push(Run::pin(
+                src.0.exports.get_or_init(Exports::default),
+                shared,
+            ));
+        }
+        let mut borrowers = src.0.borrowers.borrow_mut();
+        borrowers
+            .try_reserve(1)
+            .map_err(|_| ExecutorError::ResourceLimit("cannot allocate KV provenance"))?;
+        let provenance = Rc::new(Provenance {
+            index: Cell::new(borrowers.len()),
+            surviving: Cell::new(shared),
+        });
+        borrowers.push(Rc::clone(&provenance));
+        self.0.import.replace(Some(Import {
+            source: Rc::downgrade(&src.0),
+            provenance,
+            pin: KvSharePin(Rc::new(runs)),
+        }));
+        Ok(())
+    }
+
     /// Record successful physical resize. Growing never publishes new readable rows.
     pub fn commit_resize<T: 'static>(&self, rows: u32, storage: &T) {
         if !self.owns(storage) || rows > self.layout().capacity {
             return;
         }
         if rows < self.0.backed.replace(rows) {
+            if rows < self.protected_rows() {
+                for borrower in self.0.borrowers.borrow().iter() {
+                    borrower.surviving.set(borrower.surviving.get().min(rows));
+                }
+                let mut import = self.0.import.borrow_mut();
+                if rows == 0 {
+                    *import = None;
+                } else if let Some(import) = import.as_mut() {
+                    // Round up only within the already page-aligned extent.
+                    let pages = rows.div_ceil(KV_PAGE_ROWS);
+                    if pages < import.pin.end() / KV_PAGE_ROWS {
+                        let kept = import.pin.prefix(pages * KV_PAGE_ROWS).collect();
+                        import.pin = KvSharePin(Rc::new(kept));
+                    }
+                }
+            }
             for interval in &self.0.initialized {
                 let (start, end) = interval.get();
                 interval.set((start.min(rows), end.min(rows)));
@@ -334,18 +548,37 @@ impl KvSlot {
         }
     }
 
+    /// Check a logical copy, including the destination's write protections.
     pub fn validate_copy(&self, dst: &Self, start: u32, rows: u32) -> Result<()> {
-        if self.same_slot(dst) || self.layout() != dst.layout() {
-            return Err(ExecutorError::InvalidArgument(
-                "KV copy needs distinct compatible slots",
-            ));
-        }
+        self.copy_start(dst, start, rows).map(|_| ())
+    }
+
+    /// Validate every layer and return the first row requiring physical copy.
+    /// Only the recorded source can skip an unchanged imported prefix; the
+    /// backend must still publish the original range, even for an empty tail.
+    pub fn copy_start(&self, dst: &Self, start: u32, rows: u32) -> Result<u32> {
+        self.compatible(dst)?;
         let range = self.check_range(start, rows)?;
         dst.check_range(start, rows)?;
         for layer in 0..self.layout().layers {
             self.check_initialized(layer, &range)?;
         }
-        Ok(())
+        let first = if start == 0
+            && let Some(import) = dst.0.import.borrow().as_ref()
+            && rows >= import.pin.end()
+            && std::ptr::eq(import.source.as_ptr(), Rc::as_ptr(&self.0))
+            && import.pin.end() <= import.provenance.surviving.get()
+        {
+            import.pin.end()
+        } else {
+            start
+        };
+        if first < dst.protected_rows() {
+            return Err(ExecutorError::InvalidArgument(
+                "KV copy overlaps shared pages",
+            ));
+        }
+        Ok(first)
     }
 
     /// Publish a validated branch copy, replacing the destination's logical history.
@@ -406,6 +639,11 @@ impl KvWrite<'_> {
             }
             if write.layer >= layout.layers {
                 return Err(ExecutorError::OutOfBounds("invalid KV layer"));
+            }
+            if write.start < write.slot.protected_rows() {
+                return Err(ExecutorError::InvalidArgument(
+                    "KV write overlaps shared pages",
+                ));
             }
             let range = write.slot.check_range(write.start, write.rows)?;
             check_slice(keys, layout.heads, write.input_offset, write.rows)?;
@@ -524,6 +762,11 @@ impl KvRead<'_> {
 /// buffer leases, reject aliased operands, and retain queued allocations.
 pub trait KvOps<B> {
     fn reserve(&self, layout: KvLayout, options: KvOptions) -> Result<KvSlot>;
+    /// Reserve a distinct full-attention slot referencing only complete pages
+    /// before `base`. Validate the source lease, options and history, leave
+    /// room for a suffix, and publish no history or commands. The caller
+    /// resizes for the tail and records `copy_range(src, dst, 0, base)` later.
+    fn reserve_branch(&self, src: &KvSlot, base: u32, options: KvOptions) -> Result<KvSlot>;
     fn resize(&self, slot: &KvSlot, rows: u32) -> Result<()>;
     fn copy_range(&self, src: &KvSlot, dst: &KvSlot, start: u32, rows: u32) -> Result<()>;
     fn kv_append_int8(&self, write: KvWrite<'_>, keys: &B, values: &B) -> Result<()>;
@@ -723,6 +966,162 @@ mod tests {
         read.validate(shape, shape, spec)?;
         slot.validate_history(5, 9)?;
         assert!(slot.validate_history(4, 8).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn kv_branch_trim_preserves_shorter_import_but_not_regrown_tail() -> Result<()> {
+        let lease = packed_lease();
+        let layout = KvLayout::new(192, 2, 1, 64)?;
+        let src = KvSlot::new(lease.clone(), layout, 1_u8)?;
+        let storage = src.storage::<u8>(&lease)?;
+        src.commit_resize(130, storage);
+        src.commit_copy(0, 130, storage);
+        let reserve = |rows| -> Result<KvSlot> {
+            let dst = KvSlot::new(lease.clone(), layout, 2_u8)?;
+            let target = dst.storage::<u8>(&lease)?;
+            dst.commit_resize(rows, target);
+            dst.share_prefix(&src, rows, target)?;
+            Ok(dst)
+        };
+        let short = reserve(64)?;
+        let long = reserve(128)?;
+        src.commit_resize(64, storage);
+        assert_eq!(src.copy_start(&short, 0, 64)?, 64);
+        short.commit_copy(0, 64, short.storage::<u8>(&lease)?);
+        short.validate_history(0, 64)?;
+        src.commit_resize(130, storage);
+        // Even with readable replacement rows, only the surviving page
+        // retains the physical provenance recorded by the original imports.
+        src.commit_copy(0, 130, storage);
+        assert_eq!(src.copy_start(&short, 0, 64)?, 64);
+        assert!(src.copy_start(&long, 0, 128).is_err());
+        drop(short);
+        let target = long.storage::<u8>(&lease)?;
+        long.commit_resize(64, target);
+        assert_eq!(src.copy_start(&long, 0, 64)?, 64);
+        src.commit_resize(0, storage);
+        src.commit_resize(130, storage);
+        src.commit_copy(0, 130, storage);
+        assert!(src.copy_start(&long, 0, 64).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn kv_branch_validates_authority_history_and_copy_provenance() -> Result<()> {
+        let lease = packed_lease();
+        let layout = KvLayout::new(192, 2, 1, 64)?;
+        let src = KvSlot::new(lease.clone(), layout, 1_u8)?;
+        let dst = KvSlot::new(lease.clone(), layout, 2_u8)?;
+        let a = src.storage::<u8>(&lease)?;
+        let b = dst.storage::<u8>(&lease)?;
+        src.commit_resize(130, a);
+        dst.commit_resize(128, b);
+        KvWrite {
+            slot: &src,
+            layer: 0,
+            start: 0,
+            rows: 130,
+            input_offset: 0,
+        }
+        .commit(a);
+        assert!(src.validate_branch(130).is_err());
+        assert!(dst.share_prefix(&src, 128, b).is_err());
+        src.commit_copy(0, 130, a);
+        assert_eq!(src.validate_branch(130)?, 128);
+        assert!(src.validate_branch(63).is_err());
+        assert!(src.validate_branch(192).is_err());
+        assert!(dst.share_prefix(&src, 128, a).is_err());
+        assert!(dst.share_prefix(&src, 127, b).is_err());
+        let foreign = packed_lease();
+        let other = KvSlot::new(foreign.clone(), layout, 3_u8)?;
+        other.commit_resize(128, other.storage::<u8>(&foreign)?);
+        assert!(
+            other
+                .share_prefix(&src, 128, other.storage::<u8>(&foreign)?)
+                .is_err()
+        );
+        assert!(src.validate_copy(&other, 0, 128).is_err());
+        assert_eq!(src.protected_rows(), 0);
+        dst.share_prefix(&src, 128, b)?;
+        dst.commit_resize(130, b);
+        assert!(dst.validate_history(0, 128).is_err());
+        assert_eq!(src.copy_start(&dst, 0, 130)?, 128);
+        assert!(src.copy_start(&dst, 0, 127).is_err());
+        assert!(src.copy_start(&dst, 1, 128).is_err());
+        let wrong = KvSlot::new(lease.clone(), layout, 4_u8)?;
+        let c = wrong.storage::<u8>(&lease)?;
+        wrong.commit_resize(130, c);
+        wrong.commit_copy(0, 130, c);
+        assert!(wrong.copy_start(&dst, 0, 130).is_err());
+        dst.commit_copy(0, 130, b);
+        dst.commit_resize(65, b);
+        dst.commit_resize(130, b);
+        dst.validate_history(0, 65)?;
+        assert!(dst.validate_history(0, 66).is_err());
+        assert_eq!(dst.protected_rows(), 128);
+        assert!(wrong.validate_copy(&dst, 65, 1).is_err());
+        src.commit_resize(31, a);
+        src.commit_resize(130, a);
+        src.commit_copy(0, 130, a);
+        assert!(src.copy_start(&dst, 0, 130).is_err());
+        dst.commit_resize(64, b);
+        assert_eq!(src.protected_rows(), 64);
+        dst.commit_resize(0, b);
+        assert_eq!(src.protected_rows(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn kv_branch_nested_origin_guards_survive_slot_drop_and_retirement() -> Result<()> {
+        let lease = packed_lease();
+        let layout = KvLayout::new(256, 2, 1, 64)?;
+        let root = KvSlot::new(lease.clone(), layout, 1_u8)?;
+        let a = root.storage::<u8>(&lease)?;
+        root.commit_resize(130, a);
+        root.commit_copy(0, 130, a);
+        let branch = |src: &KvSlot, base| -> Result<KvSlot> {
+            let dst = KvSlot::new(lease.clone(), layout, 2_u8)?;
+            let b = dst.storage::<u8>(&lease)?;
+            let shared = src.validate_branch(base)?;
+            dst.commit_resize(shared, b);
+            dst.share_prefix(src, shared, b)?;
+            dst.commit_resize(194, b);
+            assert_eq!(src.copy_start(&dst, 0, base)?, shared);
+            dst.commit_copy(0, base, b);
+            Ok(dst)
+        };
+        let child = branch(&root, 130)?;
+        let b = child.storage::<u8>(&lease)?;
+        child.commit_copy(0, 194, b);
+        let grandchild = branch(&child, 194)?;
+        let check = |slot: &KvSlot, start| {
+            let shape = Shape::new(&[1, 64])?;
+            KvWrite::validate_batch(
+                &[KvWrite {
+                    slot,
+                    layer: 0,
+                    start,
+                    rows: 1,
+                    input_offset: 0,
+                }],
+                shape,
+                shape,
+            )
+        };
+        assert!(check(&root, 127).is_err());
+        assert!(check(&child, 65).is_err());
+        assert!(check(&child, 191).is_err());
+        assert!(check(&grandchild, 191).is_err());
+        check(&grandchild, 192)?;
+        drop(child);
+        assert!(check(&root, 127).is_err());
+        let pending = grandchild.share_pin();
+        grandchild.commit_resize(0, grandchild.storage::<u8>(&lease)?);
+        drop(grandchild);
+        assert!(check(&root, 127).is_err());
+        drop(pending);
+        check(&root, 127)?;
         Ok(())
     }
 

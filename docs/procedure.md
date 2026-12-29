@@ -86,6 +86,28 @@ Record the OS, adapter, CUDA ordinal where applicable, actual device assignment,
 
 On Metal, require both evaluation and serving to leave the supplied kernel cache path untouched. For CUDA cache changes, also [qualify cross-process PTX reuse](../crates/evaluation-host/README.md#qualify-cuda-cross-process-reuse).
 
+### Packed branch storage
+
+Run these focused checks in addition to the server and hardware gates above:
+
+```sh
+cargo +1.89.0 test --locked -p minifield-engine-api kv_
+cargo +1.89.0 test --locked -p minifield-backend-cpu -p minifield-executor-core kv_branch
+cargo +1.89.0 test --locked -p minifield-serve --test socket fork_cpu_continuations
+# macOS
+MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-backend-metal kv_ -- --ignored --test-threads=1
+# Linux with CUDA
+for filter in kv_branch vmm greedy_graph_packed; do
+  MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-backend-cuda "$filter" -- --ignored --test-threads=1 || exit 1
+done
+```
+
+The CPU socket case and the `metal_packed_kv` and `cuda_packed_kv` device cases compare forks with serial continuations on the same device and precision. Require identical scores and tokens after divergence, restore, cancellation and parent close. For the warmed full-attention model, compare `Inspect` before and after `Fork`, after **each** writer and after each close. Fork must leave device bytes unchanged. At 128 or 130 initial rows, CPU and Metal need three 8,448-byte pages after the first append, four after the second and three after parent close, plus smaller state and tables. Closing both must return to the warmed baseline, not reset the peak.
+
+`Inspect` reports all device allocations. Use backend cache reports for exact byte deltas, retained submissions and release after fences. On CUDA the small socket fixture fits in one 2 MiB chunk, so it can't rule out a full copy. Require the multi-chunk VMM and forced-static cases separately. Report the actual backing and dispatches, not just requested options.
+
+In the `greedy_graph_packed` CUDA gate, require `branch_protection_and_eager_suffix` to reject a protected write on the original mapping before replay and to decline capture for the first append after an imported-only prefix. Static branches stay eager. Require `private_suffix_replay_and_trim` to capture on an initialized private VMM suffix, reject replay while a nested branch protects the target row, then replay after release. Trimming and dropping the branch during replay must retain the original page protection and cache charges until the fence retires.
+
 ## Native CUDA gate
 
 Check all three hosts with `cargo +1.89.0 check --locked -p minifield-evaluation -p minifield-infer -p minifield-serve --features cuda`. On Linux with a CUDA device, run `scripts/check.sh gpu-cuda`, the CUDA server gate above and the host comparison below. Set `Q` to an empty, canonical scratch directory outside Git. This uses a generated classifier, not an external checkpoint.

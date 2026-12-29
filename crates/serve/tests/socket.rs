@@ -24,9 +24,9 @@ use std::{
     time::Instant,
 };
 use support::{
-    Bundle, CANCEL, CHUNK, CLOSE, CONTEXT, CREDIT, Client, Directory, GENERATE, INSPECT, LIMIT,
-    LOAD, Load, OK, OPEN, PREFILL, Process, RESTORE, Result, SNAPSHOT, Server, Stream, UNLOAD,
-    VOCAB, WAIT, WIDTH, advance, command, device, header, logits, model, number, pcm,
+    Bundle, CANCEL, CHUNK, CLOSE, CONTEXT, CREDIT, Client, Directory, FORK, GENERATE, INSPECT,
+    LIMIT, LOAD, Load, OK, OPEN, PREFILL, Process, RESTORE, Result, SNAPSHOT, Server, Stream,
+    UNLOAD, VOCAB, WAIT, WIDTH, advance, command, device, header, logits, model, number, pcm,
 };
 
 const CPU_BYTES: u64 = 64 << 20;
@@ -35,6 +35,138 @@ const PROMPT: [u32; 7] = [2, 4, 7, 1, 9, 6, 3];
 #[test]
 fn cow_shared_socket() -> Result {
     support::shared_socket("cpu")
+}
+
+#[test]
+fn fork_cpu_continuations() -> Result {
+    support::fork::matrix("cpu", false)?;
+    support::fork::matrix("cpu", true)
+}
+
+#[test]
+fn fork_reserves_both_caps_and_keeps_limits_and_snapshots_private() -> Result {
+    let server = Server::start(&[("cpu", CPU_BYTES)], 3, 2)?;
+    let path = server.path("bundle");
+    Bundle::hybrid().save(&path)?;
+    let mut owner = server.connect()?;
+    let mut peer = server.connect()?;
+    for name in ["a", "b"] {
+        owner.load(name, &path, "cpu")?;
+    }
+    let parent = owner.open_with("a", &json!({"max_tokens":4}))?;
+    peer.reject(FORK, parent, &json!({}), "not_found")?;
+    owner.reject(FORK, u64::MAX, &json!({}), "not_found")?;
+    let child = owner.fork(parent, None)?;
+    owner.prefill(child, &json!({"tokens":[1,2,3]}))?;
+    owner.reject(PREFILL, child, &json!({"tokens":[4,5]}), "resource_limit")?;
+    owner.prefill(parent, &json!({"tokens":[4,5]}))?;
+    let saved = owner.snapshot(parent)?;
+    let other = owner.snapshot(child)?;
+    for (session, foreign) in [(child, saved), (parent, other), (parent, u64::MAX)] {
+        let body = json!({"snapshot_id":foreign});
+        owner.reject(FORK, session, &body, "not_found")?;
+        owner.reject(RESTORE, session, &body, "not_found")?;
+    }
+    // Model a is full but the global pool still has room for b.
+    owner.reject(FORK, parent, &json!({}), "resource_limit")?;
+    let b = peer.open("b")?;
+    peer.reject(FORK, b, &json!({}), "resource_limit")?;
+    let report = peer.inspect()?;
+    assert_eq!(model(&report, "a")?["active_sessions"], 2);
+    assert_eq!(model(&report, "b")?["active_sessions"], 1);
+    owner.close(child)?;
+    let sibling = peer.fork(b, None)?;
+    peer.close(sibling)?;
+    let branch = owner.fork(parent, Some(saved))?;
+    owner.close(parent)?;
+    for op in [RESTORE, FORK] {
+        owner.reject(op, branch, &json!({"snapshot_id":saved}), "not_found")?;
+    }
+    owner.reject(FORK, parent, &json!({}), "not_found")?;
+    peer.reject(UNLOAD, 0, &json!({"model_id":"a"}), "busy")?;
+    assert_eq!(model(&peer.inspect()?, "a")?["active_sessions"], 1);
+    owner.reject(GENERATE, branch, &advance("tokens", 3), "resource_limit")?;
+    owner.tokens(branch, 2)?;
+    drop(owner);
+    peer.wait_active("a", 0)?;
+    peer.unload("a")?;
+    peer.close(b)?;
+    peer.unload("b")
+}
+
+#[test]
+fn fork_during_prefill_never_publishes_a_partial_cursor() -> Result {
+    let (_server, mut client) = loaded()?;
+    let parent = client.open("a")?;
+    let input = json!({"tokens":PROMPT.repeat(7)});
+    let prefill = client.send(PREFILL, parent, &input)?;
+    let request = client.send(FORK, parent, &json!({}))?;
+    let first = client.read()?;
+    let second = client.read()?;
+    let first_is_prefill = first.id == prefill;
+    let (ack, fork) = if first_is_prefill {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    ack.ack(PREFILL, prefill, parent);
+    let child = if fork.flags == OK {
+        assert!(first_is_prefill);
+        fork.ack(FORK, request, fork.session);
+        fork.session
+    } else {
+        fork.error(FORK, request, parent, "busy");
+        client.send_as(request, FORK, parent, &json!({}))?;
+        let reply = client.read()?;
+        reply.ack(FORK, request, reply.session);
+        reply.session
+    };
+    assert_ne!(child, 0);
+    assert_ne!(child, parent);
+    client.send_as(request, PREFILL, child, &json!({"tokens":[5]}))?;
+    client.read()?.ack(PREFILL, request, child);
+    let reference = client.open("a")?;
+    client.prefill(reference, &input)?;
+    client.prefill(reference, &json!({"tokens":[5]}))?;
+    same_rows(&client.scores(child, 2)?, &client.scores(reference, 2)?);
+    client.close(reference)?;
+    client.close(parent)?;
+    client.close(child)
+}
+
+#[test]
+fn fork_streams_have_independent_credits_and_cancellation() -> Result {
+    let (_server, mut client) = loaded()?;
+    let reference = client.start("a")?;
+    let expected = client.tokens(reference, 3)?;
+    client.close(reference)?;
+    let parent = client.start("a")?;
+    let child = client.fork(parent, None)?;
+    let mut park = |session, priority: &str| -> Result<Stream> {
+        let body = json!({"output":"tokens","max_steps":2,"priority":priority,"credits":0});
+        let id = client.send(GENERATE, session, &body)?;
+        Ok(Stream {
+            id,
+            session,
+            steps: 2,
+        })
+    };
+    let live = park(parent, "Live")?;
+    let speculative = park(child, "Speculative")?;
+    for session in [parent, child] {
+        client.reject(FORK, session, &json!({}), "busy")?;
+    }
+    for stream in [speculative, live] {
+        assert_eq!(client.one_chunk(stream)?["token"], expected[0]);
+    }
+    client.cancel(speculative)?;
+    assert_eq!(client.tokens(child, 2)?, expected[1..]);
+    client.close(child)?;
+    let remaining = Stream { steps: 1, ..live };
+    let chunks = client.release_with(&[remaining], |body| number(&body["token"]))?;
+    assert_eq!(chunks, [(live.id, u64::from(expected[1]))]);
+    assert_eq!(client.tokens(parent, 1)?, expected[2..]);
+    client.close(parent)
 }
 
 #[test]
@@ -943,7 +1075,7 @@ fn continuously_ready_results_use_priority_then_fifo_across_models() -> Result {
         });
     }
     let chunks = client.release_with(&streams, |mut body| {
-        Ok(serde_json::from_value(body["classes"].take())?)
+        Ok(serde_json::from_value::<Vec<f32>>(body["classes"].take())?)
     })?;
     let order: Vec<_> = chunks.iter().map(|(id, _)| *id).collect();
     assert_eq!(order, [2, 3, 1, 0].map(|i| streams[i].id));

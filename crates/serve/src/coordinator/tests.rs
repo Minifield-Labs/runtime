@@ -207,6 +207,10 @@ impl Peer {
         work.session
     }
 
+    fn fork(&self, host: &mut Coordinator, request: u64, parent: u64, snapshot_id: Option<u64>) {
+        self.send(host, 12, request, parent, Op::Fork { snapshot_id });
+    }
+
     pub(super) fn generate(
         &self,
         host: &mut Coordinator,
@@ -768,6 +772,216 @@ fn snapshots_are_bounded_owned_and_map_wire_ids_to_the_correct_lane_id() {
     assert!(matches!(work.action, Action::Restore(710)));
     reply(&mut host, CPU, work.key, Ok(Outcome::Ack));
     peer.frame(&mut host, 76, 1);
+}
+
+fn fork_source() -> (Coordinator, Peer, u64) {
+    let mut host = coordinator(&[CPU]);
+    let peer = Peer::connect(&mut host, 1);
+    peer.load(&mut host, 1, "A");
+    let parent = peer.open(&mut host, 2, "A");
+    (host, peer, parent)
+}
+
+#[test]
+fn fork_requires_owned_idle_source_before_snapshot_lookup_or_reservation() {
+    let (mut host, peer, parent) = fork_source();
+    let other = Peer::connect(&mut host, 2);
+    for (op, body, result) in [
+        (
+            5,
+            Op::Prefill(InputChunk::Tokens(vec![1])),
+            Outcome::Step(SessionStep::Prefilled),
+        ),
+        (7, Op::Snapshot, Outcome::Snapshot(77)),
+        (8, Op::Restore { snapshot_id: 1 }, Outcome::Ack),
+        (10, Op::Close, Outcome::Ack),
+    ] {
+        peer.send(&mut host, op, 3, parent, body);
+        let work = next(&mut host, CPU);
+        peer.fork(&mut host, 4, parent, Some(99));
+        peer.error(&mut host, 4, "busy");
+        other.fork(&mut host, 1, parent, None);
+        other.error(&mut host, 1, "not_found");
+        reply(&mut host, CPU, work.key, Ok(result));
+        peer.frame(&mut host, 3, 1);
+    }
+    peer.fork(&mut host, 5, parent, None);
+    peer.error(&mut host, 5, "not_found");
+    assert!(host.sessions.is_empty());
+}
+
+#[test]
+fn fork_rejects_parked_and_stopping_generations() {
+    let (mut host, peer, parent) = fork_source();
+    peer.generate(&mut host, 3, parent, Priority::Live, 0);
+    peer.fork(&mut host, 4, parent, None);
+    peer.error(&mut host, 4, "busy");
+    peer.grant(&mut host, 5, &[(3, 1)]);
+    peer.frame(&mut host, 5, 1);
+    let turn = next(&mut host, CPU);
+    peer.send(&mut host, 9, 6, 0, Op::Cancel { request_id: 3 });
+    reply(&mut host, CPU, turn.key, Ok(Outcome::Pending));
+    let cancel = next(&mut host, CPU);
+    assert!(matches!(cancel.action, Action::Cancel));
+    peer.fork(&mut host, 7, parent, None);
+    peer.error(&mut host, 7, "busy");
+    reply(&mut host, CPU, cancel.key, Ok(Outcome::Ack));
+    peer.error(&mut host, 3, "cancelled");
+    peer.frame(&mut host, 6, 1);
+    assert!(poll(&mut host, CPU).is_none());
+}
+
+#[test]
+fn fork_reserves_like_open_and_publishes_only_on_ack_before_parent_close() {
+    let (mut host, peer, parent) = fork_source();
+    peer.send(&mut host, 7, 3, parent, Op::Snapshot);
+    let save = next(&mut host, CPU);
+    reply(&mut host, CPU, save.key, Ok(Outcome::Snapshot(77)));
+    let bytes = peer.frame(&mut host, 3, 1);
+    let body: serde_json::Value = serde_json::from_slice(&bytes[28..]).expect("snapshot");
+    let wire = body["snapshot_id"].as_u64().expect("id");
+    peer.fork(&mut host, 4, parent, Some(77));
+    peer.error(&mut host, 4, "not_found");
+    peer.fork(&mut host, 5, parent, Some(wire));
+    peer.fork(&mut host, 6, parent, None);
+    peer.error(&mut host, 6, "busy");
+    peer.request_open(&mut host, 7, "A");
+    peer.error(&mut host, 7, "resource_limit");
+    peer.send(&mut host, 10, 8, parent, Op::Close);
+    let fork = next(&mut host, CPU);
+    assert!(matches!(fork.action, Action::Fork { source, snapshot: Some(77) } if source == parent));
+    assert_ne!(fork.session, parent);
+    peer.fork(&mut host, 9, fork.session, None);
+    peer.error(&mut host, 9, "not_found");
+    assert_eq!(
+        peer.inspect(&mut host, 10)["models"][0]["active_sessions"],
+        1
+    );
+    reply(&mut host, CPU, fork.key, Ok(Outcome::Ack));
+    let bytes = peer.frame(&mut host, 5, 1);
+    assert_eq!(bytes[16..24], fork.session.to_le_bytes());
+    assert_eq!(
+        peer.inspect(&mut host, 11)["models"][0]["active_sessions"],
+        2
+    );
+    let close = next(&mut host, CPU);
+    assert!(matches!(close.action, Action::Close));
+    assert_eq!(close.session, parent);
+    reply(&mut host, CPU, close.key, Ok(Outcome::Ack));
+    peer.frame(&mut host, 8, 1);
+    peer.fork(&mut host, 12, fork.session, Some(wire));
+    peer.error(&mut host, 12, "not_found");
+    assert_eq!(
+        peer.inspect(&mut host, 13)["models"][0]["active_sessions"],
+        1
+    );
+}
+
+#[test]
+fn fork_failure_refunds_the_child_and_resumes_queued_parent_work() {
+    let (mut host, peer, parent) = fork_source();
+    peer.request_open(&mut host, 3, "A");
+    let open = next(&mut host, CPU);
+    peer.fork(&mut host, 4, parent, None);
+    peer.error(&mut host, 4, "resource_limit");
+    reply(&mut host, CPU, open.key, Err(Fault::ResourceLimit));
+    peer.error(&mut host, 3, "resource_limit");
+    peer.fork(&mut host, 5, parent, None);
+    let fork = next(&mut host, CPU);
+    peer.send(&mut host, 7, 6, parent, Op::Snapshot);
+    reply(&mut host, CPU, fork.key, Err(Fault::ResourceLimit));
+    let bytes = peer.frame(&mut host, 5, 5);
+    assert_eq!(bytes[16..24], parent.to_le_bytes());
+    let body: serde_json::Value = serde_json::from_slice(&bytes[28..]).expect("error");
+    assert_eq!(body["code"], "resource_limit");
+    let save = next(&mut host, CPU);
+    assert_eq!(save.session, parent);
+    assert!(matches!(save.action, Action::Snapshot));
+    reply(&mut host, CPU, save.key, Ok(Outcome::Snapshot(31)));
+    peer.frame(&mut host, 6, 1);
+    assert!(peer.open(&mut host, 7, "A") > fork.session);
+    assert_eq!(host.models["A"].active, 2);
+}
+
+#[test]
+fn fork_disconnect_withdraws_queued_or_settles_inflight_before_closing() {
+    for success in [None, Some(false), Some(true)] {
+        let (mut host, peer, parent) = fork_source();
+        peer.fork(&mut host, 3, parent, None);
+        let flight = success.map(|ok| (next(&mut host, CPU), ok));
+        host.handle(Event::Disconnected { client: 1 })
+            .expect("disconnect");
+        let mut expected = vec![parent];
+        if let Some((work, ok)) = flight {
+            assert!(
+                matches!(work.action, Action::Fork { source, snapshot: None } if source == parent)
+            );
+            assert_eq!(host.models["A"].reserved, 2);
+            assert!(host.lanes[&CPU].urgent.is_empty());
+            let result = if ok {
+                expected.push(work.session);
+                Ok(Outcome::Ack)
+            } else {
+                Err(Fault::ResourceLimit)
+            };
+            reply(&mut host, CPU, work.key, result);
+        }
+        while !expected.is_empty() {
+            assert_eq!(host.models["A"].reserved, expected.len());
+            assert_eq!(host.models["A"].active, expected.len());
+            let close = next(&mut host, CPU);
+            assert!(matches!(close.action, Action::Close));
+            let index = expected
+                .iter()
+                .position(|&id| id == close.session)
+                .expect("owned cursor");
+            expected.swap_remove(index);
+            reply(&mut host, CPU, close.key, Ok(Outcome::Ack));
+        }
+        assert!(poll(&mut host, CPU).is_none());
+        assert!(peer.frames.try_recv().is_err());
+        assert!(host.sessions.is_empty());
+        let other = Peer::connect(&mut host, 2);
+        other.open(&mut host, 1, "A");
+        other.open(&mut host, 2, "A");
+    }
+}
+
+#[test]
+fn fork_writer_failure_after_ack_closes_both_and_returns_global_capacity() {
+    let (mut host, peer, [_, _, parent]) = three_sessions();
+    let other = Peer::connect(&mut host, 2);
+    other.load(&mut host, 1, "C");
+    peer.fork(&mut host, 6, parent, None);
+    let fork = next(&mut host, CPU);
+    other.request_open(&mut host, 2, "C");
+    other.error(&mut host, 2, "resource_limit");
+    drop(peer.frames);
+    reply(&mut host, CPU, fork.key, Ok(Outcome::Ack));
+    for _ in 0..4 {
+        let close = next(&mut host, CPU);
+        assert!(matches!(close.action, Action::Close));
+        reply(&mut host, CPU, close.key, Ok(Outcome::Ack));
+    }
+    assert!(host.sessions.is_empty());
+    assert_eq!(host.models["B"].reserved, 0);
+    assert_eq!(host.models["B"].active, 0);
+    other.open(&mut host, 3, "C");
+}
+
+#[test]
+fn fork_lane_loss_fails_both_routes_once() {
+    let (mut host, peer, parent) = fork_source();
+    peer.fork(&mut host, 3, parent, None);
+    let fork = next(&mut host, CPU);
+    peer.send(&mut host, 10, 4, parent, Op::Close);
+    host.handle(Event::LaneFailed(CPU)).expect("lane failed");
+    peer.error(&mut host, 3, "backend_failure");
+    peer.error(&mut host, 4, "backend_failure");
+    reply(&mut host, CPU, fork.key, Ok(Outcome::Ack));
+    assert!(peer.frames.try_recv().is_err());
+    assert!(host.sessions.is_empty());
+    assert!(host.models.is_empty());
 }
 
 #[test]

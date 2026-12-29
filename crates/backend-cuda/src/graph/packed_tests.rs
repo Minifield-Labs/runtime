@@ -312,6 +312,110 @@ mod native {
 
     #[test]
     #[ignore = "requires native CUDA graphs and VMM"]
+    fn greedy_graph_packed_branch_protection_and_eager_suffix() -> Result<()> {
+        let backend = hardware::backend()?;
+        let gpu = &mut *backend.borrow_mut();
+        let mut f = Fixture::new(gpu, 64, true, None, 61)?;
+        assert_eq!(f.step(gpu, 61)?, GreedyDecision::Recorded);
+        finish(gpu.fence()?);
+        assert_eq!(f.step(gpu, 62)?, GreedyDecision::Replayed);
+        finish(gpu.fence()?);
+        let root = f.slots[0].clone().ok_or(OUTSIDE)?;
+        // Initialize the cached successor eagerly, without advancing the graph.
+        let spec = GqaSpec::new(2, 1, 64)?;
+        for layer in 0..2 {
+            gpu.kv_append_int8(write(&root, 63, layer), &f.keys, &f.values)?;
+        }
+        gpu.causal_gqa_int8(&mut f.out, &f.query, read(&root, 63, 1, None), spec)?;
+        let expected = finish(gpu.read_f32_async(&f.out)?);
+        let child = gpu.reserve_branch(&root, 64, OPTIONS)?;
+        gpu.resize_kv(&child, 65)?;
+        gpu.copy_range(&root, &child, 0, 64)?;
+        let before = gpu.graph_stats();
+        root.validate_history(0, 63)?;
+        assert!(gpu.graph_binding(&root, 0, 63).is_err());
+        assert!(f.step(gpu, 63).is_err());
+        assert_eq!(gpu.graph_stats(), before);
+        assert!(gpu.device.batch_kv.borrow().is_empty());
+        f.slots[0] = Some(child);
+        assert_eq!(f.step(gpu, 64)?, GreedyDecision::Declined);
+        assert_eq!(gpu.graph_stats(), before);
+        let child = f.slots[0].take().ok_or(OUTSIDE)?;
+        gpu.causal_gqa_int8(&mut f.out, &f.query, read(&child, 63, 1, None), spec)?;
+        assert_eq!(finish(gpu.read_f32_async(&f.out)?), expected);
+        // Append the same eager row to both writable tails.
+        let mut append = |slot: &KvSlot| -> Result<Vec<f32>> {
+            assert_eq!(slot.protected_rows(), 64);
+            for layer in 0..2 {
+                gpu.kv_append_int8(write(slot, 64, layer), &f.keys, &f.values)?;
+            }
+            gpu.causal_gqa_int8(&mut f.out, &f.query, read(slot, 64, 1, None), spec)?;
+            Ok(finish(gpu.read_f32_async(&f.out)?))
+        };
+        assert_eq!(append(&child)?, append(&root)?);
+        drop(child);
+        assert_eq!(root.protected_rows(), 0);
+        gpu.graph_binding(&root, 0, 63)?.ok_or(OUTSIDE)?;
+        f.slots[0] = Some(root);
+        assert_eq!(f.step(gpu, 63)?, GreedyDecision::Replayed);
+        finish(gpu.fence()?);
+        assert_eq!(f.step(gpu, 64)?, GreedyDecision::Replayed);
+        finish(gpu.fence()?);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires native CUDA graphs and VMM"]
+    fn greedy_graph_packed_private_suffix_replay_and_trim() -> Result<()> {
+        let backend = hardware::backend()?;
+        let gpu = &mut *backend.borrow_mut();
+        let idle = gpu.resource_report().cache_bytes;
+        let mut f = Fixture::new(gpu, 64, true, None, 126)?;
+        let root = f.slots[0].take().ok_or(OUTSIDE)?;
+        let child = gpu.reserve_branch(&root, 126, OPTIONS)?;
+        gpu.resize_kv(&child, 129)?;
+        gpu.copy_range(&root, &child, 0, 126)?;
+        finish(gpu.fence()?);
+        f.slots[0] = Some(child.clone());
+        assert_eq!(f.step(gpu, 126)?, GreedyDecision::Recorded);
+        finish(gpu.fence()?);
+        assert_eq!(gpu.graph_stats().packed_physical_bytes, [2 * CHUNK, 0]);
+
+        // The next cached position becomes immutable after a nested share.
+        for layer in 0..2 {
+            gpu.kv_append_int8(write(&child, 127, layer), &f.keys, &f.values)?;
+        }
+        finish(gpu.fence()?);
+        let grandchild = gpu.reserve_branch(&child, 128, OPTIONS)?;
+        gpu.copy_range(&child, &grandchild, 0, 128)?;
+        let before = gpu.graph_stats();
+        assert!(f.step(gpu, 127).is_err());
+        assert_eq!(gpu.graph_stats(), before);
+        grandchild.validate_history(0, 128)?;
+        drop(grandchild);
+
+        assert_eq!(f.step(gpu, 127)?, GreedyDecision::Replayed);
+        let pending = gpu.fence()?;
+        gpu.device.graphs.fault.set(Fault::HoldEvent);
+        let held = gpu.resource_report().cache_bytes;
+        gpu.resize_kv(&child, 0)?;
+        f.slots[0] = None;
+        drop(child);
+        assert_eq!(gpu.resource_report().cache_bytes, held);
+        assert_eq!(root.protected_rows(), 64);
+        assert!(gpu.graph_binding(&root, 0, 63).is_err());
+        gpu.device.graphs.fault.set(Fault::None);
+        finish(pending);
+        assert_eq!(root.protected_rows(), 0);
+        let output = finish(gpu.read_f32_async(&f.out)?);
+        assert!(output[0] > 0. && output[4] > 0.);
+        drop((root, f));
+        assert_eq!(gpu.resource_report().cache_bytes, idle);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires native CUDA graphs and VMM"]
     fn greedy_graph_packed_grow_across_window_transition() -> Result<()> {
         let backend = hardware::backend()?;
         let gpu = &mut *backend.borrow_mut();
@@ -525,11 +629,14 @@ mod native {
                     assert_eq!(gpu.graph_stats().packed_physical_bytes, mapped);
                 }
                 let idle = gpu.resource_report();
-                let mut f = Fixture::new(gpu, 64, true, Some(4), 63)?;
+                let mut f = Fixture::new(gpu, 64, true, Some(4), 64)?;
                 if hit {
                     f.step(gpu, 63)?;
                     finish(gpu.fence()?);
                 }
+                let root = f.slots[0].as_ref().ok_or(OUTSIDE)?;
+                let sibling = gpu.reserve_branch(root, 64, OPTIONS)?;
+                gpu.copy_range(root, &sibling, 0, 64)?;
                 let before = gpu.graph_stats();
                 let cache = gpu.resource_report().cache_bytes;
                 let extents = f.extents(gpu)?;
@@ -538,7 +645,8 @@ mod native {
                     assert_ne!(extents, before.packed_physical_bytes);
                 }
                 gpu.device.graphs.fault.set(fault);
-                let result = f.step(gpu, 63 + u32::from(hit));
+                let result = f.step(gpu, 64);
+                sibling.validate_history(0, 64)?;
                 assert_eq!(result.is_err(), fault != Fault::None);
                 let stats = gpu.graph_stats();
                 if fault != Fault::None {
@@ -574,6 +682,8 @@ mod native {
                 } else {
                     finish(gpu.fence()?);
                 }
+                sibling.validate_history(0, 64)?;
+                drop(sibling);
                 let retired = gpu.resource_report();
                 assert_eq!(retired.cache_bytes, idle.cache_bytes);
                 assert_eq!(
@@ -599,6 +709,10 @@ mod native {
                     finish(gpu.fence()?);
                 }
                 let aliases = f.slots.clone();
+                let root = aliases[0].as_ref().ok_or(OUTSIDE)?;
+                let sibling = gpu.reserve_branch(root, 64, OPTIONS)?;
+                gpu.copy_range(root, &sibling, 0, 64)?;
+                let held = gpu.resource_report().cache_bytes;
                 for slot in aliases.iter().flatten() {
                     slot.validate_history(0, 64)?;
                 }
@@ -612,8 +726,20 @@ mod native {
                     }
                 };
                 check();
+                sibling.validate_history(0, 64)?;
+                assert_eq!(gpu.resource_report().cache_bytes, held);
                 finish(gpu.fence()?);
                 check();
+                sibling.validate_history(0, 64)?;
+                gpu.causal_gqa_int8(
+                    &mut f.out,
+                    &f.query,
+                    read(&sibling, 63, 0, None),
+                    GqaSpec::new(2, 1, 64)?,
+                )?;
+                let output = finish(gpu.read_f32_async(&f.out)?);
+                assert!(output[0] > 0.);
+                drop(sibling);
                 assert_eq!(gpu.graph_stats().live_executables, 0);
                 if fault == Fault::Launch {
                     assert!(f.step(gpu, 64).is_err());

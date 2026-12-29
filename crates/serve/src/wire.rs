@@ -131,6 +131,9 @@ pub enum Op {
     Credit {
         grants: Vec<(u64, u32)>,
     },
+    Fork {
+        snapshot_id: Option<u64>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -224,7 +227,7 @@ fn request_role(header: Header) -> Result<(), Fault> {
     }
     let session = match header.op {
         1..=4 | 9 | 11 => false,
-        5..=8 | 10 => true,
+        5..=8 | 10 | 12 => true,
         _ => return Err(Fault::Unsupported),
     };
     if session != (header.session_id != 0) {

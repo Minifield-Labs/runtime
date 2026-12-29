@@ -1,23 +1,72 @@
-//! A slot owns a stable page-major pool between its first and last live row.
-//! Only a divergent branch copies packed rows; ordinary growth never moves KV.
-use crate::{Kernel, MetalBackend, MetalBuffer, p, packed::Geometry};
+//! Flat physical page references and a versioned Metal 3 address directory.
+//! Growth replaces the directory, never an existing page.
+use crate::{Allocation, Bucket, Kernel, MetalBackend, MetalBuffer, p, packed::Geometry};
 use minifield_engine_api::{
-    AllocationClass, DType, ExecutorError, GqaSpec, InferenceOps, KvBacking, KvLayout, KvOps,
-    KvOptions, KvRead, KvSlot, KvStats, KvWrite, Result, Shape,
+    AllocationClass, DType, ExecutorError, GqaSpec, InferenceOps, KV_PAGE_ROWS, KvBacking,
+    KvLayout, KvOps, KvOptions, KvRead, KvSlot, KvStats, KvWrite, Result, Shape,
 };
-use std::cell::{Ref, RefCell};
+use std::{
+    cell::{Ref, RefCell},
+    rc::Rc,
+};
+
+pub(super) const KERNELS: [Kernel; 4] = [
+    Kernel::KvAppendInt8,
+    Kernel::KvAppendInt8Indirect,
+    Kernel::KvCopyRange,
+    Kernel::AttentionFlashInt8,
+];
 
 pub(crate) const MAX_WRITES: usize = 8;
-const DESCRIPTOR_WORDS: usize = 9;
+const DESCRIPTOR_WORDS: usize = 8;
 pub(crate) const TABLE_WORDS: usize = MAX_WRITES * DESCRIPTOR_WORDS;
 
 #[derive(Default)]
-struct Pool(RefCell<Option<MetalBuffer>>);
+struct Pool(RefCell<Pages>);
+
+#[derive(Default)]
+struct Pages {
+    entries: Vec<Rc<Allocation>>,
+    directory: Option<MetalBuffer>,
+}
+
+pub(super) struct Access<'a> {
+    pub(super) slot: &'a KvSlot,
+    pub(super) write: bool,
+    backing: Ref<'a, Pages>,
+}
+
+impl Access<'_> {
+    pub(super) fn pages(&self) -> &[Rc<Allocation>] {
+        // A destination can share its prefix with a read-only source in
+        // this very dispatch. Never declare those pages writable to Metal.
+        let first = if self.write {
+            self.slot.protected_rows() / KV_PAGE_ROWS
+        } else {
+            0
+        };
+        // A live branch can keep more pages protected than remain after a trim.
+        self.backing
+            .entries
+            .get(first as usize..)
+            .unwrap_or_default()
+    }
+
+    fn directory(&self) -> Result<&MetalBuffer> {
+        self.backing
+            .directory
+            .as_ref()
+            .ok_or(ExecutorError::OutOfBounds("Metal KV pool has no backing"))
+    }
+}
 
 impl Pool {
-    fn buffer(&self) -> Result<Ref<'_, MetalBuffer>> {
-        Ref::filter_map(self.0.borrow(), Option::as_ref)
-            .map_err(|_| ExecutorError::OutOfBounds("Metal KV pool has no backing"))
+    fn access<'a>(&'a self, slot: &'a KvSlot, write: bool) -> Access<'a> {
+        Access {
+            slot,
+            write,
+            backing: self.0.borrow(),
+        }
     }
 }
 
@@ -25,15 +74,13 @@ fn groups(layout: KvLayout) -> usize {
     (layout.kv_heads() * layout.groups()) as usize
 }
 
-// Mirrors KvDescriptor in kv.metal. The page stride and layer base are byte
-// offsets. The pool byte extent was narrowed at reservation.
+// Mirrors KvDescriptor in kv.metal. Layer offsets are relative to a page.
 fn descriptor(w: KvWrite<'_>, binding: u32) -> Result<[u32; DESCRIPTOR_WORDS]> {
     let l = w.slot.layout();
     Ok([
         l.head_dim(),
         l.kv_heads(),
         l.capacity(),
-        p(l.page_bytes())?,
         p(l.layer_bytes() * u64::from(w.layer))?,
         w.start,
         w.input_offset,
@@ -45,6 +92,59 @@ fn descriptor(w: KvWrite<'_>, binding: u32) -> Result<[u32; DESCRIPTOR_WORDS]> {
 impl MetalBackend {
     fn kv_pool<'a>(&self, slot: &'a KvSlot) -> Result<&'a Pool> {
         slot.storage::<Pool>(&self.lease())
+    }
+
+    fn grow_pages(&self, pages: &mut Pages, layout: KvLayout, count: u32) -> Result<()> {
+        let old = pages.entries.len();
+        let additional = count as usize - old;
+        // The current directory and all in-flight versions are still charged.
+        self.device.reap();
+        let live = self.device.accounting.borrow().report.total_owned_bytes()?;
+        let with_pages = live
+            .checked_add(layout.page_bytes() * additional as u64)
+            .ok_or(ExecutorError::Overflow("Metal KV growth overflows"))?;
+        let bytes = u64::from(count) * 8;
+        self.device.limits.validate_allocation(bytes, with_pages)?;
+        let length = usize::try_from(bytes).map_err(|_| {
+            ExecutorError::ResourceLimit("Metal KV directory exceeds address space")
+        })?;
+        let mut addresses = Vec::new();
+        addresses
+            .try_reserve_exact(length)
+            .map_err(|_| ExecutorError::ResourceLimit("Metal KV directory staging failed"))?;
+        pages
+            .entries
+            .try_reserve(additional)
+            .map_err(|_| ExecutorError::ResourceLimit("Metal KV page reservation failed"))?;
+        let result = (|| {
+            for _ in 0..additional {
+                pages.entries.push(self.device.alloc(
+                    layout.page_bytes(),
+                    Bucket::Classified(AllocationClass::Cache),
+                    None,
+                    false,
+                )?);
+            }
+            for page in &pages.entries {
+                addresses.extend_from_slice(&page.raw.gpu_address()?.to_le_bytes());
+            }
+            self.allocate(
+                Shape::new(&[bytes])?,
+                DType::U8,
+                AllocationClass::Cache,
+                Some(&addresses),
+            )
+        })();
+        match result {
+            Ok(directory) => {
+                pages.directory = Some(directory);
+                Ok(())
+            }
+            Err(error) => {
+                pages.entries.truncate(old);
+                Err(error)
+            }
+        }
     }
 
     fn validate_append(
@@ -67,16 +167,11 @@ impl MetalBackend {
 impl KvOps<MetalBuffer> for MetalBackend {
     fn reserve(&self, layout: KvLayout, options: KvOptions) -> Result<KvSlot> {
         options.validate_packed()?;
-        p(layout.capacity_bytes())?;
+        p(layout.page_bytes())?;
         self.device
             .limits
-            .validate_allocation(layout.capacity_bytes(), 0)?;
-        for kernel in [
-            Kernel::KvAppendInt8,
-            Kernel::KvAppendInt8Indirect,
-            Kernel::KvCopyRange,
-            Kernel::AttentionFlashInt8,
-        ] {
+            .validate_allocation(layout.page_bytes(), 0)?;
+        for kernel in KERNELS {
             self.device
                 .raw
                 .validate_dispatch(kernel, Geometry::Simd32([1; 3]))?;
@@ -84,19 +179,44 @@ impl KvOps<MetalBuffer> for MetalBackend {
         KvSlot::new(self.lease(), layout, Pool::default())
     }
 
+    fn reserve_branch(&self, src: &KvSlot, base: u32, options: KvOptions) -> Result<KvSlot> {
+        let source = self.kv_pool(src)?;
+        let shared = src.validate_branch(base)?;
+        let dst = self.reserve(src.layout(), options)?;
+        let pool = self.kv_pool(&dst)?;
+        let count = shared / KV_PAGE_ROWS;
+        {
+            let mut pages = pool.0.borrow_mut();
+            pages
+                .entries
+                .try_reserve_exact(count as usize)
+                .map_err(|_| {
+                    ExecutorError::ResourceLimit("Metal KV shared page reservation failed")
+                })?;
+            pages
+                .entries
+                .extend_from_slice(&source.0.borrow().entries[..count as usize]);
+            self.grow_pages(&mut pages, src.layout(), count)?;
+        }
+        dst.commit_resize(shared, pool);
+        dst.share_prefix(src, shared, pool)?;
+        Ok(dst)
+    }
+
     fn resize(&self, slot: &KvSlot, rows: u32) -> Result<()> {
         let pool = self.kv_pool(slot)?;
         let layout = slot.layout();
         layout.bytes_for_rows(rows)?;
-        let mut backing = pool.0.borrow_mut();
-        if rows == 0 {
-            *backing = None;
-        } else if backing.is_none() {
-            *backing = Some(self.allocate_uninit(
-                Shape::new(&[layout.capacity_bytes()])?,
-                DType::U8,
-                AllocationClass::Cache,
-            )?);
+        let count = rows.div_ceil(KV_PAGE_ROWS);
+        let mut pages = pool.0.borrow_mut();
+        if count == 0 {
+            *pages = Pages::default();
+        } else if count as usize > pages.entries.len() {
+            self.grow_pages(&mut pages, layout, count)?;
+        } else {
+            // Never allocate on trim. The unreachable directory suffix is
+            // replaced before regrowth can expose a different page address.
+            pages.entries.truncate(count as usize);
         }
         slot.commit_resize(rows, pool);
         Ok(())
@@ -105,21 +225,25 @@ impl KvOps<MetalBuffer> for MetalBackend {
     fn copy_range(&self, src: &KvSlot, dst: &KvSlot, start: u32, rows: u32) -> Result<()> {
         let from = self.kv_pool(src)?;
         let to = self.kv_pool(dst)?;
-        src.validate_copy(dst, start, rows)?;
-        let l = src.layout();
-        self.device.encode(
-            Kernel::KvCopyRange,
-            &[&*to.buffer()?, &*from.buffer()?],
-            &[
-                l.head_dim(),
-                l.kv_heads(),
-                l.capacity(),
-                p(l.page_bytes())?,
-                p(l.layer_bytes())?,
-                start,
-            ],
-            Geometry::Simd32([groups(l), rows as usize, l.layers() as usize]),
-        )?;
+        let first = src.copy_start(dst, start, rows)?;
+        let tail = rows - (first - start);
+        if tail != 0 {
+            let l = src.layout();
+            let access = [to.access(dst, true), from.access(src, false)];
+            self.device.encode_with_pages(
+                Kernel::KvCopyRange,
+                &[access[0].directory()?, access[1].directory()?],
+                &[
+                    l.head_dim(),
+                    l.kv_heads(),
+                    l.capacity(),
+                    p(l.layer_bytes())?,
+                    first,
+                ],
+                Geometry::Simd32([groups(l), tail as usize, l.layers() as usize]),
+                &access,
+            )?;
+        }
         dst.commit_copy(start, rows, to);
         Ok(())
     }
@@ -132,11 +256,13 @@ impl KvOps<MetalBuffer> for MetalBackend {
     ) -> Result<()> {
         let pool = self.kv_pool(write.slot)?;
         self.validate_append(std::slice::from_ref(&write), keys, values)?;
-        self.device.encode(
+        let access = pool.access(write.slot, true);
+        self.device.encode_with_pages(
             Kernel::KvAppendInt8,
-            &[keys, values, &*pool.buffer()?],
+            &[keys, values, access.directory()?],
             &descriptor(write, 0)?,
             Geometry::Simd32([groups(write.slot.layout()), write.rows as usize, 1]),
+            std::slice::from_ref(&access),
         )?;
         write.commit(pool);
         Ok(())
@@ -157,9 +283,7 @@ impl KvOps<MetalBuffer> for MetalBackend {
         let mut table = [0; TABLE_WORDS];
         // Batch validation guarantees a nonempty list with a common head shape.
         let mut pools = [self.kv_pool(writes[0].slot)?; MAX_WRITES];
-        let mut destinations: [Option<Ref<'_, MetalBuffer>>; MAX_WRITES] =
-            std::array::from_fn(|_| None);
-        let mut bindings = 0;
+        let mut destinations = Vec::with_capacity(writes.len());
         let mut rows = 0;
         for (i, w) in writes.iter().enumerate() {
             if i > 0 {
@@ -171,9 +295,8 @@ impl KvOps<MetalBuffer> for MetalBackend {
             {
                 table[previous * DESCRIPTOR_WORDS + DESCRIPTOR_WORDS - 1]
             } else {
-                destinations[bindings] = Some(pools[i].buffer()?);
-                bindings += 1;
-                p((bindings - 1) as u64)?
+                destinations.push(pools[i].access(w.slot, true));
+                p((destinations.len() - 1) as u64)?
             };
             let start = i * DESCRIPTOR_WORDS;
             table[start..start + DESCRIPTOR_WORDS].copy_from_slice(&descriptor(*w, binding)?);
@@ -181,15 +304,16 @@ impl KvOps<MetalBuffer> for MetalBackend {
         }
         let mut buffers = [keys; MAX_WRITES + 2];
         buffers[1] = values;
-        for (target, buffer) in buffers[2..].iter_mut().zip(destinations.iter().flatten()) {
-            *target = buffer;
+        for (target, access) in buffers[2..].iter_mut().zip(&destinations) {
+            *target = access.directory()?;
         }
         let grid = [groups(writes[0].slot.layout()), rows as usize, writes.len()];
-        self.device.encode(
+        self.device.encode_with_pages(
             Kernel::KvAppendInt8Indirect,
-            &buffers[..2 + bindings],
+            &buffers[..2 + destinations.len()],
             &table,
             Geometry::Simd32(grid),
+            &destinations,
         )?;
         for (w, pool) in writes.iter().zip(pools) {
             w.commit(pool);
@@ -216,7 +340,6 @@ impl KvOps<MetalBuffer> for MetalBackend {
             l.head_dim(),
             l.kv_heads(),
             l.capacity(),
-            p(l.page_bytes())?,
             p(l.layer_bytes() * u64::from(read.layer))?,
             read.query_start,
             read.query_offset,
@@ -225,15 +348,17 @@ impl KvOps<MetalBuffer> for MetalBackend {
             heads,
             spec.window_size().unwrap_or(0),
         ];
-        self.device.encode(
+        let access = pool.access(read.slot, false);
+        self.device.encode_with_pages(
             Kernel::AttentionFlashInt8,
-            &[out, query, &*pool.buffer()?],
+            &[out, query, access.directory()?],
             &words,
             Geometry::Simd32([
                 heads as usize,
                 read.rows as usize,
                 l.head_dim().div_ceil(256) as usize,
             ]),
+            std::slice::from_ref(&access),
         )
     }
 
@@ -241,14 +366,15 @@ impl KvOps<MetalBuffer> for MetalBackend {
         let pool = self.kv_pool(slot)?;
         let backed_rows = slot.backed_rows();
         let payload_bytes = slot.layout().bytes_for_rows(backed_rows)?;
-        let physical_bytes = pool.0.borrow().as_ref().map_or(0, |b| b.allocation.bytes);
+        let pages = pool.0.borrow();
+        let physical_bytes = pages.entries.len() as u64 * slot.layout().page_bytes();
         Ok(KvStats {
             backing: KvBacking::Metal,
             capacity_bytes: slot.layout().capacity_bytes(),
             virtual_bytes: 0,
             payload_bytes,
             physical_bytes,
-            table_bytes: 0,
+            table_bytes: pages.directory.as_ref().map_or(0, |b| b.allocation.bytes),
             padding_bytes: physical_bytes - payload_bytes,
             backed_rows,
         })

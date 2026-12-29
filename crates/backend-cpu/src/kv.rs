@@ -5,7 +5,7 @@ use minifield_engine_api::{
     ExecutorError, GqaSpec, KV_GROUP_SIZE, KV_PAGE_ROWS, KvBacking, KvLayout, KvOps, KvOptions,
     KvRead, KvSlot, KvStats, KvWrite, Result,
 };
-use std::cell::RefCell;
+use std::{cell::RefCell, rc::Rc};
 
 #[cfg(test)]
 #[allow(clippy::expect_used)]
@@ -13,7 +13,16 @@ mod tests;
 
 struct Pages {
     layout: KvLayout,
-    buffers: RefCell<Vec<CpuBuffer>>,
+    buffers: RefCell<Vec<Rc<CpuBuffer>>>,
+}
+
+// Slot validation excludes every shared page before the first write. Never
+// detach a page implicitly: that would bypass both admission and accounting.
+fn private_bytes(page: &mut Rc<CpuBuffer>) -> Result<&mut [u8]> {
+    let buffer = Rc::get_mut(page).ok_or(ExecutorError::BackendFailure(
+        "CPU KV destination page is shared",
+    ))?;
+    Ok(&mut buffer.bytes)
 }
 
 // KvLayout checks that all byte offsets fit usize. Each allocation starts at
@@ -61,6 +70,24 @@ impl KvOps<CpuBuffer> for CpuBackend {
         )
     }
 
+    fn reserve_branch(&self, src: &KvSlot, base: u32, options: KvOptions) -> Result<KvSlot> {
+        let source = self.pages(src)?;
+        let shared = src.validate_branch(base)?;
+        let count = (shared / KV_PAGE_ROWS) as usize;
+        let dst = self.reserve(source.layout, options)?;
+        let storage = self.pages(&dst)?;
+        {
+            let mut pages = storage.buffers.borrow_mut();
+            pages
+                .try_reserve_exact(count)
+                .map_err(|_| ExecutorError::ResourceLimit("CPU KV page list allocation failed"))?;
+            pages.extend_from_slice(&source.buffers.borrow()[..count]);
+        }
+        dst.commit_resize(shared, storage);
+        dst.share_prefix(src, shared, storage)?;
+        Ok(dst)
+    }
+
     fn resize(&self, slot: &KvSlot, rows: u32) -> Result<()> {
         let storage = self.pages(slot)?;
         let layout = storage.layout;
@@ -72,14 +99,14 @@ impl KvOps<CpuBuffer> for CpuBackend {
             self.check_submit()?;
             self.admit_cache_growth(
                 layout.page_bytes(),
-                bytes - layout.bytes_for_rows(slot.backed_rows())?,
+                bytes - old as u64 * layout.page_bytes(),
             )?;
             pages
                 .try_reserve(count - old)
                 .map_err(|_| ExecutorError::ResourceLimit("CPU KV page list allocation failed"))?;
             for _ in old..count {
                 match self.allocate_cache_page(layout.page_bytes()) {
-                    Ok(page) => pages.push(page),
+                    Ok(page) => pages.push(Rc::new(page)),
                     Err(error) => {
                         pages.truncate(old);
                         return Err(error);
@@ -113,16 +140,16 @@ impl KvOps<CpuBuffer> for CpuBackend {
         self.check_submit()?;
         let source = self.pages(src)?;
         let target = self.pages(dst)?;
-        src.validate_copy(dst, start, rows)?;
+        let first = src.copy_start(dst, start, rows)?;
         let from = source.buffers.borrow();
         let mut to = target.buffers.borrow_mut();
         let layout = source.layout;
-        for position in start..start + rows {
+        for position in first..start + rows {
             for layer in 0..layout.layers() {
                 for head in 0..layout.kv_heads() {
                     let row = Row::new(layout, layer, position, head)?;
                     let input = &from[row.page].bytes;
-                    let output = &mut to[row.page].bytes;
+                    let output = private_bytes(&mut to[row.page])?;
                     for (offsets, len) in [
                         (row.codes, layout.head_dim() as usize),
                         (row.scales, 2 * layout.groups() as usize),
@@ -197,7 +224,7 @@ impl KvOps<CpuBuffer> for CpuBackend {
                 for head in 0..layout.kv_heads() {
                     let row = Row::new(layout, write.layer, write.start + t, head)?;
                     let base = (input_row + head as usize) * dim;
-                    let page = &mut pages[row.page].bytes;
+                    let page = private_bytes(&mut pages[row.page])?;
                     for (stream, input) in [keys, values].into_iter().enumerate() {
                         pack(
                             page,

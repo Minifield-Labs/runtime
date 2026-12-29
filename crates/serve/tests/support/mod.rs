@@ -17,6 +17,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod fork;
+
 pub type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub const LOAD: u8 = 1;
@@ -30,6 +32,7 @@ pub const RESTORE: u8 = 8;
 pub const CANCEL: u8 = 9;
 pub const CLOSE: u8 = 10;
 pub const CREDIT: u8 = 11;
+pub const FORK: u8 = 12;
 pub const OK: u16 = 1;
 pub const CHUNK: u16 = 2;
 pub const ERROR: u16 = 5;
@@ -281,6 +284,10 @@ impl Client {
     }
 
     pub fn one_credit(&mut self, stream: Stream) -> Result<Vec<f32>> {
+        logits(self.one_chunk(stream)?)
+    }
+
+    pub fn one_chunk(&mut self, stream: Stream) -> Result<Value> {
         let grant = self.send(
             CREDIT,
             0,
@@ -296,7 +303,7 @@ impl Client {
         control.ack(CREDIT, grant, 0);
         chunk.check(GENERATE, stream.id, stream.session, CHUNK);
         self.inspect()?;
-        logits(chunk.body)
+        Ok(chunk.body)
     }
 
     pub fn cancel(&mut self, stream: Stream) -> Result {
@@ -429,6 +436,19 @@ impl Client {
         Ok(frame.session)
     }
 
+    pub fn fork(&mut self, parent: u64, snapshot: Option<u64>) -> Result<u64> {
+        let body = match snapshot {
+            Some(id) => json!({"snapshot_id":id}),
+            None => json!({}),
+        };
+        let id = self.send(FORK, parent, &body)?;
+        let frame = self.read()?;
+        frame.ack(FORK, id, frame.session);
+        assert_ne!(frame.session, 0);
+        assert_ne!(frame.session, parent);
+        Ok(frame.session)
+    }
+
     pub fn open(&mut self, model_id: &str) -> Result<u64> {
         self.open_with(model_id, &json!({}))
     }
@@ -457,11 +477,11 @@ impl Client {
         self.release_with(streams, logits)
     }
 
-    pub fn release_with(
+    pub fn release_with<T>(
         &mut self,
         streams: &[Stream],
-        scores: impl Fn(Value) -> Result<Vec<f32>>,
-    ) -> Result<Vec<(u64, Vec<f32>)>> {
+        decode: impl Fn(Value) -> Result<T>,
+    ) -> Result<Vec<(u64, T)>> {
         let grants: Vec<_> = streams
             .iter()
             .map(|s| json!({"request_id":s.id,"credits":s.steps}))
@@ -490,7 +510,7 @@ impl Client {
                 frame.check(GENERATE, stream.id, stream.session, CHUNK);
                 counts[i] += 1;
                 assert!(counts[i] <= stream.steps);
-                chunks.push((stream.id, scores(frame.body)?));
+                chunks.push((stream.id, decode(frame.body)?));
             } else {
                 frame.ack(GENERATE, stream.id, stream.session);
                 assert_eq!(counts[i], stream.steps);

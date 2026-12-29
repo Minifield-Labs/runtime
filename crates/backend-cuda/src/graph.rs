@@ -121,7 +121,7 @@ impl Key {
                 p(step.position())?,
                 step.window_size(),
                 step.has_full_attention(),
-                matches!(step.head_dim(), 32 | 64 | 96 | 128) && step.group_size() <= 8,
+                CudaBackend::flash_geometry(step.head_dim(), step.group_size()),
             )
         } else {
             Topology {

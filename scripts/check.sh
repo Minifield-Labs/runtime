@@ -81,6 +81,8 @@ case "$mode" in
             printf '%s\n' 'Native CUDA qualification requires Linux.' >&2
             exit 1
         }
+        require python3
+        python3 tools/check_spills.py
         MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test -p minifield-backend-cuda \
             --locked --lib --test parity -- --ignored --nocapture --test-threads=1
         ;;

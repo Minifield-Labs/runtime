@@ -158,6 +158,62 @@ For CUDA readback changes, check overlapping readers and abandonment in the nati
 
 When extending CUDA attention widths, verify both segmented prefill and long causal decode against the CPU. Check dispatch of `attention_flash_warp`, `attention_flash_splitk` and `attention_flash_reduce` at the new width. Compare F32 errors and exact generated IDs separately, since online softmax changes reduction order.
 
+### Offline CUDA compiler ratchet
+
+The Linux `gpu-cuda` gate runs [tools/check_spills.py](../tools/check_spills.py) after its OS guard and before device tests. It compiles a temporary Rust harness with `rustc +1.89.0 --edition=2024` that includes `crates/backend-cuda/src/kernels.rs`, prints `Kernel::ALL` names in order and prints release `library_source()`. It compiles that source with NVRTC 12 (`--gpu-architecture=compute_86 --fmad=false --std=c++17`), then runs `ptxas -arch=sm_86 -v` and `cuobjdump --dump-resource-usage`. It compares the exact name sets, rejects missing or duplicate rows and invalid fields, cross-checks stack and register values, and fails if any required tool or compiler output is missing.
+
+Budgets live in [tools/spill_baseline.txt](../tools/spill_baseline.txt). A missing budget means zero spill stores/loads, stack and local bytes; a clean unlisted kernel with those zero prints its measured registers for review and passes, while comparing its registers requires a reviewed budget entry. Any increase over an existing budget or a baseline row missing from compiled output fails. Existing nonzero legacy budgets are printed every run. Capture a candidate explicitly:
+
+```sh
+python3 tools/check_spills.py --print-baseline > tools/spill_baseline.txt
+```
+
+Checking mode never rewrites or raises budgets. Missing NVRTC 12, `ptxas`, `cuobjdump` or the harness fails the gate and is not masked.
+
+### Output drift diagnostics
+
+[tools/qualification/diagnostics.py](../tools/qualification/diagnostics.py) is a Python 3.11+ stdlib-only CLI with `scores`, `teacher-force` and `rotate`. It never opens a CUDA device. Offline comparison needs only a paired trace; live commands need a running MFRT v1 server (`minifield-serve`) with a resident model that admits `tokens` and produces the requested output and enough `max_tokens`.
+
+The one score file format is strict paired JSON with no unknown fields, duplicate keys or nonfinite values. Tokens are u32 integers, never booleans. Both sides must have the same `prefix` and `targets`; each score row has at least two finite values and each target indexes its row. Files are bounded to 64 MiB.
+
+```json
+{
+  "schema_version": 1,
+  "reference": {
+    "prefix": [1, 3, 4],
+    "targets": [0, 1],
+    "scores": [[0.0, 1.0, 2.0], [-0.5, 0.25, 0.75]]
+  },
+  "candidate": {
+    "prefix": [1, 3, 4],
+    "targets": [0, 1],
+    "scores": [[0.0, 1.0, 2.0], [-0.5, 0.25, 0.75]]
+  }
+}
+```
+
+```sh
+python3 tools/qualification/diagnostics.py scores --input paired.json
+```
+
+NLL uses stable `(max - target) + log(fsum(exp(x - max)))`. Mean drift is signed `candidate - reference` and judged by absolute value: below `0.05` is noise, at least `1.0` is corruption, and the interval is flagged for review. Greedy ties use the lowest index. On the first argmax divergence, `heapq.nlargest(2, ...)` reports each side's top-2 IDs, scores and margin; a matching trace prints no divergence. Exit status is `0` pass, `2` review, `1` corruption, divergence, invalid data or error.
+
+Teacher-forcing actively restores a pre-step snapshot and prefills each known target after a one-step `logits` request, rather than free-running. It prints the Inspect capability preflight, bounds targets to 64 and prefix plus targets to 131072, caps total retained reply payload bytes at 64 MiB across the whole trace, rejects excess chunks or bytes before retention, compares two resident models with the same policy and exits with the comparison status. Provide comma-separated u32 token lists:
+
+```sh
+python3 tools/qualification/diagnostics.py teacher-force \
+  --socket /tmp/mfrt-private/serve.sock --model MODEL --reference-model REFERENCE \
+  --prefix 1,3,4 --targets 5,6
+```
+
+Slot rotation takes two to four distinct `--prompt` token lists, `--max-steps` in `1..256`, `--output tokens|logits`, and `--repeat` in `1..8` (default `2`, total identical runs including the serial oracle). It runs the serial oracle, fresh-session repeats and all cyclic rotations. Each rotation opens and prefills sessions individually, queues Generates with `credits: 0`, releases all with one atomic `Credit` grant, then reads exact framed replies in one demultiplexing loop with timeouts. It checks request ID, opcode, session, flags, payload size, bodies, chunk count and retained bytes before retaining them, with per-request chunk limits (0 for control, 1 for teacher-forcing, `max_steps` for generation) and a 64 MiB retained-reply cap per teacher trace or demultiplexing batch. It compares outputs by logical prompt index and closes sessions normally. On error it closes the socket, which is MFRT cancellation/close for that connection. Malformed or deeply nested JSON, oversized integers, invalid timeouts and NLL overflow fail with diagnostics rather than tracebacks. The preflight prints that send order or interleaving does not establish shared batching; verify dispatch with server counters or a trace under [independent decode rows](#independent-decode-rows).
+
+```sh
+python3 tools/qualification/diagnostics.py rotate \
+  --socket /tmp/mfrt-private/serve.sock --model MODEL \
+  --prompt 1,3,4 --prompt 1,5,6 --max-steps 4 --repeat 2
+```
+
 ### Optional CUDA projections and graph replay
 
 On a Linux CUDA host, compare the default kernels with each opt-in mode:

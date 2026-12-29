@@ -88,15 +88,24 @@ On Metal, require both evaluation and serving to leave the supplied kernel cache
 
 ### Independent decode rows
 
-Run the CPU scheduler, real lane and socket cases. On both native Metal and Linux CUDA, also run the ignored executor cases directly. Require nonzero test counts, including the separate conditioned-source case on CUDA.
+Run the CPU arithmetic, executor, scheduler, real lane and socket cases. On each native host, run its packed KV preflight and both ignored executor filters directly. Require a nonzero test count for each command, including the split-head case on both devices and the separate conditioned-source case on CUDA.
 
 ```sh
+cargo +1.89.0 test --locked -p minifield-backend-cpu --lib independent_rows
+cargo +1.89.0 test --locked -p minifield-executor-core --lib decode_rows
 cargo +1.89.0 test --locked -p minifield-serve --bin minifield-serve coalesc
 cargo +1.89.0 test --locked -p minifield-serve --test socket coalesc
-# Native Metal or CUDA
+# macOS with native Metal
+MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-backend-metal --test parity kv_decode_preflight_preserves_history -- --ignored --test-threads=1
+# Linux with CUDA
+MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-backend-cuda --test parity kv_decode_preflight_preserves_history -- --ignored --test-threads=1
+MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-backend-cuda --test parity independent_rows -- --ignored --test-threads=1
+# On both native hosts
 MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-executor-core --lib decode_rows -- --ignored --test-threads=1
 MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-executor-core --lib mixed_decode_native -- --ignored --test-threads=1
 ```
+
+Packed KV preflight must reject invalid offsets, shapes and foreign buffers before writing, preserving previously committed history. On `sm_86`, require bitwise equality against single-row CUDA projections for each width from two through four. Check single, paired, fused and canonical vocabulary projections, including partial tiles and split-K. Require the matching `_b2`, `_b3` or `_b4` dispatch for eligible signed GEMV, ordinary dispatch for mixed formats and dependent rows, and DP4A only when explicitly enabled and eligible. Even then the canonical vocabulary head must keep unquantized activations.
 
 Compare two to four divergent sessions against serial runs on the same backend and precision, including the next continuation. Require exact tokens, codes, PCM, termination and positions, and check finite scores against the native parity bounds. Include a Live media stream with Speculative text, a credit pause, cancellation and a blocked writer. Check the lane's resident count for one shared append per actual group and zero for serial work. Socket arrival order alone doesn't prove dispatch.
 

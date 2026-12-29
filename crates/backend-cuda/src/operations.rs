@@ -54,18 +54,27 @@ impl Format {
     }
 }
 
-// Select arithmetic as for one decode row without changing launch extents or bindings.
+// Both qualified modes select one-row arithmetic. Only independent rows share weights.
 #[derive(Clone, Copy)]
 enum RowPolicy {
     Ordinary,
     Decode,
+    Independent,
 }
 
 impl RowPolicy {
+    fn qualified(status: &VerificationStatus) -> Self {
+        if status.is_independent() {
+            Self::Independent
+        } else {
+            Self::Decode
+        }
+    }
+
     fn selection_rows(self, tokens: u64) -> u64 {
         match self {
             Self::Ordinary => tokens,
-            Self::Decode => 1,
+            Self::Decode | Self::Independent => 1,
         }
     }
 
@@ -93,9 +102,51 @@ impl RowPolicy {
         if pair { paired } else { single }
     }
 
+    fn packed_launch(
+        self,
+        tokens: u64,
+        rows: u64,
+        width: u64,
+        format: Format,
+        other: Option<Format>,
+    ) -> Kernel {
+        use Kernel::{
+            PackedLinearGemvB2, PackedLinearGemvB3, PackedLinearGemvB4, PackedLinearGemvK4B2,
+            PackedLinearGemvK4B3, PackedLinearGemvK4B4, PackedPairGemvB2, PackedPairGemvB3,
+            PackedPairGemvB4, PackedPairGemvK4B2, PackedPairGemvK4B3, PackedPairGemvK4B4,
+        };
+        let kernel = self.packed(tokens, rows, width, other.is_some());
+        if !matches!(self, Self::Independent)
+            || !matches!((format, other), (Format::Int8, None | Some(Format::Int8)))
+        {
+            return kernel;
+        }
+        let entries = match kernel {
+            Kernel::PackedLinearGemv => {
+                [PackedLinearGemvB2, PackedLinearGemvB3, PackedLinearGemvB4]
+            }
+            Kernel::PackedLinearGemvK4 => [
+                PackedLinearGemvK4B2,
+                PackedLinearGemvK4B3,
+                PackedLinearGemvK4B4,
+            ],
+            Kernel::PackedPairGemv => [PackedPairGemvB2, PackedPairGemvB3, PackedPairGemvB4],
+            Kernel::PackedPairGemvK4 => {
+                [PackedPairGemvK4B2, PackedPairGemvK4B3, PackedPairGemvK4B4]
+            }
+            _ => return kernel,
+        };
+        match tokens {
+            2 => entries[0],
+            3 => entries[1],
+            4 => entries[2],
+            _ => kernel,
+        }
+    }
+
     fn packed_head(self, geometry: (u64, u64, u64, Format)) -> Result<(Kernel, [u32; 5])> {
         let (tokens, vocab, width, format) = geometry;
-        let kernel = self.packed(tokens, vocab, width, false);
+        let kernel = self.packed_launch(tokens, vocab, width, format, None);
         let batches = if kernel == Kernel::PackedLinearMma {
             tokens.div_ceil(32)
         } else {
@@ -368,7 +419,7 @@ impl CudaBackend {
             return Ok(());
         }
         self.dispatch_packed(
-            policy.packed(tokens, rows, width, false),
+            policy.packed_launch(tokens, rows, width, format, None),
             tokens,
             rows,
             &buffers,
@@ -421,7 +472,7 @@ impl CudaBackend {
             return Ok(());
         }
         self.dispatch_packed(
-            policy.packed(tokens, rows, width, true),
+            policy.packed_launch(tokens, rows, width, formats[0], Some(formats[1])),
             tokens,
             rows,
             &buffers,
@@ -441,6 +492,18 @@ impl CudaBackend {
             Kernel::PackedLinearMma | Kernel::PackedPairMma => {
                 [p(rows.div_ceil(64))?, p(tokens.div_ceil(32))?, 1]
             }
+            Kernel::PackedLinearGemvK4B2
+            | Kernel::PackedLinearGemvK4B3
+            | Kernel::PackedLinearGemvK4B4
+            | Kernel::PackedPairGemvK4B2
+            | Kernel::PackedPairGemvK4B3
+            | Kernel::PackedPairGemvK4B4 => [p(rows)?, 1, 1],
+            Kernel::PackedLinearGemvB2
+            | Kernel::PackedLinearGemvB3
+            | Kernel::PackedLinearGemvB4
+            | Kernel::PackedPairGemvB2
+            | Kernel::PackedPairGemvB3
+            | Kernel::PackedPairGemvB4 => [p(rows.div_ceil(16))?, 1, 1],
             Kernel::PackedLinearGemvK4 | Kernel::PackedPairGemvK4 => [p(rows)?, p(tokens)?, 1],
             Kernel::PackedLinearGemv | Kernel::PackedPairGemv => {
                 [p(rows.div_ceil(16))?, p(tokens)?, 1]
@@ -1043,9 +1106,9 @@ impl DecodePackedOps for CudaBackend {
         input: &CudaBuffer,
         codes: &CudaBuffer,
         scales: &CudaBuffer,
-        _status: &mut VerificationStatus,
+        status: &mut VerificationStatus,
     ) -> Result<()> {
-        self.packed_linear_with_policy(output, input, codes, scales, RowPolicy::Decode)
+        self.packed_linear_with_policy(output, input, codes, scales, RowPolicy::qualified(status))
     }
 
     fn verify_packed_head_linear(
@@ -1054,10 +1117,10 @@ impl DecodePackedOps for CudaBackend {
         input: &CudaBuffer,
         codes: &CudaBuffer,
         scales: &CudaBuffer,
-        _status: &mut VerificationStatus,
+        status: &mut VerificationStatus,
     ) -> Result<()> {
         let geometry = self.packed_input(output, input, codes, scales)?;
-        let launch = RowPolicy::Decode.packed_head(geometry)?;
+        let launch = RowPolicy::qualified(status).packed_head(geometry)?;
         self.project_packed_head(output, input, codes, scales, launch)
     }
 
@@ -1070,9 +1133,18 @@ impl DecodePackedOps for CudaBackend {
         sa: &CudaBuffer,
         cb: &CudaBuffer,
         sb: &CudaBuffer,
-        _status: &mut VerificationStatus,
+        status: &mut VerificationStatus,
     ) -> Result<()> {
-        self.packed_linear_pair_with_policy(out_a, out_b, input, ca, sa, cb, sb, RowPolicy::Decode)
+        self.packed_linear_pair_with_policy(
+            out_a,
+            out_b,
+            input,
+            ca,
+            sa,
+            cb,
+            sb,
+            RowPolicy::qualified(status),
+        )
     }
 
     fn verify_packed_swiglu_linear(
@@ -1082,9 +1154,16 @@ impl DecodePackedOps for CudaBackend {
         up: &CudaBuffer,
         codes: &CudaBuffer,
         scales: &CudaBuffer,
-        _status: &mut VerificationStatus,
+        status: &mut VerificationStatus,
     ) -> Result<()> {
-        self.packed_swiglu_linear_with_policy(output, gate, up, codes, scales, RowPolicy::Decode)
+        self.packed_swiglu_linear_with_policy(
+            output,
+            gate,
+            up,
+            codes,
+            scales,
+            RowPolicy::qualified(status),
+        )
     }
 
     fn verify_packed_swiglu_pair(
@@ -1095,9 +1174,17 @@ impl DecodePackedOps for CudaBackend {
         sa: &CudaBuffer,
         cb: &CudaBuffer,
         sb: &CudaBuffer,
-        _status: &mut VerificationStatus,
+        status: &mut VerificationStatus,
     ) -> Result<()> {
-        self.packed_swiglu_pair_with_policy(output, input, ca, sa, cb, sb, RowPolicy::Decode)
+        self.packed_swiglu_pair_with_policy(
+            output,
+            input,
+            ca,
+            sa,
+            cb,
+            sb,
+            RowPolicy::qualified(status),
+        )
     }
 }
 

@@ -420,6 +420,170 @@ extern "C" __global__ void packed_pair_gemv_k4(
     }
 }
 
+// Independent signed decode. Keep the B1 lane/group mapping and reduction tree;
+// each lane's weight fragments serve all Tokens before advancing to the next group.
+template<int Tokens, bool Pair, bool Split>
+__device__ __forceinline__ void signed_rows_gemv(
+    float* out_a, float* out_b, const float* in, const float* up,
+    const unsigned char* codes_a, const float* scales_a,
+    const unsigned char* codes_b, const float* scales_b, Params p
+) {
+    constexpr int Rows = Split ? 1 : 4;
+    constexpr int Projections = Pair ? 2 : 1;
+    const unsigned int rows = p.v[1], width = p.v[2], groups = width >> 7;
+    const unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const unsigned int base = Split ? blockIdx.x : blockIdx.x * 16u + warp * 4u;
+    if (base >= rows) return;
+
+    float acc[Tokens][Projections][Rows] = {};
+    #pragma unroll 1
+    for (unsigned int start = Split ? warp * 4u : 0u; start < groups; start += Split ? 16u : 4u) {
+        const unsigned int g = start + (lane >> 3);
+        if (g >= groups) {
+            // decode_16_row contributes zero on a partial group of four.
+            if constexpr (Split || Pair) {
+                #pragma unroll
+                for (int t = 0; t < Tokens; ++t) {
+                    #pragma unroll
+                    for (int j = 0; j < Projections; ++j) {
+                        #pragma unroll
+                        for (int r = 0; r < Rows; ++r) acc[t][j][r] += 0.0f;
+                    }
+                }
+            }
+            continue;
+        }
+        const unsigned int off = g * 128u + (lane & 7u) * 16u;
+        uint4 weights[Projections][Rows];
+        float scales[Projections][Rows];
+        #pragma unroll
+        for (int j = 0; j < Projections; ++j) {
+            const unsigned char* codes = j == 0 ? codes_a : codes_b;
+            const float* scale = j == 0 ? scales_a : scales_b;
+            #pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+                const unsigned int row = base + r;
+                if (row < rows) {
+                    weights[j][r] = *reinterpret_cast<const uint4*>(codes + row_offset(row, width) + off);
+                    scales[j][r] = scale[row_offset(row, groups) + g];
+                } else {
+                    // B1 pads the last warp with its first row.
+                    weights[j][r] = weights[j][0];
+                    scales[j][r] = scales[j][0];
+                }
+            }
+        }
+        #pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            const auto offset = row_offset(t, width);
+            float4 x0, x1, x2, x3;
+            load_act16(in + offset, up + offset, !Pair && p.v[4] != 0u, off, true, x0, x1, x2, x3);
+            #pragma unroll
+            for (int j = 0; j < Projections; ++j) {
+                #pragma unroll
+                for (int r = 0; r < Rows; ++r) {
+                    acc[t][j][r] += dot_int8_u4(weights[j][r], x0, x1, x2, x3) * scales[j][r];
+                }
+            }
+        }
+    }
+
+    float result[Tokens][Projections];
+    if constexpr (Split) {
+        __shared__ float partials[Tokens][Projections][4];
+        #pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            #pragma unroll
+            for (int j = 0; j < Projections; ++j) {
+                float sum = warp_sum(acc[t][j][0]);
+                if (lane == 0u) partials[t][j][warp] = sum;
+            }
+        }
+        __syncthreads();
+        if (threadIdx.x != 0u) return;
+        #pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            #pragma unroll
+            for (int j = 0; j < Projections; ++j) {
+                const float* v = partials[t][j];
+                result[t][j] = (v[0] + v[1]) + (v[2] + v[3]);
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            #pragma unroll
+            for (int j = 0; j < Projections; ++j) {
+                const float* v = acc[t][j];
+                result[t][j] = reduce4_warp(v[0], v[1], v[2], v[3], lane);
+            }
+        }
+        if (lane >= 4u || base + lane >= rows) return;
+    }
+    #pragma unroll
+    for (int t = 0; t < Tokens; ++t) {
+        const auto index = row_offset(t, rows) + base + lane;
+        if constexpr (Pair) {
+            if (p.v[5] != 0u) {
+                out_a[index] = silu_fn(result[t][0]) * result[t][1];
+            } else {
+                out_a[index] = result[t][0];
+                out_b[index] = result[t][1];
+            }
+        } else {
+            out_a[index] = result[t][0];
+        }
+    }
+}
+
+#define SIGNED_LINEAR_ARGS float* out, const float* in, const unsigned char* codes, \
+    const float* scales, const float* up, Params p
+#define SIGNED_LINEAR_INPUTS out, nullptr, in, up, codes, scales, nullptr, nullptr, p
+extern "C" __global__ void packed_linear_gemv_b2(SIGNED_LINEAR_ARGS) {
+    signed_rows_gemv<2, false, false>(SIGNED_LINEAR_INPUTS);
+}
+extern "C" __global__ void packed_linear_gemv_b3(SIGNED_LINEAR_ARGS) {
+    signed_rows_gemv<3, false, false>(SIGNED_LINEAR_INPUTS);
+}
+extern "C" __global__ void packed_linear_gemv_b4(SIGNED_LINEAR_ARGS) {
+    signed_rows_gemv<4, false, false>(SIGNED_LINEAR_INPUTS);
+}
+extern "C" __global__ void packed_linear_gemv_k4_b2(SIGNED_LINEAR_ARGS) {
+    signed_rows_gemv<2, false, true>(SIGNED_LINEAR_INPUTS);
+}
+extern "C" __global__ void packed_linear_gemv_k4_b3(SIGNED_LINEAR_ARGS) {
+    signed_rows_gemv<3, false, true>(SIGNED_LINEAR_INPUTS);
+}
+extern "C" __global__ void packed_linear_gemv_k4_b4(SIGNED_LINEAR_ARGS) {
+    signed_rows_gemv<4, false, true>(SIGNED_LINEAR_INPUTS);
+}
+#undef SIGNED_LINEAR_ARGS
+#undef SIGNED_LINEAR_INPUTS
+
+#define SIGNED_PAIR_ARGS float* out_a, float* out_b, const float* in, const unsigned char* ca, \
+    const float* sa, const unsigned char* cb, const float* sb, Params p
+#define SIGNED_PAIR_INPUTS out_a, out_b, in, in, ca, sa, cb, sb, p
+extern "C" __global__ void packed_pair_gemv_b2(SIGNED_PAIR_ARGS) {
+    signed_rows_gemv<2, true, false>(SIGNED_PAIR_INPUTS);
+}
+extern "C" __global__ void packed_pair_gemv_b3(SIGNED_PAIR_ARGS) {
+    signed_rows_gemv<3, true, false>(SIGNED_PAIR_INPUTS);
+}
+extern "C" __global__ void packed_pair_gemv_b4(SIGNED_PAIR_ARGS) {
+    signed_rows_gemv<4, true, false>(SIGNED_PAIR_INPUTS);
+}
+extern "C" __global__ void packed_pair_gemv_k4_b2(SIGNED_PAIR_ARGS) {
+    signed_rows_gemv<2, true, true>(SIGNED_PAIR_INPUTS);
+}
+extern "C" __global__ void packed_pair_gemv_k4_b3(SIGNED_PAIR_ARGS) {
+    signed_rows_gemv<3, true, true>(SIGNED_PAIR_INPUTS);
+}
+extern "C" __global__ void packed_pair_gemv_k4_b4(SIGNED_PAIR_ARGS) {
+    signed_rows_gemv<4, true, true>(SIGNED_PAIR_INPUTS);
+}
+#undef SIGNED_PAIR_ARGS
+#undef SIGNED_PAIR_INPUTS
+
 // Dense F32 GEMV: 4 warps (128 threads) = 16 rows/CTA, 4 rows/warp with float4 loads.
 // Params: [tokens, output_rows, input_width].
 // Grid: (ceil(rows/16), tokens, 1), Block: (128, 1, 1).

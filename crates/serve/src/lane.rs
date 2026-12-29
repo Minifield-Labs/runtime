@@ -243,14 +243,16 @@ impl<B: EncoderOps + 'static> Lane<B> {
         Ok(())
     }
 
-    fn stats(&self) -> Result<Stats, ExecutorError> {
+    fn stats(&self) -> Result<(Stats, u32), ExecutorError> {
         self.poll_retired()?;
         let backend = self.backend.borrow();
-        Ok(Stats {
-            resident_bytes: InferenceOps::resource_report(&*backend).total_owned_bytes()?,
+        let report = InferenceOps::resource_report(&*backend);
+        let stats = Stats {
+            resident_bytes: report.total_owned_bytes()?,
             peak_bytes: InferenceOps::peak_accounted_bytes(&*backend)?,
             adapter: self.adapter,
-        })
+        };
+        Ok((stats, report.pending_operations))
     }
 }
 
@@ -260,8 +262,9 @@ impl<B: EncoderOps + DecodeBatchOps + 'static> Lane<B> {
         self.poll_retired()?;
         let key = work.key;
         let mut result = self.execute(work);
-        if device == Device::Cpu {
-            // CPU fences and readbacks never need a retry deadline.
+        let (stats, pending_operations) = self.stats()?;
+        // Host-only quanta and CPU completions need no device retry deadline.
+        if pending_operations == 0 || device == Device::Cpu {
             match &mut result {
                 Ok(Outcome::Decode(rows)) => {
                     for row in rows {
@@ -278,7 +281,7 @@ impl<B: EncoderOps + DecodeBatchOps + 'static> Lane<B> {
             device,
             key,
             result,
-            stats: self.stats()?,
+            stats,
         })
     }
 

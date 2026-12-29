@@ -82,6 +82,7 @@ impl Drop for JoinWorker {
 }
 
 struct Client {
+    device: Device,
     tx: SyncSender<Work>,
     rx: Receiver<Event>,
     // Drop both channel endpoints before joining a worker blocked on either.
@@ -92,9 +93,14 @@ struct Client {
 
 impl Client {
     fn cpu(owner: u64, budget: u64) -> io::Result<Self> {
+        Self::on(Device::Cpu, owner, budget)
+    }
+
+    fn on(device: Device, owner: u64, budget: u64) -> io::Result<Self> {
         let (events, rx) = sync_channel(0);
-        let (tx, worker) = spawn(Device::Cpu, owner, budget, Arc::default(), events)?;
+        let (tx, worker) = spawn(device, owner, budget, Arc::default(), events)?;
         Ok(Self {
+            device,
             tx,
             rx,
             _worker: JoinWorker(Some(worker)),
@@ -125,7 +131,7 @@ impl Client {
         let Ok(Event::Completed(reply)) = self.rx.recv() else {
             panic!("device stopped before completing work");
         };
-        assert_eq!(reply.device, Device::Cpu);
+        assert_eq!(reply.device, self.device);
         assert_eq!(reply.key, self.key);
         assert!(reply.stats.peak_bytes >= reply.stats.resident_bytes);
         assert!(reply.stats.peak_bytes >= self.stats.peak_bytes);
@@ -202,6 +208,17 @@ fn device_workers_progress_independently() -> io::Result<()> {
     second.ack(1, open("two", 8));
     assert_eq!(second.stats.resident_bytes, bytes);
     second.ack(1, Action::Close);
+    Ok(())
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[test]
+#[ignore = "requires real native CUDA device"]
+fn cuda_load_yields_before_any_device_wait() -> io::Result<()> {
+    let bundle = Bundle::new()?;
+    let mut client = Client::on(Device::Cuda(0), 31, 1 << 20)?;
+    client.send(0, bundle.load("one"));
+    assert!(matches!(client.receive(), Ok(Outcome::Yielded)));
     Ok(())
 }
 

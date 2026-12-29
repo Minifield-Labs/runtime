@@ -79,6 +79,7 @@ MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-serve --feature
 MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-serve --features metal --test devices -- --ignored --test-threads=1
 MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-evaluation --features metal --bin minifield-eval -- --ignored --exact tests::kernel_cache_metal_request_ignores_directory_and_limit
 # Linux with CUDA
+MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-serve --features cuda --bin minifield-serve -- --ignored --exact lane::tests::cuda_load_yields_before_any_device_wait
 MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-serve --features cuda --test devices -- --ignored --test-threads=1
 ```
 

@@ -1,4 +1,4 @@
-// Zero-shared-memory warp-32 GQA FlashAttention (D=32/64/96/128) and Split-K
+// Zero-shared-memory warp-32 GQA FlashAttention (D=32/64/96/128/160) and Split-K
 // FlashDecoding for single-token decode and batched verification.
 // Supports causal, sliding-window, and bidirectional segmented attention.
 
@@ -216,8 +216,10 @@ __device__ __forceinline__ void attention_flash_warp_impl(
         attn_flash_run<2>(out_row, q_ptr, key, value, segments, token, kv_head, kv_heads, bounds.start, bounds.end, bidirectional, lane);
     } else if (dimension == 96u) {
         attn_flash_run<3>(out_row, q_ptr, key, value, segments, token, kv_head, kv_heads, bounds.start, bounds.end, bidirectional, lane);
-    } else {
+    } else if (dimension == 128u) {
         attn_flash_run<4>(out_row, q_ptr, key, value, segments, token, kv_head, kv_heads, bounds.start, bounds.end, bidirectional, lane);
+    } else {
+        attn_flash_run<5>(out_row, q_ptr, key, value, segments, token, kv_head, kv_heads, bounds.start, bounds.end, bidirectional, lane);
     }
 }
 
@@ -338,8 +340,10 @@ __device__ __forceinline__ void attention_flash_splitk_impl(
         attn_splitk_run<2>(partial_slot, q_ptr, key, value, kv_head, kv_heads, s_start, s_end, lane);
     } else if (dimension == 96u) {
         attn_splitk_run<3>(partial_slot, q_ptr, key, value, kv_head, kv_heads, s_start, s_end, lane);
-    } else {
+    } else if (dimension == 128u) {
         attn_splitk_run<4>(partial_slot, q_ptr, key, value, kv_head, kv_heads, s_start, s_end, lane);
+    } else {
+        attn_splitk_run<5>(partial_slot, q_ptr, key, value, kv_head, kv_heads, s_start, s_end, lane);
     }
 }
 
@@ -421,7 +425,9 @@ extern "C" __global__ void attention_flash_reduce(
         attn_reduce_run<2>(out_row, partials, head, heads, splits, lane);
     } else if (dimension == 96u) {
         attn_reduce_run<3>(out_row, partials, head, heads, splits, lane);
-    } else {
+    } else if (dimension == 128u) {
         attn_reduce_run<4>(out_row, partials, head, heads, splits, lane);
+    } else {
+        attn_reduce_run<5>(out_row, partials, head, heads, splits, lane);
     }
 }

@@ -6,15 +6,18 @@ mod assets;
 mod tests;
 
 use crate::{
-    api::{Action, Event, Key, Outcome, Reply, Stats, Work},
+    api::{Action, DecodeReply, DecodeTurn, Event, Key, Outcome, Reply, Stats, Work},
     wire::{self, Device, Fault},
 };
 use minifield_backend_cpu::CpuBackend;
 use minifield_engine_api::{
-    CompletionPoll, EncoderOps, ExecutorError, InferenceCompletion, InferenceOps,
+    CompletionPoll, DecodeBatchOps, EncoderOps, ExecutorError, InferenceCompletion, InferenceOps,
     KernelCacheConfig, ResourceLimits,
 };
-use minifield_executor_core::session::{BundleLoadTask, ResidentModel, Session, SessionLimits};
+use minifield_executor_core::session::{
+    BundleLoadTask, GenerateParams, MAX_DECODE_BATCH, ResidentModel, Session, SessionLimits,
+    SessionStep,
+};
 use std::{
     cell::RefCell,
     collections::{HashMap, hash_map::Entry},
@@ -47,6 +50,14 @@ impl From<ExecutorError> for Fault {
             | ExecutorError::UnexpectedTensor
             | ExecutorError::InvalidTie => Self::InvalidRequest,
         }
+    }
+}
+
+fn snapshot_fault(error: ExecutorError) -> Fault {
+    // The coordinator dispatches saved-state operations only on idle cursors.
+    match error {
+        ExecutorError::InvalidArgument(_) => Fault::NotFound,
+        other => other.into(),
     }
 }
 
@@ -161,7 +172,7 @@ impl Worker {
             .is_ok()
     }
 
-    fn serve<B: EncoderOps + 'static>(
+    fn serve<B: EncoderOps + DecodeBatchOps + 'static>(
         &self,
         initialize: impl Fn() -> Result<Lane<B>, ExecutorError>,
     ) {
@@ -180,22 +191,11 @@ impl Worker {
                     }
                 }
             };
-            let key = work.key;
-            let mut result = lane.execute(work);
-            // Never acknowledge an operation with fabricated device counters. A
-            // lost accounting arena invalidates the lane, not just one request.
-            let Ok((stats, pending_operations)) = lane.stats() else {
+            let Ok(reply) = lane.execute_reply(self.device, work) else {
                 let _ = self.events.send(Event::LaneFailed(self.device));
                 break;
             };
-            // A quantum can end with more work but no completion to wait for.
-            // CPU completions are ready even before the caller consumes them.
-            if matches!(result, Ok(Outcome::Pending))
-                && (pending_operations == 0 || self.device == Device::Cpu)
-            {
-                result = Ok(Outcome::Yielded);
-            }
-            if !self.reply(key, result, stats) {
+            if self.events.send(Event::Completed(reply)).is_err() {
                 break;
             }
         }
@@ -254,10 +254,38 @@ impl<B: EncoderOps + 'static> Lane<B> {
         };
         Ok((stats, report.pending_operations))
     }
+}
+
+impl<B: EncoderOps + DecodeBatchOps + 'static> Lane<B> {
+    fn execute_reply(&mut self, device: Device, work: Work) -> Result<Reply, ExecutorError> {
+        // Retirement and accounting errors invalidate the lane, not just one row.
+        self.poll_retired()?;
+        let key = work.key;
+        let mut result = self.execute(work);
+        let (stats, pending_operations) = self.stats()?;
+        // Host-only quanta and CPU completions need no device retry deadline.
+        if pending_operations == 0 || device == Device::Cpu {
+            match &mut result {
+                Ok(Outcome::Decode(rows)) => {
+                    for row in rows {
+                        if matches!(row.result, Ok(Outcome::Pending)) {
+                            row.result = Ok(Outcome::Yielded);
+                        }
+                    }
+                }
+                Ok(Outcome::Pending) => result = Ok(Outcome::Yielded),
+                _ => {}
+            }
+        }
+        Ok(Reply {
+            device,
+            key,
+            result,
+            stats,
+        })
+    }
 
     fn execute(&mut self, work: Work) -> Result<Outcome, Fault> {
-        // Recover capacity before another graph can request it.
-        self.poll_retired()?;
         let Work {
             key,
             session,
@@ -313,6 +341,7 @@ impl<B: EncoderOps + 'static> Lane<B> {
                     state,
                 });
             }
+            Action::Fork { source, snapshot } => self.fork(session, source, snapshot)?,
             Action::Close => {
                 let cursor = self.sessions.remove(&session).ok_or(Fault::NotFound)?;
                 cursor.state.close()?;
@@ -325,11 +354,7 @@ impl<B: EncoderOps + 'static> Lane<B> {
                 self.cursor(session)?
                     .state
                     .restore(id)
-                    .map_err(|error| match error {
-                        // The coordinator only dispatches restores on an idle session.
-                        ExecutorError::InvalidArgument(_) => Fault::NotFound,
-                        other => other.into(),
-                    })?;
+                    .map_err(snapshot_fault)?;
             }
             Action::Prefill(input) => {
                 let cursor = self.cursor(session)?;
@@ -338,13 +363,131 @@ impl<B: EncoderOps + 'static> Lane<B> {
             }
             Action::Generate(params) => {
                 let cursor = self.cursor(session)?;
-                wire::check_scores(params.output, cursor.model.config())?;
-                cursor.state.generate(params)?;
+                cursor.begin_generate(params)?;
                 return cursor.poll();
+            }
+            Action::Decode(turns) => {
+                if !(2..=MAX_DECODE_BATCH).contains(&turns.len())
+                    || (turns[0].key, turns[0].session) != (key, session)
+                {
+                    return Err(Fault::InvalidRequest);
+                }
+                return match turns.as_slice() {
+                    [a, b] => self.decode([a, b]),
+                    [a, b, c] => self.decode([a, b, c]),
+                    [a, b, c, d] => self.decode([a, b, c, d]),
+                    _ => Err(Fault::InvalidRequest),
+                };
             }
             Action::Poll => return self.cursor(session)?.poll(),
         }
         Ok(Outcome::Ack)
+    }
+
+    fn decode<const N: usize>(&mut self, turns: [&DecodeTurn; N]) -> Result<Outcome, Fault> {
+        // get_disjoint_mut panics on repeated keys. Reject malformed flights
+        // before borrowing any cursor or beginning any generation.
+        for (i, turn) in turns.iter().enumerate() {
+            if turns[..i]
+                .iter()
+                .any(|t| t.session == turn.session || t.key == turn.key)
+            {
+                return Err(Fault::InvalidRequest);
+            }
+        }
+        let mut cursors = self.sessions.get_disjoint_mut(turns.map(|t| &t.session));
+        let primary = cursors[0].as_ref().ok_or(Fault::NotFound)?;
+        let joined = primary.state.in_backbone_batch();
+        for (cursor, turn) in cursors.iter().zip(turns) {
+            let cursor = cursor.as_ref().ok_or(Fault::NotFound)?;
+            if !Rc::ptr_eq(&cursor.model, &primary.model)
+                || cursor.state.in_backbone_batch() != joined
+                || (joined && turn.start.is_some())
+            {
+                return Err(Fault::InvalidRequest);
+            }
+        }
+
+        // A fresh hint is speculative: admission can fail or uncover private
+        // work (e.g. projecting scores after feedback). Don't poll such peers.
+        let mut replies = Vec::with_capacity(N);
+        for (cursor, turn) in cursors.iter_mut().flatten().zip(turns) {
+            let admission = turn
+                .start
+                .map_or(Ok(()), |params| cursor.begin_generate(params));
+            replies.push(DecodeReply {
+                key: turn.key,
+                session: turn.session,
+                result: admission.map(|()| {
+                    if cursor.state.ready_for_backbone_batch() {
+                        Outcome::Backbone
+                    } else {
+                        Outcome::Yielded
+                    }
+                }),
+                joined,
+            });
+        }
+        let ready = |r: &DecodeReply| r.joined || matches!(r.result, Ok(Outcome::Backbone));
+        if !ready(&replies[0]) || !replies[1..].iter().any(ready) {
+            if replies[0].result.is_ok() {
+                replies[0].result = cursors[0].as_mut().ok_or(Fault::NotFound)?.poll();
+            }
+            return Ok(Outcome::Decode(replies));
+        }
+
+        let mut active: Vec<_> = cursors
+            .iter_mut()
+            .flatten()
+            .zip(&replies)
+            .filter(|(_, row)| ready(row))
+            .map(|(cursor, _)| &mut cursor.state)
+            .collect();
+        let polls = match Session::poll_decode_batch(&mut active) {
+            Ok(polls) => polls,
+            Err(error) => {
+                // The session API only rejects a malformed group as a whole.
+                // Undo admission, including private rows not passed to the batch.
+                for (cursor, row) in cursors.iter_mut().flatten().zip(&replies) {
+                    if row.result.is_ok() {
+                        cursor.state.cancel()?;
+                    }
+                }
+                return Err(error.into());
+            }
+        };
+        for ((state, row), poll) in active
+            .into_iter()
+            .zip(replies.iter_mut().filter(|r| ready(r)))
+            .zip(polls)
+        {
+            row.result = step_outcome(state, poll);
+            row.joined = state.in_backbone_batch();
+        }
+        Ok(Outcome::Decode(replies))
+    }
+
+    fn fork(&mut self, session: u64, source: u64, snapshot: Option<u64>) -> Result<(), Fault> {
+        self.sessions
+            .try_reserve(1)
+            .map_err(|_| Fault::ResourceLimit)?;
+        let parent = self.sessions.get(&source).ok_or(Fault::NotFound)?;
+        let state = match snapshot {
+            Some(id) => parent
+                .state
+                .fork_from_snapshot(id)
+                .map_err(snapshot_fault)?,
+            None => parent.state.fork()?,
+        };
+        let child = Cursor {
+            model: Rc::clone(&parent.model),
+            state,
+        };
+        let Entry::Vacant(entry) = self.sessions.entry(session) else {
+            return Err(Fault::AlreadyExists);
+        };
+        entry.insert(child);
+        Ok(())
     }
 
     fn cursor(&mut self, id: u64) -> Result<&mut Cursor<B>, Fault> {
@@ -379,10 +522,25 @@ impl<B: EncoderOps + 'static> Lane<B> {
 }
 
 impl<B: EncoderOps> Cursor<B> {
+    fn begin_generate(&mut self, params: GenerateParams) -> Result<(), Fault> {
+        wire::check_scores(params.output, self.model.config())?;
+        self.state.generate(params)?;
+        Ok(())
+    }
+
     fn poll(&mut self) -> Result<Outcome, Fault> {
-        match self.state.poll() {
-            CompletionPoll::Pending => Ok(Outcome::Pending),
-            CompletionPoll::Ready(result) => Ok(Outcome::Step(result?)),
-        }
+        let poll = self.state.poll();
+        step_outcome(&self.state, poll)
+    }
+}
+
+fn step_outcome<B: EncoderOps>(
+    state: &Session<B>,
+    poll: CompletionPoll<SessionStep>,
+) -> Result<Outcome, Fault> {
+    match poll {
+        CompletionPoll::Pending if state.ready_for_backbone_batch() => Ok(Outcome::Backbone),
+        CompletionPoll::Pending => Ok(Outcome::Pending),
+        CompletionPoll::Ready(result) => Ok(Outcome::Step(result?)),
     }
 }

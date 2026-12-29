@@ -11,12 +11,15 @@ use crate::{
 };
 use minifield_backend_cpu::CpuBackend;
 use minifield_engine_api::{
-    CompletionPoll, EncoderSegments, ExecutorError, InferenceCompletion, InferenceOps, TokenChunk,
+    CompletionPoll, EncoderOps, EncoderSegments, ExecutorError, InferenceCompletion, InferenceOps,
+    TokenChunk,
 };
 use serde_json::{Value, json};
 use std::rc::Rc;
 
+mod batch;
 mod capacity;
+mod fork;
 mod kv;
 mod shared_prefix;
 
@@ -123,7 +126,7 @@ fn repeated_restore(s: &mut Stream, id: super::SnapshotId) {
 
 type Stream = Session<CpuBackend>;
 
-fn open(model: &ResidentModel<CpuBackend>) -> Stream {
+fn open<B: EncoderOps>(model: &ResidentModel<B>) -> Session<B> {
     model
         .open(SessionLimits {
             max_tokens: model.capabilities().max_tokens,
@@ -131,22 +134,26 @@ fn open(model: &ResidentModel<CpuBackend>) -> Stream {
         .expect("open")
 }
 
-fn complete<C: InferenceCompletion>(mut task: C) -> C::Output {
-    for _ in 0..100_000 {
-        if let CompletionPoll::Ready(result) = task.poll_step() {
-            return result.expect("completion");
+fn until_ready<T>(mut poll: impl FnMut() -> CompletionPoll<T>) -> minifield_engine_api::Result<T> {
+    let start = std::time::Instant::now();
+    loop {
+        if let CompletionPoll::Ready(result) = poll() {
+            return result;
         }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(60),
+            "operation stalled"
+        );
+        std::thread::yield_now();
     }
-    panic!("completion stalled")
 }
 
-fn step(session: &mut Stream) -> SessionStep {
-    for _ in 0..100_000 {
-        if let CompletionPoll::Ready(result) = session.poll() {
-            return result.expect("session step");
-        }
-    }
-    panic!("operation stalled")
+fn complete<C: InferenceCompletion>(mut task: C) -> C::Output {
+    until_ready(|| task.poll_step()).expect("completion")
+}
+
+fn step<B: EncoderOps>(session: &mut Session<B>) -> SessionStep {
+    until_ready(|| session.poll()).expect("session step")
 }
 
 fn pending_until_pass(s: &mut Stream, target: u64) {
@@ -162,7 +169,7 @@ fn pending_until_pass(s: &mut Stream, target: u64) {
     panic!("no progress to the requested cancellation boundary");
 }
 
-fn prefill(s: &mut Stream, chunk: InputChunk) {
+fn prefill<B: EncoderOps>(s: &mut Session<B>, chunk: InputChunk) {
     s.prefill(chunk).expect("start prefill");
     assert!(matches!(step(s), SessionStep::Prefilled));
 }
@@ -177,7 +184,7 @@ fn params(output: OutputKind, max_steps: Option<u64>) -> GenerateParams {
     }
 }
 
-fn next(s: &mut Stream, done: bool) -> OutputChunk {
+fn next<B: EncoderOps>(s: &mut Session<B>, done: bool) -> OutputChunk {
     let SessionStep::Generated {
         chunk: Some(chunk),
         done: terminal,
@@ -189,12 +196,12 @@ fn next(s: &mut Stream, done: bool) -> OutputChunk {
     chunk
 }
 
-fn one(s: &mut Stream, request: GenerateParams) -> OutputChunk {
+fn one<B: EncoderOps>(s: &mut Session<B>, request: GenerateParams) -> OutputChunk {
     s.generate(request).expect("start generation");
     next(s, true)
 }
 
-fn peek(s: &mut Stream) -> Vec<f32> {
+fn peek<B: EncoderOps>(s: &mut Session<B>) -> Vec<f32> {
     let request = GenerateParams {
         advance: false,
         ..params(OutputKind::Logits, Some(1))
@@ -205,7 +212,7 @@ fn peek(s: &mut Stream) -> Vec<f32> {
     raw
 }
 
-fn token(s: &mut Stream, sampling: Sampling) -> u32 {
+fn token<B: EncoderOps>(s: &mut Session<B>, sampling: Sampling) -> u32 {
     let OutputChunk::Token(id) = one(
         s,
         GenerateParams {

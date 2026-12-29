@@ -4,7 +4,7 @@
 use crate::{CudaBackend, CudaBuffer, kernels::Kernel, p, product};
 use minifield_engine_api::{
     DType, ExecutorError, GqaSpec, KvLayout, KvOps, KvOptions, KvRead, KvSlot, KvStats, KvWrite,
-    Result,
+    Result, VerificationStatus,
 };
 
 fn append_warps(layout: KvLayout, rows: u32) -> Result<u32> {
@@ -37,6 +37,10 @@ impl CudaBackend {
 impl KvOps<CudaBuffer> for CudaBackend {
     fn reserve(&self, layout: KvLayout, options: KvOptions) -> Result<KvSlot> {
         self.reserve_kv(layout, options)
+    }
+
+    fn reserve_branch(&self, src: &KvSlot, base: u32, options: KvOptions) -> Result<KvSlot> {
+        self.reserve_kv_branch(src, base, options)
     }
 
     fn resize(&self, slot: &KvSlot, rows: u32) -> Result<()> {
@@ -179,13 +183,40 @@ impl KvOps<CudaBuffer> for CudaBackend {
         read: KvRead<'_>,
         spec: GqaSpec,
     ) -> Result<()> {
+        self.attend_int8(out, query, read, spec, None)
+    }
+
+    fn decode_int8_row(
+        &self,
+        out: &mut CudaBuffer,
+        [query, key, value]: [&CudaBuffer; 3],
+        write: KvWrite<'_>,
+        read: KvRead<'_>,
+        spec: GqaSpec,
+        _status: &mut VerificationStatus,
+    ) -> Result<()> {
+        self.attend_int8(out, query, read, spec, Some((write, [key, value])))
+    }
+}
+
+impl CudaBackend {
+    fn attend_int8(
+        &self,
+        out: &CudaBuffer,
+        query: &CudaBuffer,
+        read: KvRead<'_>,
+        spec: GqaSpec,
+        append: Option<(KvWrite<'_>, [&CudaBuffer; 2])>,
+    ) -> Result<()> {
         self.check(query, DType::F32)?;
         let shape = out.descriptor.layout.shape();
         self.output(out, shape)?;
         Self::distinct(out, &[query])?;
         let tracing = self.graph_control().is_some();
         let query_shape = query.descriptor.layout.shape();
-        if tracing {
+        if let Some((write, kv)) = append {
+            read.append_for_decode(self, write, kv, [query_shape, shape], spec)?;
+        } else if tracing {
             read.validate_pending_append(query_shape, shape, spec)?;
         } else {
             read.validate(query_shape, shape, spec)?;

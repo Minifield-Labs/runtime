@@ -1,6 +1,8 @@
 //! The shared layer recorder. Only sequence mixing differs between causal and
 //! complete passes. Activations are indices into the current submission's arena.
 
+mod batch;
+use super::prefix_task::Submission;
 mod branches;
 use super::bitplane::TokenOutput;
 use super::verification::Saved;
@@ -24,18 +26,25 @@ macro_rules! decode_ops {
         #[allow(clippy::type_complexity)]
         pub(super) struct DecodeOps<'a, $backend: InferenceOps> {
             pub(super) status: &'a mut VerificationStatus,
-            pub(super) saved: &'a mut [Saved],
+            pub(super) saved: Option<&'a mut [Saved]>,
             $(pub(super) $name: fn(&$backend, $($ty,)* &mut VerificationStatus) -> Result<()>,)*
         }
         impl<'a, $backend: DecodeBatchOps> DecodeOps<'a, $backend> {
-            fn new(status: &'a mut VerificationStatus, saved: &'a mut [Saved]) -> Self {
+            fn new(status: &'a mut VerificationStatus, saved: Option<&'a mut [Saved]>) -> Self {
                 Self { status, saved, $($name: $backend::$method,)* }
+            }
+        }
+        impl<$backend: InferenceOps> DecodeOps<'_, $backend> {
+            fn local<'s>(&self, status: &'s mut VerificationStatus) -> DecodeOps<'s, $backend> {
+                DecodeOps { status, saved: None, $($name: self.$name,)* }
             }
         }
     };
 }
 
 decode_ops! { B;
+    head_rms_norm => verify_head_rms_norm(&mut B::Buffer, &B::Buffer, &B::Buffer, PackedHeadSpec, f32);
+    cross_gqa => verify_cross_gqa(&mut B::Buffer, &B::Buffer, &B::Buffer, &B::Buffer, GqaSpec);
     linear => verify_linear(&mut B::Buffer, &B::Buffer, &B::Buffer);
     packed_linear => verify_packed_linear(&mut B::Buffer, &B::Buffer, &B::Buffer, &B::Buffer);
     packed_head_linear => verify_packed_head_linear(&mut B::Buffer, &B::Buffer, &B::Buffer, &B::Buffer);
@@ -92,6 +101,10 @@ impl<B: EncoderOps> CompleteOps<B> {
 }
 
 enum Mode<'a, B: InferenceOps> {
+    BatchedCausal {
+        members: &'a mut [Submission<B>],
+        positions: &'a [u64],
+    },
     Causal {
         layers: &'a mut [LayerCache<B>],
         memory: &'a mut Vec<super::MemoryLayer<B>>,
@@ -104,6 +117,7 @@ enum Mode<'a, B: InferenceOps> {
 }
 
 pub(super) enum Input<'a, B: InferenceOps> {
+    Mixed(&'a [super::batch::Row<B>]),
     Tokens(TokenIds<'a, B>),
     Embeddings(&'a [f32]),
 }
@@ -234,7 +248,7 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
     where
         B: DecodeBatchOps,
     {
-        self.verification = Some(DecodeOps::new(status, saved));
+        self.verification = Some(DecodeOps::new(status, Some(saved)));
         let Some(normalized) = self.advance(
             cursor,
             Input::Tokens(TokenIds::Host(ids)),
@@ -244,6 +258,12 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
         else {
             return Ok(None);
         };
+        let scores = self.project_scores(normalized)?;
+        self.scratch.release(normalized)?;
+        Ok(Some(scores))
+    }
+
+    fn project_scores(&mut self, normalized: usize) -> Result<usize> {
         let role = self.weights.output_role();
         let width = u64::from(self.weights.output_width());
         let extent = shape(self.rows, width)?;
@@ -292,8 +312,7 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
                 )
             })?
         };
-        self.scratch.release(normalized)?;
-        Ok(Some(scores))
+        Ok(scores)
     }
 
     fn normalize(
@@ -317,26 +336,29 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
         })
     }
 
+    fn gather(&mut self, ids: TokenIds<'_, B>, extent: Shape) -> Result<usize> {
+        let weights = self.weights;
+        compute(self.backend, self.scratch, extent, |b, out, _| {
+            let role = ModelWeightRole::TokenEmbedding;
+            if let Some(head) = weights.prepared_head(b, role)? {
+                return b.bitplane_gather_rows(out, head, ids);
+            }
+            match weights.resolve(role)? {
+                ResolvedWeight::Dense(table) => b.gather_rows(out, table, ids),
+                ResolvedWeight::Packed { codes, scales } => {
+                    b.packed_gather_rows(out, codes, scales, ids)
+                }
+            }
+        })
+    }
+
     fn start(&mut self, input: Input<'_, B>) -> Result<LayerCursor> {
         let config = self.weights.config();
         let extent = shape(self.rows, u64::from(config.hidden_size))?;
         let residual = match input {
             Input::Embeddings(values) => self.scratch.upload(self.backend, extent, values)?,
-            Input::Tokens(ids) => {
-                let weights = self.weights;
-                compute(self.backend, self.scratch, extent, |b, out, _| {
-                    let role = ModelWeightRole::TokenEmbedding;
-                    if let Some(head) = weights.prepared_head(b, role)? {
-                        return b.bitplane_gather_rows(out, head, ids);
-                    }
-                    match weights.resolve(role)? {
-                        ResolvedWeight::Dense(table) => b.gather_rows(out, table, ids),
-                        ResolvedWeight::Packed { codes, scales } => {
-                            b.packed_gather_rows(out, codes, scales, ids)
-                        }
-                    }
-                })?
-            }
+            Input::Tokens(ids) => self.gather(ids, extent)?,
+            Input::Mixed(rows) => self.mixed(rows, extent)?,
         };
         let normalized = self.normalize(
             residual,
@@ -585,39 +607,70 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
         let kernel = self
             .weights
             .buffer_for(layer_role(index, Role::ConvKernel))?;
-        let mixed = compute(self.backend, self.scratch, extent, |b, out, s| {
-            let input = s.buffer(projection)?;
-            match &mut self.mode {
-                Mode::Causal { layers, .. } => {
-                    let LayerCache::Conv { history } = &mut layers[index] else {
-                        return Err(ExecutorError::InvalidArgument(
-                            "expected convolution history",
-                        ));
-                    };
-                    let history = Rc::get_mut(history).ok_or(ExecutorError::BackendFailure(
-                        "shared convolution destination",
-                    ))?;
-                    dispatch!(
-                        self.verification,
+        let mixed = if matches!(self.mode, Mode::BatchedCausal { .. }) {
+            self.mix_rows(hidden, |b, s, state, row, ops| {
+                let LayerCache::Conv { history } = &mut state.layers[index] else {
+                    return Err(ExecutorError::InvalidArgument(
+                        "expected convolution history",
+                    ));
+                };
+                let history = Rc::get_mut(history).ok_or(ExecutorError::BackendFailure(
+                    "shared convolution destination",
+                ))?;
+                let input = batch::slice(b, s, projection, row, hidden * 3)?;
+                let result = compute(b, s, shape(1, hidden)?, |b, out, s| {
+                    (ops.gated_short_convolution)(
                         b,
-                        gated_short_convolution,
                         out,
-                        input,
+                        s.buffer(input)?,
                         kernel,
                         &mut history.buffer,
-                        spec
+                        spec,
+                        ops.status,
                     )
+                })?;
+                s.release(input)?;
+                Ok(result)
+            })?
+        } else {
+            compute(self.backend, self.scratch, extent, |b, out, s| {
+                let input = s.buffer(projection)?;
+                match &mut self.mode {
+                    Mode::BatchedCausal { .. } => unreachable!(),
+                    Mode::Causal { layers, .. } => {
+                        let LayerCache::Conv { history } = &mut layers[index] else {
+                            return Err(ExecutorError::InvalidArgument(
+                                "expected convolution history",
+                            ));
+                        };
+                        let history = Rc::get_mut(history).ok_or(ExecutorError::BackendFailure(
+                            "shared convolution destination",
+                        ))?;
+                        dispatch!(
+                            self.verification,
+                            b,
+                            gated_short_convolution,
+                            out,
+                            input,
+                            kernel,
+                            &mut history.buffer,
+                            spec
+                        )
+                    }
+                    Mode::Complete { segments, ops } => {
+                        (ops.convolution)(b, out, input, kernel, segments, spec)
+                    }
                 }
-                Mode::Complete { segments, ops } => {
-                    (ops.convolution)(b, out, input, kernel, segments, spec)
-                }
-            }
-        })?;
-        if let Some(ops) = &mut self.verification
+            })?
+        };
+        if let Some(saved) = self
+            .verification
+            .as_mut()
+            .and_then(|ops| ops.saved.as_deref_mut())
             && self.rows > 1
             && config.conv_width != Some(1)
         {
-            ops.saved[index] = Saved::Conv(projection);
+            saved[index] = Saved::Conv(projection);
         } else {
             self.scratch.release(projection)?;
         }
@@ -661,6 +714,7 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
         let (rotated_query, rotated_key) = self.rotate(index, [query, key], spec, theta, dim)?;
         let projected = [rotated_query, rotated_key, value];
         let mut attended = match &mut self.mode {
+            Mode::BatchedCausal { .. } => self.batched_attention(index, projected, spec)?,
             Mode::Causal { layers, .. } => causal_attention(
                 self.backend,
                 self.scratch,
@@ -688,7 +742,8 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
         if !self
             .verification
             .as_ref()
-            .is_some_and(|ops| matches!(ops.saved[index], Saved::Sliding(..)))
+            .and_then(|ops| ops.saved.as_deref())
+            .is_some_and(|saved| matches!(saved[index], Saved::Sliding(..)))
         {
             self.scratch.release(rotated_key)?;
             self.scratch.release(value)?;
@@ -720,6 +775,36 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
         self.bias(output, extent, index, Role::OutputBias)
     }
 
+    fn batched_attention(
+        &mut self,
+        index: usize,
+        [query, key, value]: [usize; 3],
+        spec: GqaSpec,
+    ) -> Result<usize> {
+        let q = spec.query_heads().packed_width()?;
+        let kv = spec.key_value_heads().packed_width()?;
+        self.mix_rows(q, |b, s, state, row, ops| {
+            let inputs = [
+                batch::slice(b, s, query, row, q)?,
+                batch::slice(b, s, key, row, kv)?,
+                batch::slice(b, s, value, row, kv)?,
+            ];
+            let output = causal_attention(
+                b,
+                s,
+                &mut state.layers[index],
+                (&mut Some(ops), index),
+                inputs,
+                shape(1, q)?,
+                spec,
+            )?;
+            for input in inputs {
+                s.release(input)?;
+            }
+            Ok(output)
+        })
+    }
+
     fn rotate(
         &mut self,
         index: usize,
@@ -730,7 +815,7 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
     ) -> Result<(usize, usize)> {
         let config = self.weights.config();
         let positions = match &self.mode {
-            Mode::Causal { positions, .. } => *positions,
+            Mode::Causal { positions, .. } | Mode::BatchedCausal { positions, .. } => *positions,
             Mode::Complete { segments, .. } => segments.positions(),
         };
         let rope = RotarySpec::new_partial(spec.query_heads(), theta, dim)?;
@@ -939,7 +1024,7 @@ fn linear<B: InferenceOps>(
 
 // Vocabulary storage must not change which activation arithmetic is used.
 // Only internal projections opt into activation quantization.
-fn head_linear<B: InferenceOps>(
+pub(super) fn head_linear<B: InferenceOps>(
     backend: &B,
     output: &mut B::Buffer,
     input: &B::Buffer,

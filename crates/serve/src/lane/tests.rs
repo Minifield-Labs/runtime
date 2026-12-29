@@ -1,4 +1,7 @@
 use super::*;
+
+#[path = "coalescing.rs"]
+mod coalescing;
 use minifield_executor_core::session::{
     BundleSource, GenerateParams, InputChunk, OutputChunk, OutputKind, Sampling, SessionStep,
 };
@@ -20,7 +23,7 @@ const WEIGHTS: &[u8] = include_bytes!(
 struct Bundle(PathBuf);
 
 impl Bundle {
-    fn new() -> io::Result<Self> {
+    fn directory() -> io::Result<Self> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let dir = PathBuf::from(format!(
             "/tmp/mf-lane-{}-{}",
@@ -28,7 +31,11 @@ impl Bundle {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        let bundle = Self(dir);
+        Ok(Self(dir))
+    }
+
+    fn new() -> io::Result<Self> {
+        let bundle = Self::directory()?;
         let mut config: serde_json::Value = serde_json::from_slice(CONFIG)?;
         config["max_position_embeddings"] = 8.into();
         fs::write(bundle.0.join("config.json"), serde_json::to_vec(&config)?)?;
@@ -135,7 +142,7 @@ impl Client {
     fn complete(&mut self, session: u64) -> Result<Outcome, Fault> {
         for _ in 0..4096 {
             match self.receive() {
-                Ok(Outcome::Yielded) => self.send(session, Action::Poll),
+                Ok(Outcome::Yielded | Outcome::Backbone) => self.send(session, Action::Poll),
                 terminal => return terminal,
             }
         }
@@ -488,6 +495,51 @@ fn failed_upload_and_rejected_candidate_preserve_the_other_graph() -> io::Result
     assert_eq!(client.admit(bundle.load("over")), bytes);
     client.ack(0, Action::Unload("over".into()));
     client.ack(0, Action::Unload("saved".into()));
+    assert_eq!(client.stats.resident_bytes, 0);
+    Ok(())
+}
+
+#[test]
+fn fork_rejects_unknown_snapshot_and_child_pins_model_after_parent_close() -> io::Result<()> {
+    let bundle = Bundle::new()?;
+    let mut client = Client::cpu(39, 1 << 20)?;
+    client.admit(bundle.load("shared"));
+    client.ack(1, open("shared", 4));
+    assert!(matches!(
+        client.run(1, tokens(&[1, 2])),
+        Ok(Outcome::Step(SessionStep::Prefilled))
+    ));
+    let Ok(Outcome::Snapshot(id)) = client.run(1, Action::Snapshot) else {
+        panic!("snapshot failed");
+    };
+    let fork = |snapshot| Action::Fork {
+        source: 1,
+        snapshot,
+    };
+    assert!(matches!(client.run(2, fork(Some(0))), Err(Fault::NotFound)));
+    client.ack(2, fork(Some(id)));
+    assert!(matches!(
+        client.run(2, fork(None)),
+        Err(Fault::AlreadyExists)
+    ));
+    client.ack(1, Action::Close);
+    assert!(matches!(
+        client.run(0, Action::Unload("shared".into())),
+        Err(Fault::Busy)
+    ));
+    assert!(matches!(
+        client.run(2, Action::Restore(id)),
+        Err(Fault::NotFound)
+    ));
+    assert!(matches!(
+        client.run(2, generate()),
+        Ok(Outcome::Step(SessionStep::Generated {
+            chunk: Some(OutputChunk::Token(_)),
+            done: true,
+        }))
+    ));
+    client.ack(2, Action::Close);
+    client.ack(0, Action::Unload("shared".into()));
     assert_eq!(client.stats.resident_bytes, 0);
     Ok(())
 }

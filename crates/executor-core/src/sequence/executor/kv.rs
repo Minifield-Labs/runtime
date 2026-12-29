@@ -81,6 +81,9 @@ impl<B: InferenceOps> Pool<B> {
     // All surviving rows must fit in a single contiguous absolute interval.
     // This also excludes overwriting a snapshot across a physical ring wrap.
     fn available(&self, base: u32, end: u32) -> bool {
+        if base < self.slot.protected_rows() {
+            return false;
+        }
         let floor = end.saturating_sub(self.slot.layout().capacity());
         self.pins
             .borrow()
@@ -207,13 +210,27 @@ impl<B: InferenceOps> Groups<B> {
             let end = index(context.checked_length(u64::from(base), rows)?)?;
             let ops = ops(backend)?;
             let pool = match prior {
-                Some(layer) if exclusive || rows == 0 || layer.pin.pool.available(base, end) => {
+                Some(layer) if rows == 0 || layer.pin.pool.available(base, end) => {
                     Rc::clone(&layer.pin.pool)
                 }
+                _ if exclusive => {
+                    return Err(ExecutorError::InvalidArgument(
+                        "packed KV append is not exclusive",
+                    ));
+                }
                 _ => {
-                    let layout = layout(context.config(), context.limits.max_logical_tokens, kind)?;
+                    let slot = if let Some(layer) = prior
+                        && !sliding
+                        && base >= KV_PAGE_ROWS
+                    {
+                        ops.reserve_branch(layer.slot(), base, context.kv)?
+                    } else {
+                        let layout =
+                            layout(context.config(), context.limits.max_logical_tokens, kind)?;
+                        ops.reserve(layout, context.kv)?
+                    };
                     Rc::new(Pool {
-                        slot: ops.reserve(layout, context.kv)?,
+                        slot,
                         model: Rc::downgrade(&context.model),
                         pins: RefCell::new(Vec::new()),
                     })
@@ -320,6 +337,7 @@ impl<B: InferenceOps> Layer<B> {
         [query, key, value]: [&B::Buffer; 3],
         rows: u64,
         spec: GqaSpec,
+        mut status: Option<&mut minifield_engine_api::VerificationStatus>,
     ) -> Result<()> {
         let ops = ops(backend)?;
         let slot = &self.pin.pool.slot;
@@ -346,25 +364,25 @@ impl<B: InferenceOps> Layer<B> {
                 rows,
                 input_offset: offset,
             };
-            if count == 1 && start > 0 {
-                ops.kv_append_int8_indirect(&[write], key, value)?;
+            let read = KvRead {
+                slot,
+                layer: self.ordinal,
+                first_visible: visible(start, self.pin.window),
+                query_start: start,
+                rows,
+                query_offset: offset,
+                output_offset: offset,
+            };
+            if let Some(local) = status.as_deref_mut() {
+                ops.decode_int8_row(out, [query, key, value], write, read, spec, local)?;
             } else {
-                ops.kv_append_int8(write, key, value)?;
+                if count == 1 && start > 0 {
+                    ops.kv_append_int8_indirect(&[write], key, value)?;
+                } else {
+                    ops.kv_append_int8(write, key, value)?;
+                }
+                ops.causal_gqa_int8(out, query, read, spec)?;
             }
-            ops.causal_gqa_int8(
-                out,
-                query,
-                KvRead {
-                    slot,
-                    layer: self.ordinal,
-                    first_visible: visible(start, self.pin.window),
-                    query_start: start,
-                    rows,
-                    query_offset: offset,
-                    output_offset: offset,
-                },
-                spec,
-            )?;
             self.length += rows;
             offset += rows;
         }

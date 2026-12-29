@@ -41,7 +41,7 @@ pub use inference::{InferenceOps, TokenIds};
 pub use kernel_cache::KernelCacheConfig;
 pub use kv::{
     KV_GROUP_SIZE, KV_PAGE_ROWS, KvBacking, KvLayout, KvOffsets, KvOps, KvOptions, KvPrecision,
-    KvRead, KvSlot, KvStats, KvWrite,
+    KvRead, KvSharePin, KvSlot, KvStats, KvWrite,
 };
 pub use resources::{
     AllocationClass, CompletionPoll, FenceRetirement, InferenceCompletion, ReadyCompletion,

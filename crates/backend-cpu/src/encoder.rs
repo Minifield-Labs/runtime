@@ -1,13 +1,17 @@
 //! Scalar complete-sequence encoder reference equations.
 
-use super::{CpuBackend, CpuBuffer};
+use super::{CpuBackend, CpuBuffer, dispatch::RowErrors};
 use minifield_engine_api::{
     EncoderOps, EncoderSegments, ExecutorError, GatedShortConvSpec, GqaSpec, OperationKind, Result,
     Shape,
 };
 
 impl CpuBackend {
-    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+    #[allow(
+        clippy::too_many_lines,
+        clippy::cast_precision_loss,
+        clippy::too_many_arguments
+    )]
     pub(super) fn complete_attention(
         &self,
         output: &mut CpuBuffer,
@@ -16,6 +20,7 @@ impl CpuBackend {
         value: &CpuBuffer,
         segments: Option<&EncoderSegments>,
         spec: GqaSpec,
+        errors: &mut RowErrors<'_>,
     ) -> Result<()> {
         self.check_operation(if segments.is_some() {
             OperationKind::GroupedQueryAttention
@@ -77,7 +82,7 @@ impl CpuBackend {
         let mut storage = self.stage_f32(staging_elements)?;
         storage.resize(staging_elements, 0.0);
         let (staged, scores) = storage.split_at_mut(query.values.len());
-        for token in 0..queries {
+        'query: for token in 0..queries {
             let segment = segments.map_or(1, |s| s.ids()[token]);
             if segment == 0 {
                 continue;
@@ -101,9 +106,8 @@ impl CpuBackend {
                     }
                     *score = dot * scale;
                     if !score.is_finite() {
-                        return Err(ExecutorError::BackendFailure(
-                            "encoder GQA score is non-finite",
-                        ));
+                        errors.reject(token, "encoder GQA score is non-finite")?;
+                        continue 'query;
                     }
                     maximum = maximum.max(*score);
                 }
@@ -114,9 +118,8 @@ impl CpuBackend {
                     denominator += *score;
                 }
                 if !denominator.is_finite() || denominator <= 0.0 {
-                    return Err(ExecutorError::BackendFailure(
-                        "encoder GQA softmax denominator is invalid",
-                    ));
+                    errors.reject(token, "encoder GQA softmax denominator is invalid")?;
+                    continue 'query;
                 }
                 for channel in 0..dim {
                     let mut weighted = 0.0;
@@ -125,9 +128,8 @@ impl CpuBackend {
                             * value.values[other * kv_width + kv_head * dim + channel];
                     }
                     if !weighted.is_finite() {
-                        return Err(ExecutorError::BackendFailure(
-                            "encoder GQA output is non-finite",
-                        ));
+                        errors.reject(token, "encoder GQA output is non-finite")?;
+                        continue 'query;
                     }
                     staged[q_offset + channel] = weighted;
                 }
@@ -148,7 +150,15 @@ impl EncoderOps for CpuBackend {
         segments: &EncoderSegments,
         spec: GqaSpec,
     ) -> Result<()> {
-        self.complete_attention(output, query, key, value, Some(segments), spec)
+        self.complete_attention(
+            output,
+            query,
+            key,
+            value,
+            Some(segments),
+            spec,
+            &mut RowErrors::eager(),
+        )
     }
 
     fn centered_glu_convolution(

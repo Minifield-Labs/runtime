@@ -23,8 +23,8 @@ pub use completion::{MetalFence, MetalFenceRetirement, MetalReadback};
 use kernels::Kernel;
 use minifield_engine_api::{
     AllocationClass, BackendCapabilities, BackendIdentity, BackendKind, BackendLease, BufferAccess,
-    BufferDescriptor, DType, DTypeSet, ExecutorError, OperationKind, OperationSet, PrecisionPolicy,
-    ResourceLimits, ResourceReport, Result, Shape, TensorLayout,
+    BufferDescriptor, DType, DTypeSet, ExecutorError, KvSharePin, OperationKind, OperationSet,
+    PrecisionPolicy, ResourceLimits, ResourceReport, Result, Shape, TensorLayout,
 };
 use packed::Geometry;
 use std::{
@@ -110,20 +110,25 @@ impl Drop for Allocation {
             .subtract(self.bucket, self.bytes);
     }
 }
+#[derive(Default)]
+struct Retained {
+    allocations: Vec<Rc<Allocation>>,
+    shares: Vec<KvSharePin>,
+}
 struct Batch {
     command: bridge::Command,
-    retained: Vec<Rc<Allocation>>,
+    retained: Retained,
 }
 struct Submission {
     command: bridge::Command,
-    retained: RefCell<Vec<Rc<Allocation>>>,
+    retained: RefCell<Retained>,
     _serial: u64,
 }
 impl Submission {
     fn poll(&self) -> Option<Result<()>> {
         let result = self.command.poll();
         if result.is_some() {
-            self.retained.borrow_mut().clear();
+            self.retained.take();
         }
         result
     }
@@ -180,18 +185,35 @@ impl Device {
         action: impl FnOnce(&bridge::Command) -> Result<T>,
         retained: &[Rc<Allocation>],
     ) -> Result<T> {
+        self.record_with_pages(action, retained, &[])
+    }
+    fn record_with_pages<T>(
+        &self,
+        action: impl FnOnce(&bridge::Command) -> Result<T>,
+        retained: &[Rc<Allocation>],
+        pages: &[kv::Access<'_>],
+    ) -> Result<T> {
         self.reap();
         let mut batch = self.batch.borrow_mut();
         if batch.is_none() {
             *batch = Some(Batch {
                 command: self.raw.command()?,
-                retained: Vec::new(),
+                retained: Retained::default(),
             });
         }
         let current = batch
             .as_mut()
             .ok_or(ExecutorError::BackendFailure("Metal batch missing"))?;
-        current.retained.extend(retained.iter().cloned());
+        current.retained.allocations.extend_from_slice(retained);
+        for access in pages {
+            current
+                .retained
+                .allocations
+                .extend_from_slice(access.pages());
+            if let Some(pin) = access.slot.share_pin() {
+                current.retained.shares.push(pin);
+            }
+        }
         action(&current.command)
     }
     fn submit(&self) -> Result<Rc<Submission>> {
@@ -211,7 +233,7 @@ impl Device {
             || {
                 self.raw.command().map(|command| Batch {
                     command,
-                    retained: Vec::new(),
+                    retained: Retained::default(),
                 })
             },
             Ok,
@@ -249,6 +271,16 @@ impl Device {
         buffers: &[&MetalBuffer],
         words: &[u32],
         geometry: Geometry,
+    ) -> Result<()> {
+        self.encode_with_pages(kernel, buffers, words, geometry, &[])
+    }
+    fn encode_with_pages(
+        &self,
+        kernel: Kernel,
+        buffers: &[&MetalBuffer],
+        words: &[u32],
+        geometry: Geometry,
+        pages: &[kv::Access<'_>],
     ) -> Result<()> {
         let indirect = kernel == Kernel::KvAppendInt8Indirect;
         if (indirect
@@ -290,9 +322,13 @@ impl Device {
         };
         let retained: Vec<_> = buffers.iter().map(|b| Rc::clone(&b.allocation)).collect();
         let raw: Vec<_> = retained.iter().map(|a| &a.raw).collect();
-        self.record(
-            |command| self.raw.dispatch(command, kernel, &raw, params, geometry),
+        self.record_with_pages(
+            |command| {
+                self.raw
+                    .dispatch(command, kernel, &raw, params, geometry, pages)
+            },
             &retained,
+            pages,
         )?;
         self.counts.borrow_mut().insert(name, next_count);
         Ok(())

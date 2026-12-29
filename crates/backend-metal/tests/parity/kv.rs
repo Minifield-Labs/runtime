@@ -19,6 +19,7 @@ fn reserve(b: &MetalBackend, layout: KvLayout) -> KvSlot {
     let stats = ops.stats(&slot).expect("stats");
     assert_eq!(stats.backing, KvBacking::Metal);
     assert_eq!(stats.physical_bytes, layout.capacity_bytes());
+    assert_eq!(stats.table_bytes, u64::from(layout.pages()) * 8);
     slot
 }
 
@@ -216,6 +217,87 @@ fn kv_prefill_incremental_and_wrapped_gqa() {
 
 #[test]
 #[ignore = "requires real native Metal"]
+fn kv_decode_preflight_preserves_history() -> minifield_engine_api::Result<()> {
+    let mut gpu = metal();
+    let mut other = metal();
+    let cache = reserve(&gpu, KvLayout::new(64, 1, 1, 64)?);
+    let shape = matrix(1, 64);
+    let spec = GqaSpec::new(1, 1, 64)?;
+    let query = gpu.upload_f32(shape, &[0.; 64])?;
+    let narrow = gpu.allocate_f32(matrix(1, 32))?;
+    let mut foreign = other.allocate_f32(shape)?;
+    let key = gpu.upload_f32(shape, &[1.; 64])?;
+    let value = gpu.upload_f32(shape, &[127.; 64])?;
+    let mut out = gpu.allocate_f32(shape)?;
+    let ops = gpu.kv_ops().expect("packed Metal");
+    let mut status = minifield_engine_api::VerificationStatus::default();
+    let first = span(&cache, 0, 1, None);
+    let initial = write(&cache, 0, 1, 0);
+    for (q, read) in [
+        (
+            &query,
+            KvRead {
+                output_offset: 1,
+                ..first
+            },
+        ),
+        (
+            &query,
+            KvRead {
+                query_offset: 1,
+                ..first
+            },
+        ),
+        (&narrow, first),
+        (&foreign, first),
+    ] {
+        assert!(
+            ops.decode_int8_row(
+                &mut out,
+                [q, &key, &value],
+                initial,
+                read,
+                spec,
+                &mut status
+            )
+            .is_err()
+        );
+        assert!(cache.validate_history(0, 1).is_err());
+    }
+    let qkv = [&query, &key, &value];
+    assert_eq!(
+        ops.decode_int8_row(&mut foreign, qkv, initial, first, spec, &mut status),
+        Err(minifield_engine_api::ExecutorError::WrongBackend)
+    );
+    assert!(cache.validate_history(0, 1).is_err());
+    ops.decode_int8_row(&mut out, qkv, initial, first, spec, &mut status)?;
+    for (position, offset) in [(1, 1), (2, 0)] {
+        let pending = KvRead {
+            query_start: position,
+            output_offset: offset,
+            ..first
+        };
+        assert!(
+            ops.decode_int8_row(
+                &mut out,
+                qkv,
+                write(&cache, position, 1, 0),
+                pending,
+                spec,
+                &mut status
+            )
+            .is_err()
+        );
+        cache.validate_history(0, 1)?;
+        assert!(cache.validate_history(position, position + 1).is_err());
+    }
+    status.check(0)?;
+    assert_eq!(read(&gpu, &out), vec![127.; 64]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires real native Metal"]
 fn kv_indirect_slot_offsets_validation_and_abandoned_fence() {
     let mut b = metal();
     let layout = KvLayout::new(130, 1, 1, 64).expect("layout");
@@ -281,14 +363,291 @@ fn kv_indirect_slot_offsets_validation_and_abandoned_fence() {
     assert_eq!(counts["kv_append_int8"], 8);
     assert_eq!(counts["attention_flash_int8"], 16);
     assert_eq!(counts.len(), 3);
+    let stats = ops.stats(&slots[0]).expect("pages and directory");
     drop(slots);
-    assert_eq!(b.resource_report().cache_bytes, 9 * layout.capacity_bytes());
+    assert_eq!(
+        b.resource_report().cache_bytes,
+        9 * (stats.physical_bytes + stats.table_bytes)
+    );
     drop(b.fence().expect("abandon pending handle"));
     let got = read(&b, &out);
     close(&read(&b, &reference), &got);
     for (i, row) in got.chunks_exact(64).enumerate() {
         assert!(row.iter().all(|&v| (v - (i + 1) as f32).abs() < 0.005));
     }
+    assert_eq!(b.resource_report().cache_bytes, 0);
+}
+
+#[test]
+#[ignore = "requires real native Metal"]
+fn kv_branch_growth_admission_and_rollback() {
+    let layout = KvLayout::new(40_000_000, 1, 1, 64).expect("large logical capacity");
+    assert!(layout.capacity_bytes() > u64::from(u32::MAX));
+    let page = layout.page_bytes();
+    // Hold the original directory through replacement. A scratch allocation
+    // makes the first attempt exactly one byte short.
+    let total = 2 * page + 8 + 16 + 3;
+    let mut b = MetalBackend::new(
+        78,
+        super::ResourceLimits {
+            max_allocation_bytes: page,
+            max_total_bytes: total,
+            ..limits()
+        },
+    )
+    .expect("tight device");
+    let scratch = b.allocate_f32(matrix(1, 1)).expect("scratch");
+    let ops = b.kv_ops().expect("packed");
+    let slot = ops
+        .reserve(
+            layout,
+            KvOptions {
+                precision: KvPrecision::Int8G64,
+                ..KvOptions::default()
+            },
+        )
+        .expect("logical capacity");
+    ops.resize(&slot, 64).expect("one page");
+    assert!(ops.resize(&slot, 65).is_err());
+    assert_eq!(slot.backed_rows(), 64);
+    assert_eq!(b.resource_report().cache_bytes, page + 8);
+    drop(scratch);
+    ops.resize(&slot, 65).expect("retry");
+    assert_eq!(b.resource_report().cache_bytes, 2 * page + 16);
+    ops.resize(&slot, 1).expect("trim without replacement");
+    assert_eq!(b.resource_report().cache_bytes, page + 16);
+    ops.resize(&slot, 0).expect("clear");
+    assert_eq!(b.resource_report().cache_bytes, 0);
+}
+
+#[test]
+#[ignore = "requires real native Metal"]
+fn kv_branch_bounded_second_writer_and_source_release() {
+    let layout = KvLayout::new(194, 1, 1, 64).expect("layout");
+    let page = layout.page_bytes();
+    let options = KvOptions {
+        precision: KvPrecision::Int8G64,
+        ..KvOptions::default()
+    };
+    let shape = matrix(32, 64);
+    let input_bytes = 3 * 32 * 64 * 4;
+    // Exactly enough for two shared pages, two private pages and the
+    // directories, including the transient imported-only directory.
+    let total = input_bytes + 4 * page + 2 * 24 + 16;
+    let mut b = MetalBackend::new(
+        79,
+        super::ResourceLimits {
+            max_allocation_bytes: page,
+            max_total_bytes: total,
+            ..limits()
+        },
+    )
+    .expect("tight device");
+    let keys = b.upload_f32(shape, &[0.25; 2048]).expect("keys");
+    let values = b.upload_f32(shape, &[1.; 2048]).expect("values");
+    let mut out = b.allocate_f32(shape).expect("output");
+    let ops = b.kv_ops().expect("packed");
+    for base in [128, 130] {
+        let root = ops.reserve(layout, options).expect("root");
+        ops.resize(&root, base).expect("prefix");
+        for start in (0..base).step_by(32) {
+            ops.kv_append_int8(write(&root, start, 32.min(base - start), 0), &keys, &values)
+                .expect("seed");
+        }
+        wait(b.fence().expect("settle"));
+        let before = b.resource_report().cache_bytes;
+        let snapshot = root.clone();
+        assert_eq!(before, b.resource_report().cache_bytes);
+        ops.resize(&root, base + 1).expect("first writer");
+        ops.kv_append_int8(write(&root, base, 1, 0), &values, &keys)
+            .expect("first writer");
+        wait(b.fence().expect("first writer"));
+        assert_eq!(b.resource_report().cache_bytes, 3 * page + 24);
+        let sibling = ops
+            .reserve_branch(&snapshot, base, options)
+            .expect("import");
+        drop(snapshot);
+        ops.resize(&sibling, base + 1).expect("one private page");
+        ops.copy_range(&root, &sibling, 0, base).expect("publish");
+        ops.kv_append_int8(write(&sibling, base, 1, 0), &keys, &values)
+            .expect("second writer");
+        wait(b.fence().expect("second writer"));
+        assert_eq!(b.resource_report().cache_bytes, 4 * page + 48);
+        assert_eq!(b.peak_accounted_bytes().expect("peak"), total);
+        drop(root);
+        assert_eq!(b.resource_report().cache_bytes, 3 * page + 24);
+        let mut r = span(&sibling, base, 1, None);
+        r.query_offset = 0;
+        r.output_offset = 0;
+        ops.causal_gqa_int8(&mut out, &keys, r, GqaSpec::new(1, 1, 64).expect("GQA"))
+            .expect("read after root drop");
+        drop(sibling);
+        assert_eq!(b.resource_report().cache_bytes, 3 * page + 24);
+        wait(b.fence().expect("retire"));
+        assert_eq!(b.resource_report().cache_bytes, 0);
+        assert_eq!(
+            b.resource_report().total_owned_bytes().expect("total"),
+            input_bytes
+        );
+        close(&[1.; 64], &read(&b, &out)[..64]);
+    }
+}
+
+#[test]
+#[ignore = "requires real native Metal"]
+#[allow(clippy::too_many_lines)]
+fn kv_branch_nested_pages_and_retirement() {
+    let mut b = metal();
+    let layout = KvLayout::new(640, 1, 2, 64).expect("layout");
+    let options = KvOptions {
+        precision: KvPrecision::Int8G64,
+        ..KvOptions::default()
+    };
+    let page = layout.page_bytes();
+    let n = 578;
+    let shape = matrix(n, 128);
+    let (host_keys, decoded_keys) = samples(n, 64, false);
+    let (host_values, decoded_values) = samples(n, 64, true);
+    let keys = b.upload_f32(shape, &host_keys).expect("keys");
+    let values = b.upload_f32(shape, &host_values).expect("values");
+    let query = b.upload_f32(shape, &host_keys).expect("query");
+    let mut out = b.allocate_f32(shape).expect("output");
+    let ops = b.kv_ops().expect("packed");
+    let spec = GqaSpec::new(2, 2, 64).expect("GQA");
+    let root = ops.reserve(layout, options).expect("root");
+    ops.resize(&root, 130).expect("prefix");
+    ops.kv_append_int8(write(&root, 0, 130, 0), &keys, &values)
+        .expect("prefix");
+    wait(b.fence().expect("seed"));
+    let baseline = b.resource_report();
+    assert_eq!(baseline.cache_bytes, 3 * page + 24);
+    let branch = |src: &KvSlot, base, end| {
+        let dst = ops
+            .reserve_branch(src, base, options)
+            .expect("share complete pages");
+        assert!(dst.validate_history(0, 1).is_err());
+        ops.resize(&dst, end).expect("private suffix");
+        let before = b
+            .dispatch_counts()
+            .get("kv_copy_range")
+            .copied()
+            .unwrap_or(0);
+        ops.copy_range(src, &dst, 0, base)
+            .expect("publish shared prefix");
+        assert_eq!(
+            b.dispatch_counts()
+                .get("kv_copy_range")
+                .copied()
+                .unwrap_or(0),
+            before + u64::from(!base.is_multiple_of(64))
+        );
+        dst
+    };
+    let child = branch(&root, 130, 131);
+    ops.resize(&root, 131).expect("root suffix");
+    ops.kv_append_int8_indirect(
+        &[write(&root, 130, 1, 131), write(&child, 130, 1, 130)],
+        &keys,
+        &values,
+    )
+    .expect("diverge");
+    wait(b.fence().expect("settle"));
+    let split = b.resource_report();
+    assert_eq!(split.cache_bytes, baseline.cache_bytes + page + 24);
+    assert_eq!(
+        split.total_owned_bytes().expect("split"),
+        baseline.total_owned_bytes().expect("root") + page + 24
+    );
+    assert_eq!(
+        b.peak_accounted_bytes().expect("peak"),
+        split.total_owned_bytes().expect("live") + 16
+    );
+
+    let shrunk = branch(&root, 128, 128);
+    ops.resize(&shrunk, 65).expect("partial trim");
+    ops.resize(&shrunk, 128).expect("regrow");
+    assert_eq!(shrunk.protected_rows(), 128);
+    assert!(shrunk.validate_history(0, 66).is_err());
+    for pos in [65, 127] {
+        let bad = write(&shrunk, pos, 1, 0);
+        assert!(ops.kv_append_int8(bad, &keys, &values).is_err());
+        assert!(
+            ops.kv_append_int8_indirect(&[write(&root, 130, 1, 0), bad], &keys, &values)
+                .is_err()
+        );
+        assert!(ops.copy_range(&root, &shrunk, pos, 1).is_err());
+    }
+    let retry = branch(&shrunk, 65, 66);
+    ops.kv_append_int8(write(&retry, 65, 1, 65), &keys, &values)
+        .expect("private retry");
+    let check = |slot: &KvSlot, rows: u32, out: &mut minifield_backend_metal::MetalBuffer| {
+        ops.causal_gqa_int8(out, &query, span(slot, rows - 2, 2, None), spec)
+            .expect("read last two");
+        read(&b, out)[(rows as usize - 2) * 128..rows as usize * 128].to_vec()
+    };
+    let reference = dense_reference(spec, &host_keys, &decoded_keys, &decoded_values);
+    let expected = |rows: usize| &reference[(rows - 2) * 128..rows * 128];
+    close(expected(66), &check(&retry, 66, &mut out));
+    close(expected(131), &check(&child, 131, &mut out));
+    let mut root_k = decoded_keys[..131 * 128].to_vec();
+    let mut root_v = decoded_values[..131 * 128].to_vec();
+    root_k[130 * 128..].copy_from_slice(&decoded_keys[131 * 128..132 * 128]);
+    root_v[130 * 128..].copy_from_slice(&decoded_values[131 * 128..132 * 128]);
+    close(
+        &dense_reference(spec, &host_keys[..131 * 128], &root_k, &root_v)[129 * 128..],
+        &check(&root, 131, &mut out),
+    );
+    drop((shrunk, retry));
+
+    ops.resize(&child, 194).expect("grow");
+    ops.kv_append_int8(write(&child, 131, 63, 131), &keys, &values)
+        .expect("second generation");
+    let grand = branch(&child, 194, n);
+    for (slot, pos) in [(&root, 127), (&child, 191)] {
+        assert!(
+            ops.kv_append_int8(write(slot, pos, 1, 0), &keys, &values)
+                .is_err()
+        );
+    }
+    drop(child);
+    assert!(
+        ops.kv_append_int8(write(&root, 127, 1, 0), &keys, &values)
+            .is_err()
+    );
+    let serial = reserve(&b, layout);
+    ops.kv_append_int8_indirect(
+        &[write(&grand, 194, n - 194, 194), write(&serial, 0, n, 0)],
+        &keys,
+        &values,
+    )
+    .expect("ten pages, unequal row counts");
+    let replay = check(&serial, n, &mut out);
+    close(expected(n as usize), &replay);
+    assert_eq!(check(&grand, n, &mut out), replay);
+    drop(serial);
+    let descendant = branch(&grand, n, n + 1);
+    drop(grand);
+    let grand = descendant;
+    ops.resize(&root, 31).expect("restore");
+    let restored = ops.reserve(layout, options).expect("new writer");
+    ops.resize(&restored, 32).expect("private page");
+    ops.copy_range(&root, &restored, 0, 31)
+        .expect("restore prefix");
+    ops.kv_append_int8(write(&restored, 31, 1, 33), &keys, &values)
+        .expect("new divergence");
+    assert_eq!(check(&grand, n, &mut out), replay);
+    drop(restored);
+    ops.causal_gqa_int8(&mut out, &query, span(&grand, n - 2, 2, None), spec)
+        .expect("queue");
+    ops.resize(&grand, 0).expect("unmap logical rows");
+    drop(grand);
+    assert_eq!(root.protected_rows(), 128);
+    assert_eq!(b.resource_report().cache_bytes, 10 * page + 80 + 24);
+    drop(b.fence().expect("abandon fence"));
+    assert_eq!(&read(&b, &out)[(n as usize - 2) * 128..], replay);
+    assert_eq!(root.protected_rows(), 0);
+    assert_eq!(b.resource_report().cache_bytes, page + 24);
+    drop(root);
     assert_eq!(b.resource_report().cache_bytes, 0);
 }
 

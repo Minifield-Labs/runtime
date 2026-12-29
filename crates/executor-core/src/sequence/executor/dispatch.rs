@@ -6,6 +6,19 @@ use super::{
     TokenChunk, TokenExecutor, TokenId,
 };
 
+impl<B: InferenceOps> SequenceExecutor<B> {
+    /// Read the current boundary, projecting a retained hidden row if needed.
+    pub fn deferred_logits(&self, prefix: &SequencePrefix<B>) -> Result<LogitsTask<B>> {
+        self.context.validate_prefix(prefix)?;
+        if prefix.storage.next_logits.is_empty() {
+            return Err(ExecutorError::InvalidArgument(
+                "empty prefix has no next-token logits",
+            ));
+        }
+        Ok(LogitsTask::new(Rc::clone(&self.context), prefix.clone()))
+    }
+}
+
 impl<B: InferenceOps> TokenExecutor for SequenceExecutor<B> {
     type Prefix = SequencePrefix<B>;
     type Prefill = PrefixTask<B>;
@@ -113,13 +126,7 @@ impl<B: InferenceOps> TokenExecutor for SequenceExecutor<B> {
         Ok(PrefixTask::fork(Rc::clone(&self.context), prefix.clone()))
     }
     fn next_logits(&mut self, prefix: &Self::Prefix) -> Result<Self::Logits> {
-        self.context.validate_prefix(prefix)?;
-        if prefix.storage.next_logits.is_empty() {
-            return Err(ExecutorError::InvalidArgument(
-                "empty prefix has no next-token logits",
-            ));
-        }
-        Ok(LogitsTask::new(Rc::clone(&self.context), prefix.clone()))
+        self.deferred_logits(prefix)
     }
     fn score_candidates(
         &mut self,

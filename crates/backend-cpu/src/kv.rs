@@ -1,11 +1,11 @@
 //! Page-backed CPU KV storage and a scalar, streaming packed GQA reference.
 
-use super::{CpuBackend, CpuBuffer, storage::check_finite};
+use super::{CpuBackend, CpuBuffer, dispatch::RowErrors, storage::check_finite};
 use minifield_engine_api::{
     ExecutorError, GqaSpec, KV_GROUP_SIZE, KV_PAGE_ROWS, KvBacking, KvLayout, KvOps, KvOptions,
-    KvRead, KvSlot, KvStats, KvWrite, Result,
+    KvRead, KvSlot, KvStats, KvWrite, Result, VerificationStatus,
 };
-use std::cell::RefCell;
+use std::{cell::RefCell, rc::Rc};
 
 #[cfg(test)]
 #[allow(clippy::expect_used)]
@@ -13,7 +13,16 @@ mod tests;
 
 struct Pages {
     layout: KvLayout,
-    buffers: RefCell<Vec<CpuBuffer>>,
+    buffers: RefCell<Vec<Rc<CpuBuffer>>>,
+}
+
+// Slot validation excludes every shared page before the first write. Never
+// detach a page implicitly: that would bypass both admission and accounting.
+fn private_bytes(page: &mut Rc<CpuBuffer>) -> Result<&mut [u8]> {
+    let buffer = Rc::get_mut(page).ok_or(ExecutorError::BackendFailure(
+        "CPU KV destination page is shared",
+    ))?;
+    Ok(&mut buffer.bytes)
 }
 
 // KvLayout checks that all byte offsets fit usize. Each allocation starts at
@@ -61,6 +70,24 @@ impl KvOps<CpuBuffer> for CpuBackend {
         )
     }
 
+    fn reserve_branch(&self, src: &KvSlot, base: u32, options: KvOptions) -> Result<KvSlot> {
+        let source = self.pages(src)?;
+        let shared = src.validate_branch(base)?;
+        let count = (shared / KV_PAGE_ROWS) as usize;
+        let dst = self.reserve(source.layout, options)?;
+        let storage = self.pages(&dst)?;
+        {
+            let mut pages = storage.buffers.borrow_mut();
+            pages
+                .try_reserve_exact(count)
+                .map_err(|_| ExecutorError::ResourceLimit("CPU KV page list allocation failed"))?;
+            pages.extend_from_slice(&source.buffers.borrow()[..count]);
+        }
+        dst.commit_resize(shared, storage);
+        dst.share_prefix(src, shared, storage)?;
+        Ok(dst)
+    }
+
     fn resize(&self, slot: &KvSlot, rows: u32) -> Result<()> {
         let storage = self.pages(slot)?;
         let layout = storage.layout;
@@ -72,14 +99,14 @@ impl KvOps<CpuBuffer> for CpuBackend {
             self.check_submit()?;
             self.admit_cache_growth(
                 layout.page_bytes(),
-                bytes - layout.bytes_for_rows(slot.backed_rows())?,
+                bytes - old as u64 * layout.page_bytes(),
             )?;
             pages
                 .try_reserve(count - old)
                 .map_err(|_| ExecutorError::ResourceLimit("CPU KV page list allocation failed"))?;
             for _ in old..count {
                 match self.allocate_cache_page(layout.page_bytes()) {
-                    Ok(page) => pages.push(page),
+                    Ok(page) => pages.push(Rc::new(page)),
                     Err(error) => {
                         pages.truncate(old);
                         return Err(error);
@@ -113,16 +140,16 @@ impl KvOps<CpuBuffer> for CpuBackend {
         self.check_submit()?;
         let source = self.pages(src)?;
         let target = self.pages(dst)?;
-        src.validate_copy(dst, start, rows)?;
+        let first = src.copy_start(dst, start, rows)?;
         let from = source.buffers.borrow();
         let mut to = target.buffers.borrow_mut();
         let layout = source.layout;
-        for position in start..start + rows {
+        for position in first..start + rows {
             for layer in 0..layout.layers() {
                 for head in 0..layout.kv_heads() {
                     let row = Row::new(layout, layer, position, head)?;
                     let input = &from[row.page].bytes;
-                    let output = &mut to[row.page].bytes;
+                    let output = private_bytes(&mut to[row.page])?;
                     for (offsets, len) in [
                         (row.codes, layout.head_dim() as usize),
                         (row.scales, 2 * layout.groups() as usize),
@@ -154,6 +181,59 @@ impl KvOps<CpuBuffer> for CpuBackend {
         keys: &CpuBuffer,
         values: &CpuBuffer,
     ) -> Result<()> {
+        self.append_int8(writes, keys, values, &mut RowErrors::eager())
+    }
+
+    fn causal_gqa_int8(
+        &self,
+        out: &mut CpuBuffer,
+        query: &CpuBuffer,
+        read: KvRead<'_>,
+        spec: GqaSpec,
+    ) -> Result<()> {
+        let storage = self.check_int8_read(out, query, read, spec, false)?;
+        Self::attend_int8(storage, out, query, read, spec, &mut RowErrors::eager())
+    }
+
+    fn decode_int8_row(
+        &self,
+        out: &mut CpuBuffer,
+        [query, key, value]: [&CpuBuffer; 3],
+        write: KvWrite<'_>,
+        read: KvRead<'_>,
+        spec: GqaSpec,
+        status: &mut VerificationStatus,
+    ) -> Result<()> {
+        read.validate_decode_row(write)?;
+        let storage = self.check_int8_read(out, query, read, spec, true)?;
+        self.append_int8(&[write], key, value, &mut RowErrors::qualified(status))?;
+        if status.check(0).is_ok() {
+            Self::attend_int8(
+                storage,
+                out,
+                query,
+                read,
+                spec,
+                &mut RowErrors::qualified(status),
+            )?;
+        }
+        if status.check(0).is_err() {
+            let width = spec.query_heads().heads() as usize * storage.layout.head_dim() as usize;
+            let start = read.output_offset as usize * width;
+            out.values[start..start + width].fill(0.);
+        }
+        Ok(())
+    }
+}
+
+impl CpuBackend {
+    fn append_int8(
+        &self,
+        writes: &[KvWrite<'_>],
+        keys: &CpuBuffer,
+        values: &CpuBuffer,
+        errors: &mut RowErrors<'_>,
+    ) -> Result<()> {
         self.check_submit()?;
         self.check_f32_layout(keys)?;
         self.check_f32_layout(values)?;
@@ -175,14 +255,13 @@ impl KvOps<CpuBuffer> for CpuBackend {
             for input in [keys, values] {
                 for x in &input.values[start..end] {
                     if !x.is_finite() {
-                        return Err(ExecutorError::BackendFailure(
-                            "CPU KV input contains a non-finite value",
-                        ));
+                        return errors.reject(0, "CPU KV input contains a non-finite value");
                     }
                     if x.abs() >= 65520.0 * 127.0 {
-                        return Err(ExecutorError::InvalidArgument(
-                            "CPU KV scale overflows binary16",
-                        ));
+                        return errors.reject_error(
+                            0,
+                            ExecutorError::InvalidArgument("CPU KV scale overflows binary16"),
+                        );
                     }
                 }
             }
@@ -197,7 +276,7 @@ impl KvOps<CpuBuffer> for CpuBackend {
                 for head in 0..layout.kv_heads() {
                     let row = Row::new(layout, write.layer, write.start + t, head)?;
                     let base = (input_row + head as usize) * dim;
-                    let page = &mut pages[row.page].bytes;
+                    let page = private_bytes(&mut pages[row.page])?;
                     for (stream, input) in [keys, values].into_iter().enumerate() {
                         pack(
                             page,
@@ -213,14 +292,14 @@ impl KvOps<CpuBuffer> for CpuBackend {
         Ok(())
     }
 
-    #[allow(clippy::cast_precision_loss)]
-    fn causal_gqa_int8(
+    fn check_int8_read<'a>(
         &self,
-        out: &mut CpuBuffer,
+        out: &CpuBuffer,
         query: &CpuBuffer,
-        read: KvRead<'_>,
+        read: KvRead<'a>,
         spec: GqaSpec,
-    ) -> Result<()> {
+        pending: bool,
+    ) -> Result<&'a Pages> {
         self.check_submit()?;
         let storage = self.pages(read.slot)?;
         self.check_f32_layout(query)?;
@@ -230,18 +309,36 @@ impl KvOps<CpuBuffer> for CpuBackend {
                 "CPU KV output aliases query",
             ));
         }
-        read.validate(
-            query.descriptor.layout.shape(),
-            out.descriptor.layout.shape(),
-            spec,
-        )?;
+        let input = query.descriptor.layout.shape();
+        let output = out.descriptor.layout.shape();
+        if pending {
+            read.validate_pending_append(input, output, spec)?;
+        } else {
+            read.validate(input, output, spec)?;
+        }
+        Ok(storage)
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn attend_int8(
+        storage: &Pages,
+        out: &mut CpuBuffer,
+        query: &CpuBuffer,
+        read: KvRead<'_>,
+        spec: GqaSpec,
+        errors: &mut RowErrors<'_>,
+    ) -> Result<()> {
         let pages = storage.buffers.borrow();
         let dim = storage.layout.head_dim() as usize;
         let heads = spec.query_heads().heads();
         let width = heads as usize * dim;
         for (buffer, offset) in [(query, read.query_offset), (&*out, read.output_offset)] {
             let start = offset as usize * width;
-            check_finite(&buffer.values[start..start + read.rows as usize * width])?;
+            if let Err(error) =
+                check_finite(&buffer.values[start..start + read.rows as usize * width])
+            {
+                return errors.reject_error(0, error);
+            }
         }
         let scale = 1.0 / (dim as f32).sqrt();
         for t in 0..read.rows {
@@ -268,7 +365,7 @@ impl KvOps<CpuBuffer> for CpuBackend {
                     });
                     let score = dot * scale;
                     if !score.is_finite() {
-                        return Err(ExecutorError::BackendFailure("non-finite packed GQA score"));
+                        return errors.reject(0, "non-finite packed GQA score");
                     }
                     let (keep, weight) = if score > maximum {
                         let keep = (maximum - score).exp();
@@ -285,9 +382,7 @@ impl KvOps<CpuBuffer> for CpuBackend {
                 for value in acc {
                     *value /= normalizer;
                     if !value.is_finite() {
-                        return Err(ExecutorError::BackendFailure(
-                            "non-finite packed GQA output",
-                        ));
+                        return errors.reject(0, "non-finite packed GQA output");
                     }
                 }
             }

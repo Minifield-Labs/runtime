@@ -3,6 +3,7 @@ use super::{
     *,
 };
 use minifield_backend_cuda::CudaOptions;
+use minifield_engine_api::{DecodePackedOps, VerificationStatus};
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 const DECODE: CudaOptions = CudaOptions {
@@ -37,6 +38,172 @@ fn enabled(options: CudaOptions) -> CudaBackend {
     let gpu = CudaBackend::new_with_options(78, limits(), options).expect("native CUDA");
     eprintln!("{:?}", gpu.device_info());
     gpu
+}
+
+#[test]
+#[ignore = "requires native CUDA"]
+fn independent_rows() {
+    for options in [CudaOptions::default(), DECODE] {
+        let mut gpu = enabled(options);
+        let options = expected_options(&gpu, options);
+        for t in 2..=4 {
+            // K4: tail-only block, one full tile, then a tail after a second split-K iteration.
+            for (n, k) in [(19, 384), (1, 1024), (2, 1024), (19, 2176)] {
+                let data = Projection::new(t, n, k);
+                independent_projection(&mut gpu, &data, options);
+            }
+        }
+    }
+}
+
+fn independent_projection(gpu: &mut CudaBackend, data: &Projection, options: CudaOptions) {
+    let (t, n, k) = (data.t, data.n, data.k);
+    let shape = |rows: usize, cols: usize| Shape::new(&[rows as u64, cols as u64]).expect("shape");
+    let mut batch = data.bind(gpu, [1, 1]);
+    let [ca, cb] = &batch.codes;
+    let [sa, sb] = &batch.scales;
+    let x = &batch.x;
+    let inputs = read(gpu, x);
+    let ups = synth(t * k, 23);
+    let up = gpu.upload_f32(shape(t, k), &ups).expect("up");
+    let mut left = gpu.allocate_f32(shape(1, n)).expect("single output");
+    let mut right = gpu.allocate_f32(shape(1, n)).expect("second output");
+
+    // None is the canonical vocabulary projection, even with DP4A enabled.
+    for projection in OPS.map(Some).into_iter().chain([None]) {
+        let mut status = VerificationStatus::independent(t);
+        let (out, other) = (&mut batch.a, &mut batch.b);
+        gpu.reset_dispatch_counts();
+        match projection {
+            None => gpu.verify_packed_head_linear(out, x, ca, sa, &mut status),
+            Some(Op::Linear) => gpu.verify_packed_linear(out, x, ca, sa, &mut status),
+            Some(Op::Pair) => {
+                gpu.verify_packed_linear_pair(out, other, x, ca, sa, cb, sb, &mut status)
+            }
+            Some(Op::InputGate) => {
+                gpu.verify_packed_swiglu_linear(out, x, &up, ca, sa, &mut status)
+            }
+            Some(Op::OutputGate) => {
+                gpu.verify_packed_swiglu_pair(out, x, ca, sa, cb, sb, &mut status)
+            }
+        }
+        .expect("independent projection");
+        let op = projection.unwrap_or(Op::Linear);
+        if options.int8_decode && projection.is_some() {
+            assert_eq!(gpu.dispatch_counts(), data.launches(op, options));
+        } else {
+            let ordinary = data.launches(op, CudaOptions::default());
+            let base = ordinary.keys().next().expect("ordinary GEMV");
+            let name = format!("{base}_b{t}");
+            assert_eq!(gpu.dispatch_counts(), BTreeMap::from([(name.as_str(), 1)]));
+        }
+        let actual = read(gpu, out);
+        let second = (op == Op::Pair).then(|| read(gpu, other));
+        for row in 0..t {
+            status.check(row).expect("healthy row");
+            let range = row * k..(row + 1) * k;
+            let input = gpu
+                .upload_f32(shape(1, k), &inputs[range.clone()])
+                .expect("row");
+            match projection {
+                None => gpu.packed_head_linear(&mut left, &input, ca, sa),
+                Some(Op::Linear) => gpu.packed_linear(&mut left, &input, ca, sa),
+                Some(Op::Pair) => {
+                    gpu.packed_linear_pair(&mut left, &mut right, &input, ca, sa, cb, sb)
+                }
+                Some(Op::InputGate) => {
+                    let up_row = gpu.upload_f32(shape(1, k), &ups[range]).expect("up row");
+                    gpu.packed_swiglu_linear(&mut left, &input, &up_row, ca, sa)
+                }
+                Some(Op::OutputGate) => gpu.packed_swiglu_pair(&mut left, &input, ca, sa, cb, sb),
+            }
+            .expect("serial projection");
+            let compare = |values: &[f32], serial: Vec<f32>| {
+                assert_eq!(values.len(), t * n);
+                assert_eq!(serial.len(), n);
+                for (col, expected) in serial.into_iter().enumerate() {
+                    assert!(expected.is_finite());
+                    assert_eq!(
+                        values[row * n + col].to_bits(),
+                        expected.to_bits(),
+                        "{projection:?} B={t} N={n} K={k} row={row} col={col}"
+                    );
+                }
+            };
+            compare(&actual, read(gpu, &left));
+            if let Some(second) = &second {
+                compare(second, read(gpu, &right));
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires native CUDA"]
+fn independent_rows_fallthrough_and_failure() {
+    let mut gpu = cuda();
+    for (t, formats, independent) in [
+        (1, [1, 1], true),
+        (5, [1, 1], true),
+        (3, [1, 1], false),
+        (3, [1, 2], true),
+        (3, [2, 1], true),
+    ] {
+        let data = Projection::new(t, 17, 384);
+        let mut p = data.bind(&mut gpu, formats);
+        let [ca, cb] = &p.codes;
+        let [sa, sb] = &p.scales;
+        let mut status = if independent {
+            VerificationStatus::independent(t)
+        } else {
+            VerificationStatus::default()
+        };
+        gpu.reset_dispatch_counts();
+        gpu.verify_packed_linear_pair(&mut p.a, &mut p.b, &p.x, ca, sa, cb, sb, &mut status)
+            .expect("ordinary pair");
+        assert_eq!(
+            gpu.dispatch_counts(),
+            data.launches(Op::Pair, CudaOptions::default())
+        );
+        let actual = [read(&gpu, &p.a), read(&gpu, &p.b)];
+        p.run(&gpu, Op::Pair);
+        assert_eq!(actual, [read(&gpu, &p.a), read(&gpu, &p.b)]);
+    }
+
+    let mut p = Projection::new(3, 17, 384).bind(&mut gpu, [1, 1]);
+    let mut status = VerificationStatus::independent(3);
+    let (codes, scales) = (&p.codes[0], &p.scales[0]);
+    gpu.reset_dispatch_counts();
+    assert!(matches!(
+        gpu.verify_packed_head_linear(&mut p.a, &p.x, codes, &p.x, &mut status),
+        Err(ExecutorError::InvalidShape(_))
+    ));
+    assert!(gpu.dispatch_counts().is_empty());
+
+    // CUDA propagates numerical errors in the result, not in eager status.
+    let mut inputs = read(&gpu, &p.x);
+    inputs[384] = f32::MAX;
+    let x = gpu
+        .upload_f32(Shape::new(&[3, 384]).expect("shape"), &inputs)
+        .expect("input");
+    gpu.verify_packed_head_linear(&mut p.a, &x, codes, scales, &mut status)
+        .expect("head after rejected shape");
+    let scores = read(&gpu, &p.a);
+    assert!(!scores[17].is_finite());
+    for row in [0, 2] {
+        let input = gpu
+            .upload_f32(
+                Shape::new(&[1, 384]).expect("shape"),
+                &inputs[row * 384..(row + 1) * 384],
+            )
+            .expect("healthy input");
+        let mut out = gpu
+            .allocate_f32(Shape::new(&[1, 17]).expect("shape"))
+            .expect("output");
+        gpu.packed_head_linear(&mut out, &input, codes, scales)
+            .expect("serial head");
+        assert_eq!(&scores[row * 17..(row + 1) * 17], read(&gpu, &out));
+    }
 }
 
 #[test]

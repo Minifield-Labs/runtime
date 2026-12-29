@@ -111,6 +111,13 @@ struct Restore {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Fork {
+    #[serde(default, deserialize_with = "present")]
+    snapshot_id: Option<NonZeroU64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Cancel {
     request_id: NonZeroU64,
 }
@@ -214,6 +221,9 @@ pub(super) fn decode(op: u8, body: &[u8]) -> Result<Op, Fault> {
                 .collect::<Result<_, _>>()?;
             Ok(Op::Credit { grants })
         }
+        12 => Ok(Op::Fork {
+            snapshot_id: object::<Fork>(body)?.snapshot_id.map(NonZeroU64::get),
+        }),
         _ => Err(Fault::Unsupported),
     }
 }

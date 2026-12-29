@@ -2,7 +2,7 @@
 
 use super::{
     Branches, ExecutorError, GqaSpec, InferenceOps, Mode, ModelWeightRole, PackedHeadSpec, Rc,
-    Recorder, Result, Role, Shape, compute, layer_role, overwrite_cache, shape,
+    Recorder, Result, Role, Shape, compute, dispatch, layer_role, overwrite_cache, shape,
 };
 
 impl<B: InferenceOps> Recorder<'_, B> {
@@ -160,13 +160,18 @@ impl<B: InferenceOps> Recorder<'_, B> {
         let c = self.weights.config();
         let spec = GqaSpec::new(c.attention_heads, kv_heads, c.head_dim)?;
         let extent = shape(self.rows, spec.query_heads().packed_width()?)?;
-        self.cache_memory(index, spec.key_value_heads())?;
+        if matches!(self.mode, Mode::Causal { .. }) {
+            self.cache_memory(index, spec.key_value_heads())?;
+        }
         let raw = self.project(input, extent, layer_role(index, Role::CrossQuery))?;
         let gain = self
             .weights
             .buffer_for(layer_role(index, Role::CrossQueryNorm))?;
         let query = compute(self.backend, self.scratch, extent, |b, out, s| {
-            b.head_rms_norm(
+            dispatch!(
+                self.verification,
+                b,
+                head_rms_norm,
                 out,
                 s.buffer(raw)?,
                 gain,
@@ -175,17 +180,38 @@ impl<B: InferenceOps> Recorder<'_, B> {
             )
         })?;
         self.scratch.release(raw)?;
-        let Mode::Causal { memory, .. } = &self.mode else {
-            return Err(ExecutorError::InvalidArgument(
-                "cross attention requires causal decoding",
-            ));
+        let attended = if matches!(self.mode, Mode::BatchedCausal { .. }) {
+            let width = spec.query_heads().packed_width()?;
+            self.mix_rows(width, |b, s, state, row, ops| {
+                let [key, value] = &state.memory[index];
+                let input = super::batch::slice(b, s, query, row, width)?;
+                let output = compute(b, s, shape(1, width)?, |b, out, s| {
+                    (ops.cross_gqa)(
+                        b,
+                        out,
+                        s.buffer(input)?,
+                        &key.buffer,
+                        &value.buffer,
+                        spec,
+                        ops.status,
+                    )
+                })?;
+                s.release(input)?;
+                Ok(output)
+            })?
+        } else {
+            let Mode::Causal { memory, .. } = &self.mode else {
+                return Err(ExecutorError::InvalidArgument(
+                    "cross attention requires causal decoding",
+                ));
+            };
+            let [key, value] = memory
+                .get(index)
+                .ok_or(ExecutorError::InvalidArgument("missing source memory"))?;
+            compute(self.backend, self.scratch, extent, |b, out, s| {
+                b.cross_gqa(out, s.buffer(query)?, &key.buffer, &value.buffer, spec)
+            })?
         };
-        let [key, value] = memory
-            .get(index)
-            .ok_or(ExecutorError::InvalidArgument("missing source memory"))?;
-        let attended = compute(self.backend, self.scratch, extent, |b, out, s| {
-            b.cross_gqa(out, s.buffer(query)?, &key.buffer, &value.buffer, spec)
-        })?;
         self.scratch.release(query)?;
         let projected = self.project(
             attended,

@@ -87,6 +87,53 @@ Record the OS, adapter, CUDA ordinal where applicable, actual device assignment,
 
 On Metal, require both evaluation and serving to leave the supplied kernel cache path untouched. For CUDA cache changes, also [qualify cross-process PTX reuse](../crates/evaluation-host/README.md#qualify-cuda-cross-process-reuse).
 
+### Independent decode rows
+
+Run the CPU arithmetic, executor, scheduler, real lane and socket cases. On each native host, run its packed KV preflight and both ignored executor filters directly. Require a nonzero test count for each command, including the split-head case on both devices and the separate conditioned-source case on CUDA.
+
+```sh
+cargo +1.89.0 test --locked -p minifield-backend-cpu --lib independent_rows
+cargo +1.89.0 test --locked -p minifield-executor-core --lib decode_rows
+cargo +1.89.0 test --locked -p minifield-serve --bin minifield-serve coalesc
+cargo +1.89.0 test --locked -p minifield-serve --test socket coalesc
+# macOS with native Metal
+MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-backend-metal --test parity kv_decode_preflight_preserves_history -- --ignored --test-threads=1
+# Linux with CUDA
+MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-backend-cuda --test parity kv_decode_preflight_preserves_history -- --ignored --test-threads=1
+MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-backend-cuda --test parity independent_rows -- --ignored --test-threads=1
+# On both native hosts
+MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-executor-core --lib decode_rows -- --ignored --test-threads=1
+MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-executor-core --lib mixed_decode_native -- --ignored --test-threads=1
+```
+
+Packed KV preflight must reject invalid offsets, shapes and foreign buffers before writing, preserving previously committed history. On `sm_86`, require bitwise equality against single-row CUDA projections for each width from two through four. Check single, paired, fused and canonical vocabulary projections, including partial tiles and split-K. Require the matching `_b2`, `_b3` or `_b4` dispatch for eligible signed GEMV, ordinary dispatch for mixed formats and dependent rows, and DP4A only when explicitly enabled and eligible. Even then the canonical vocabulary head must keep unquantized activations.
+
+Compare two to four divergent sessions against serial runs on the same backend and precision, including the next continuation. Require exact tokens, codes, PCM, termination and positions, and check finite scores against the native parity bounds. Include a Live media stream with Speculative text, a credit pause, cancellation and a blocked writer. Check the lane's resident count for one shared append per actual group and zero for serial work. Socket arrival order alone doesn't prove dispatch.
+
+For performance comparisons, hold model, prompts, precision and sampling fixed. Alternate warmed runs of the primary alone, two streams taking separate steps and the same streams sharing steps. Record actual group widths, primary step latency, combined throughput, accounted and physical peak memory and pinned allocations relative to readbacks. Check dispatch traces: grouped steps are eager, and signed weight storage alone doesn't select activation quantization.
+
+### Packed branch storage
+
+Run these focused checks in addition to the server and hardware gates above:
+
+```sh
+cargo +1.89.0 test --locked -p minifield-engine-api kv_
+cargo +1.89.0 test --locked -p minifield-backend-cpu -p minifield-executor-core kv_branch
+cargo +1.89.0 test --locked -p minifield-serve --test socket fork_cpu_continuations
+# macOS
+MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-backend-metal kv_ -- --ignored --test-threads=1
+# Linux with CUDA
+for filter in kv_branch vmm greedy_graph_packed; do
+  MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-backend-cuda "$filter" -- --ignored --test-threads=1 || exit 1
+done
+```
+
+The CPU socket case and the `metal_packed_kv` and `cuda_packed_kv` device cases compare forks with serial continuations on the same device and precision. Require identical scores and tokens after divergence, restore, cancellation and parent close. For the warmed full-attention model, compare `Inspect` before and after `Fork`, after **each** writer and after each close. Fork must leave device bytes unchanged. At 128 or 130 initial rows, CPU and Metal need three 8,448-byte pages after the first append, four after the second and three after parent close, plus smaller state and tables. Closing both must return to the warmed baseline, not reset the peak.
+
+`Inspect` reports all device allocations. Use backend cache reports for exact byte deltas, retained submissions and release after fences. On CUDA the small socket fixture fits in one 2 MiB chunk, so it can't rule out a full copy. Require the multi-chunk VMM and forced-static cases separately. Report the actual backing and dispatches, not just requested options.
+
+In the `greedy_graph_packed` CUDA gate, require `branch_protection_and_eager_suffix` to reject a protected write on the original mapping before replay and to decline capture for the first append after an imported-only prefix. Static branches stay eager. Require `private_suffix_replay_and_trim` to capture on an initialized private VMM suffix, reject replay while a nested branch protects the target row, then replay after release. Trimming and dropping the branch during replay must retain the original page protection and cache charges until the fence retires.
+
 ## Native CUDA gate
 
 Check all three hosts with `cargo +1.89.0 check --locked -p minifield-evaluation -p minifield-infer -p minifield-serve --features cuda`. On Linux with a CUDA device, run `scripts/check.sh gpu-cuda`, the CUDA server gate above and the host comparison below. Set `Q` to an empty, canonical scratch directory outside Git. This uses a generated classifier, not an external checkpoint.
@@ -106,6 +153,8 @@ done
 Record the driver, device, requested ordinal, actual reported backend, test count and exit statuses. Require eight finite scores per run, a nonconstant CPU result, equal first argmax and `abs(gpu - cpu) <= 2e-5 + 2e-5 * abs(cpu)` per score. Repeat with `--backend cuda:9999`: require failure, a diagnostic on stderr and no prediction on stdout. The telemetry opt-out applies only to the standalone binary.
 
 For CUDA readback changes, check overlapping readers and abandonment in the native gate. Trace a warmed resident request with `nsys profile --trace=cuda,osrt`. Compare `cuMemHostAlloc` and `cuMemFreeHost` counts with the number and size of DtoH copies. Separate model loading from requests, and check that a smaller read after a large one still returns only the requested values.
+
+When extending CUDA attention widths, verify both segmented prefill and long causal decode against the CPU. Check dispatch of `attention_flash_warp`, `attention_flash_splitk` and `attention_flash_reduce` at the new width. Compare F32 errors and exact generated IDs separately, since online softmax changes reduction order.
 
 ### Optional CUDA projections and graph replay
 

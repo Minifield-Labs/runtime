@@ -11,6 +11,8 @@
 mod support;
 
 use serde_json::json;
+#[cfg(feature = "wgpu")]
+use support::fork::physical_adapter;
 use support::{Bundle, CREDIT, Result, Server, device, model, number};
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -128,20 +130,6 @@ fn wgpu_qualification_requires_physical_adapter_evidence() {
     }
 }
 
-#[cfg(feature = "wgpu")]
-fn physical_adapter(arena: &serde_json::Value) -> Result<&serde_json::Value> {
-    let adapter = &arena["adapter"];
-    if !matches!(
-        adapter["device_type"].as_str(),
-        Some("integrated_gpu" | "discrete_gpu")
-    ) {
-        return Err(format!("expected a physical WebGPU adapter, got {adapter}").into());
-    }
-    u32::try_from(number(&adapter["vendor"])?)?;
-    u32::try_from(number(&adapter["device"])?)?;
-    Ok(adapter)
-}
-
 fn parity(accelerator: &str) -> Result {
     let server = Server::start(&[("cpu", 64 << 20), (accelerator, 512 << 20)], 4, 2)?;
     let path = server.path("same-weights");
@@ -214,7 +202,9 @@ fn parity(accelerator: &str) -> Result {
     // Unload releases weights, not the backend. Exercise device-lane teardown
     // and require a clean process exit before the test directory disappears.
     server.terminate()?;
-    support::shared_socket(accelerator)
+    drop(client);
+    support::shared_socket(accelerator)?;
+    support::fork::matrix(accelerator, false)
 }
 
 fn packed_kv(accelerator: &str) -> Result {
@@ -283,7 +273,9 @@ fn packed_kv(accelerator: &str) -> Result {
         client.close(id)?;
     }
     assert!(resident(&client.inspect()?)? < before_close);
-    server.terminate()
+    drop(client);
+    server.terminate()?;
+    support::fork::matrix(accelerator, true)
 }
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]

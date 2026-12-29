@@ -239,6 +239,8 @@ Media feedback on a vocabulary model can retain the current normalized hidden ro
 
 CUDA's signed INT8 projection path, qualified on `sm_86`, reuses each group of 128 weights and its scale across two, three or four independent rows. The actual number of rows entering the projection determines the kernel, not the number of sessions offered to the scheduler. Each row keeps its own F32 accumulators and the single-row reduction order. This applies to aligned single and paired projections, including fused SwiGLU and the canonical vocabulary projection. Both weights in a pair must be signed INT8.
 
+For a single projection, the four-way split reduction (K4) shares each activation across two adjacent output rows. If the output count is odd, the last block writes only the final valid row. Paired projections still process one row from each matrix per block. Both paths combine the four partial sums in the same order as single-row decode.
+
 This reuse doesn't quantize activations. It leaves single-row decode, prefill, dependent suffix verification, mixed-format pairs and split vocabulary heads on their existing paths. Explicit `CudaOptions::int8_decode` still takes precedence for eligible non-vocabulary projections on `sm_86` or newer. The canonical vocabulary projection never takes that quantizing route.
 
 ### Explicit session views

@@ -47,9 +47,9 @@ fn independent_rows() {
         let mut gpu = enabled(options);
         let options = expected_options(&gpu, options);
         for t in 2..=4 {
-            // Partial output tile, partial warp and a second split-K iteration.
-            for k in [384, 2176] {
-                let data = Projection::new(t, 19, k);
+            // K4: tail-only block, one full tile, then a tail after a second split-K iteration.
+            for (n, k) in [(19, 384), (1, 1024), (2, 1024), (19, 2176)] {
+                let data = Projection::new(t, n, k);
                 independent_projection(&mut gpu, &data, options);
             }
         }
@@ -126,7 +126,7 @@ fn independent_projection(gpu: &mut CudaBackend, data: &Projection, options: Cud
                     assert_eq!(
                         values[row * n + col].to_bits(),
                         expected.to_bits(),
-                        "{projection:?} B={t} K={k} row={row} col={col}"
+                        "{projection:?} B={t} N={n} K={k} row={row} col={col}"
                     );
                 }
             };

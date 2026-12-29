@@ -494,8 +494,8 @@ impl CudaBackend {
             }
             Kernel::PackedLinearGemvK4B2
             | Kernel::PackedLinearGemvK4B3
-            | Kernel::PackedLinearGemvK4B4
-            | Kernel::PackedPairGemvK4B2
+            | Kernel::PackedLinearGemvK4B4 => [p(rows.div_ceil(2))?, 1, 1],
+            Kernel::PackedPairGemvK4B2
             | Kernel::PackedPairGemvK4B3
             | Kernel::PackedPairGemvK4B4 => [p(rows)?, 1, 1],
             Kernel::PackedLinearGemvB2

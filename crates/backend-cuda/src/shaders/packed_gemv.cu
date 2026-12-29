@@ -428,11 +428,13 @@ __device__ __forceinline__ void signed_rows_gemv(
     const unsigned char* codes_a, const float* scales_a,
     const unsigned char* codes_b, const float* scales_b, Params p
 ) {
-    constexpr int Rows = Split ? 1 : 4;
+    // A split block shares each activation (including fused SiLU) across two
+    // outputs: adjacent rows for a single projection, or one row of each pair.
+    constexpr int Rows = Split ? (Pair ? 1 : 2) : 4;
     constexpr int Projections = Pair ? 2 : 1;
     const unsigned int rows = p.v[1], width = p.v[2], groups = width >> 7;
     const unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
-    const unsigned int base = Split ? blockIdx.x : blockIdx.x * 16u + warp * 4u;
+    const unsigned int base = Split ? blockIdx.x * Rows : blockIdx.x * 16u + warp * 4u;
     if (base >= rows) return;
 
     float acc[Tokens][Projections][Rows] = {};
@@ -467,7 +469,7 @@ __device__ __forceinline__ void signed_rows_gemv(
                     weights[j][r] = *reinterpret_cast<const uint4*>(codes + row_offset(row, width) + off);
                     scales[j][r] = scale[row_offset(row, groups) + g];
                 } else {
-                    // B1 pads the last warp with its first row.
+                    // Pad the last tile with its first row; only valid rows store.
                     weights[j][r] = weights[j][0];
                     scales[j][r] = scales[j][0];
                 }
@@ -490,22 +492,25 @@ __device__ __forceinline__ void signed_rows_gemv(
 
     float result[Tokens][Projections];
     if constexpr (Split) {
-        __shared__ float partials[Tokens][Projections][4];
+        __shared__ float partials[Tokens][Projections][Rows][4];
         #pragma unroll
         for (int t = 0; t < Tokens; ++t) {
             #pragma unroll
             for (int j = 0; j < Projections; ++j) {
-                float sum = warp_sum(acc[t][j][0]);
-                if (lane == 0u) partials[t][j][warp] = sum;
+                #pragma unroll
+                for (int r = 0; r < Rows; ++r) {
+                    float sum = warp_sum(acc[t][j][r]);
+                    if (lane == 0u) partials[t][j][r][warp] = sum;
+                }
             }
         }
         __syncthreads();
-        if (threadIdx.x != 0u) return;
+        if (threadIdx.x >= Rows || base + lane >= rows) return;
         #pragma unroll
         for (int t = 0; t < Tokens; ++t) {
             #pragma unroll
             for (int j = 0; j < Projections; ++j) {
-                const float* v = partials[t][j];
+                const float* v = partials[t][j][lane];
                 result[t][j] = (v[0] + v[1]) + (v[2] + v[3]);
             }
         }

@@ -13,7 +13,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::bitplane::{HeadRequest, Pair, Preparation};
-use super::{LoadedTensor, publication::Publication, safetensors::f16_to_f32};
+use super::{LoadedTensor, publication::Publication, safetensors::f16_to_f32, upload_error_stage};
 use crate::{
     LayerKind, LoaderError, LoaderLimits, LoaderPoll, LoaderStage, ModelWeightPlan, NormStyle,
     NumericalMode, SequenceModelConfig, SequenceStorageDType, StorageDType, TypedWeights,
@@ -39,6 +39,8 @@ pub struct GgufOptions {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Encoding {
     F32,
+    F16,
+    BF16,
     Q8,
 }
 
@@ -58,6 +60,14 @@ struct Tensor {
 }
 
 impl Tensor {
+    fn storage_dtype(self) -> StorageDType {
+        match self.encoding {
+            Encoding::F32 | Encoding::Q8 => StorageDType::F32,
+            Encoding::F16 => StorageDType::F16,
+            Encoding::BF16 => StorageDType::BF16,
+        }
+    }
+
     fn parse(cursor: &mut Cursor<'_>, alignment: usize, limits: LoaderLimits) -> Result<Self> {
         let rank =
             usize::try_from(cursor.u32()?).map_err(|_| ExecutorError::Overflow("GGUF rank"))?;
@@ -80,12 +90,14 @@ impl Tensor {
         let count = shape.element_count()?;
         let (encoding, len) = match cursor.u32()? {
             0 => (Encoding::F32, count.checked_mul(4)),
+            1 => (Encoding::F16, count.checked_mul(2)),
             8 if dims[rank - 1] % 32 == 0 => (Encoding::Q8, (count / 32).checked_mul(34)),
             8 => {
                 return Err(ExecutorError::InvalidShape(
                     "Q8_0 requires whole blocks per row",
                 ));
             }
+            30 => (Encoding::BF16, count.checked_mul(2)),
             _ => {
                 return Err(ExecutorError::InvalidDType(
                     "unsupported GGUF tensor encoding",
@@ -390,6 +402,24 @@ fn decode(tensor: Tensor, bytes: &[u8]) -> Result<Vec<f32>> {
                 values.push(value);
             }
         }
+        Encoding::F16 => {
+            for word in raw.as_chunks::<2>().0 {
+                let value = f16_to_f32(u16::from_le_bytes(*word));
+                if !value.is_finite() {
+                    return Err(ExecutorError::InvalidLayout("non-finite GGUF F16 value"));
+                }
+                values.push(value);
+            }
+        }
+        Encoding::BF16 => {
+            for word in raw.as_chunks::<2>().0 {
+                let value = f32::from_bits(u32::from(u16::from_le_bytes(*word)) << 16);
+                if !value.is_finite() {
+                    return Err(ExecutorError::InvalidLayout("non-finite GGUF BF16 value"));
+                }
+                values.push(value);
+            }
+        }
         Encoding::Q8 => {
             for block in raw.as_chunks::<BLOCK_BYTES>().0 {
                 values.extend(block_values(block)?);
@@ -439,6 +469,7 @@ struct Destination {
     index: usize,
     name: String,
     storage: StorageDType,
+    upload: StorageDType,
     source: Shape,
     operator: Shape,
 }
@@ -500,6 +531,7 @@ struct Source {
 }
 
 impl Source {
+    #[allow(clippy::too_many_lines)]
     fn step<B: InferenceOps>(
         &mut self,
         backend: &mut B,
@@ -511,6 +543,10 @@ impl Source {
         };
         let upload_error = |cause| LoaderError {
             stage: LoaderStage::Upload,
+            cause,
+        };
+        let native_upload_error = |cause| LoaderError {
+            stage: upload_error_stage(&cause),
             cause,
         };
         match self.head.take() {
@@ -596,6 +632,21 @@ impl Source {
                 self.pending_scales = Some((scales_target, values));
                 return Ok(false);
             }
+            if matches!(target.upload, StorageDType::F16 | StorageDType::BF16) {
+                if tensor.storage_dtype() != target.upload {
+                    return Err(decode_error(ExecutorError::InvalidLayout(
+                        "GGUF native upload dtype differs from source",
+                    )));
+                }
+                let raw = tensor.bytes(bytes).map_err(decode_error)?;
+                let buffer = backend
+                    .upload_dense_weight(target.operator, target.upload.as_dtype(), raw)
+                    .map_err(native_upload_error)?;
+                target
+                    .stage::<B>(buffer, publication)
+                    .map_err(upload_error)?;
+                return Ok(false);
+            }
             (target, decode(tensor, bytes).map_err(decode_error)?)
         } else {
             return Ok(true);
@@ -651,6 +702,7 @@ impl<B: InferenceOps> GgufLoadTask<B> {
             options,
             digest,
             config_hash,
+            &|_, _| false,
         )
     }
 
@@ -662,6 +714,7 @@ impl<B: InferenceOps> GgufLoadTask<B> {
         config: Option<&Vec<u8>>,
         limits: LoaderLimits,
         options: GgufOptions,
+        backend: &B,
         plan: impl FnOnce(&mut Gguf) -> Result<(P, WeightPlan)>,
     ) -> Result<(Self, P)> {
         limits.validate()?;
@@ -720,10 +773,20 @@ impl<B: InferenceOps> GgufLoadTask<B> {
             digest.clone().finalize().into()
         };
         let sources = SourceBytes::Owned { bytes, companion };
-        let task = Self::start(retained, index, sources, plan, options, digest, config_hash)?;
+        let task = Self::start(
+            retained,
+            index,
+            sources,
+            plan,
+            options,
+            digest,
+            config_hash,
+            &|dtype, shape| backend.supports_dense_weight(dtype.as_dtype(), shape),
+        )?;
         Ok((task, publication))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start(
         retained: u64,
         gguf: Gguf,
@@ -732,6 +795,7 @@ impl<B: InferenceOps> GgufLoadTask<B> {
         options: GgufOptions,
         digest: Sha256,
         config_hash: [u8; 32],
+        supports_native: &dyn Fn(StorageDType, Shape) -> bool,
     ) -> Result<Self> {
         let hashed = if bytes.parts().1.is_some() {
             0
@@ -740,7 +804,7 @@ impl<B: InferenceOps> GgufLoadTask<B> {
         };
         let mut publication = Publication::new();
         let staging_budget = gguf.limits.max_retained_host_bytes.saturating_sub(retained);
-        let uploads = gguf.prepare(plan, options, retained, &mut publication)?;
+        let uploads = gguf.prepare(plan, options, retained, &mut publication, supports_native)?;
         Ok(Self {
             publication,
             source: Some(Source {

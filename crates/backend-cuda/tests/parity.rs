@@ -14,9 +14,10 @@
 use minifield_backend_cpu::CpuBackend;
 use minifield_backend_cuda::CudaBackend;
 use minifield_engine_api::{
-    AllocationClass, CompletionPoll, Conv2dStride2Spec, EncoderOps, EncoderSegments, ExecutorError,
-    FenceRetirement, GatedShortConvSpec, GqaSpec, InferenceCompletion, InferenceOps,
-    PackedHeadSpec, RectCopy2d, ResourceLimits, RotarySpec, Shape, TokenIds,
+    AllocationClass, CompletionPoll, Conv2dStride2Spec, DType, DecodeDenseOps, EncoderOps,
+    EncoderSegments, ExecutorError, FenceRetirement, GatedShortConvSpec, GqaSpec,
+    InferenceCompletion, InferenceOps, PackedHeadSpec, RectCopy2d, ResourceLimits, RotarySpec,
+    Shape, TokenIds, VerificationStatus,
 };
 use std::time::{Duration, Instant};
 
@@ -96,6 +97,38 @@ fn synth(count: usize, seed: u64) -> Vec<f32> {
         out.push(unit * 2.0 - 1.0);
     }
     out
+}
+
+const DENSE16_VALUES: [f32; 8] = [1.0, -1.0, 0.5, -0.5, 0.0, 2.0, 3.0, -3.0];
+const F16_WORDS: [u16; 8] = [
+    0x3c00, 0xbc00, 0x3800, 0xb800, 0x0000, 0x4000, 0x4200, 0xc200,
+];
+const BF16_WORDS: [u16; 8] = [
+    0x3f80, 0xbf80, 0x3f00, 0xbf00, 0x0000, 0x4000, 0x4040, 0xc040,
+];
+
+fn dense16_pattern(rows: usize, width: usize, dtype: DType) -> (Vec<u8>, Vec<f32>) {
+    let words = if dtype == DType::F16 {
+        &F16_WORDS
+    } else {
+        &BF16_WORDS
+    };
+    let count = rows * width;
+    let bits = (0..count)
+        .flat_map(|index| words[index % words.len()].to_le_bytes())
+        .collect();
+    let values = (0..count)
+        .map(|index| DENSE16_VALUES[index % DENSE16_VALUES.len()])
+        .collect();
+    (bits, values)
+}
+
+fn shape(dims: &[usize]) -> Shape {
+    let dims: Vec<u64> = dims
+        .iter()
+        .map(|&dim| u64::try_from(dim).expect("small dim"))
+        .collect();
+    Shape::new(&dims).expect("shape")
 }
 
 fn synth_bytes(count: usize, seed: u64) -> Vec<u8> {
@@ -1511,6 +1544,255 @@ fn quantized_gemv_splitk_and_dense_gemv_match_cpu() {
         assert_eq!(gpu.dispatch_counts().get("dense_linear_gemv"), Some(&1));
         close(&read(&cpu, &co), &read(&gpu, &go));
     }
+}
+
+#[test]
+#[ignore = "requires real native CUDA device"]
+fn dense16_native_weights_match_promoted_f32_and_charge_native_bytes() {
+    let mut gpu = cuda();
+    let base = gpu.resource_report().resident_weight_bytes;
+    let (sample, _) = dense16_pattern(13, 128, DType::BF16);
+    let weight = gpu
+        .upload_dense_weight(shape(&[13, 128]), DType::BF16, &sample)
+        .expect("native weight");
+    assert_eq!(weight.descriptor().layout.dtype(), DType::BF16);
+    assert_eq!(
+        gpu.resource_report().resident_weight_bytes - base,
+        13 * 128 * 2
+    );
+    drop(weight);
+    assert_eq!(gpu.resource_report().resident_weight_bytes, base);
+
+    for dtype in [DType::F16, DType::BF16] {
+        let (mut nonfinite, _) = dense16_pattern(4, 64, dtype);
+        let bad_word = if dtype == DType::F16 {
+            0x7c00_u16
+        } else {
+            0x7f80_u16
+        };
+        nonfinite[..2].copy_from_slice(&bad_word.to_le_bytes());
+        assert!(matches!(
+            gpu.upload_dense_weight(shape(&[4, 64]), dtype, &nonfinite),
+            Err(ExecutorError::InvalidLayout(_))
+        ));
+        assert!(matches!(
+            gpu.upload_dense_weight(shape(&[4, 64]), dtype, &nonfinite[..nonfinite.len() - 1]),
+            Err(ExecutorError::InvalidArgument(_))
+        ));
+
+        let (rows, width) = (13_usize, 128_usize);
+        for tokens in 1_usize..=9 {
+            let (bits, w_values) = dense16_pattern(rows, width, dtype);
+            let in_values = synth(
+                tokens * width,
+                701 + u64::try_from(tokens).expect("small token count"),
+            );
+            let in_shape = shape(&[tokens, width]);
+            let w_shape = shape(&[rows, width]);
+            let out_shape = shape(&[tokens, rows]);
+
+            let promoted_in = gpu.upload_f32(in_shape, &in_values).expect("f32 in");
+            let promoted_w = gpu.upload_f32(w_shape, &w_values).expect("f32 weight");
+            let mut promoted_out = gpu.allocate_f32(out_shape).expect("f32 out");
+            gpu.linear(&mut promoted_out, &promoted_in, &promoted_w)
+                .expect("promoted linear");
+
+            let native_in = gpu.upload_f32(in_shape, &in_values).expect("native in");
+            let native_w = gpu
+                .upload_dense_weight(w_shape, dtype, &bits)
+                .expect("native weight");
+            let mut native_out = gpu.allocate_f32(out_shape).expect("native out");
+            gpu.reset_dispatch_counts();
+            gpu.linear(&mut native_out, &native_in, &native_w)
+                .expect("native linear");
+            let expected = if tokens >= 8 {
+                "dense16_linear_gemm_sliced"
+            } else {
+                "dense16_linear_gemv"
+            };
+            assert_eq!(
+                gpu.dispatch_counts().get(expected),
+                Some(&1),
+                "{dtype:?} {tokens}"
+            );
+            let promoted = read(&gpu, &promoted_out);
+            let native = read(&gpu, &native_out);
+            if tokens < 8 {
+                assert_eq!(native, promoted, "{dtype:?} {tokens}");
+            } else {
+                close(&promoted, &native);
+            }
+
+            if tokens == 8 {
+                let mut verified = gpu.allocate_f32(out_shape).expect("verified out");
+                let mut status = VerificationStatus::default();
+                gpu.reset_dispatch_counts();
+                gpu.verify_linear(&mut verified, &native_in, &native_w, &mut status)
+                    .expect("verify linear");
+                assert_eq!(gpu.dispatch_counts().get("dense16_linear_gemv"), Some(&1));
+                assert!(!gpu.dispatch_counts().contains_key("dense16_linear_gemm"));
+                assert!(
+                    !gpu.dispatch_counts()
+                        .contains_key("dense16_linear_gemm_sliced")
+                );
+                close(&promoted, &read(&gpu, &verified));
+            }
+        }
+
+        for (tokens, rows, width) in [
+            (8_usize, 5_usize, 1_usize),
+            (8, 5, 8),
+            (12, 17, 131),
+            (16, 33, 128),
+            (32, 13, 128),
+            (35, 17, 131),
+            (64, 13, 128),
+            (79, 33, 131),
+        ] {
+            let (bits, w_values) = dense16_pattern(rows, width, dtype);
+            let in_values = synth(tokens * width, 751);
+            let in_shape = shape(&[tokens, width]);
+            let w_shape = shape(&[rows, width]);
+            let out_shape = shape(&[tokens, rows]);
+            let promoted_in = gpu.upload_f32(in_shape, &in_values).expect("f32 in");
+            let promoted_w = gpu.upload_f32(w_shape, &w_values).expect("f32 weight");
+            let mut promoted_out = gpu.allocate_f32(out_shape).expect("f32 out");
+            gpu.linear(&mut promoted_out, &promoted_in, &promoted_w)
+                .expect("promoted linear");
+            let native_in = gpu.upload_f32(in_shape, &in_values).expect("native in");
+            let native_w = gpu
+                .upload_dense_weight(w_shape, dtype, &bits)
+                .expect("native weight");
+            let mut native_out = gpu.allocate_f32(out_shape).expect("native out");
+            gpu.reset_dispatch_counts();
+            gpu.linear(&mut native_out, &native_in, &native_w)
+                .expect("native linear");
+            assert_eq!(
+                gpu.dispatch_counts().get("dense16_linear_gemm_sliced"),
+                Some(&1),
+                "{dtype:?} {tokens} {rows} {width}"
+            );
+            close(&read(&gpu, &promoted_out), &read(&gpu, &native_out));
+        }
+
+        for (tokens, rows, width) in [(3_usize, 5_usize, 130_usize), (2, 5, 12)] {
+            let (bits, w_values) = dense16_pattern(rows, width, dtype);
+            let in_values = synth(tokens * width, 733);
+            let in_shape = shape(&[tokens, width]);
+            let w_shape = shape(&[rows, width]);
+            let out_shape = shape(&[tokens, rows]);
+            let promoted_in = gpu.upload_f32(in_shape, &in_values).expect("f32 in");
+            let promoted_w = gpu.upload_f32(w_shape, &w_values).expect("f32 weight");
+            let mut promoted_out = gpu.allocate_f32(out_shape).expect("f32 out");
+            gpu.linear(&mut promoted_out, &promoted_in, &promoted_w)
+                .expect("promoted linear");
+            let native_in = gpu.upload_f32(in_shape, &in_values).expect("native in");
+            let native_w = gpu
+                .upload_dense_weight(w_shape, dtype, &bits)
+                .expect("native weight");
+            let mut native_out = gpu.allocate_f32(out_shape).expect("native out");
+            gpu.reset_dispatch_counts();
+            gpu.linear(&mut native_out, &native_in, &native_w)
+                .expect("native linear");
+            assert_eq!(gpu.dispatch_counts().get("dense16_linear"), Some(&1));
+            assert_eq!(
+                read(&gpu, &native_out),
+                read(&gpu, &promoted_out),
+                "{dtype:?} {tokens} {rows} {width}"
+            );
+        }
+
+        let (table_bits, table_values) = dense16_pattern(5, 64, dtype);
+        let table_shape = shape(&[5, 64]);
+        let promoted_table = gpu
+            .upload_f32(table_shape, &table_values)
+            .expect("f32 table");
+        let native_table = gpu
+            .upload_dense_weight(table_shape, dtype, &table_bits)
+            .expect("native table");
+        let ids = [4_u32, 0, 2];
+        let out_shape = shape(&[3, 64]);
+        let mut promoted_out = gpu.allocate_f32(out_shape).expect("f32 gather");
+        let mut native_out = gpu.allocate_f32(out_shape).expect("native gather");
+        gpu.gather_rows(&mut promoted_out, &promoted_table, TokenIds::Host(&ids))
+            .expect("promoted gather");
+        gpu.reset_dispatch_counts();
+        gpu.gather_rows(&mut native_out, &native_table, TokenIds::Host(&ids))
+            .expect("native gather");
+        assert_eq!(gpu.dispatch_counts().get("dense16_gather"), Some(&1));
+        assert_eq!(read(&gpu, &native_out), read(&gpu, &promoted_out));
+
+        let device_ids = gpu
+            .upload_f32(shape(&[3]), &[4.0, 0.0, f32::NAN])
+            .expect("device ids");
+        gpu.gather_rows(
+            &mut promoted_out,
+            &promoted_table,
+            TokenIds::Device(&device_ids),
+        )
+        .expect("promoted device gather");
+        gpu.gather_rows(
+            &mut native_out,
+            &native_table,
+            TokenIds::Device(&device_ids),
+        )
+        .expect("native device gather");
+        let native = read(&gpu, &native_out);
+        let promoted = read(&gpu, &promoted_out);
+        assert_eq!(native[..128], promoted[..128]);
+        assert!(native[128..].iter().all(|value| value.is_nan()));
+    }
+
+    for dtype in [DType::F32, DType::F16, DType::BF16] {
+        let (bits, values) = dense16_pattern(5, 64, dtype);
+        let table_shape = shape(&[5, 64]);
+        let table = if dtype == DType::F32 {
+            gpu.upload_f32(table_shape, &values)
+                .expect("f32 one-row table")
+        } else {
+            gpu.upload_dense_weight(table_shape, dtype, &bits)
+                .expect("native one-row table")
+        };
+        let mut output = gpu.allocate_f32(shape(&[1, 64])).expect("one-row output");
+        gpu.reset_dispatch_counts();
+        gpu.gather_rows(&mut output, &table, TokenIds::Host(&[4]))
+            .expect("one-row gather");
+        assert_eq!(gpu.dispatch_counts().get("dense_gather_one"), Some(&1));
+        let actual = read(&gpu, &output);
+        assert_eq!(actual.as_slice(), &values[4 * 64..], "{dtype:?}");
+        assert!(matches!(
+            gpu.gather_rows(&mut output, &table, TokenIds::Host(&[5])),
+            Err(ExecutorError::OutOfBounds(_))
+        ));
+    }
+
+    let empty_weight = gpu
+        .upload_dense_weight(shape(&[2, 0]), DType::BF16, &[])
+        .expect("empty weight");
+    let empty_in = gpu.upload_f32(shape(&[3, 0]), &[]).expect("empty input");
+    let mut empty_out = gpu.allocate_f32(shape(&[3, 2])).expect("empty out");
+    gpu.linear(&mut empty_out, &empty_in, &empty_weight)
+        .expect("zero-width linear");
+    assert_eq!(read(&gpu, &empty_out), vec![0.0; 6]);
+
+    let u8_matrix = gpu
+        .upload_u8_classified(
+            shape(&[5, 64]),
+            &synth_bytes(5 * 64, 911),
+            AllocationClass::Weight,
+        )
+        .expect("u8 matrix");
+    let u8_in = gpu.upload_f32(shape(&[0, 64]), &[]).expect("u8 input");
+    let mut u8_out = gpu.allocate_f32(shape(&[0, 5])).expect("u8 output");
+    assert!(matches!(
+        gpu.linear(&mut u8_out, &u8_in, &u8_matrix),
+        Err(ExecutorError::InvalidDType(_))
+    ));
+    let mut u8_gather = gpu.allocate_f32(shape(&[3, 64])).expect("u8 gather");
+    assert!(matches!(
+        gpu.gather_rows(&mut u8_gather, &u8_matrix, TokenIds::Host(&[5, 0, 2])),
+        Err(ExecutorError::InvalidDType(_))
+    ));
 }
 
 #[test]

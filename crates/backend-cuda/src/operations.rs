@@ -257,6 +257,32 @@ impl CudaBackend {
     }
 
     #[allow(clippy::float_cmp)]
+    fn validate_host_ids(ids: &[u32], count: u64, rows: u64) -> Result<()> {
+        if u64::try_from(ids.len())
+            .map_err(|_| ExecutorError::Overflow("CUDA selector count overflows"))?
+            != count
+        {
+            return Err(ExecutorError::InvalidShape(
+                "CUDA row selector count differs",
+            ));
+        }
+        if ids.iter().any(|&id| u64::from(id) >= rows) {
+            return Err(ExecutorError::OutOfBounds(
+                "CUDA row selector exceeds table",
+            ));
+        }
+        if ids.iter().any(|&id| {
+            #[allow(clippy::cast_precision_loss)]
+            let value = id as f32;
+            f64::from(id) != f64::from(value)
+        }) {
+            return Err(ExecutorError::ResourceLimit(
+                "CUDA row selector exceeds exact F32 index range",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn ids<'a>(
         &self,
         ids: &TokenIds<'a, Self>,
@@ -265,30 +291,9 @@ impl CudaBackend {
     ) -> Result<CudaIds<'a>> {
         match ids {
             TokenIds::Host(ids) => {
-                if u64::try_from(ids.len())
-                    .map_err(|_| ExecutorError::Overflow("CUDA selector count overflows"))?
-                    != count
-                {
-                    return Err(ExecutorError::InvalidShape(
-                        "CUDA row selector count differs",
-                    ));
-                }
-                if ids.iter().any(|&id| u64::from(id) >= rows) {
-                    return Err(ExecutorError::OutOfBounds(
-                        "CUDA row selector exceeds table",
-                    ));
-                }
+                Self::validate_host_ids(ids, count, rows)?;
                 #[allow(clippy::cast_precision_loss)]
                 let values: Vec<_> = ids.iter().map(|&id| id as f32).collect();
-                if ids
-                    .iter()
-                    .zip(&values)
-                    .any(|(&id, &value)| f64::from(id) != f64::from(value))
-                {
-                    return Err(ExecutorError::ResourceLimit(
-                        "CUDA row selector exceeds exact F32 index range",
-                    ));
-                }
                 Ok(CudaIds::Staged(self.stage_f32(&values)?))
             }
             TokenIds::Device(buffer) => {
@@ -424,6 +429,60 @@ impl CudaBackend {
             rows,
             &buffers,
             words,
+        )
+    }
+
+    fn dispatch_dense16(
+        &self,
+        policy: RowPolicy,
+        (tokens, rows, width): (u64, u64, u64),
+        buffers: [&CudaBuffer; 3],
+        format: u32,
+    ) -> Result<()> {
+        let words = [p(tokens)?, p(rows)?, p(width)?, format];
+        let selection_rows = policy.selection_rows(tokens);
+        if selection_rows >= 8 {
+            // A 64x32 four-warp CTA needs enough independent CTAs to occupy
+            // 48 SMs and hide a long K chain; below 128 full tiles the
+            // 32x16 four-way sliced-K CTA raises grid coverage and adds K
+            // parallelism without global scratch.
+            let full_tiles = rows.div_ceil(64).checked_mul(tokens.div_ceil(32)).ok_or(
+                ExecutorError::Overflow("CUDA dense GEMM tile count overflows"),
+            )?;
+            if full_tiles < 128 {
+                return self.device.launch(
+                    Kernel::Dense16LinearGemmSliced,
+                    &buffers,
+                    &words,
+                    [p(rows.div_ceil(32))?, p(tokens.div_ceil(16))?, 1],
+                    [128, 1, 1],
+                    0,
+                );
+            }
+            return self.device.launch(
+                Kernel::Dense16LinearGemm,
+                &buffers,
+                &words,
+                [p(rows.div_ceil(64))?, p(tokens.div_ceil(32))?, 1],
+                [16, 8, 1],
+                0,
+            );
+        }
+        if width >= 64 && width % 4 == 0 {
+            return self.device.launch(
+                Kernel::Dense16LinearGemv,
+                &buffers,
+                &words,
+                [p(rows.div_ceil(16))?, p(tokens)?, 1],
+                [128, 1, 1],
+                0,
+            );
+        }
+        self.device.dispatch(
+            Kernel::Dense16Linear,
+            &buffers,
+            &words,
+            product(tokens, rows)?,
         )
     }
 
@@ -775,6 +834,17 @@ impl CudaBackend {
     }
 }
 
+fn dense16_format(dtype: DType) -> Result<Option<u32>> {
+    match dtype {
+        DType::F32 => Ok(None),
+        DType::F16 => Ok(Some(0)),
+        DType::BF16 => Ok(Some(1)),
+        _ => Err(ExecutorError::InvalidDType(
+            "CUDA dense weight or table requires F32, F16 or BF16",
+        )),
+    }
+}
+
 impl CudaBackend {
     fn linear_with_policy(
         &self,
@@ -783,8 +853,10 @@ impl CudaBackend {
         weight: &CudaBuffer,
         policy: RowPolicy,
     ) -> Result<()> {
+        let weight_dtype = weight.descriptor.layout.dtype();
         self.check(input, DType::F32)?;
-        self.check(weight, DType::F32)?;
+        self.check(weight, weight_dtype)?;
+        let format = dense16_format(weight_dtype)?;
         let i = Self::shape(input);
         let w = Self::shape(weight);
         if i.rank() != 2 || w.rank() != 2 || i.dim(1)? != w.dim(1)? {
@@ -799,6 +871,14 @@ impl CudaBackend {
         Self::distinct(output, &[input, weight])?;
         if tokens == 0 || rows == 0 {
             return Ok(());
+        }
+        if let Some(format) = format {
+            return self.dispatch_dense16(
+                policy,
+                (tokens, rows, width),
+                [output, input, weight],
+                format,
+            );
         }
         let words = [p(tokens)?, p(rows)?, p(width)?];
         let kernel = policy.dense(tokens, width);
@@ -1333,6 +1413,34 @@ impl InferenceOps for CudaBackend {
         self.allocate(shape, DType::U8, class, Some(bytes))
     }
 
+    fn supports_dense_weight(&self, dtype: DType, shape: Shape) -> bool {
+        matches!(dtype, DType::F16 | DType::BF16)
+            && shape.rank() == 2
+            && shape
+                .dim(0)
+                .ok()
+                .is_some_and(|value| u32::try_from(value).is_ok())
+            && shape
+                .dim(1)
+                .ok()
+                .is_some_and(|value| u32::try_from(value).is_ok())
+    }
+
+    fn upload_dense_weight(
+        &mut self,
+        shape: Shape,
+        dtype: DType,
+        bytes: &[u8],
+    ) -> Result<CudaBuffer> {
+        Self::validate_dense_weight(shape, dtype, bytes)?;
+        if u32::try_from(shape.dim(0)?).is_err() || u32::try_from(shape.dim(1)?).is_err() {
+            return Err(ExecutorError::ResourceLimit(
+                "CUDA dense weight dimensions exceed u32",
+            ));
+        }
+        self.allocate(shape, dtype, AllocationClass::Weight, Some(bytes))
+    }
+
     fn fence(&self) -> Result<CudaFence> {
         let submission = self.device.prepare_submission()?;
         Ok(CudaFence::new(
@@ -1425,7 +1533,9 @@ impl InferenceOps for CudaBackend {
         table: &CudaBuffer,
         ids: TokenIds<'_, Self>,
     ) -> Result<()> {
-        self.check(table, DType::F32)?;
+        let table_dtype = table.descriptor.layout.dtype();
+        self.check(table, table_dtype)?;
+        let format = dense16_format(table_dtype)?;
         let s = Self::shape(table);
         let o = Self::shape(output);
         if s.rank() != 2 || o.rank() != 2 || o.dim(1)? != s.dim(1)? {
@@ -1433,8 +1543,42 @@ impl InferenceOps for CudaBackend {
         }
         self.output(output, o)?;
         Self::distinct(output, &[table])?;
+        if self.graph_control().is_none()
+            && o.dim(0)? == 1
+            && o.dim(1)? != 0
+            && let TokenIds::Host(host) = ids
+            && host.len() == 1
+        {
+            Self::validate_host_ids(host, 1, s.dim(0)?)?;
+            let width = p(s.dim(1)?)?;
+            p(s.dim(0)?)?;
+            return self.device.dispatch(
+                Kernel::DenseGatherOne,
+                &[output, table],
+                &[width, host[0], format.unwrap_or(2)],
+                o.element_count()?,
+            );
+        }
         let selectors = self.ids(&ids, o.dim(0)?, s.dim(0)?)?;
         Self::distinct(output, &[selectors.buffer()])?;
+        if let Some(format) = format {
+            if let Some(control) = self.graph_control() {
+                self.graph_sample(selectors.buffer())?;
+                p(s.element_count()?)?;
+                return self.device.dispatch(
+                    Kernel::GreedyDense16Gather,
+                    &[output, table, &control],
+                    &[1, p(s.dim(1)?)?, p(s.dim(0)?)?, format],
+                    o.element_count()?,
+                );
+            }
+            return self.device.dispatch(
+                Kernel::Dense16Gather,
+                &[output, table, selectors.buffer()],
+                &[p(o.dim(0)?)?, p(s.dim(1)?)?, p(s.dim(0)?)?, format],
+                o.element_count()?,
+            );
+        }
         if let Some(control) = self.graph_control() {
             self.graph_sample(selectors.buffer())?;
             p(s.element_count()?)?;

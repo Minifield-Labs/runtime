@@ -138,6 +138,8 @@ In the `greedy_graph_packed` CUDA gate, require `branch_protection_and_eager_suf
 
 For dense GEMV changes, compare single-token decode and short multi-token prefill separately. In a CUDA trace, group `dense_linear_gemv` launches by grid height (token count). Check the partial final tile and the dispatch count in CUDA parity tests.
 
+For F16 and BF16 weights, compare against the same words promoted to F32. Require bitwise GEMV parity at one through seven tokens, including odd output counts, zero width and unaligned widths. Test ordinary batches of 8, 9, 12, 16, 32, 35, 64 and 79 tokens with partial tiles and both small and large grids. Record maximum absolute score differences against the existing F32 limit and check exact argmax, tokens, codes and PCM. Dependent verification must retain one-row arithmetic. Check the actual upload dtype, two-byte resident charge, tied roles, non-finite input rejection and dispatch counts for `dense16_linear`, `dense16_linear_gemv`, `dense16_linear_gemm`, `dense16_linear_gemm_sliced` and `dense16_gather`. A scalar dispatch on a vector-eligible shape is a failure.
+
 Check all three hosts with `cargo +1.89.0 check --locked -p minifield-evaluation -p minifield-infer -p minifield-serve --features cuda`. On Linux with a CUDA device, run `scripts/check.sh gpu-cuda`, the CUDA server gate above and the host comparison below. Set `Q` to an empty, canonical scratch directory outside Git. This uses a generated classifier, not an external checkpoint.
 
 ```sh

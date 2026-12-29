@@ -4,10 +4,46 @@ use std::rc::Rc;
 
 use crate::{
     AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, BitplaneHeadRef,
-    BitplaneLayout, Conv2dStride2Spec, ExecutorError, FenceRetirement, GatedShortConvSpec, GqaSpec,
-    GreedyDecision, GreedyStep, InferenceCompletion, PackedHeadSpec, RectCopy2d, ResourceReport,
-    Result, RotarySpec, Shape, TokenId,
+    BitplaneLayout, Conv2dStride2Spec, DType, ExecutorError, FenceRetirement, GatedShortConvSpec,
+    GqaSpec, GreedyDecision, GreedyStep, InferenceCompletion, PackedHeadSpec, RectCopy2d,
+    ResourceReport, Result, RotarySpec, Shape, TokenId,
 };
+
+fn validate_dense_weight_bytes(shape: Shape, dtype: DType, bytes: &[u8]) -> Result<()> {
+    if shape.rank() != 2 {
+        return Err(ExecutorError::InvalidShape(
+            "dense weight requires rank two",
+        ));
+    }
+    let mask = match dtype {
+        DType::F16 => 0x7c00_u16,
+        DType::BF16 => 0x7f80_u16,
+        _ => {
+            return Err(ExecutorError::InvalidDType(
+                "dense weight requires F16 or BF16",
+            ));
+        }
+    };
+    let expected = shape
+        .element_count()?
+        .checked_mul(dtype.byte_width())
+        .ok_or(ExecutorError::Overflow("dense weight byte count overflows"))?;
+    if u64::try_from(bytes.len()).ok() != Some(expected) {
+        return Err(ExecutorError::InvalidArgument(
+            "dense weight byte extent differs from shape",
+        ));
+    }
+    let (chunks, _) = bytes.as_chunks::<2>();
+    if chunks
+        .iter()
+        .any(|chunk| (u16::from_le_bytes(*chunk) & mask) == mask)
+    {
+        return Err(ExecutorError::InvalidLayout(
+            "dense weight contains non-finite values",
+        ));
+    }
+    Ok(())
+}
 
 /// Row selector source for gather operations.
 ///
@@ -113,6 +149,46 @@ pub trait InferenceOps {
         class: AllocationClass,
     ) -> Result<Self::Buffer>;
 
+    /// Whether this backend stores dense matrix or table weights natively in
+    /// `dtype` instead of promoting them to F32. Only F16 and BF16 may be
+    /// admitted, and only for rank-two weight operands. A true result promises
+    /// that [`InferenceOps::upload_dense_weight`] produces a weight-classified
+    /// buffer accepted by `linear` (and `gather_rows` for rank-two tables) with
+    /// F32 activations and outputs. The default promotes every dense weight.
+    fn supports_dense_weight(&self, _dtype: DType, _shape: Shape) -> bool {
+        false
+    }
+
+    /// Validate a rank-two little-endian F16 or BF16 dense weight payload:
+    /// exact byte extent, finite values, valid subnormals and no all-ones
+    /// exponent. Backends call this once before allocation so direct uploads
+    /// and loader uploads share one payload traversal. Descriptor faults return
+    /// `InvalidShape` or `InvalidDType`, an extent mismatch returns
+    /// `InvalidArgument`, and non-finite weight encoding returns `InvalidLayout`.
+    fn validate_dense_weight(shape: Shape, dtype: DType, bytes: &[u8]) -> Result<()>
+    where
+        Self: Sized,
+    {
+        validate_dense_weight_bytes(shape, dtype, bytes)
+    }
+
+    /// Upload little-endian dense weight words without promotion. Backends
+    /// must validate the payload with [`InferenceOps::validate_dense_weight`]
+    /// before allocating weight-classified storage, keep the exact element
+    /// dtype in the buffer descriptor, and reject invalid input using those
+    /// error classes. The default rejects the operation.
+    fn upload_dense_weight(
+        &mut self,
+        shape: Shape,
+        dtype: DType,
+        bytes: &[u8],
+    ) -> Result<Self::Buffer> {
+        let _ = (shape, dtype, bytes);
+        Err(ExecutorError::Unsupported(
+            "native dense weight upload is unsupported by backend",
+        ))
+    }
+
     /// Allocate transient work storage. Model/prefix loaders must use the classified form.
     fn allocate_f32(&mut self, shape: Shape) -> Result<Self::Buffer> {
         self.allocate_f32_classified(shape, AllocationClass::Scratch)
@@ -180,6 +256,9 @@ pub trait InferenceOps {
         ))
     }
 
+    /// Gather F32 rows from a table. `table` is F32, or a native F16/BF16
+    /// table from [`InferenceOps::upload_dense_weight`] on a backend that
+    /// advertises it; selected values widen to F32 output.
     fn gather_rows(
         &self,
         output: &mut Self::Buffer,
@@ -493,6 +572,10 @@ pub trait InferenceOps {
         left: &Self::Buffer,
         right: &Self::Buffer,
     ) -> Result<()>;
+    /// Dense projection `output[t, r] = sum_k input[t, k] * weight[r, k]`.
+    /// `input` and `output` are F32. `weight` is F32, or a native F16/BF16
+    /// buffer from [`InferenceOps::upload_dense_weight`] on a backend that
+    /// advertises it. Activations and accumulation stay F32.
     fn linear(
         &self,
         output: &mut Self::Buffer,

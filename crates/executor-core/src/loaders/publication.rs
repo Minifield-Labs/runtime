@@ -15,13 +15,14 @@ use super::{
     LoaderError, LoaderPoll, LoaderStage, StorageDType, WeightLayout, WeightPlan, WeightRequirement,
 };
 
-/// One physical backend buffer with its source storage provenance.
+/// One physical backend buffer with its source and actual device storage provenance.
 #[derive(Debug)]
 pub struct LoadedTensor<Buffer> {
     pub name: String,
     pub source_dtype: StorageDType,
     pub source_shape: Shape,
     pub operator_shape: Shape,
+    upload_dtype: StorageDType,
     pub(crate) head: Option<HeadPart>,
     buffer: Buffer,
 }
@@ -34,11 +35,16 @@ impl<Buffer> LoadedTensor<Buffer> {
         operator_shape: Shape,
         buffer: Buffer,
     ) -> Self {
+        let upload_dtype = match source_dtype {
+            StorageDType::U8 => StorageDType::U8,
+            StorageDType::F32 | StorageDType::BF16 | StorageDType::F16 => StorageDType::F32,
+        };
         Self {
             name,
             source_dtype,
             source_shape,
             operator_shape,
+            upload_dtype,
             head: None,
             buffer,
         }
@@ -49,13 +55,19 @@ impl<Buffer> LoadedTensor<Buffer> {
         &self.buffer
     }
 
+    /// Actual device storage dtype for this physical weight buffer.
+    #[must_use]
+    pub const fn upload_dtype(&self) -> StorageDType {
+        self.upload_dtype
+    }
+
     fn uploaded_bytes(&self) -> Result<u64> {
         if let Some(part) = &self.head {
             return Ok(part.bytes());
         }
         self.operator_shape
             .element_count()?
-            .checked_mul(self.source_dtype.uploaded_byte_width())
+            .checked_mul(self.upload_dtype.byte_width())
             .ok_or(ExecutorError::Overflow("owned weight bytes overflow u64"))
     }
 
@@ -283,6 +295,7 @@ pub(super) struct Publication<Fence, Buffer> {
     config_name: Rc<str>,
     roles: BTreeMap<String, RoleBinding>,
     expected: Vec<WeightRequirement>,
+    upload_dtypes: Vec<StorageDType>,
     slots: Vec<Option<LoadedTensor<Buffer>>>,
 }
 
@@ -295,6 +308,7 @@ impl<Fence: InferenceCompletion<Output = ()>, Buffer> Publication<Fence, Buffer>
             config_name: Rc::from(""),
             roles: BTreeMap::new(),
             expected: Vec::new(),
+            upload_dtypes: Vec::new(),
             slots: Vec::new(),
         }
     }
@@ -320,14 +334,32 @@ impl<Fence: InferenceCompletion<Output = ()>, Buffer> Publication<Fence, Buffer>
         }
     }
 
-    /// Resolve bindings independently of tensor table order. Validate alias direction,
-    /// exact storage and all physical indexes before accepting any payloads.
+    /// Resolve bindings without a native dense capability; all 16-bit dense
+    /// weights promote to F32. Kept for direct publication tests.
+    #[cfg(test)]
     pub(super) fn prepare(
         &mut self,
         plan: &WeightPlan,
         bindings: Vec<TensorBinding>,
         tensor_count: usize,
     ) -> Result<()> {
+        self.prepare_with(plan, bindings, tensor_count, |_, _| false)
+    }
+
+    /// Resolve bindings independently of tensor table order. Validate alias direction,
+    /// exact storage and all physical indexes before accepting any payloads. The
+    /// capability callback decides native 16-bit dense storage once per physical
+    /// tensor, so tied roles share one resolved width.
+    pub(super) fn prepare_with<F>(
+        &mut self,
+        plan: &WeightPlan,
+        bindings: Vec<TensorBinding>,
+        tensor_count: usize,
+        supports_native: F,
+    ) -> Result<()>
+    where
+        F: Fn(StorageDType, Shape) -> bool,
+    {
         if bindings.len() != plan.requirements.len()
             || tensor_count == 0
             || tensor_count != plan.physical_count()
@@ -379,6 +411,14 @@ impl<Fence: InferenceCompletion<Output = ()>, Buffer> Publication<Fence, Buffer>
             .into_iter()
             .map(|item| item.cloned().ok_or(ExecutorError::MissingRequiredTensor))
             .collect::<Result<_>>()?;
+        let mut upload_dtypes = Vec::new();
+        upload_dtypes
+            .try_reserve_exact(tensor_count)
+            .map_err(|_| ExecutorError::ResourceLimit("resolved weight list allocation failed"))?;
+        for requirement in &self.expected {
+            upload_dtypes.push(resolve_upload_dtype(requirement, &supports_native)?);
+        }
+        self.upload_dtypes = upload_dtypes;
         Ok(())
     }
 
@@ -415,7 +455,15 @@ impl<Fence: InferenceCompletion<Output = ()>, Buffer> Publication<Fence, Buffer>
         self.expected[index].layout
     }
 
-    pub(super) fn stage(&mut self, index: usize, tensor: LoadedTensor<Buffer>) -> Result<()> {
+    pub(super) fn upload_dtype(&self, index: usize) -> Result<StorageDType> {
+        self.upload_dtypes
+            .get(index)
+            .copied()
+            .ok_or(ExecutorError::MissingRequiredTensor)
+    }
+
+    pub(super) fn stage(&mut self, index: usize, mut tensor: LoadedTensor<Buffer>) -> Result<()> {
+        let upload_dtype = self.upload_dtype(index)?;
         let slot = self
             .slots
             .get_mut(index)
@@ -424,6 +472,7 @@ impl<Fence: InferenceCompletion<Output = ()>, Buffer> Publication<Fence, Buffer>
             return Err(ExecutorError::DuplicateName);
         }
         tensor.validate(&self.expected[index])?;
+        tensor.upload_dtype = upload_dtype;
         *slot = Some(tensor);
         Ok(())
     }
@@ -432,6 +481,7 @@ impl<Fence: InferenceCompletion<Output = ()>, Buffer> Publication<Fence, Buffer>
         self.slots.clear();
         self.expected.clear();
         self.roles.clear();
+        self.upload_dtypes.clear();
         self.phase = Phase::Terminal;
     }
 
@@ -568,6 +618,47 @@ impl<Fence: InferenceCompletion<Output = ()>, Buffer> Publication<Fence, Buffer>
     }
 }
 
+fn resolve_upload_dtype<F>(
+    requirement: &WeightRequirement,
+    supports_native: &F,
+) -> Result<StorageDType>
+where
+    F: Fn(StorageDType, Shape) -> bool,
+{
+    if requirement.layout.code_format().is_some() {
+        if requirement.storage_dtype != StorageDType::U8 {
+            return Err(ExecutorError::InvalidDType(
+                "packed code layout requires U8 storage",
+            ));
+        }
+        return Ok(StorageDType::U8);
+    }
+    if requirement.storage_dtype == StorageDType::U8 {
+        return Err(ExecutorError::InvalidDType(
+            "dense weight requires floating storage",
+        ));
+    }
+    if requirement.layout == WeightLayout::Dense16 {
+        if !matches!(
+            requirement.storage_dtype,
+            StorageDType::F16 | StorageDType::BF16
+        ) {
+            return Err(ExecutorError::InvalidLayout(
+                "native dense layout requires 16-bit storage",
+            ));
+        }
+        let operator_shape = requirement.layout.output_shape(requirement.source_shape)?;
+        return Ok(
+            if supports_native(requirement.storage_dtype, operator_shape) {
+                requirement.storage_dtype
+            } else {
+                StorageDType::F32
+            },
+        );
+    }
+    Ok(StorageDType::F32)
+}
+
 impl<Fence, Buffer> Drop for Publication<Fence, Buffer> {
     fn drop(&mut self) {
         let phase = core::mem::replace(&mut self.phase, Phase::Terminal);
@@ -592,14 +683,15 @@ impl<Fence, Buffer> Drop for Publication<Fence, Buffer> {
 mod tests {
     use std::collections::HashMap;
 
-    use minifield_backend_cpu::{CpuBackend, CpuBuffer};
-    use minifield_engine_api::{MemoryAssetProvider, ResourceLimits};
+    use minifield_backend_cpu::{CpuBackend, CpuBuffer, CpuCompletion};
+    use minifield_engine_api::{MemoryAssetProvider, ResourceLimits, Shape};
     use serde_json::json;
     use sha2::{Digest, Sha256};
 
+    use super::Publication;
     use crate::{
         LoadRequest, LoaderLimits, LoaderPoll, StorageDType, TypedWeights, WeightFormat,
-        WeightLayout, WeightLoadTask, WeightPlan,
+        WeightLayout, WeightLoadTask, WeightPlan, WeightRequirement,
         loaders::safetensors::inspect,
         sequence::{push, push_matmul},
     };
@@ -786,6 +878,100 @@ mod tests {
             bytes.extend([0; 36]);
             assert!(inspect(2, &bytes, limits()).is_err(), "{key}");
         }
+    }
+
+    #[test]
+    fn native_dense_resolution_honors_ties_and_rejects_wrong_storage()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let shape = Shape::new(&[4, 2])?;
+        let plan = WeightPlan {
+            config_name: "sequence".to_owned(),
+            requirements: vec![
+                WeightRequirement {
+                    role: "token_embedding".to_owned(),
+                    tensor_name: "model.embed_tokens.weight".to_owned(),
+                    storage_dtype: StorageDType::BF16,
+                    source_shape: shape,
+                    layout: WeightLayout::Dense16,
+                    tied_to_role: None,
+                },
+                WeightRequirement {
+                    role: "tied_lm_head".to_owned(),
+                    tensor_name: "model.embed_tokens.weight".to_owned(),
+                    storage_dtype: StorageDType::BF16,
+                    source_shape: shape,
+                    layout: WeightLayout::Dense16,
+                    tied_to_role: Some("token_embedding".to_owned()),
+                },
+                WeightRequirement {
+                    role: "embedding_norm".to_owned(),
+                    tensor_name: "model.embedding_norm.weight".to_owned(),
+                    storage_dtype: StorageDType::BF16,
+                    source_shape: Shape::new(&[2])?,
+                    layout: WeightLayout::Identity,
+                    tied_to_role: None,
+                },
+            ],
+        };
+        let bindings = vec![
+            minifield_engine_api::TensorBinding {
+                role: "token_embedding".to_owned(),
+                tensor_index: 0,
+            },
+            minifield_engine_api::TensorBinding {
+                role: "tied_lm_head".to_owned(),
+                tensor_index: 0,
+            },
+            minifield_engine_api::TensorBinding {
+                role: "embedding_norm".to_owned(),
+                tensor_index: 1,
+            },
+        ];
+        let backend = cpu();
+        let mut native: Publication<CpuCompletion<()>, CpuBuffer> = Publication::new();
+        native.bind_backend(&backend)?;
+        native.prepare_with(&plan, bindings.clone(), 2, |dtype, observed| {
+            dtype == StorageDType::BF16 && observed == shape
+        })?;
+        assert_eq!(native.upload_dtype(0)?, StorageDType::BF16);
+        assert_eq!(native.upload_dtype(1)?, StorageDType::F32);
+        let mut promoted: Publication<CpuCompletion<()>, CpuBuffer> = Publication::new();
+        promoted.bind_backend(&backend)?;
+        promoted.prepare_with(&plan, bindings, 2, |_, _| false)?;
+        assert_eq!(promoted.upload_dtype(0)?, StorageDType::F32);
+        assert_eq!(promoted.upload_dtype(1)?, StorageDType::F32);
+        for (layout, storage) in [
+            (WeightLayout::Dense16, StorageDType::F32),
+            (WeightLayout::Identity, StorageDType::U8),
+        ] {
+            let bad = WeightPlan {
+                config_name: "sequence".to_owned(),
+                requirements: vec![WeightRequirement {
+                    role: "bad".to_owned(),
+                    tensor_name: "bad.weight".to_owned(),
+                    storage_dtype: storage,
+                    source_shape: shape,
+                    layout,
+                    tied_to_role: None,
+                }],
+            };
+            let mut publication: Publication<CpuCompletion<()>, CpuBuffer> = Publication::new();
+            publication.bind_backend(&backend)?;
+            assert!(
+                publication
+                    .prepare_with(
+                        &bad,
+                        vec![minifield_engine_api::TensorBinding {
+                            role: "bad".to_owned(),
+                            tensor_index: 0,
+                        }],
+                        1,
+                        |_, _| false,
+                    )
+                    .is_err()
+            );
+        }
+        Ok(())
     }
 
     #[test]

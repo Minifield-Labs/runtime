@@ -94,11 +94,18 @@ pub(crate) enum Kernel {
     PackedPairGemvK4B2 = 87,
     PackedPairGemvK4B3 = 88,
     PackedPairGemvK4B4 = 89,
+    Dense16Linear = 90,
+    Dense16LinearGemv = 91,
+    Dense16LinearGemm = 92,
+    Dense16Gather = 93,
+    GreedyDense16Gather = 94,
+    Dense16LinearGemmSliced = 95,
+    DenseGatherOne = 96,
 }
 
 impl Kernel {
     #[cfg(any(target_os = "linux", test))]
-    pub(crate) const ALL: [Self; 90] = [
+    pub(crate) const ALL: [Self; 97] = [
         Self::Elementwise,
         Self::RectCopy,
         Self::Gather,
@@ -189,6 +196,13 @@ impl Kernel {
         Self::PackedPairGemvK4B2,
         Self::PackedPairGemvK4B3,
         Self::PackedPairGemvK4B4,
+        Self::Dense16Linear,
+        Self::Dense16LinearGemv,
+        Self::Dense16LinearGemm,
+        Self::Dense16Gather,
+        Self::GreedyDense16Gather,
+        Self::Dense16LinearGemmSliced,
+        Self::DenseGatherOne,
     ];
 
     pub(crate) const fn name(self) -> &'static str {
@@ -283,6 +297,13 @@ impl Kernel {
             Self::PackedPairGemvK4B2 => "packed_pair_gemv_k4_b2",
             Self::PackedPairGemvK4B3 => "packed_pair_gemv_k4_b3",
             Self::PackedPairGemvK4B4 => "packed_pair_gemv_k4_b4",
+            Self::Dense16Linear => "dense16_linear",
+            Self::Dense16LinearGemv => "dense16_linear_gemv",
+            Self::Dense16LinearGemm => "dense16_linear_gemm",
+            Self::Dense16Gather => "dense16_gather",
+            Self::GreedyDense16Gather => "greedy_dense16_gather",
+            Self::Dense16LinearGemmSliced => "dense16_linear_gemm_sliced",
+            Self::DenseGatherOne => "dense_gather_one",
         }
     }
 }
@@ -295,6 +316,7 @@ pub(crate) fn library_source() -> String {
     let fused = include_str!("shaders/fused_ops.cu");
     let gemv = include_str!("shaders/packed_gemv.cu");
     let mma = include_str!("shaders/mma_gemm.cu");
+    let dense16 = include_str!("shaders/dense16.cu");
     let kv = include_str!("shaders/kv.cu");
     let int8 = include_str!("shaders/int8_gemv.cu");
     let int8_mma = include_str!("shaders/int8_mma.cu");
@@ -315,6 +337,7 @@ pub(crate) fn library_source() -> String {
         int8,
         int8_mma,
         greedy,
+        dense16,
         kv,
         diagnostics,
         bitplane,

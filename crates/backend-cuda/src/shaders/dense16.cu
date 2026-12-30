@@ -128,8 +128,14 @@ extern "C" __global__ void dense16_linear(
     out[index] = sum;
 }
 
+__device__ __forceinline__ unsigned long long dense16_block_index() {
+    const unsigned long long plane_row =
+        static_cast<unsigned long long>(blockIdx.z) * gridDim.y + blockIdx.y;
+    return plane_row * gridDim.x + blockIdx.x;
+}
+
 // Params: [tokens, output_rows, input_width, format].
-// Grid: (ceil(rows/16), tokens, 1), Block: (128, 1, 1). Matches
+// Logical grid: (ceil(rows/16), tokens, 1), Block: (128, 1, 1). Matches
 // dense_linear_gemv's four-warp layout, token-fastest block order, vectorized
 // four-value loads and reduce4_warp reduction grouping.
 extern "C" __global__ void dense16_linear_gemv(
@@ -144,15 +150,13 @@ extern "C" __global__ void dense16_linear_gemv(
     unsigned int format = p.v[3];
     unsigned int width4 = width >> 2;
 
-    unsigned int token = blockIdx.y;
+    unsigned int token = 0u;
     unsigned int tile = blockIdx.x;
-    if (gridDim.y > 1u) {
-        const unsigned long long block =
-            static_cast<unsigned long long>(blockIdx.y) * gridDim.x + blockIdx.x;
-        tile = static_cast<unsigned int>(block / gridDim.y);
-        token = static_cast<unsigned int>(block % gridDim.y);
+    if (tokens > 1u) {
+        const unsigned long long block = dense16_block_index();
+        tile = static_cast<unsigned int>(block / tokens);
+        token = static_cast<unsigned int>(block % tokens);
     }
-    if (token >= tokens) return;
     unsigned int warp = threadIdx.x >> 5;
     unsigned int lane = threadIdx.x & 31u;
     unsigned long long row_base =
@@ -195,8 +199,8 @@ extern "C" __global__ void dense16_linear_gemv(
     }
 }
 
-// Params: [tokens, output_rows, input_width, format].
-// Grid: (ceil(rows/64), ceil(tokens/32), 1), Block: (16, 8, 1). Each block
+// Params: [tokens, output_rows, input_width, format, token_tiles].
+// Logical grid: (ceil(rows/64), ceil(tokens/32), 1), Block: (16, 8, 1). Each block
 // covers 64 output rows by 32 tokens; each thread owns a 4x4 output tile and
 // accumulates ascending K with explicit F32 FMA. Weight strips use 128-bit
 // coalesced loads on aligned full tiles; shared storage is K-major and swizzled
@@ -214,14 +218,13 @@ extern "C" __global__ void dense16_linear_gemm(
     unsigned int width = p.v[2];
     unsigned int format = p.v[3];
 
-    const unsigned long long tiles = gridDim.x;
-    const unsigned long long m_tiles = gridDim.y;
-    const unsigned long long linear =
-        static_cast<unsigned long long>(blockIdx.y) * tiles + blockIdx.x;
+    const unsigned long long m_tiles = p.v[4];
+    const unsigned long long linear = dense16_block_index();
     const unsigned int tile = static_cast<unsigned int>(linear / m_tiles);
     const unsigned int m_tile = static_cast<unsigned int>(linear % m_tiles);
     const unsigned long long n_base =
         static_cast<unsigned long long>(tile) * 64ull;
+    if (n_base >= rows) return; // Padding on a reshaped physical grid.
     const unsigned long long m_base =
         static_cast<unsigned long long>(m_tile) * 32ull;
 

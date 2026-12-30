@@ -107,20 +107,30 @@ const BF16_WORDS: [u16; 8] = [
     0x3f80, 0xbf80, 0x3f00, 0xbf00, 0x0000, 0x4000, 0x4040, 0xc040,
 ];
 
-fn dense16_pattern(rows: usize, width: usize, dtype: DType) -> (Vec<u8>, Vec<f32>) {
+fn dense16_weights(
+    rows: usize,
+    width: usize,
+    dtype: DType,
+    pattern: impl Fn(usize) -> usize,
+) -> (Vec<u8>, Vec<f32>) {
     let words = if dtype == DType::F16 {
         &F16_WORDS
     } else {
         &BF16_WORDS
     };
     let count = rows * width;
-    let bits = (0..count)
-        .flat_map(|index| words[index % words.len()].to_le_bytes())
-        .collect();
-    let values = (0..count)
-        .map(|index| DENSE16_VALUES[index % DENSE16_VALUES.len()])
-        .collect();
+    let mut bits = Vec::with_capacity(count * 2);
+    let mut values = Vec::with_capacity(count);
+    for index in 0..count {
+        let value_index = pattern(index);
+        bits.extend_from_slice(&words[value_index].to_le_bytes());
+        values.push(DENSE16_VALUES[value_index]);
+    }
     (bits, values)
+}
+
+fn dense16_pattern(rows: usize, width: usize, dtype: DType) -> (Vec<u8>, Vec<f32>) {
+    dense16_weights(rows, width, dtype, |index| index % DENSE16_VALUES.len())
 }
 
 fn shape(dims: &[usize]) -> Shape {
@@ -1543,6 +1553,114 @@ fn quantized_gemv_splitk_and_dense_gemv_match_cpu() {
         gpu.linear(&mut go, &gi, &gw).expect("glin");
         assert_eq!(gpu.dispatch_counts().get("dense_linear_gemv"), Some(&1));
         close(&read(&cpu, &co), &read(&gpu, &go));
+    }
+}
+
+#[test]
+#[ignore = "requires real native CUDA device"]
+fn dense16_short_grid_axis_boundary_preserves_results() {
+    let mut gpu = cuda();
+    for (width, limit, verify, kernel) in [
+        (1, 65_535 * 32, false, "dense16_linear_gemm"),
+        (64, 65_535, true, "dense16_linear_gemv"),
+    ] {
+        for tokens in [limit, limit + 1] {
+            let mut values = vec![0.0; tokens * width];
+            for (token, row) in values.chunks_exact_mut(width).enumerate() {
+                row[token % width] = (token + 1) as f32;
+            }
+            let input = gpu
+                .upload_f32(shape(&[tokens, width]), &values)
+                .expect("activation");
+            for dtype in [DType::F16, DType::BF16] {
+                let (bits, weights) = dense16_pattern(1, width, dtype);
+                let weight = gpu
+                    .upload_dense_weight(shape(&[1, width]), dtype, &bits)
+                    .expect("native weight");
+                let mut output = gpu.allocate_f32(shape(&[tokens, 1])).expect("output");
+                gpu.reset_dispatch_counts();
+                if verify {
+                    gpu.verify_linear(
+                        &mut output,
+                        &input,
+                        &weight,
+                        &mut VerificationStatus::default(),
+                    )
+                    .expect("verification linear");
+                } else {
+                    gpu.linear(&mut output, &input, &weight)
+                        .expect("native linear");
+                }
+                assert_eq!(gpu.dispatch_counts().get(kernel), Some(&1));
+                let scores = read(&gpu, &output);
+                assert_eq!(scores.len(), tokens);
+                for (token, &score) in scores.iter().enumerate() {
+                    let expected = (token + 1) as f32 * weights[token % width];
+                    assert_eq!(score, expected, "{dtype:?} {tokens} {width}, token {token}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires real native CUDA device"]
+fn dense16_sliced_full_gemm_boundary_matches_promoted_f32() {
+    let mut gpu = cuda();
+    let (tokens, width) = (32, 128);
+    let mut input_values = synth(tokens * width, 751);
+    for (token, row) in input_values.chunks_exact_mut(width).enumerate() {
+        // Give each token its own decisive column with a wide winning margin.
+        row[..tokens].fill(0.0);
+        row[token] = 1024.0;
+    }
+    let input = gpu
+        .upload_f32(shape(&[tokens, width]), &input_values)
+        .expect("activation");
+    for (rows, kernel) in [
+        (8128, "dense16_linear_gemm_sliced"),
+        (8129, "dense16_linear_gemm"),
+    ] {
+        let winner = |token| token * (rows - 1) / (tokens - 1);
+        let winners: Vec<_> = (0..tokens).map(|token| winner(token) as f32).collect();
+        let weight_shape = shape(&[rows, width]);
+        let output_shape = shape(&[tokens, rows]);
+        for dtype in [DType::F16, DType::BF16] {
+            let (bits, weights) = dense16_weights(rows, width, dtype, |index| {
+                let (row, column) = (index / width, index % width);
+                if column < tokens {
+                    if row == winner(column) {
+                        6 // +3, higher than any other row in this column.
+                    } else {
+                        (row + column) % 6
+                    }
+                } else {
+                    (row + column) % DENSE16_VALUES.len()
+                }
+            });
+            let promoted = gpu.upload_f32(weight_shape, &weights).expect("f32 weight");
+            let native = gpu
+                .upload_dense_weight(weight_shape, dtype, &bits)
+                .expect("native weight");
+            let mut promoted_out = gpu.allocate_f32(output_shape).expect("f32 output");
+            let mut native_out = gpu.allocate_f32(output_shape).expect("native output");
+            let mut ids = gpu.allocate_f32(shape(&[tokens])).expect("argmax output");
+            gpu.linear(&mut promoted_out, &input, &promoted)
+                .expect("promoted linear");
+            gpu.reset_dispatch_counts();
+            gpu.linear(&mut native_out, &input, &native)
+                .expect("native linear");
+            assert_eq!(
+                gpu.dispatch_counts().get(kernel),
+                Some(&1),
+                "{dtype:?} {rows}"
+            );
+            close(&read(&gpu, &promoted_out), &read(&gpu, &native_out));
+            for output in [&promoted_out, &native_out] {
+                gpu.argmax(&mut ids, output).expect("argmax");
+                assert_eq!(read(&gpu, &ids), winners, "{dtype:?} {rows}");
+            }
+        }
     }
 }
 

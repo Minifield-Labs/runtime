@@ -432,6 +432,23 @@ impl CudaBackend {
         )
     }
 
+    fn dense16_grid(row_tiles: u64, token_tiles: u64) -> Result<[u32; 3]> {
+        const MAX_X: u64 = 0x7fff_ffff;
+        const MAX_YZ: u64 = 65_535;
+        if token_tiles <= MAX_YZ {
+            return Ok([p(row_tiles)?, p(token_tiles)?, 1]);
+        }
+
+        // Preserve the logical token-fastest grid, but spread its linear block
+        // indices over legal physical axes. The checked u32 dimensions and
+        // rows-per-tile >= 16 also bound Z below MAX_YZ.
+        let blocks = row_tiles * token_tiles;
+        let z = blocks.div_ceil(MAX_X * MAX_YZ);
+        let y = blocks.div_ceil(MAX_X * z);
+        let x = blocks.div_ceil(y * z);
+        Ok([p(x)?, p(y)?, p(z)?])
+    }
+
     fn dispatch_dense16(
         &self,
         policy: RowPolicy,
@@ -446,10 +463,11 @@ impl CudaBackend {
             // 48 SMs and hide a long K chain; below 128 full tiles the
             // 32x16 four-way sliced-K CTA raises grid coverage and adds K
             // parallelism without global scratch.
-            let full_tiles = rows.div_ceil(64).checked_mul(tokens.div_ceil(32)).ok_or(
-                ExecutorError::Overflow("CUDA dense GEMM tile count overflows"),
-            )?;
-            if full_tiles < 128 {
+            let row_tiles = rows.div_ceil(64);
+            let token_tiles = words[0].div_ceil(32);
+            if row_tiles * u64::from(token_tiles) < 128 {
+                // Here token_tiles <= 127, so even the finer 16-token Y
+                // tiling fits on the short grid axis.
                 return self.device.launch(
                     Kernel::Dense16LinearGemmSliced,
                     &buffers,
@@ -462,8 +480,8 @@ impl CudaBackend {
             return self.device.launch(
                 Kernel::Dense16LinearGemm,
                 &buffers,
-                &words,
-                [p(rows.div_ceil(64))?, p(tokens.div_ceil(32))?, 1],
+                &[words[0], words[1], words[2], words[3], token_tiles],
+                Self::dense16_grid(row_tiles, u64::from(token_tiles))?,
                 [16, 8, 1],
                 0,
             );
@@ -473,7 +491,7 @@ impl CudaBackend {
                 Kernel::Dense16LinearGemv,
                 &buffers,
                 &words,
-                [p(rows.div_ceil(16))?, p(tokens)?, 1],
+                Self::dense16_grid(rows.div_ceil(16), tokens)?,
                 [128, 1, 1],
                 0,
             );

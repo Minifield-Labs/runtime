@@ -69,6 +69,23 @@ capacity. At the output limit the last emitted ID is pending: append it once
 to the returned prefix to continue. An explicit stop isn't emitted, and its
 prefix already includes every emitted ID.
 
+## Schema-constrained verification
+
+Schema-masked verification is an opt-in extension of `minifield-json-grammar`
+behind its `verification` feature. It uses the existing public executor and
+generation request/result types without changing this crate's ordinary
+suffix, sampling, or dependency policy. See the
+[`spec` module](../json-grammar/src/spec.rs) for `SchemaGrammar`-masked greedy
+generation, `refine_drafts`, and the bounded exact 3/8 `SuffixDrafter`.
+Schema mode rejects consensus and decimal suffix options, requires greedy
+sampling and a valid proposal limit/history capacity, and never emits stop
+tokens or advances the grammar for rejected rows. Run its CPU example with:
+
+```sh
+cargo +1.89.0 run --locked --release -p minifield-json-grammar \
+  --features verification --example schema_decode -- --warmups 2 --cycles 6
+```
+
 ## Qualifying suffix verification
 
 Use the release example to check a real backend against its own serial decode.

@@ -244,6 +244,31 @@ Each invocation prints one JSON object. With automatic prompts of 910 and 890 to
 
 `model.warmup` and `model.pairs` alternate arm order with fresh sessions. `decode_s` measures completed decode only, including capture and growth but excluding prefill and score inspection. Report the median and spread of `steps / decode_s` and the median paired packed/default throughput ratio from `model.summary`. The separate steady rates omit the same two capture steps from both arms. No speed threshold applies.
 
+## Schema-constrained generation
+
+Schema-constrained verification is opt-in behind `minifield-json-grammar`'s
+`verification` feature over the existing public executor and
+`minifield-text-generation` request/result types. It uses a bounded exact 3/8
+schema-only suffix predictor (`spec::SuffixDrafter`) with only the
+most recent continuation, while ordinary `minifield-text-generation` suffix
+drafting keeps its original 3/6 index and unchanged crate policy. Schema mode
+requires greedy sampling, rejects non-None consensus and decimal options,
+requires `proposal_limit <= 15` and nonzero history capacity, and preserves
+serial/EOS/stop and incomplete-budget errors. Check the grammar and real batch
+path on CPU with:
+
+```sh
+cargo +1.89.0 test --locked -p minifield-json-grammar --features verification --lib --test verified_generation
+cargo +1.89.0 test --locked -p minifield-text-generation --lib --test verified_generation
+cargo +1.89.0 run --locked --release -p minifield-json-grammar \
+  --features verification --example schema_decode -- --warmups 2 --cycles 6
+```
+
+Require matching serial and drafted IDs, a validated schema document, honest
+forward-pass counts and fewer target passes than serial masked generation.
+Keep the unconstrained suffix control unchanged with
+`cargo +1.89.0 run --locked --release -p minifield-text-generation --example suffix_decode -- --backend cpu --warmups 2 --cycles 7 --max-draft 15`.
+
 ## Four measurements
 
 **Encoding conformance:** known bytes, layout order, scale rounding, codebook values, reserved codes, dimensions, malformed headers. Use hand-defined fixtures and independently decoded values.

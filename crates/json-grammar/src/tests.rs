@@ -2,7 +2,9 @@ use std::rc::Rc;
 
 use minifield_engine_api::{DecodeConstraint, TokenId};
 
-use crate::{AssistantCallEnforcer, Enforcer, JsonEnforcer, Machine, ToolCallEnforcer};
+use crate::{
+    AssistantCallEnforcer, Enforcer, JsonEnforcer, Machine, SchemaGrammar, ToolCallEnforcer,
+};
 
 // EOS is a byte-less special, separate from the ordinary closing bracket.
 const EOS: usize = 0;
@@ -628,4 +630,205 @@ fn assistant_body_rejects_wrong_key_order() {
     // Canonical order requires "tool_calls" next; "id" can't appear here.
     assert!(allows(&mut enforcer, id_of(&vocab, "\"")));
     assert!(!allows(&mut enforcer, id_of(&vocab, "i")));
+}
+
+const SCHEMA_EOS: usize = 0;
+
+fn schema_vocab() -> Vec<Vec<u8>> {
+    let mut vocab = vec![b"}".to_vec()];
+    for byte in 0..=255_u8 {
+        vocab.push(vec![byte]);
+    }
+    vocab.push(b"{".to_vec()); // 257: duplicate bytes of byte '{'
+    vocab.push(b"\"".to_vec()); // 258: duplicate bytes of byte '"'
+    vocab.push(Vec::new()); // 259: unmapped empty token
+    vocab.push(b"\"id\":1".to_vec()); // 260: multi-byte token crossing grammar states
+    vocab.push(vec![0xc3]); // 261: first byte of U+00E9
+    vocab.push(vec![0xa9]); // 262: continuation byte of U+00E9
+    vocab
+}
+
+fn schema_byte_id(byte: u8) -> usize {
+    usize::from(byte) + 1
+}
+
+fn schema_allows(grammar: &mut SchemaGrammar, vocab: &[Vec<u8>], id: usize) -> bool {
+    let mask = grammar.allowed();
+    let vocab_len = vocab.len();
+    assert!(
+        mask.iter().enumerate().all(|(index, &word)| {
+            let base = index * 64;
+            (0..64).all(|bit| base + bit < vocab_len || word & (1_u64 << bit) == 0)
+        }),
+        "mask padding bits must be zero"
+    );
+    mask[id / 64] & (1_u64 << (id % 64)) != 0
+}
+
+fn schema_feed(grammar: &mut SchemaGrammar, vocab: &[Vec<u8>], ids: &[usize]) {
+    for &id in ids {
+        assert!(schema_allows(grammar, vocab, id), "token {id} disallowed");
+        grammar.advance(token_id(id));
+    }
+}
+
+fn schema_feed_bytes(grammar: &mut SchemaGrammar, vocab: &[Vec<u8>], text: &[u8]) {
+    let ids: Vec<usize> = text.iter().map(|&byte| schema_byte_id(byte)).collect();
+    schema_feed(grammar, vocab, &ids);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn schema_grammar_boundaries_duplicates_trie_and_token_splits() {
+    let vocab = schema_vocab();
+    let schema = br#"{
+        "type":"object",
+        "properties":{
+            "id":{"type":"integer","minimum":0,"maximum":120},
+            "name":{"type":"string","minLength":1,"maxLength":4},
+            "ok":{"type":"boolean"},
+            "tags":{"type":"array","items":{"type":"integer","minimum":0},"maxItems":2},
+            "note":{"type":"string"},
+            "mode":{"enum":["a","b"]}
+        },
+        "required":["id","name","ok"],
+        "additionalProperties":false
+    }"#;
+    let mut grammar = SchemaGrammar::compile(schema, vocab.clone(), token_id(SCHEMA_EOS))
+        .unwrap_or_else(|error| panic!("schema compile failed: {error}"));
+    let gbnf = grammar.gbnf();
+    assert!(gbnf.starts_with("root ::= r-a\n"));
+    assert!(!gbnf.contains("\"\" |"));
+    assert!(gbnf.contains("\\u07ff"));
+    assert!(gbnf.contains("\\ud7ff"));
+    assert!(gbnf.contains("\\ue000"));
+    assert!(gbnf.contains("\\U0010ffff"));
+    assert!(!gbnf.contains("\\xc3"));
+    assert!(!gbnf.contains("\\xa9"));
+    assert!(schema_allows(&mut grammar, &vocab, schema_byte_id(b'{')));
+    assert!(schema_allows(&mut grammar, &vocab, 257));
+    assert!(!schema_allows(&mut grammar, &vocab, SCHEMA_EOS));
+    assert!(!schema_allows(&mut grammar, &vocab, 259));
+    assert!(!schema_allows(&mut grammar, &vocab, schema_byte_id(b'}')));
+
+    schema_feed(&mut grammar, &vocab, &[schema_byte_id(b'{')]);
+    schema_feed(&mut grammar, &vocab, &[260]);
+    schema_feed_bytes(&mut grammar, &vocab, b",\"name\":\"");
+    schema_feed(&mut grammar, &vocab, &[261]);
+    assert!(!schema_allows(&mut grammar, &vocab, schema_byte_id(b'A')));
+    assert!(schema_allows(&mut grammar, &vocab, 262));
+    schema_feed(&mut grammar, &vocab, &[262]);
+    schema_feed_bytes(&mut grammar, &vocab, b"\",\"ok\":true,\"tags\":[2,3]}");
+    assert!(grammar.complete());
+    assert!(schema_allows(&mut grammar, &vocab, SCHEMA_EOS));
+    assert!(!schema_allows(&mut grammar, &vocab, schema_byte_id(b'}')));
+
+    let mut escaped = SchemaGrammar::compile(schema, vocab.clone(), token_id(SCHEMA_EOS))
+        .unwrap_or_else(|error| panic!("schema compile failed: {error}"));
+    schema_feed_bytes(
+        &mut escaped,
+        &vocab,
+        b"{\"id\":0,\"\\u006eame\":\"x\",\"ok\":false}",
+    );
+    assert!(escaped.complete());
+
+    // Declared order rejects emitted duplicate keys, including escaped aliases.
+    let mut duplicate = SchemaGrammar::compile(schema, vocab.clone(), token_id(SCHEMA_EOS))
+        .unwrap_or_else(|error| panic!("schema compile failed: {error}"));
+    schema_feed_bytes(
+        &mut duplicate,
+        &vocab,
+        b"{\"id\":1,\"name\":\"ab\",\"ok\":true,\"",
+    );
+    assert!(!schema_allows(&mut duplicate, &vocab, schema_byte_id(b'i')));
+    assert!(schema_allows(&mut duplicate, &vocab, schema_byte_id(b't')));
+    let mut escaped_duplicate = SchemaGrammar::compile(schema, vocab.clone(), token_id(SCHEMA_EOS))
+        .unwrap_or_else(|error| panic!("schema compile failed: {error}"));
+    schema_feed_bytes(
+        &mut escaped_duplicate,
+        &vocab,
+        b"{\"id\":1,\"name\":\"ab\",\"ok\":true,\"\\u006",
+    );
+    assert!(!schema_allows(
+        &mut escaped_duplicate,
+        &vocab,
+        schema_byte_id(b'9')
+    ));
+    assert!(schema_allows(
+        &mut escaped_duplicate,
+        &vocab,
+        schema_byte_id(b'e')
+    ));
+
+    let mut integer = SchemaGrammar::compile(schema, vocab.clone(), token_id(SCHEMA_EOS))
+        .unwrap_or_else(|error| panic!("schema compile failed: {error}"));
+    schema_feed_bytes(&mut integer, &vocab, b"{\"id\":");
+    let mut negative = integer.clone();
+    schema_feed(&mut negative, &vocab, &[schema_byte_id(b'-')]);
+    assert!(!schema_allows(&mut negative, &vocab, schema_byte_id(b'1')));
+    assert!(schema_allows(&mut negative, &vocab, schema_byte_id(b'0')));
+    schema_feed_bytes(&mut integer, &vocab, b"0");
+    assert!(!schema_allows(&mut integer, &vocab, schema_byte_id(b'1')));
+    assert!(schema_allows(&mut integer, &vocab, schema_byte_id(b',')));
+
+    let number_grammar =
+        SchemaGrammar::compile(br#"{"type":"number"}"#, vocab.clone(), token_id(SCHEMA_EOS))
+            .unwrap_or_else(|error| panic!("schema compile failed: {error}"));
+    let number_gbnf = number_grammar.gbnf();
+    assert!(number_gbnf.starts_with("root ::= r-a\n"));
+    assert!(number_gbnf.contains("done ::= \"\""));
+    assert!(number_gbnf.contains("done | "));
+    assert!(!number_gbnf.contains("\"\" |"));
+
+    let mut exact_bound = SchemaGrammar::compile(
+        br#"{"type":"integer","exclusiveMinimum":9007199254740992.0,"maximum":9007199254740999}"#,
+        vocab.clone(),
+        token_id(SCHEMA_EOS),
+    )
+    .unwrap_or_else(|error| panic!("schema compile failed: {error}"));
+    schema_feed_bytes(&mut exact_bound, &vocab, b"900719925474099");
+    assert!(!schema_allows(
+        &mut exact_bound,
+        &vocab,
+        schema_byte_id(b'2')
+    ));
+    assert!(schema_allows(
+        &mut exact_bound,
+        &vocab,
+        schema_byte_id(b'3')
+    ));
+    let mut exact_const = SchemaGrammar::compile(
+        br#"{"const":0.10000000000000000001}"#,
+        vocab.clone(),
+        token_id(SCHEMA_EOS),
+    )
+    .unwrap_or_else(|error| panic!("schema compile failed: {error}"));
+    schema_feed_bytes(&mut exact_const, &vocab, b"0.10000000000000000001");
+    assert!(exact_const.complete());
+    let mut rounded = SchemaGrammar::compile(
+        br#"{"const":0.10000000000000000001}"#,
+        vocab.clone(),
+        token_id(SCHEMA_EOS),
+    )
+    .unwrap_or_else(|error| panic!("schema compile failed: {error}"));
+    schema_feed_bytes(&mut rounded, &vocab, b"0.1");
+    assert!(!rounded.complete());
+
+    for bad in [
+        br#"{"type":"object","properties":{"a":{"type":"string"},"a":{"type":"string"}}}"#
+            .as_slice(),
+        br#"{"type":"object","properties":{"a":{"type":"string"},"\u0061":{"type":"string"}}}"#
+            .as_slice(),
+        br#"{"type":"string","pattern":"a"}"#.as_slice(),
+        br#"{"type":"object","additionalProperties":true}"#.as_slice(),
+        br#"{"type":"number","minimum":0}"#.as_slice(),
+        br#"{"type":"integer","minimum":5,"maximum":3}"#.as_slice(),
+        br#"{"type":"integer","exclusiveMinimum":170141183460469231731687303715884105727}"#
+            .as_slice(),
+        br#"{"type":"integer","maximum":-170141183460469231731687303715884105728}"#.as_slice(),
+        br#"{"type":"integer","minimum":-170141183460469231731687303715884105727}"#.as_slice(),
+    ] {
+        assert!(SchemaGrammar::compile(bad, vocab.clone(), token_id(SCHEMA_EOS)).is_err());
+    }
+    assert!(SchemaGrammar::compile(schema, vocab.clone(), token_id(vocab.len())).is_err());
 }

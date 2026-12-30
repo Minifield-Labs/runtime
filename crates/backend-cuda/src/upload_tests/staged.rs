@@ -1,4 +1,6 @@
-use crate::{CudaBackend, CudaFence, graph::Fault, upload::STAGING_SLOT_CAPACITY};
+use crate::{
+    CudaBackend, CudaFence, bridge::BufferReleaseFault, graph::Fault, upload::STAGING_SLOT_CAPACITY,
+};
 use minifield_engine_api::{
     AllocationClass, CompletionPoll, DType, ExecutorError, InferenceCompletion, InferenceOps,
     ResourceLimits, ResourceReport, Result, Shape, WeightPiece,
@@ -59,6 +61,41 @@ fn stage_placement_reclaims_device_scratch_without_uncharging_upload_pins() -> R
 
     drop(weight);
     assert_eq!(gpu.resource_report(), baseline);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires real native CUDA device"]
+fn implicit_eviction_failure_precedes_staged_pin_reservations() -> Result<()> {
+    let mut gpu = CudaBackend::new(
+        1,
+        ResourceLimits {
+            max_allocation_bytes: STAGING_SLOT_CAPACITY,
+            max_total_bytes: 2 * STAGING_SLOT_CAPACITY + 512,
+            max_pending_operations: 2,
+        },
+    )?;
+    let shape = Shape::new(&[1])?;
+    let first = gpu.allocate_f32_uninit(shape, AllocationClass::Scratch)?;
+    let second = gpu.allocate_f32_uninit(shape, AllocationClass::Scratch)?;
+    drop((first, second));
+    let held = gpu.resource_report();
+    gpu.device
+        .raw
+        .fail_buffer_release_after(0, BufferReleaseFault::Free);
+    assert_eq!(
+        gpu.begin_weight_upload(shape, DType::F32).err(),
+        Some(ExecutorError::BackendFailure(
+            "CUDA idle scratch free failed"
+        ))
+    );
+    assert_eq!(gpu.resource_report(), held);
+    assert_eq!(
+        gpu.admission_report(),
+        Err(ExecutorError::BackendFailure(
+            "CUDA context has unconfirmed frees"
+        ))
+    );
     Ok(())
 }
 

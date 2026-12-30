@@ -181,6 +181,13 @@ impl CudaBackend {
         if needed > limits.max_total_bytes {
             return Ok(None);
         }
+        // Evict before acquiring either pin. Both cached pins, if present,
+        // will transfer their existing charges to this transaction. With
+        // no intervening reap, its later allocations cannot require eviction.
+        self.device.pool.borrow_mut().evict_to_fit(
+            limits.max_total_bytes - needed + idle as u64 * STAGING_SLOT_CAPACITY,
+            true,
+        )?;
         let first_pin = self.device.acquire_upload_pin()?;
         let second_pin = match self.device.acquire_upload_pin() {
             Ok(pin) => pin,

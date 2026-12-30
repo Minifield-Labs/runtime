@@ -140,10 +140,12 @@ Both endpoints belong to the same authenticated inventory as the root.
 The planner includes their weights, histories and workspace on the device
 that uses them. It distinguishes driver capacity from host staging. Under
 driver-memory pressure, CUDA reclaims only idle device scratch, not pinned
-host storage, and checks driver free memory again. Only confirmed frees
-recover accounted bytes. An unconfirmed reclaim fails the paired admission,
-keeps the unreleased storage charged and prevents further admissions on
-that CUDA context until teardown. An impossible placement fails before any
+host storage, and checks driver free memory again. The aggregate byte budget
+can also evict idle storage at allocation time. In either case CUDA credits
+device scratch only after a confirmed free. If a device free can't be
+confirmed, the request fails without charging the proposed allocation.
+Unreleased device scratch stays charged and further admissions on that
+context are blocked until teardown. An impossible placement fails before any
 payload upload. With synthesis, the model stays private until prompt
 preparation finishes under the same two-device reservation.
 

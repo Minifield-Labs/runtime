@@ -163,8 +163,8 @@ impl Accounting {
         pool: &mut ScratchPool,
         limits: ResourceLimits,
     ) -> Result<u64> {
-        // Check the entire request against non-evictable storage first. A
-        // rejected multi-buffer reservation must not even disturb idle scratch.
+        // Check the entire request against non-evictable storage before
+        // evicting idle scratch. A failed eviction does not reserve new bytes.
         let live = self.report.total_owned_bytes()?;
         let mut total = live;
         for &bytes in sizes {
@@ -174,7 +174,7 @@ impl Accounting {
                 .ok_or(ExecutorError::Overflow("CUDA resource total overflows"))?;
         }
         let reserved = total - live;
-        pool.evict_to_fit(limits.max_total_bytes - total);
+        pool.evict_to_fit(limits.max_total_bytes - total, false)?;
         let physical = total
             .checked_add(pool.total_bytes)
             .ok_or(ExecutorError::Overflow("CUDA resource total overflows"))?;
@@ -296,40 +296,47 @@ impl ScratchPool {
         self.upload_pins -= count;
     }
 
+    fn release_device_block(&mut self) -> Result<bool> {
+        let Some(mut entry) = self.buckets.last_entry() else {
+            return Ok(false);
+        };
+        let bytes = *entry.key();
+        let blocks = entry.get_mut();
+        let last = blocks.len() - 1;
+        // Leave the failed block charged and owned by the now-quarantined
+        // context. Once a free succeeds, Buffer::drop won't free it again.
+        blocks[last].free_idle_scratch()?;
+        blocks.pop();
+        self.total_bytes -= bytes;
+        if blocks.is_empty() {
+            entry.remove();
+        }
+        Ok(true)
+    }
+
     fn release_idle_device_blocks(&mut self) -> Result<bool> {
         let mut released = false;
-        while let Some(mut entry) = self.buckets.last_entry() {
-            let bytes = *entry.key();
-            let blocks = entry.get_mut();
-            let last = blocks.len() - 1;
-            // Leave the failed block charged and owned by the now-quarantined
-            // context. Once a free succeeds, Buffer::drop won't free it again.
-            blocks[last].free_idle_scratch()?;
-            blocks.pop();
-            self.total_bytes -= bytes;
+        while self.release_device_block()? {
             released = true;
-            if blocks.is_empty() {
-                entry.remove();
-            }
         }
         Ok(released)
     }
 
-    fn evict_to_fit(&mut self, available: u64) {
+    fn evict_to_fit(&mut self, available: u64, keep_upload_pins: bool) -> Result<()> {
         if self.total_bytes > available {
             self.take_readback();
         }
         while self.total_bytes > available {
-            if let Some(pinned) = self.take_upload() {
+            if !keep_upload_pins && let Some(pinned) = self.take_upload() {
                 drop(pinned);
                 self.note_upload_pin_dropped();
                 continue;
             }
-            let Some((&size, _)) = self.buckets.last_key_value() else {
+            if !self.release_device_block()? {
                 break;
-            };
-            drop(self.take(size));
+            }
         }
+        Ok(())
     }
 }
 
@@ -511,8 +518,9 @@ impl Device {
             .map_err(|_| ExecutorError::ResourceLimit("CUDA allocation exceeds address space"))?;
         let length = usize::try_from(bytes.max(4))
             .map_err(|_| ExecutorError::ResourceLimit("CUDA allocation exceeds address space"))?;
+        let mut pool = self.pool.borrow_mut();
         let pooled = if bucket == Bucket::Classified(AllocationClass::Scratch) {
-            self.pool.borrow_mut().take(requested)
+            pool.take(requested)
         } else {
             None
         };
@@ -522,12 +530,19 @@ impl Device {
         } else {
             requested
         };
-        self.accounting.borrow_mut().reserve_buffers(
+        let reservation = self.accounting.borrow_mut().reserve_buffers(
             bucket,
             &[physical],
-            &mut self.pool.borrow_mut(),
+            &mut pool,
             self.limits,
-        )?;
+        );
+        if let Err(error) = reservation {
+            if let Some(buf) = pooled {
+                pool.put(buf, physical);
+            }
+            return Err(error);
+        }
+        drop(pool);
 
         let reused = pooled.is_some();
         let raw = if let Some(buf) = pooled {
@@ -601,12 +616,22 @@ impl Device {
             None
         };
         let capacity = cached.as_ref().map_or(required, |(n, _)| *n);
-        let reserved = accounting.reserve_buffers(
+        let reservation = accounting.reserve_buffers(
             Bucket::Pending,
             &[capacity, result_bytes],
             &mut pool,
             self.limits,
-        )?;
+        );
+        let reserved = match reservation {
+            Ok(reserved) => reserved,
+            Err(error) => {
+                if let Some((capacity, pinned)) = cached {
+                    let epoch = pool.readback_epoch;
+                    pool.put_readback(epoch, capacity, pinned);
+                }
+                return Err(error);
+            }
+        };
         drop(accounting);
         let charge = PendingCharge {
             reserved,
@@ -1444,6 +1469,119 @@ mod readback_tests {
             .fail_buffer_release_after(0, BufferReleaseFault::Free);
         drop(slot);
         assert_eq!(backend.resource_report(), held);
+        assert_reclaim_quarantine(&mut backend, shape, held);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires real native CUDA device"]
+    fn implicit_eviction_refunds_only_confirmed_device_blocks() -> Result<()> {
+        let limits = ResourceLimits {
+            max_allocation_bytes: 4096,
+            max_total_bytes: 4096,
+            max_pending_operations: 1,
+        };
+        let shape = Shape::new(&[1])?;
+        for fault in [None, Some(BufferReleaseFault::Free)] {
+            let mut backend = CudaBackend::new(1, limits)?;
+            let _kept = backend.upload_f32_classified(shape, &[2.0], AllocationClass::Weight)?;
+            let first = backend.allocate_f32_uninit(shape, AllocationClass::Scratch)?;
+            let second = backend.allocate_f32_uninit(shape, AllocationClass::Scratch)?;
+            let third = backend.allocate_f32_uninit(shape, AllocationClass::Scratch)?;
+            drop((first, second, third));
+            let mut held = backend.resource_report();
+            let bucket_bytes = held.scratch_bytes / 3;
+            let bytes = limits.max_total_bytes - held.resident_weight_bytes - bucket_bytes;
+            let sized = Shape::new(&[bytes])?;
+            if let Some(fault) = fault {
+                let peak = backend.peak_accounted_bytes()?;
+                backend.device.raw.fail_buffer_release_after(1, fault);
+                assert_eq!(
+                    backend.begin_weight(sized, DType::U8).err(),
+                    Some(ExecutorError::BackendFailure(
+                        "CUDA idle scratch free failed"
+                    ))
+                );
+                held.scratch_bytes -= bucket_bytes;
+                assert_reclaim_quarantine(&mut backend, shape, held);
+                assert_eq!(backend.peak_accounted_bytes()?, peak);
+            } else {
+                let writer = backend.begin_weight(sized, DType::U8)?;
+                held.scratch_bytes = bucket_bytes;
+                held.resident_weight_bytes += bytes;
+                assert_eq!(backend.resource_report(), held);
+                let reused = backend.allocate_f32_uninit(shape, AllocationClass::Scratch)?;
+                assert_eq!(backend.resource_report(), held);
+                drop((writer, reused));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires real native CUDA device"]
+    fn implicit_eviction_failure_preserves_cached_readback_pin() -> Result<()> {
+        let mut backend = CudaBackend::new(1, RECLAIM_LIMITS)?;
+        let shape = Shape::new(&[4])?;
+        let source = backend.upload_f32_classified(shape, &[2.0; 4], AllocationClass::Weight)?;
+        let mut read = backend.read_f32_async(&source)?;
+        reap_all(&backend);
+        assert_eq!(read.poll_step(), CompletionPoll::Ready(Ok(vec![2.0; 4])));
+        assert_eq!(backend.resource_report().scratch_bytes, 16);
+        drop(backend.allocate_f32_uninit(shape, AllocationClass::Scratch)?);
+        let budget =
+            RECLAIM_LIMITS.max_total_bytes - backend.resource_report().total_owned_bytes()?;
+        let first = backend.begin_weight(Shape::new(&[budget / 2])?, DType::U8)?;
+        let second = backend.begin_weight(Shape::new(&[budget - budget / 2])?, DType::U8)?;
+        let held = backend.resource_report();
+        assert_eq!(held.total_owned_bytes()?, RECLAIM_LIMITS.max_total_bytes);
+        backend
+            .device
+            .raw
+            .fail_buffer_release_after(0, BufferReleaseFault::Free);
+        assert_eq!(
+            backend.read_f32_async(&source).err(),
+            Some(ExecutorError::BackendFailure(
+                "CUDA idle scratch free failed"
+            ))
+        );
+        assert_reclaim_quarantine(&mut backend, shape, held);
+        drop((first, second));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires real native CUDA device"]
+    fn implicit_eviction_failure_precedes_kv_growth() -> Result<()> {
+        let layout = KvLayout::new(64, 1, 1, 64)?;
+        let mut backend = CudaBackend::new(
+            1,
+            ResourceLimits {
+                max_total_bytes: layout.capacity_bytes() + 8,
+                ..RECLAIM_LIMITS
+            },
+        )?;
+        let shape = Shape::new(&[1])?;
+        drop(backend.allocate_f32_uninit(shape, AllocationClass::Scratch)?);
+        let slot = backend.reserve_static_kv(
+            layout,
+            KvOptions {
+                precision: KvPrecision::Int8G64,
+                free_vram_reserve_bytes: 0,
+            },
+        )?;
+        let held = backend.resource_report();
+        backend
+            .device
+            .raw
+            .fail_buffer_release_after(0, BufferReleaseFault::Free);
+        assert_eq!(
+            backend.resize_kv(&slot, 1),
+            Err(ExecutorError::BackendFailure(
+                "CUDA idle scratch free failed"
+            ))
+        );
+        assert_eq!(slot.backed_rows(), 0);
         assert_reclaim_quarantine(&mut backend, shape, held);
         Ok(())
     }

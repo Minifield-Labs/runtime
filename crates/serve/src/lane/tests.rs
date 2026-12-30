@@ -54,6 +54,7 @@ impl Bundle {
 fn source(path: PathBuf) -> wire::LoadSource {
     wire::LoadSource {
         path,
+        placement: None,
         companion: None,
         companion_config: None,
         repack_int8: None,
@@ -98,7 +99,7 @@ impl Client {
 
     fn on(device: Device, owner: u64, budget: u64) -> io::Result<Self> {
         let (events, rx) = sync_channel(0);
-        let (tx, worker) = spawn(device, owner, budget, Arc::default(), events)?;
+        let (tx, worker) = spawn(device, owner, budget, None, Arc::default(), events)?;
         Ok(Self {
             device,
             tx,
@@ -354,6 +355,15 @@ fn rejected_sources_release_the_candidate_and_leave_open_sessions_intact() -> io
         directory.repack_int8 = Some(repack);
         reject(&mut client, directory, Fault::InvalidRequest);
     }
+    // A valid directory must not fall back to a single backend when placement
+    // was requested, even if it would fit on this device.
+    let mut placed = source(bundle.0.clone());
+    placed.placement = Some(wire::Placement {
+        continuation_device: Device::Cuda(1),
+        max_tokens: 8,
+    });
+    reject(&mut client, placed, Fault::InvalidRequest);
+
     let mut directory = source(bundle.0.clone());
     directory.companion = Some(bundle.0.join("missing"));
     reject(&mut client, directory, Fault::InvalidRequest);

@@ -86,13 +86,15 @@ changes scores. Measure load, encoding, prompt and steady-state decoding separat
 
 ## Unix server gate
 
-Review the [socket protocol](serve-protocol.md) against the [version 1 schema](serve-v1.schema.json), including header offsets, lengths, flags, operation tags and payloads. Independently compare the exact schema bytes' SHA-256 with the reviewed literal in `crates/serve/tests/protocol.rs`; don't refresh the pin to clear a failure. Check that optional GGUF fields leave existing v1 requests valid without changing framing. An incompatible change needs a new version and a separate pin. The server schema is outside `contracts/`; don't change the existing contract lock for it.
+Review the [socket protocol](serve-protocol.md) against the [version 1](serve-v1.schema.json) and [version 2](serve-v2.schema.json) schemas, including header offsets, lengths, flags, operation tags and payloads. Independently compare each schema's exact UTF-8 bytes' SHA-256 with its reviewed literal in `crates/serve/tests/protocol.rs`; don't refresh a pin to clear a failure. Keep v1 bytes and framing unchanged. An incompatible change needs a new version and a separate pin. The server schemas are outside `contracts/`; don't change the existing contract lock for them.
 
 On Unix, run the server tests and feature checks in addition to `ci` and `wasm`:
 
 ```sh
 python3 scripts/check_repository.py
 uv run --locked --project tools/qualification python -c 'import json,jsonschema; jsonschema.Draft202012Validator.check_schema(json.load(open("docs/serve-v1.schema.json")))'
+uv run --locked --project tools/qualification python -c 'import json,jsonschema; jsonschema.Draft202012Validator.check_schema(json.load(open("docs/serve-v2.schema.json")))'
+cargo +1.89.0 test --locked -p minifield-serve --test protocol --test socket
 cargo +1.89.0 test --locked -p minifield-serve
 cargo +1.89.0 check --locked -p minifield-serve --all-features --all-targets
 cargo +1.89.0 check --locked -p minifield-serve --features wgpu
@@ -123,6 +125,25 @@ MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-serve --feature
 Record the OS, adapter, CUDA ordinal where applicable, actual device assignment, comparison with CPU, and nonzero test count for each gate. Require simultaneous CPU and selected-device execution without substitution. Report unavailable devices separately; compiling a feature on another OS doesn't qualify it.
 
 On Metal, require both evaluation and serving to leave the supplied kernel cache path untouched. For CUDA cache changes, also [qualify cross-process PTX reuse](../crates/evaluation-host/README.md#qualify-cuda-cross-process-reuse).
+
+### Current scores and paired placement
+
+On CPU, check both protocol versions on separate connections and reject switching versions on a live connection. In v2, read current logits twice without `max_steps` or `sampling`. Require identical scores, then prefill a different token from the greedy winner and compare the next scores with explicit replay. Check that v1 still requires `max_steps` and advances. Include zero-credit parking and cancellation.
+
+Run these startup and CLI checks without hardware. Then run both ignored targets on Linux with two available CUDA devices, separately from the single-card gates above. Require nonzero case counts for each command.
+
+```sh
+cargo +1.89.0 test --locked -p minifield-serve --bin minifield-serve cuda_pair
+cargo +1.89.0 test --locked -p minifield-infer --test prediction placement
+# Linux with two CUDA devices
+cargo +1.89.0 test --locked -p minifield-serve --features cuda --bin minifield-serve cuda_pair
+MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-serve --features cuda --test placement -- --ignored --test-threads=1
+MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-infer --features cuda --test placement -- --ignored --test-threads=1
+```
+
+For a release comparison, run the [paired CLI](../README.md#run-a-prediction) first. Wait for exit and release of both devices before starting the [paired server](../README.md#two-cuda-devices-and-current-scores). Use identical files, context, budgets and numeric inputs. Match `config_sha256` and `asset_sha256` in v2 `Inspect` to the files. Record requested and actual ordinals, driver, cut, contiguous layer ranges, per-device weight and peak charges, pending work, free memory and process peak RSS. Don't sum independent historical peaks. Compare full finite scores with the same-weight reference and require exact token IDs, including the next step after restore and fork.
+
+Reject a single-device load on either member, reversed request order and an insufficient continuation budget. Require no candidate in `Inspect` before joint success, successful retry after rejection and independent progress on another configured device. Check credit stalls, cancellation and replay. After closing and unloading, wait for retirement on both devices and distinguish retained pools from live model or session charges. Repeat the load to check recovery.
 
 ### Independent decode rows
 

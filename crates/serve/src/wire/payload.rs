@@ -1,6 +1,9 @@
 //! Closed JSON object shapes and the lossless conversion to and from session types.
 
-use super::{Device, Fault, LoadSource, MAX_PAYLOAD, MAX_TOKENS, Op, Priority, SCORE_BYTES};
+use super::{
+    Device, Fault, LoadSource, MAX_PAYLOAD, MAX_TOKENS, Op, Placement, Priority, SCORE_BYTES,
+    Version,
+};
 use minifield_engine_api::EncoderSegments;
 use minifield_executor_core::{
     EncoderInput, KvPrecision, PointerAnswer, PointerOutput, PointerQuestion, PointerQuestionKind,
@@ -63,6 +66,10 @@ struct Load {
     model_id: String,
     path: String,
     device: String,
+    #[serde(default, deserialize_with = "present")]
+    continuation_device: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    max_tokens: Option<NonZeroU64>,
     #[serde(default, deserialize_with = "present")]
     companion: Option<String>,
     #[serde(default, deserialize_with = "present")]
@@ -143,41 +150,69 @@ fn identifier(id: String) -> Result<String, Fault> {
     }
 }
 
-pub(super) fn decode(op: u8, body: &[u8]) -> Result<Op, Fault> {
-    match op {
-        1 => {
-            let load: Load = object(body)?;
-            if load.companion_config.is_some() && load.companion.is_none() {
-                return Err(Fault::InvalidRequest);
-            }
-            let device = load.device.parse()?;
-            let kv_precision = match load.kv_precision.as_deref() {
-                None => None,
-                Some("f32") => Some(KvPrecision::F32),
-                Some("int8_g64") => Some(KvPrecision::Int8G64),
-                Some(_) => return Err(Fault::InvalidRequest),
-            };
-            if load.free_vram_reserve_bytes.is_some()
-                && !matches!(
-                    (device, kv_precision),
-                    (Device::Cuda(_), Some(KvPrecision::Int8G64))
-                )
-            {
-                return Err(Fault::InvalidRequest);
-            }
-            Ok(Op::Load {
-                model_id: identifier(load.model_id)?,
-                source: LoadSource {
-                    path: source_path(load.path)?,
-                    companion: load.companion.map(source_path).transpose()?,
-                    companion_config: load.companion_config.map(source_path).transpose()?,
-                    repack_int8: load.repack_int8,
-                    kv_precision,
-                    free_vram_reserve_bytes: load.free_vram_reserve_bytes,
-                },
-                device,
-            })
+impl Load {
+    fn into_op(self, version: Version) -> Result<Op, Fault> {
+        if self.companion_config.is_some() && self.companion.is_none() {
+            return Err(Fault::InvalidRequest);
         }
+        let device = self.device.parse()?;
+        let kv_precision = match self.kv_precision.as_deref() {
+            None => None,
+            Some("f32") => Some(KvPrecision::F32),
+            Some("int8_g64") => Some(KvPrecision::Int8G64),
+            Some(_) => return Err(Fault::InvalidRequest),
+        };
+        let placement = match (self.continuation_device, self.max_tokens) {
+            (None, None) => {
+                if self.free_vram_reserve_bytes.is_some()
+                    && !matches!(
+                        (device, kv_precision),
+                        (Device::Cuda(_), Some(KvPrecision::Int8G64))
+                    )
+                {
+                    return Err(Fault::InvalidRequest);
+                }
+                None
+            }
+            (Some(next), Some(limit)) if version == Version::V2 => {
+                let continuation_device = next.parse()?;
+                if !matches!(
+                    (device, continuation_device),
+                    (Device::Cuda(_), Device::Cuda(_))
+                ) || device == continuation_device
+                    || limit.get() > MAX_TOKENS
+                    || self.companion.is_some()
+                    || self.repack_int8.is_some()
+                    || kv_precision == Some(KvPrecision::Int8G64)
+                {
+                    return Err(Fault::InvalidRequest);
+                }
+                Some(Placement {
+                    continuation_device,
+                    max_tokens: limit.get(),
+                })
+            }
+            _ => return Err(Fault::InvalidRequest),
+        };
+        Ok(Op::Load {
+            model_id: identifier(self.model_id)?,
+            source: LoadSource {
+                path: source_path(self.path)?,
+                companion: self.companion.map(source_path).transpose()?,
+                companion_config: self.companion_config.map(source_path).transpose()?,
+                repack_int8: self.repack_int8,
+                kv_precision,
+                free_vram_reserve_bytes: self.free_vram_reserve_bytes,
+                placement,
+            },
+            device,
+        })
+    }
+}
+
+pub(super) fn decode(version: Version, op: u8, body: &[u8]) -> Result<Op, Fault> {
+    match op {
+        1 => object::<Load>(body)?.into_op(version),
         2 => Ok(Op::Unload {
             model_id: identifier(object::<Unload>(body)?.model_id)?,
         }),
@@ -195,7 +230,7 @@ pub(super) fn decode(op: u8, body: &[u8]) -> Result<Op, Fault> {
                 serde_json::from_slice(body).map_err(|_| Fault::InvalidRequest)?;
             prefill.into_input().map(Op::Prefill)
         }
-        6 => object::<Generate>(body)?.into_op(),
+        6 => object::<Generate>(body)?.into_op(version),
         7 => object::<Empty>(body).map(|_| Op::Snapshot),
         8 => Ok(Op::Restore {
             snapshot_id: object::<Restore>(body)?.snapshot_id.get(),
@@ -488,7 +523,7 @@ fn default_penalty() -> f32 {
 }
 
 impl Generate {
-    fn into_op(self) -> Result<Op, Fault> {
+    fn into_op(self, version: Version) -> Result<Op, Fault> {
         let priority = match self.priority.as_str() {
             "Live" => Priority::Live,
             "Speculative" => Priority::Speculative,
@@ -499,7 +534,7 @@ impl Generate {
         let advance = max_steps.is_some();
         let output = match self.output.as_str() {
             "tokens" if advance => OutputKind::Tokens,
-            "logits" if advance => OutputKind::Logits,
+            "logits" if advance || version == Version::V2 => OutputKind::Logits,
             "codes" if advance => OutputKind::Codes,
             "classes" if !advance => OutputKind::Classes,
             "pointers" if !advance => OutputKind::Pointers,
@@ -535,6 +570,12 @@ impl Generate {
             }
         } else {
             Sampling::default()
+        };
+        // The session API bounds even a nonadvancing score read to one row.
+        let max_steps = if output == OutputKind::Logits && !advance {
+            Some(1)
+        } else {
+            max_steps
         };
         Ok(Op::Generate {
             params: GenerateParams {

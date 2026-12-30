@@ -460,6 +460,126 @@ fn framing_rejections_preserve_alignment_and_fatal_errors_close_only_the_offende
 }
 
 #[test]
+fn numeric_stream_placement_binds_versions_and_rejects_invalid_loads() -> Result {
+    let (server, mut legacy) = cpu()?;
+    for (bound, next) in [(1, 2), (2, 1), (2, 99)] {
+        let mut client = server.connect()?;
+        client.version = bound;
+        client.inspect()?;
+        let mut raw = header(INSPECT, 5, 0, 2);
+        raw[4] = next;
+        client.io.write_all(&raw)?;
+        client.read()?.error(INSPECT, 5, 0, "unsupported_version");
+        assert_eq!(client.io.read(&mut [0])?, 0);
+    }
+
+    let mut client = server.connect()?;
+    client.version = 2;
+    let pair = json!({
+        "model_id":"a", "path":server.path("absent"), "device":"cuda:0",
+        "continuation_device":"cuda:1", "max_tokens":64
+    });
+    legacy.reject(LOAD, 0, &pair, "invalid_request")?;
+    client.reject(LOAD, 0, &pair, "unsupported")?;
+    for (field, value) in [
+        ("continuation_device", json!("cuda:00")),
+        ("continuation_device", json!(null)),
+        ("device", json!("cpu")),
+        ("max_tokens", json!(0)),
+        ("max_tokens", json!(131_073)),
+        ("max_tokens", json!(1.5)),
+        ("companion", json!("other")),
+        ("repack_int8", json!(false)),
+        ("kv_precision", json!("int8_g64")),
+    ] {
+        let mut invalid = pair.clone();
+        invalid[field] = value;
+        client.reject(LOAD, 0, &invalid, "invalid_request")?;
+    }
+    for missing in ["max_tokens", "continuation_device"] {
+        let mut invalid = pair.clone();
+        invalid.as_object_mut().ok_or("load")?.remove(missing);
+        client.reject(LOAD, 0, &invalid, "invalid_request")?;
+    }
+
+    let report = client.inspect()?;
+    assert_eq!(report["models"], json!([]));
+    let stats = device(&report, "cpu")?;
+    assert_eq!(stats["limit_bytes"], CPU_BYTES);
+    assert_eq!(stats["available"], true);
+    assert_eq!(stats["pending_operations"], 0);
+    assert_eq!(stats["resident_bytes"], 0);
+    assert_eq!(
+        legacy.inspect()?["devices"],
+        json!([{"device":"cpu","resident_bytes":0,"peak_bytes":0}])
+    );
+    Ok(())
+}
+
+#[test]
+fn numeric_stream_current_scores_allow_one_explicit_choice_at_the_context_limit() -> Result {
+    let (server, mut legacy) = loaded()?;
+    let old = legacy.start("a")?;
+    legacy.reject(GENERATE, old, &single("logits"), "invalid_request")?;
+    let greedy = legacy.scores(old, 2)?;
+    let mut client = server.connect()?;
+    client.version = 2;
+    let session = client.open_with("a", &json!({"max_tokens":PROMPT.len()+1}))?;
+    client.prefill(session, &json!({"tokens":PROMPT}))?;
+    let snapshot = client.snapshot(session)?;
+    for (field, value) in [
+        ("sampling", json!({})),
+        ("finish", json!(false)),
+        ("max_steps", json!(null)),
+        ("max_steps", json!(0)),
+    ] {
+        let mut invalid = single("logits");
+        invalid[field] = value;
+        client.reject(GENERATE, session, &invalid, "invalid_request")?;
+    }
+    let out_of_range = [1e80_f64; WIDTH];
+    let overflow = json!({"embeddings":[out_of_range]});
+    client.reject(PREFILL, session, &overflow, "invalid_request")?;
+    let duplicate = br#"{"output":"logits","priority":"Live","credits":1,"credits":0}"#;
+    let mut raw = header(GENERATE, 1, session, u32::try_from(duplicate.len())?);
+    raw[4] = 2;
+    client.io.write_all(&raw)?;
+    client.io.write_all(duplicate)?;
+    client
+        .read()?
+        .error(GENERATE, 1, session, "invalid_request");
+
+    let mut request = single("logits");
+    request["credits"] = json!(0);
+    let parked = Stream {
+        id: client.send(GENERATE, session, &request)?,
+        session,
+        steps: 1,
+    };
+    client.inspect()?;
+    client.cancel(parked)?;
+    let resumed = Stream {
+        id: client.send(GENERATE, session, &request)?,
+        ..parked
+    };
+    same_bits(&client.release(&[resumed])?[0].1, &greedy[0]);
+    same_bits(&logits(client.one(session, "logits")?)?, &greedy[0]);
+
+    let forced = (argmax(&greedy[0])? + 1) % u32::try_from(VOCAB)?;
+    let mut explicit = PROMPT.to_vec();
+    explicit.push(forced);
+    let expected = Cpu::read(&server.path("a"))?.scores(InputChunk::Tokens(explicit), 1)?;
+    assert_ne!(expected[0], greedy[1]);
+    client.prefill(session, &json!({"tokens":[forced]}))?;
+    same_bits(&logits(client.one(session, "logits")?)?, &expected[0]);
+    client.restore(session, snapshot)?;
+    same_bits(&client.scores(session, 1)?[0], &greedy[0]);
+    same_bits(&logits(client.one(session, "logits")?)?, &greedy[1]);
+    client.close(session)?;
+    legacy.close(old)
+}
+
+#[test]
 fn duplicate_id_after_a_chunk_is_fatal_only_to_the_active_connection() -> Result {
     let (server, mut peer) = loaded()?;
     let mut client = server.connect()?;
@@ -885,6 +1005,11 @@ fn single_frame_inspect_reserves_aggregate_space_and_rolls_back_rejected_load() 
         number(&model(&recovered, &second)?["resident_bytes"])?,
         original
     );
+    let mut v2 = server.connect()?;
+    v2.version = 2;
+    let report = v2.inspect()?;
+    assert_eq!(report["models"], recovered["models"]);
+    assert_eq!(device(&report, "cpu")?["resident_weight_bytes"], original);
     Ok(())
 }
 

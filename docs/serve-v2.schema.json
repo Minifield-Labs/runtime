@@ -1,0 +1,373 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:minifield:serve:2",
+  "title": "MFRT v2 decoded frame",
+  "description": "The binary decoder checks magic, byte length, UTF-8, duplicate keys and numeric representations before validating this envelope. Payload is the decoded object, not a JSON string.",
+  "x-framing": {
+    "magic": "MFRT",
+    "version": 2,
+    "byte_order": "little",
+    "format": "<4sBBHQQI",
+    "header_bytes": 28,
+    "max_payload_bytes": 16777216,
+    "payload_encoding": "UTF-8 JSON object",
+    "flags": { "request": 0, "success": 1, "chunk": 2, "error": 5 },
+    "fields": {
+      "magic": { "offset": 0, "width": 4 },
+      "version": { "offset": 4, "width": 1 },
+      "op": { "offset": 5, "width": 1 },
+      "flags": { "offset": 6, "width": 2 },
+      "request_id": { "offset": 8, "width": 8 },
+      "session_id": { "offset": 16, "width": 8 },
+      "payload_len": { "offset": 24, "width": 4 }
+    }
+  },
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "op", "flags", "request_id", "session_id", "payload"],
+  "properties": {
+    "version": { "const": 2 },
+    "op": { "type": "integer", "minimum": 0, "maximum": 255 },
+    "flags": { "enum": [0, 1, 2, 5] },
+    "request_id": { "$ref": "#/$defs/u64" },
+    "session_id": { "$ref": "#/$defs/u64" },
+    "payload": { "type": "object" }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/request" },
+    { "$ref": "#/$defs/success" },
+    { "$ref": "#/$defs/chunk" },
+    { "$ref": "#/$defs/error" }
+  ],
+  "$defs": {
+    "request": {
+      "properties": { "flags": { "const": 0 }, "request_id": { "$ref": "#/$defs/id" } },
+      "oneOf": [
+        { "title": "Load", "properties": { "op": { "const": 1 }, "session_id": { "const": 0 }, "payload": { "$ref": "#/$defs/load" } } },
+        { "title": "Unload", "properties": { "op": { "const": 2 }, "session_id": { "const": 0 }, "payload": { "$ref": "#/$defs/unload" } } },
+        { "title": "Inspect", "properties": { "op": { "const": 3 }, "session_id": { "const": 0 }, "payload": { "$ref": "#/$defs/empty" } } },
+        { "title": "Open", "properties": { "op": { "const": 4 }, "session_id": { "const": 0 }, "payload": { "$ref": "#/$defs/open" } } },
+        { "title": "Prefill", "properties": { "op": { "const": 5 }, "session_id": { "$ref": "#/$defs/id" }, "payload": { "$ref": "#/$defs/prefill" } } },
+        { "title": "Generate", "properties": { "op": { "const": 6 }, "session_id": { "$ref": "#/$defs/id" }, "payload": { "$ref": "#/$defs/generate" } } },
+        { "title": "Snapshot", "properties": { "op": { "const": 7 }, "session_id": { "$ref": "#/$defs/id" }, "payload": { "$ref": "#/$defs/empty" } } },
+        { "title": "Restore", "properties": { "op": { "const": 8 }, "session_id": { "$ref": "#/$defs/id" }, "payload": { "$ref": "#/$defs/snapshot" } } },
+        { "title": "Cancel", "properties": { "op": { "const": 9 }, "session_id": { "const": 0 }, "payload": { "$ref": "#/$defs/cancel" } } },
+        { "title": "Close", "properties": { "op": { "const": 10 }, "session_id": { "$ref": "#/$defs/id" }, "payload": { "$ref": "#/$defs/empty" } } },
+        { "title": "Credit", "properties": { "op": { "const": 11 }, "session_id": { "const": 0 }, "payload": { "$ref": "#/$defs/credit" } } },
+        { "title": "Fork", "properties": { "op": { "const": 12 }, "session_id": { "$ref": "#/$defs/id" }, "payload": { "$ref": "#/$defs/fork" } } }
+      ]
+    },
+    "success": {
+      "properties": { "flags": { "const": 1 }, "request_id": { "$ref": "#/$defs/id" } },
+      "oneOf": [
+        { "properties": { "op": { "enum": [1, 2, 9, 11] }, "session_id": { "const": 0 }, "payload": { "$ref": "#/$defs/empty" } } },
+        { "properties": { "op": { "const": 3 }, "session_id": { "const": 0 }, "payload": { "$ref": "#/$defs/inspection" } } },
+        { "properties": { "op": { "enum": [4, 5, 6, 8, 10, 12] }, "session_id": { "$ref": "#/$defs/id" }, "payload": { "$ref": "#/$defs/empty" } } },
+        { "properties": { "op": { "const": 7 }, "session_id": { "$ref": "#/$defs/id" }, "payload": { "$ref": "#/$defs/snapshot" } } }
+      ]
+    },
+    "chunk": {
+      "properties": {
+        "flags": { "const": 2 }, "op": { "const": 6 },
+        "request_id": { "$ref": "#/$defs/id" }, "session_id": { "$ref": "#/$defs/id" },
+        "payload": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "token": { "$ref": "#/$defs/u32" },
+            "logits": { "$ref": "#/$defs/scores" },
+            "classes": { "$ref": "#/$defs/scores" },
+            "pointers": { "$ref": "#/$defs/pointerOutput" },
+            "codes": { "$ref": "#/$defs/indices" },
+            "pcm": { "type": "array", "minItems": 1, "items": { "type": "integer", "minimum": -32768, "maximum": 32767 } },
+            "sample_rate": { "$ref": "#/$defs/positive32" }
+          },
+          "oneOf": [
+            { "required": ["token"] }, { "required": ["logits"] }, { "required": ["classes"] },
+            { "required": ["pointers"] }, { "required": ["codes"] }, { "required": ["pcm", "sample_rate"] }
+          ],
+          "dependentRequired": { "pcm": ["sample_rate"], "sample_rate": ["pcm"] }
+        }
+      }
+    },
+    "error": {
+      "description": "The op and IDs are echoed even for an invalid request header.",
+      "properties": {
+        "flags": { "const": 5 },
+        "payload": {
+          "type": "object", "additionalProperties": false, "required": ["code"],
+          "properties": {
+            "code": { "enum": ["unsupported_version", "invalid_request", "resource_limit", "not_found", "already_exists", "busy", "unsupported", "cancelled", "backend_failure"] }
+          }
+        }
+      }
+    },
+    "u64": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+    "id": { "$ref": "#/$defs/u64", "minimum": 1 },
+    "u32": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+    "positive32": { "$ref": "#/$defs/u32", "minimum": 1 },
+    "f32": { "type": "number", "minimum": -3.4028235e38, "maximum": 3.4028235e38 },
+    "probability": { "type": "number", "minimum": 0, "maximum": 1 },
+    "probabilities": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/probability" } },
+    "scores": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/f32" } },
+    "indices": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/u32" } },
+    "empty": { "type": "object", "maxProperties": 0 },
+    "modelId": { "type": "string", "minLength": 1 },
+    "device": {
+      "type": "string",
+      "description": "CUDA has a decimal u32 ordinal. Leading zeroes are accepted in requests only.",
+      "pattern": "^(cpu|metal|wgpu|cuda:0*([0-9]{1,9}|[1-3][0-9]{9}|4[01][0-9]{8}|42[0-8][0-9]{7}|429[0-3][0-9]{6}|4294[0-8][0-9]{5}|42949[0-5][0-9]{4}|429496[0-6][0-9]{3}|4294967[01][0-9]{2}|42949672[0-8][0-9]|429496729[0-5]))$"
+    },
+    "canonicalDevice": { "$ref": "#/$defs/device", "not": { "pattern": "^cuda:0[0-9]" } },
+    "sourcePath": { "type": "string", "minLength": 1, "not": { "pattern": "\\u0000" } },
+    "cuda": { "$ref": "#/$defs/device", "pattern": "^cuda:" },
+    "canonicalCuda": { "$ref": "#/$defs/canonicalDevice", "pattern": "^cuda:" },
+    "load": {
+      "oneOf": [ { "$ref": "#/$defs/singleLoad" }, { "$ref": "#/$defs/pairedLoad" } ]
+    },
+    "pairedLoad": {
+      "description": "SafeTensors directory on the configured pair. The two CUDA ordinals must be distinct after normalization, in configured order.",
+      "type": "object", "additionalProperties": false,
+      "required": ["model_id", "path", "device", "continuation_device", "max_tokens"],
+      "properties": {
+        "model_id": { "$ref": "#/$defs/modelId" },
+        "path": { "$ref": "#/$defs/sourcePath" },
+        "device": { "$ref": "#/$defs/cuda" },
+        "continuation_device": { "$ref": "#/$defs/cuda" },
+        "max_tokens": { "$ref": "#/$defs/id", "maximum": 131072 },
+        "kv_precision": { "const": "f32", "default": "f32" },
+        "free_vram_reserve_bytes": { "$ref": "#/$defs/u64", "default": 402653184 }
+      }
+    },
+    "singleLoad": {
+      "description": "Paths are server-local. Only GGUF files accept companion, companion_config or repack_int8, even when false. The supplement is a JSON file of at most 1 MiB.",
+      "type": "object", "additionalProperties": false, "required": ["model_id", "path", "device"],
+      "properties": {
+        "model_id": { "$ref": "#/$defs/modelId" },
+        "path": { "$ref": "#/$defs/sourcePath" },
+        "device": { "$ref": "#/$defs/device" },
+        "companion": { "$ref": "#/$defs/sourcePath" },
+        "companion_config": { "$ref": "#/$defs/sourcePath" },
+        "repack_int8": { "type": "boolean", "default": false },
+        "kv_precision": { "enum": ["f32", "int8_g64"], "default": "f32" },
+        "free_vram_reserve_bytes": { "$ref": "#/$defs/u64", "default": 402653184 }
+      },
+      "dependentRequired": { "companion_config": ["companion"] },
+      "dependentSchemas": {
+        "free_vram_reserve_bytes": {
+          "required": ["kv_precision"],
+          "properties": {
+            "device": { "pattern": "^cuda:" },
+            "kv_precision": { "const": "int8_g64" }
+          }
+        }
+      }
+    },
+    "unload": {
+      "type": "object", "additionalProperties": false, "required": ["model_id"],
+      "properties": { "model_id": { "$ref": "#/$defs/modelId" } }
+    },
+    "inspection": {
+      "type": "object", "additionalProperties": false, "required": ["models", "devices"],
+      "properties": {
+        "models": { "type": "array", "items": { "$ref": "#/$defs/model" } },
+        "devices": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/deviceStats" } }
+      }
+    },
+    "model": {
+      "type": "object", "additionalProperties": false,
+      "required": ["model_id", "device", "inputs", "outputs", "resident_bytes", "active_sessions", "max_tokens"],
+      "properties": {
+        "model_id": { "$ref": "#/$defs/modelId" }, "device": { "$ref": "#/$defs/canonicalDevice" },
+        "inputs": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "enum": ["tokens", "embeddings", "mel", "codes", "pointers"] } },
+        "outputs": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "enum": ["tokens", "logits", "classes", "codes", "pcm", "pointers"] } },
+        "resident_bytes": { "$ref": "#/$defs/u64" }, "active_sessions": { "$ref": "#/$defs/u64" },
+        "max_tokens": { "$ref": "#/$defs/id", "maximum": 131072 }, "sample_rate": { "$ref": "#/$defs/positive32" },
+        "continuation_device": { "$ref": "#/$defs/canonicalCuda" },
+        "config_sha256": { "$ref": "#/$defs/sha256" },
+        "asset_sha256": { "$ref": "#/$defs/sha256" },
+        "stages": {
+          "description": "Two contiguous half-open layer ranges in device order. Their weight bytes sum to resident_bytes.",
+          "type": "array", "minItems": 2, "maxItems": 2,
+          "prefixItems": [
+            { "$ref": "#/$defs/stage", "properties": { "start": { "const": 0 } } },
+            { "$ref": "#/$defs/stage", "properties": { "start": { "minimum": 1 }, "end": { "minimum": 2 } } }
+          ]
+        }
+      },
+      "if": { "required": ["continuation_device"] },
+      "then": {
+        "required": ["config_sha256", "asset_sha256", "stages"],
+        "properties": {
+          "device": { "$ref": "#/$defs/canonicalCuda" }, "sample_rate": false,
+          "inputs": { "minItems": 2, "items": { "enum": ["tokens", "embeddings"] } },
+          "outputs": { "minItems": 2, "items": { "enum": ["tokens", "logits"] } },
+          "resident_bytes": { "minimum": 2 }
+        }
+      },
+      "else": { "properties": { "config_sha256": false, "asset_sha256": false, "stages": false } }
+    },
+    "sha256": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$" },
+    "stage": {
+      "type": "object", "additionalProperties": false, "required": ["device", "start", "end", "weight_bytes"],
+      "properties": {
+        "device": { "$ref": "#/$defs/canonicalCuda" }, "start": { "$ref": "#/$defs/u64" },
+        "end": { "$ref": "#/$defs/id" }, "weight_bytes": { "$ref": "#/$defs/id" }
+      }
+    },
+    "deviceStats": {
+      "type": "object", "additionalProperties": false,
+      "required": [
+        "device", "resident_bytes", "peak_bytes", "limit_bytes", "available", "pending_operations",
+        "resident_weight_bytes", "cache_bytes", "scratch_bytes", "staged_branch_bytes", "pending_operation_bytes"
+      ],
+      "properties": {
+        "device": { "$ref": "#/$defs/canonicalDevice" }, "resident_bytes": { "$ref": "#/$defs/u64" }, "peak_bytes": { "$ref": "#/$defs/u64" },
+        "limit_bytes": { "$ref": "#/$defs/id" }, "available": { "type": "boolean" },
+        "pending_operations": { "$ref": "#/$defs/u32" },
+        "resident_weight_bytes": { "$ref": "#/$defs/u64" }, "cache_bytes": { "$ref": "#/$defs/u64" },
+        "scratch_bytes": { "$ref": "#/$defs/u64" }, "staged_branch_bytes": { "$ref": "#/$defs/u64" },
+        "pending_operation_bytes": { "$ref": "#/$defs/u64" }, "dispatches": { "$ref": "#/$defs/u64" },
+        "adapter": { "$ref": "#/$defs/adapter" }
+      },
+      "dependentSchemas": {
+        "adapter": { "properties": { "device": { "const": "wgpu" } } },
+        "dispatches": { "properties": { "device": { "$ref": "#/$defs/canonicalCuda" } } }
+      },
+      "if": { "properties": { "device": { "const": "wgpu" } }, "not": { "required": ["adapter"] } },
+      "then": { "properties": { "resident_bytes": { "const": 0 }, "peak_bytes": { "const": 0 } } }
+    },
+    "adapter": {
+      "type": "object", "additionalProperties": false, "required": ["device_type", "vendor", "device"],
+      "properties": {
+        "device_type": { "enum": ["integrated_gpu", "discrete_gpu"] },
+        "vendor": { "$ref": "#/$defs/u32" }, "device": { "$ref": "#/$defs/u32" }
+      }
+    },
+    "open": {
+      "type": "object", "additionalProperties": false, "required": ["model_id", "limits"],
+      "properties": {
+        "model_id": { "$ref": "#/$defs/modelId" },
+        "limits": { "type": "object", "additionalProperties": false, "properties": { "max_tokens": { "$ref": "#/$defs/id" } } }
+      }
+    },
+    "prefill": {
+      "description": "Each matrix is nonempty, rectangular and time-major. The model checks widths, ranges and remaining context.",
+      "type": "object", "additionalProperties": false, "minProperties": 1, "maxProperties": 1,
+      "properties": {
+        "tokens": { "$ref": "#/$defs/indices", "maxItems": 131072 },
+        "embeddings": { "type": "array", "minItems": 1, "maxItems": 131072, "items": { "$ref": "#/$defs/scores" } },
+        "mel": { "type": "array", "minItems": 1, "maxItems": 1048576, "items": { "$ref": "#/$defs/scores" } },
+        "codes": { "type": "array", "minItems": 1, "maxItems": 131072, "items": { "$ref": "#/$defs/indices" } },
+        "pointers": { "$ref": "#/$defs/pointerInput" }
+      }
+    },
+    "pointerInput": {
+      "type": "object", "additionalProperties": false, "required": ["token_ids", "questions"],
+      "properties": {
+        "token_ids": { "$ref": "#/$defs/indices", "maxItems": 131072 },
+        "segments": { "$ref": "#/$defs/indices", "maxItems": 131072 },
+        "questions": { "type": "array", "minItems": 1, "maxItems": 131072, "items": { "$ref": "#/$defs/question" } }
+      }
+    },
+    "question": {
+      "type": "object", "additionalProperties": false, "required": ["query_index", "option_indices", "kind"],
+      "properties": {
+        "query_index": { "$ref": "#/$defs/u32" },
+        "option_indices": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/u32" } },
+        "kind": { "type": "object" }
+      },
+      "oneOf": [
+        { "properties": {
+          "option_indices": { "minItems": 1 },
+          "kind": { "type": "object", "additionalProperties": false, "required": ["type"], "properties": { "type": { "enum": ["choice", "ordinal"] } } }
+        } },
+        { "properties": {
+          "option_indices": { "minItems": 2, "maxItems": 2 },
+          "kind": {
+            "type": "object", "additionalProperties": false, "required": ["type", "positive_option"],
+            "properties": { "type": { "const": "binary" }, "positive_option": { "enum": [0, 1] } }
+          }
+        } },
+        { "properties": { "kind": {
+          "type": "object", "additionalProperties": false, "required": ["type", "absent_index", "source_start", "selectable", "presence_threshold"],
+          "properties": {
+            "type": { "const": "extract" }, "absent_index": { "$ref": "#/$defs/u32" }, "source_start": { "$ref": "#/$defs/u32" },
+            "selectable": { "type": "array", "items": { "type": "boolean" } }, "presence_threshold": { "$ref": "#/$defs/probability" }
+          }
+        } } }
+      ]
+    },
+    "generate": {
+      "type": "object", "additionalProperties": false, "required": ["output", "priority", "credits"],
+      "properties": {
+        "output": { "type": "string" }, "priority": { "enum": ["Live", "Speculative", "Warmup"] }, "credits": { "$ref": "#/$defs/u32" },
+        "max_steps": { "$ref": "#/$defs/id" }, "sampling": { "$ref": "#/$defs/sampling" }, "finish": { "type": "boolean", "default": false }
+      },
+      "dependentRequired": { "sampling": ["max_steps"] },
+      "oneOf": [
+        { "properties": { "output": { "enum": ["tokens", "logits", "codes"] }, "finish": false }, "required": ["max_steps"] },
+        { "properties": { "output": { "enum": ["logits", "classes", "pointers"] }, "finish": false, "max_steps": false } },
+        { "properties": { "output": { "const": "pcm" } } }
+      ]
+    },
+    "sampling": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "temperature": { "$ref": "#/$defs/f32", "minimum": 0, "default": 0 },
+        "top_k": { "$ref": "#/$defs/u64", "default": 0 },
+        "rep_penalty": { "$ref": "#/$defs/f32", "exclusiveMinimum": 0, "default": 1 },
+        "rep_window": { "$ref": "#/$defs/u64", "default": 0 },
+        "seed": { "$ref": "#/$defs/u64" }
+      }
+    },
+    "pointerOutput": {
+      "type": "object", "additionalProperties": false, "required": ["start", "end", "answers"],
+      "properties": {
+        "start": { "$ref": "#/$defs/scores" }, "end": { "$ref": "#/$defs/scores" },
+        "answers": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/answer" } }
+      }
+    },
+    "answer": {
+      "type": "object",
+      "oneOf": [
+        { "additionalProperties": false, "required": ["type", "index", "probabilities"], "properties": {
+          "type": { "const": "choice" }, "index": { "$ref": "#/$defs/u32" }, "probabilities": { "$ref": "#/$defs/probabilities" }
+        } },
+        { "additionalProperties": false, "required": ["type", "value", "probabilities"], "properties": {
+          "type": { "const": "ordinal" }, "value": { "type": "number", "minimum": 0 }, "probabilities": { "$ref": "#/$defs/probabilities" }
+        } },
+        { "additionalProperties": false, "required": ["type", "probability", "probabilities"], "properties": {
+          "type": { "const": "binary" }, "probability": { "$ref": "#/$defs/probability" },
+          "probabilities": { "$ref": "#/$defs/probabilities", "minItems": 2, "maxItems": 2 }
+        } },
+        { "additionalProperties": false, "required": ["type", "span", "presence"], "properties": {
+          "type": { "const": "extract" }, "presence": { "$ref": "#/$defs/probability" },
+          "span": { "type": ["array", "null"], "minItems": 2, "maxItems": 2, "items": { "$ref": "#/$defs/u32" } }
+        } }
+      ]
+    },
+    "snapshot": {
+      "type": "object", "additionalProperties": false, "required": ["snapshot_id"],
+      "properties": { "snapshot_id": { "$ref": "#/$defs/id" } }
+    },
+    "fork": {
+      "type": "object", "additionalProperties": false,
+      "properties": { "snapshot_id": { "$ref": "#/$defs/id" } }
+    },
+    "cancel": {
+      "type": "object", "additionalProperties": false, "required": ["request_id"],
+      "properties": { "request_id": { "$ref": "#/$defs/id" } }
+    },
+    "credit": {
+      "type": "object", "additionalProperties": false, "required": ["grants"],
+      "properties": { "grants": {
+        "description": "Target IDs must also be distinct across grants.",
+        "type": "array", "minItems": 1, "uniqueItems": true,
+        "items": {
+          "type": "object", "additionalProperties": false, "required": ["request_id", "credits"],
+          "properties": { "request_id": { "$ref": "#/$defs/id" }, "credits": { "$ref": "#/$defs/positive32" } }
+        }
+      } }
+    }
+  }
+}

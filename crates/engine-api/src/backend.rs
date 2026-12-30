@@ -60,6 +60,13 @@ impl BackendLease {
         Rc::ptr_eq(&self.actual, &other.actual)
     }
 
+    /// Whether any cooperative task holds this instance's admission guard.
+    /// This scheduling hint neither acquires the guard nor indicates device completion.
+    #[must_use]
+    pub fn is_reserved(&self) -> bool {
+        self.actual.get()
+    }
+
     /// Reserve the right to budget future allocations on this instance. Returns
     /// `None` while another cooperative task holds the reservation. This does
     /// not charge storage or replace lease validation and allocator checks.

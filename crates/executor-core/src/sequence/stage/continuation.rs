@@ -260,6 +260,7 @@ impl<B: InferenceOps> PairedSequence<B> {
                 stages: Rc::clone(&self.stages),
                 placement: Rc::clone(&self.placement),
             },
+            waiting: false,
             permit: None,
         })))
     }
@@ -272,6 +273,12 @@ pub(crate) struct PairedOutput<B: InferenceOps> {
 }
 
 pub(crate) struct PairedForward<B: InferenceOps>(Option<Quantum<B>>);
+
+impl<B: InferenceOps> PairedForward<B> {
+    pub(crate) fn waiting_for_stage(&self) -> bool {
+        self.0.as_ref().is_some_and(|quantum| quantum.waiting)
+    }
+}
 
 // Keep only the inactive lane's prefix here. The active lane's submission
 // owns its source and candidate through retirement.
@@ -287,6 +294,8 @@ struct Quantum<B: InferenceOps> {
     end: u64,
     output: SequenceOutput,
     sequence: PairedSequence<B>,
+    // An unpolled quantum has no permit but is still runnable.
+    waiting: bool,
     // Drop the local submission first. Its retirement queue owns and charges
     // any unconfirmed work before another request can acquire the allowance.
     permit: Option<StagePermit>,
@@ -299,7 +308,8 @@ impl<B: InferenceOps> Quantum<B> {
             pair.validate()?;
         } else {
             self.permit = pair.reserve()?;
-            if self.permit.is_none() {
+            self.waiting = self.permit.is_none();
+            if self.waiting {
                 return Ok(None);
             }
         }

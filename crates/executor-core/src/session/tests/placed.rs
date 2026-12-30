@@ -253,10 +253,20 @@ fn stage_continuation_reserves_actual_lanes_across_residents_until_cancel() {
         }
     }
     let held = reports(&shared);
+    let reserved = || {
+        shared
+            .each_ref()
+            .map(|lane| lane.borrow().lease().is_reserved())
+    };
+    assert_eq!(reserved(), [true; 2]);
     assert!(held[0].pending_operation_bytes > 0);
     assert_eq!(held[1], baseline[1]);
+    assert!(!holder.waiting_for_stage());
+    assert!(matches!(waiting.poll(), CompletionPoll::Pending));
+    assert!(!waiting.waiting_for_stage()); // Created the task, not yet polled.
     for _ in 0..32 {
         assert!(matches!(waiting.poll(), CompletionPoll::Pending));
+        assert!(waiting.waiting_for_stage());
         assert_eq!(reports(&shared), held);
         if let CompletionPoll::Ready(result) = control.poll() {
             assert_eq!(
@@ -269,10 +279,44 @@ fn stage_continuation_reserves_actual_lanes_across_residents_until_cancel() {
     assert_eq!(control.position(), 2);
     assert_eq!(waiting.position(), 0);
     holder.cancel().expect("release lanes");
+    assert_eq!(reserved(), [false; 2]);
     retire(&shared, &first);
     assert_eq!(reports(&shared), baseline);
+    assert!(matches!(waiting.poll(), CompletionPoll::Pending));
+    assert!(!waiting.waiting_for_stage());
     assert_eq!(super::step(&mut waiting), super::SessionStep::Prefilled);
     assert_eq!(peek(&mut waiting), peek(&mut control));
+
+    // Between the entry readback and the next submission both queues can be
+    // empty. Only the permit owner can advance the pair in this interval.
+    prefill(&mut holder, InputChunk::Tokens(vec![1, 4]));
+    for stream in [&mut holder, &mut waiting] {
+        stream
+            .generate(params(OutputKind::Tokens, Some(1)))
+            .expect("generate");
+    }
+    let mut reading = false;
+    for _ in 0..32 {
+        assert!(matches!(holder.poll(), CompletionPoll::Pending));
+        let live = reports(&shared);
+        reading |= live[0].pending_operation_bytes > 0;
+        if reading && live.iter().all(|report| report.pending_operations == 0) {
+            break;
+        }
+    }
+    assert!(reading);
+    assert!(!holder.waiting_for_stage());
+    assert!(matches!(waiting.poll(), CompletionPoll::Pending));
+    assert!(!waiting.waiting_for_stage());
+    assert!(matches!(waiting.poll(), CompletionPoll::Pending));
+    assert!(waiting.waiting_for_stage());
+    assert!(reports(&shared).iter().all(|r| r.pending_operations == 0));
+    assert_eq!(reserved(), [true; 2]);
+    let expected = super::step(&mut holder);
+    assert_eq!(reserved(), [false; 2]);
+    assert!(matches!(waiting.poll(), CompletionPoll::Pending));
+    assert!(!waiting.waiting_for_stage());
+    assert_eq!(super::step(&mut waiting), expected);
 }
 
 #[test]
@@ -499,4 +543,47 @@ fn placed_load_late_failures_release_both_candidates_without_disturbing_residenc
         assert_eq!(reports(&lanes), baseline);
         assert_eq!(peek(&mut stream), peek(&mut single));
     }
+}
+
+#[test]
+fn placed_load_distinguishes_reservation_contention_from_upload_progress() {
+    let lanes = lanes(LIMITS);
+    let start = || {
+        PlacedLoadTask::new(
+            lanes.clone(),
+            source(ordinary().source(), Delivery::Exact),
+            options(),
+            policy(1),
+        )
+        .expect("begin")
+    };
+    let mut owner = start();
+    let mut waiter = start();
+    for _ in 0..32 {
+        assert!(matches!(owner.poll_step(), CompletionPoll::Pending));
+        assert!(!owner.waiting_for_stage());
+        if reports(&lanes).iter().any(|r| r.resident_weight_bytes > 0) {
+            break;
+        }
+    }
+    let held = reports(&lanes);
+    assert!(held.iter().any(|r| r.resident_weight_bytes > 0));
+    assert!(matches!(waiter.poll_step(), CompletionPoll::Pending));
+    assert!(!waiter.waiting_for_stage(), "header reads need no permit");
+    for _ in 0..16 {
+        assert!(matches!(waiter.poll_step(), CompletionPoll::Pending));
+        if waiter.waiting_for_stage() {
+            break;
+        }
+    }
+    assert!(waiter.waiting_for_stage());
+    assert_eq!(reports(&lanes), held);
+    owner.cancel().expect("release both lanes");
+    assert!(matches!(waiter.poll_step(), CompletionPoll::Pending));
+    assert!(!waiter.waiting_for_stage());
+    let model = complete(waiter);
+    assert_eq!(
+        model.resident_bytes(),
+        load(ordinary().source()).expect("control").resident_bytes()
+    );
 }

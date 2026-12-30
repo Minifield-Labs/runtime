@@ -56,13 +56,55 @@ removed. Under pressure the cache evicts toward half the cap and skips writes th
 Cache failures fall back to live compilation. To [clear the cache](../../README.md#native-kernel-disk-cache)
 without reading stdin or sending telemetry, run `minifield-infer --clear-kernel-cache DIR` alone.
 
+## Two CUDA devices
+
+For a supported causal vocabulary model with at least two layers, give both CUDA ordinals
+explicitly in execution order. They must be distinct; `cuda` alone isn't an ordinal here.
+Use a SafeTensors directory, an explicit positive context that fits the model, and numeric
+input and output. For example, with byte limits chosen for the bundle and **each** device:
+
+```sh
+printf '[1,3]' | minifield-infer --model-dir "$BUNDLE" \
+  --backend cuda:0 --continuation-device cuda:1 --max-context-tokens 4096 \
+  --max-asset-bytes "$ASSET_LIMIT" --max-runtime-bytes "$DEVICE_LIMIT" \
+  --input tokens --output logits
+```
+
+`--max-runtime-bytes` applies separately to both devices, not to a pooled arena. It may be
+smaller than `--max-asset-bytes` only in this mode. The weights file including its header
+must fit both the asset limit and twice the combined runtime budgets plus 16 MiB. The
+configuration and weights header are each limited to 16 MiB. The loader hashes and reads
+the weights in bounded ranges instead of retaining the whole file. Admission leaves
+384 MiB free on each card and uses F32 caches and eager execution. With `--kernel-cache`,
+both devices share [one directory and cap](../../README.md#native-kernel-disk-cache).
+
+Use `tokens`, `embeddings` or `chunks` input with `logits` or `tokens` output. Omit
+`--bos`. For current logits, omit `--max-output-tokens` or set it to `0`; positive
+steps are rejected. Before opening either device the CLI checks the entire numeric
+request, including nonempty inputs, rectangular finite rows and total context
+(input positions plus generated token budget). It checks all IDs and embedding
+widths against the loaded model before executing any prefill. No GGUF, repacking,
+text, media, classifier, interactive or single-device fallback mode is selected.
+Only the finished result goes to stdout. On success, stderr identifies each stage's
+actual device, half-open layer range, local weights, budget, post-session accounting
+while the model remains loaded, peak accounted bytes, free device bytes and dispatches.
+`source_staging_peak_bytes` is the largest individual weights read, not total host memory.
+`transfers` and `transfer_bytes` count logical inter-stage handoffs and their F32 payload
+once per forward pass, not bus traffic. Device peaks need not be simultaneous.
+
 ## Input and output
 
-`--input text|tokens|mel|mel-tokens|codes` and `--output text|tokens|logits|classes|pcm|wav` both default to
+`--input text|tokens|embeddings|chunks|mel|mel-tokens|codes` and `--output text|tokens|logits|classes|pcm|wav` both default to
 `text`. Text input is strict UTF-8 with whitespace preserved. Numeric input is exactly one
 nonempty JSON array, with no surrounding object:
 
 - `tokens`: `[id, ...]`, unsigned IDs in the model vocabulary.
+- `embeddings`: time-major finite F32 rows matching the model's hidden width.
+- `chunks`: one ordered sequence of nonempty numeric prefills. Each object contains
+  exactly one `tokens` or `embeddings` array. For a hidden width of two, for example,
+  `[{"tokens":[1,3]},{"embeddings":[[0.25,-0.5]]},{"tokens":[4]}]` commits three
+  prefills, then generates once. No intermediate output is written. `chunks` and
+  `embeddings` accept `logits` or a positive token generation bound.
 - `mel`: `[[feature, ...], ...]`, one time-ordered row of finite numbers per frame, with the
   declared mel width. Supply model features, not waveform samples.
 - `mel-tokens` takes a pair `[frames, ids]`. For example, `[[[0.2, 0.3], [0.1, 0.4]], [1, 4]]`
@@ -72,7 +114,7 @@ nonempty JSON array, with no surrounding object:
   codebook in book order, each below the codec's codebook size. Choose `pcm` or `wav`.
 
 `--output tokens` writes a JSON array of newly generated greedy IDs, including any emitted
-EOS. When both sides are numeric the host handles the tokenizer. Set `--max-output-tokens`
+EOS. Numeric input to numeric output needs no tokenizer. Set `--max-output-tokens`
 for the desired generation bound.
 
 `text` uses greedy generation, stops on the configured EOS if present and skips special
@@ -86,17 +128,18 @@ including the final overlap tail. Audio from text, tokens or mel requires a pred
 
 For text to text specify all of `--bos true|false`, `--max-output-tokens N` and
 `--max-context-tokens N`. Otherwise BOS defaults to false, the generated step limit to 1 and
-context to 512 positions. BOS insertion is only valid on text input. The admitted context is
+context to 512 positions, except for the explicit paired context above. BOS insertion
+is only valid on text input. The single-device admitted context is
 the smaller of the host limit and the model's declared context. The output limit counts
 text tokens or predicted audio frames; zero requests no generation. It does not truncate
 one-shot scores or directly supplied code frames.
 
 `--max-prompt-bytes N` bounds stdin (default 4 MiB). `--max-asset-bytes N` bounds the weights
 or the combined GGUF inputs (default 512 MiB), including headers, embedded tokenizer metadata
-and any companion JSON. That JSON is also limited to 1 MiB. For larger bundles, raise both
-the asset and runtime limits, allowing for expanded weights, caches and working storage.
-`--max-runtime-bytes N` bounds backend allocations and prediction storage (2 GiB) and must
-be at least the asset limit. Separate `config.json` and `tokenizer.json` files are limited
+and any companion JSON. That JSON is also limited to 1 MiB. For larger bundles, raise
+the limits as needed, allowing for expanded weights, caches and working storage.
+`--max-runtime-bytes N` bounds backend allocations and prediction storage (2 GiB). On one
+device it must be at least the asset limit, and `config.json` and `tokenizer.json` are limited
 to 1 MiB and 8 MiB respectively. Limits are unsigned decimal integers; only the generated
 step limit may be zero. Options may not be repeated.
 
@@ -113,6 +156,9 @@ handling. Set `MINIFIELD_TELEMETRY=0` to disable delivery. See
 
 Library callers can pass a typed `KernelCacheConfig` to `run_with_reporter_and_kernel_cache`.
 The original entry points leave disk caching disabled.
+`run_with_diagnostics` additionally accepts a separate writer for paired stage records.
+Only the common `cuda` backend and coarse GPU description enter hardware telemetry;
+the device ordinals and placement report stay local.
 
 Run the self-contained checks with `cargo +1.89.0 test --locked -p minifield-infer`.
 On a Linux CUDA host, also run:
@@ -121,3 +167,14 @@ On a Linux CUDA host, also run:
 cargo +1.89.0 test --locked -p minifield-infer --features cuda --test prediction -- \
   --ignored --exact cuda_classifier_matches_cpu
 ```
+
+On a separate Linux host with two CUDA devices available, also run:
+
+```sh
+MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-infer --features cuda \
+  --test placement -- --ignored --test-threads=1
+```
+
+Compare full scores and continuation IDs with the same weights on one device, verify
+nonzero work on both ordinals, and measure process memory separately. Wait for the
+CLI to exit and release both devices before comparing with the resident server.

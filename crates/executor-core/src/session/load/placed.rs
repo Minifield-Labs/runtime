@@ -141,6 +141,7 @@ struct Loading<B: RangedWeightOps, P: AssetProvider> {
     request: Request,
     header: Option<safetensors::StoredRepresentation>,
     candidate: Option<Candidate>,
+    waiting_for_stage: bool,
 }
 
 impl<B: RangedWeightOps, P: AssetProvider> Loading<B, P> {
@@ -161,8 +162,10 @@ impl<B: RangedWeightOps, P: AssetProvider> Loading<B, P> {
         };
         let Some(permit) = StagePermit::acquire(&first.lease(), &second.lease()) else {
             self.header = Some(stored);
+            self.waiting_for_stage = true;
             return Ok(None);
         };
+        self.waiting_for_stage = false;
         drop((first, second));
         self.candidate = Some(Candidate::prepare(
             &mut self.reader,
@@ -231,10 +234,20 @@ impl<B: EncoderOps + RangedWeightOps, P: AssetProvider> PlacedLoadTask<B, P> {
                 },
                 header: None,
                 candidate: None,
+                waiting_for_stage: false,
             })),
             backends,
             options,
         })
+    }
+
+    /// The last poll yielded because another operation holds a required lane.
+    /// Give that operation a turn before retrying this load.
+    #[must_use]
+    pub fn waiting_for_stage(&self) -> bool {
+        self.loading
+            .as_ref()
+            .is_ok_and(|load| load.waiting_for_stage)
     }
 }
 

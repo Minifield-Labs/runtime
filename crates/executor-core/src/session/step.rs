@@ -1022,6 +1022,22 @@ impl<B: EncoderOps> Session<B> {
         Ok(())
     }
 
+    /// Whether the last poll yielded because another operation held a stage
+    /// reservation. Let the owner progress before retrying, even if both
+    /// devices currently have empty submission queues.
+    #[must_use]
+    pub fn waiting_for_stage(&self) -> bool {
+        let task = match &self.pending {
+            Some(Operation(Job::Root(prefill))) => prefill.task.as_ref(),
+            Some(Operation(Job::Generate(Generate {
+                child: Child::Token(slot),
+                ..
+            }))) => slot.as_ref().as_ref().map(|(_, task)| task),
+            _ => None,
+        };
+        matches!(task, Some(RootForward::Paired(forward)) if forward.waiting_for_stage())
+    }
+
     /// Advance one scheduling quantum and publish at most one visible result.
     pub fn poll(&mut self) -> CompletionPoll<SessionStep> {
         let Some(operation) = &mut self.pending else {

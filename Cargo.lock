@@ -615,9 +615,11 @@ dependencies = [
  "minifield-engine-api",
  "minifield-executor-core",
  "minifield-kernel-cache",
+ "minifield-native-bundle",
  "minifield-runtime-telemetry",
  "minifield-text-generation",
  "minifield-text-tokenizer",
+ "serde",
  "serde_json",
  "sha2",
  "ureq",
@@ -644,6 +646,19 @@ name = "minifield-kernels-simd"
 version = "0.1.0"
 
 [[package]]
+name = "minifield-native-bundle"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "minifield-backend-cpu",
+ "minifield-backend-cuda",
+ "minifield-engine-api",
+ "minifield-executor-core",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "minifield-runtime-telemetry"
 version = "0.1.0"
 dependencies = [
@@ -667,6 +682,7 @@ dependencies = [
  "minifield-engine-api",
  "minifield-executor-core",
  "minifield-kernel-cache",
+ "minifield-native-bundle",
  "rustix",
  "serde",
  "serde_json",

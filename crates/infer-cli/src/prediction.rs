@@ -20,7 +20,7 @@ use minifield_text_generation::{
 };
 use minifield_text_tokenizer::{EncodeOptions, Tokenizer};
 
-use crate::{CliError, CliOptions, InputKind, MAX_PENDING_POLLS, OutputFormat};
+use crate::{CliError, CliOptions, InputKind, MAX_PENDING_POLLS, OutputFormat, Request};
 
 /// Model output before wire serialization. Both audio formats carry the same samples.
 #[derive(Debug, PartialEq)]
@@ -73,7 +73,8 @@ impl CliOptions {
     fn check_endpoints<B: EncoderOps>(&self, model: &ResidentModel<B>) -> Result<(), CliError> {
         let capabilities = model.capabilities();
         let input = match self.input {
-            InputKind::Text | InputKind::Tokens => "tokens",
+            InputKind::Text | InputKind::Tokens | InputKind::Chunks => "tokens",
+            InputKind::Embeddings => "embeddings",
             InputKind::Mel | InputKind::MelTokens => "mel",
             InputKind::Codes => "codes",
         };
@@ -111,12 +112,27 @@ fn prompt(input: &[u8]) -> Result<&str, CliError> {
     std::str::from_utf8(input).map_err(|_| CliError::InvalidUtf8Prompt)
 }
 
-fn parse_input(
+fn prepare_input<B: EncoderOps>(
+    session: &mut Session<B>,
+    model: &ResidentModel<B>,
     options: &CliOptions,
     text: Option<&Tokenizer>,
-    input: &[u8],
+    request: Request,
     measurement: &mut Measurement,
 ) -> Result<(InputChunk, Option<Vec<u32>>), CliError> {
+    let input = match request {
+        Request::Raw(bytes) => bytes,
+        Request::Numeric(request) => {
+            let (earlier, last) = request.admit(model, measurement)?;
+            for chunk in earlier {
+                session.prefill(chunk)?;
+                measurement.error_code = "execution_failed";
+                finish_prefill(session)?;
+            }
+            return Ok((last, None));
+        }
+    };
+    let input = input.as_slice();
     let chunk = match options.input {
         InputKind::Text => {
             let ids = tokenizer(text)?.encode(
@@ -132,6 +148,9 @@ fn parse_input(
             let ids: Vec<u32> = serde_json::from_slice(input)?;
             measurement.input_tokens = Some(ids.len());
             InputChunk::Tokens(ids)
+        }
+        InputKind::Embeddings | InputKind::Chunks => {
+            return Err(CliError::Prediction("expected a decoded numeric request"));
         }
         InputKind::Mel => InputChunk::Mel(serde_json::from_slice(input)?),
         InputKind::MelTokens => {
@@ -152,16 +171,19 @@ pub(super) fn predict<B: EncoderOps>(
     model: &ResidentModel<B>,
     options: &CliOptions,
     text: Option<&Tokenizer>,
-    input: &[u8],
+    input: Request,
     measurement: &mut Measurement,
     text_poll_limit: usize,
 ) -> Result<Prediction, CliError> {
     measurement.max_output_tokens = options.max_output_tokens;
     options.check_endpoints(model)?;
     let eos = model.config().eos_token_id;
-    let result = if options.input == InputKind::Text && options.output == OutputFormat::Text {
+    let result = if let Request::Raw(bytes) = &input
+        && options.input == InputKind::Text
+        && options.output == OutputFormat::Text
+    {
         let request = GenerationRequest {
-            prompt: prompt(input)?,
+            prompt: prompt(bytes)?,
             add_bos: options.add_bos,
             max_output_tokens: options.max_output_tokens,
             max_context_tokens: usize::try_from(model.capabilities().max_tokens)
@@ -201,7 +223,7 @@ pub(super) fn predict<B: EncoderOps>(
         })?;
         Prediction::Text(generation)
     } else {
-        let (chunk, prompt_ids) = parse_input(options, text, input, measurement)?;
+        let (chunk, prompt_ids) = prepare_input(session, model, options, text, input, measurement)?;
         if prompt_ids
             .as_ref()
             .is_some_and(|ids| ids.iter().any(|&id| id >= model.config().vocab_size))
@@ -262,19 +284,22 @@ fn start_generation<B: EncoderOps>(
         session.cancel()?;
         return Ok(());
     }
-    if !matches!(poll(session)?, SessionStep::Prefilled) {
-        return Err(CliError::Prediction("expected a completed prefill"));
-    }
+    finish_prefill(session)?;
     if let Some(ids) = prompt_ids {
         session.prefill(InputChunk::Tokens(ids))?;
-        if !matches!(poll(session)?, SessionStep::Prefilled) {
-            return Err(CliError::Prediction("expected a completed prompt"));
-        }
+        finish_prefill(session)?;
     }
     if params.advance {
         measurement.prefilled(session.inference_work());
     }
     session.generate(params)?;
+    Ok(())
+}
+
+fn finish_prefill<B: EncoderOps>(session: &mut Session<B>) -> Result<(), CliError> {
+    if !matches!(poll(session)?, SessionStep::Prefilled) {
+        return Err(CliError::Prediction("expected a completed prefill"));
+    }
     Ok(())
 }
 

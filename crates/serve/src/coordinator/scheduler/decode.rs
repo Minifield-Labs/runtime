@@ -9,11 +9,12 @@ use crate::coordinator::Session;
 use minifield_executor_core::session::MAX_DECODE_BATCH;
 
 impl Stream {
-    pub(super) fn runnable(&self, client: &Client, now: Instant) -> bool {
+    pub(super) fn runnable(&self, client: &Client, now: Instant, stage_reserved: bool) -> bool {
         match self.turn {
             Turn::Ready => client.slots < DATA_CAPACITY,
             Turn::Yielded => true,
             Turn::Pending(at) => at <= now,
+            Turn::Stage => !stage_reserved,
             _ => false,
         }
     }
@@ -63,7 +64,7 @@ impl Ready {
             };
             let session = &sessions[&peer.session];
             if peer.device != source.device
-                || !peer.runnable(client, now)
+                || !peer.runnable(client, now, self.stage_reserved)
                 || !peer.active(key, session)
                 || !Rc::ptr_eq(&source.model, &session.model)
             {

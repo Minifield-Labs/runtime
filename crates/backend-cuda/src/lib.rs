@@ -854,6 +854,19 @@ impl CudaBackend {
         self.device.counts.borrow().clone()
     }
 
+    /// Total recorded dispatches on this device since the last reset, saturating
+    /// at `u64::MAX`. Counts direct kernel launches, kernels in launched graphs
+    /// and successful library calls, not individual kernels inside library calls.
+    #[must_use]
+    pub fn dispatch_total(&self) -> u64 {
+        self.device
+            .counts
+            .borrow()
+            .values()
+            .copied()
+            .fold(0, u64::saturating_add)
+    }
+
     pub fn reset_dispatch_counts(&self) {
         self.device.counts.borrow_mut().clear();
     }

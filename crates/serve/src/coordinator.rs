@@ -11,8 +11,8 @@ use crate::{
     api::{Action, Config, Event, Key, Outcome, Reply, Stats, WRITER_CAPACITY, Work},
     lane,
     wire::{
-        self, Device, DeviceSummary, Fault, Frame, Header, Inspection, LoadSource, ModelSummary,
-        Op, Priority, Request,
+        self, Device, DeviceSummary, Fault, Frame, Header, Inspection, LoadSource, ModelPlacement,
+        ModelSummary, Op, Priority, Request, Version,
     },
 };
 use minifield_engine_api::KernelCacheConfig;
@@ -46,6 +46,14 @@ struct Client {
     requests: BTreeMap<u64, (Header, Option<Device>)>,
 }
 
+struct Continuation {
+    device: Device,
+    owner: u64,
+    bytes: u64,
+    stats: Stats,
+    retire: Option<Instant>,
+}
+
 struct Lane {
     owner: u64,
     bytes: u64,
@@ -60,6 +68,7 @@ struct Lane {
     last: LastTurn,
     loading: bool,
     stats: Stats,
+    continuation: Option<Continuation>,
 }
 
 impl Lane {
@@ -78,7 +87,34 @@ impl Lane {
             last: LastTurn::Stream,
             loading: false,
             stats: Stats::default(),
+            continuation: None,
         }
+    }
+
+    // Replies update both physical counters together, even on failure. A
+    // rejected constructor has no device counters to replace the last report.
+    fn record(&mut self, ticket: &Ticket, reply: &Reply) -> bool {
+        if ticket.key != reply.key
+            || matches!(reply.result, Ok(Outcome::Decode(_)))
+                != matches!(ticket.kind, Kind::Decode(_))
+        {
+            return false;
+        }
+        match (&mut self.continuation, &reply.pair) {
+            (None, None) => {
+                self.stats = reply.stats;
+                return true;
+            }
+            (Some(member), Some(pair)) => {
+                self.stats = reply.stats;
+                member.stats = pair.continuation;
+                self.ready.stage_reserved = pair.reserved;
+                member.retire = pair.retire.then(scheduler::retry_at);
+            }
+            (Some(_), None) if matches!(ticket.kind, Kind::Load(_)) && reply.result.is_err() => {}
+            _ => return false,
+        }
+        !matches!(reply.result, Err(Fault::BackendFailure))
     }
 
     fn send(&mut self, device: Device, work: Work, events: &SyncSender<Event>) -> io::Result<()> {
@@ -89,6 +125,9 @@ impl Lane {
                     device,
                     self.owner,
                     self.bytes,
+                    self.continuation
+                        .as_ref()
+                        .map(|c| (c.device, c.owner, c.bytes)),
                     Arc::clone(&self.kernel_cache),
                     events.clone(),
                 )?;
@@ -110,6 +149,7 @@ struct Ticket {
 }
 
 enum Kind {
+    Retire,
     Load(Rc<str>),
     Reject(Rc<str>, Key),
     Unload(Rc<str>),
@@ -129,6 +169,8 @@ struct Model {
     device: Device,
     // Absent until the real loaded capabilities fit an entire inspection.
     info: Option<Info>,
+    // Includes pending paired candidates, not just visible models.
+    charge: usize,
     // Open and Fork reserve immediately. Inspect counts only acknowledged
     // sessions, until the lane acknowledges their close.
     reserved: usize,
@@ -143,7 +185,7 @@ struct Info {
     max_tokens: u64,
     sample_rate: Option<u32>,
     resident_bytes: u64,
-    charge: usize,
+    placement: Option<Box<ModelPlacement>>,
 }
 
 impl Info {
@@ -162,6 +204,7 @@ impl Info {
             active_sessions,
             max_tokens: self.max_tokens,
             sample_rate: self.sample_rate,
+            placement: self.placement.as_deref().copied(),
         }
     }
 }
@@ -201,7 +244,7 @@ struct Coordinator {
     lanes: BTreeMap<Device, Lane>,
     retiring: Vec<JoinHandle<()>>,
     models: BTreeMap<Rc<str>, Model>,
-    published: usize,
+    charged: usize,
     inspect_bytes: usize,
     sessions: BTreeMap<u64, Session>,
     max_sessions: usize,
@@ -250,6 +293,44 @@ fn baseline(config: &Config) -> io::Result<usize> {
     })
 }
 
+// Before opening assets, charge the largest paired sequence capability set
+// and full-width counters. Use the wire encoder for escaping and hash widths.
+fn pair_charge(
+    model_id: &str,
+    device: Device,
+    continuation_device: Device,
+) -> Result<usize, Fault> {
+    let stages = [device, continuation_device].map(|device| wire::StageSummary {
+        device,
+        start: usize::MAX,
+        end: usize::MAX,
+        weight_bytes: u64::MAX,
+    });
+    wire::encoded_len(&ModelSummary {
+        model_id,
+        device,
+        inputs: &["tokens", "embeddings"],
+        outputs: &["tokens", "logits"],
+        resident_bytes: u64::MAX,
+        active_sessions: usize::MAX,
+        max_tokens: wire::MAX_TOKENS,
+        sample_rate: None,
+        placement: Some(ModelPlacement {
+            continuation_device,
+            stages,
+            config_sha256: [0; 32],
+            asset_sha256: [0; 32],
+        }),
+    })
+}
+
+fn refund(bytes: &mut usize, charged: &mut usize, charge: usize) {
+    if charge != 0 {
+        *charged -= 1;
+        *bytes -= charge + usize::from(*charged != 0);
+    }
+}
+
 pub(crate) fn check_config(config: &Config) -> io::Result<()> {
     baseline(config).map(|_| ())
 }
@@ -287,13 +368,25 @@ impl Coordinator {
                 Lane::new(id, bytes, Arc::clone(&config.kernel_cache)),
             );
         }
+        if let Some([primary, secondary]) = config.cuda_pair {
+            let invalid = || io::Error::other("invalid device pair");
+            let member = lanes.remove(&secondary).ok_or_else(invalid)?;
+            let lane = lanes.get_mut(&primary).ok_or_else(invalid)?;
+            lane.continuation = Some(Continuation {
+                device: secondary,
+                owner: member.owner,
+                bytes: member.bytes,
+                stats: member.stats,
+                retire: None,
+            });
+        }
         Ok(Self {
             clients: BTreeMap::new(),
             disconnected: Vec::new(),
             lanes,
             retiring: Vec::new(),
             models: BTreeMap::new(),
-            published: 0,
+            charged: 0,
             inspect_bytes,
             sessions: BTreeMap::new(),
             max_sessions: config.max_sessions,
@@ -408,7 +501,9 @@ impl Coordinator {
                         && !self.clients.contains_key(&job.ticket.key.client)
                         && self.models[name].reserved == 0
                     {
-                        self.models.remove(name);
+                        if let Some(model) = self.models.remove(name) {
+                            refund(&mut self.inspect_bytes, &mut self.charged, model.charge);
+                        }
                         return false;
                     }
                     true
@@ -552,12 +647,27 @@ impl Coordinator {
         source: LoadSource,
     ) -> Result<(), Fault> {
         let lane = self.lanes.get(&device).ok_or(Fault::Unsupported)?;
+        let continuation = lane.continuation.as_ref().map(|member| member.device);
+        if source.placement.as_ref().map(|p| p.continuation_device) != continuation {
+            return Err(Fault::Unsupported);
+        }
         if lane.failed {
             return Err(Fault::BackendFailure);
         }
         if self.models.contains_key(model_id.as_str()) {
             return Err(Fault::AlreadyExists);
         }
+        let charge = if let Some(member) = continuation {
+            if self.header(key).is_none_or(|h| h.version != Version::V2) {
+                return Err(Fault::UnsupportedVersion);
+            }
+            let charge = pair_charge(&model_id, device, member)?;
+            self.inspect_bytes = self.project(charge, 0)?;
+            self.charged += 1;
+            charge
+        } else {
+            0
+        };
         let name: Rc<str> = Rc::from(model_id.as_str());
         self.bind(key, device);
         self.models.insert(
@@ -565,6 +675,7 @@ impl Coordinator {
             Model {
                 device,
                 info: None,
+                charge,
                 reserved: 0,
                 active: 0,
                 opening: VecDeque::new(),
@@ -581,11 +692,20 @@ impl Coordinator {
         Ok(())
     }
 
+    fn lookup(&self, key: Key, id: &str) -> Result<(&Rc<str>, &Model), Fault> {
+        self.models
+            .get_key_value(id)
+            .filter(|(_, model)| {
+                self.lanes[&model.device].continuation.is_none()
+                    || self
+                        .header(key)
+                        .is_some_and(|header| header.version == Version::V2)
+            })
+            .ok_or(Fault::NotFound)
+    }
+
     fn unload(&mut self, key: Key, model_id: String) -> Result<(), Fault> {
-        let (name, model) = self
-            .models
-            .get_key_value(model_id.as_str())
-            .ok_or(Fault::NotFound)?;
+        let (name, model) = self.lookup(key, &model_id)?;
         if model.info.is_none() || model.unloading || model.reserved != 0 {
             return Err(Fault::Busy);
         }
@@ -599,20 +719,24 @@ impl Coordinator {
         Ok(())
     }
 
-    fn publish(&mut self, device: Device, name: &Rc<str>, mut info: Info) -> Result<(), Fault> {
-        info.charge = wire::encoded_len(&info.summary(name, device, usize::MAX))?;
-        let total = self
-            .inspect_bytes
-            .checked_add(info.charge)
-            .and_then(|size| size.checked_add(usize::from(self.published != 0)))
+    fn project(&self, charge: usize, previous: usize) -> Result<usize, Fault> {
+        self.inspect_bytes
+            .checked_sub(previous)
+            .and_then(|size| size.checked_add(charge))
+            .and_then(|size| size.checked_add(usize::from(previous == 0 && self.charged != 0)))
             .filter(|&size| size <= wire::MAX_PAYLOAD)
-            .ok_or(Fault::ResourceLimit)?;
-        // The coordinator serializes this check and the publication even when
-        // loads on two devices finish concurrently. No provisional estimate.
+            .ok_or(Fault::ResourceLimit)
+    }
+
+    fn publish(&mut self, device: Device, name: &Rc<str>, info: Info) -> Result<(), Fault> {
+        let charge = wire::encoded_len(&info.summary(name, device, usize::MAX))?;
+        let previous = self.models[name].charge;
+        let total = self.project(charge, previous)?;
         let model = self.models.get_mut(name).ok_or(Fault::NotFound)?;
         model.info = Some(info);
+        model.charge = charge;
         self.inspect_bytes = total;
-        self.published += 1;
+        self.charged += usize::from(previous == 0);
         Ok(())
     }
 
@@ -634,13 +758,14 @@ impl Coordinator {
                 max_tokens,
                 sample_rate,
                 resident_bytes,
+                placement,
             }) => Info {
                 inputs,
                 outputs,
                 max_tokens,
                 sample_rate,
                 resident_bytes,
-                charge: 0,
+                placement,
             },
             other => {
                 self.finish(key, Err(other.err().unwrap_or(Fault::BackendFailure)));
@@ -648,6 +773,12 @@ impl Coordinator {
                 return;
             }
         };
+        if info.placement.as_ref().map(|p| p.continuation_device)
+            != self.lanes[&device].continuation.as_ref().map(|c| c.device)
+        {
+            self.lane_failed(device);
+            return;
+        }
         if self.publish(device, name, info).is_err() {
             let cleanup = Key {
                 client: 0,
@@ -671,16 +802,16 @@ impl Coordinator {
     }
 
     fn reserve_session(&mut self, key: Key, model_id: &str) -> Result<u64, Fault> {
-        let (name, model) = self.models.get_key_value(model_id).ok_or(Fault::NotFound)?;
+        let (name, model) = self.lookup(key, model_id)?;
         if model.unloading {
             return Err(Fault::Busy);
         }
         if self.sessions.len() >= self.max_sessions || model.reserved >= self.per_model {
             return Err(Fault::ResourceLimit);
         }
-        let id = allocate(&mut self.last_session)?;
         let name = Rc::clone(name);
         let device = model.device;
+        let id = allocate(&mut self.last_session)?;
         let model = self.models.get_mut(&name).ok_or(Fault::NotFound)?;
         // The routing record *is* the global reservation, from admission until
         // failed open or close acknowledgement (including disconnected opens).
@@ -785,7 +916,11 @@ impl Coordinator {
         let action = Action::Open {
             model_id,
             max_tokens,
-            sharing: self.prefix_sharing,
+            sharing: if info.placement.is_some() {
+                PrefixSharing::Isolated
+            } else {
+                self.prefix_sharing
+            },
         };
         self.enqueue(route.device, key, session, Kind::Open, action);
     }
@@ -943,29 +1078,22 @@ impl Coordinator {
     }
 
     fn complete(&mut self, reply: Reply) {
-        let Reply {
-            device,
-            key,
-            result,
-            stats,
-        } = reply;
+        let device = reply.device;
         let Some(lane) = self.lanes.get_mut(&device) else {
             return;
         };
         let Some(ticket) = lane.flight.take() else {
             return;
         };
-        if ticket.key != key
-            || matches!(result, Ok(Outcome::Decode(_))) != matches!(ticket.kind, Kind::Decode(_))
-        {
-            lane.flight = Some(ticket);
+        if !lane.record(&ticket, &reply) {
             self.lane_failed(device);
             return;
         }
-        // Each reply carries the lane's accounting at that yield, including
-        // pending work, failed operations and disconnected clients' cleanup.
-        lane.stats = stats;
-        let unfinished = matches!(result, Ok(Outcome::Yielded | Outcome::Pending));
+        let Reply { key, result, .. } = reply;
+        let unfinished = matches!(
+            result,
+            Ok(Outcome::Yielded | Outcome::Pending | Outcome::WaitingForStage)
+        );
         if matches!(ticket.kind, Kind::Load(_)) {
             lane.loading = unfinished;
         }
@@ -973,14 +1101,17 @@ impl Coordinator {
         if unfinished && matches!(ticket.kind, Kind::Load(_) | Kind::Prefill) {
             if matches!(ticket.kind, Kind::Prefill) && self.sessions[&session].closing {
                 self.enqueue(device, key, session, Kind::StopPrefill, Action::Cancel);
-            } else if matches!(result, Ok(Outcome::Yielded)) {
-                lane.queue(Control::new(ticket, Action::Poll));
             } else {
-                lane.queue(Control::retry(ticket));
+                lane.queue(Control::resume(ticket, &result));
             }
             return;
         }
         match ticket.kind {
+            Kind::Retire => {
+                if ack(result).is_err() {
+                    self.lane_failed(device);
+                }
+            }
             Kind::Load(name) => self.loaded(device, key, &name, result),
             Kind::Reject(name, original) => {
                 if ack(result).is_err() {
@@ -1056,10 +1187,7 @@ impl Coordinator {
 
     fn unpublish(&mut self, name: &Rc<str>) -> Option<Model> {
         let model = self.models.remove(name)?;
-        if let Some(info) = &model.info {
-            self.published -= 1;
-            self.inspect_bytes -= info.charge + usize::from(self.published != 0);
-        }
+        refund(&mut self.inspect_bytes, &mut self.charged, model.charge);
         Some(model)
     }
 
@@ -1070,8 +1198,15 @@ impl Coordinator {
         if let Some(worker) = lane.worker.take() {
             self.retiring.push(worker);
         }
-        *lane = Lane::new(lane.owner, lane.bytes, Arc::clone(&lane.kernel_cache));
-        lane.failed = true;
+        let mut failed = Lane::new(lane.owner, lane.bytes, Arc::clone(&lane.kernel_cache));
+        failed.failed = true;
+        // Preserve the last joint report, but reset lost single-device
+        // counters with the rest of the lane as in the legacy protocol.
+        if lane.continuation.is_some() {
+            failed.continuation = lane.continuation.take();
+            failed.stats = lane.stats;
+        }
+        *lane = failed;
         self.streams.retain(|key, stream| {
             if stream.device != device {
                 return true;
@@ -1116,30 +1251,34 @@ impl Coordinator {
     fn inspect(&self, header: Header) -> Result<Frame, Fault> {
         // Registry publication and lane replies are serialized here. Snapshot
         // this point in receive order without polling or pausing any device.
-        let mut models = Vec::with_capacity(self.published);
+        let v2 = header.version == Version::V2;
+        let mut models = Vec::with_capacity(self.charged);
         models.extend(self.models.iter().filter_map(|(name, model)| {
             model
                 .info
                 .as_ref()
+                .filter(|info| v2 || info.placement.is_none())
                 .map(|info| info.summary(name, model.device, model.active))
         }));
-        let devices: Vec<_> = self
-            .lanes
-            .iter()
-            .map(|(&device, lane)| {
-                let Stats {
-                    resident_bytes,
-                    peak_bytes,
-                    adapter,
-                } = lane.stats;
-                DeviceSummary {
-                    device,
-                    resident_bytes,
-                    peak_bytes,
-                    adapter,
-                }
-            })
-            .collect();
+        let mut devices = Vec::with_capacity(self.lanes.len());
+        for (&device, lane) in &self.lanes {
+            let summary = |device, limit_bytes, stats: Stats| DeviceSummary {
+                device,
+                resident_bytes: stats.resident_bytes,
+                peak_bytes: stats.peak_bytes,
+                adapter: stats.adapter,
+                telemetry: v2.then(|| {
+                    wire::Telemetry::new(limit_bytes, !lane.failed, stats.report, stats.dispatches)
+                }),
+            };
+            devices.push(summary(device, lane.bytes, lane.stats));
+            if let Some(member) = &lane.continuation {
+                devices.push(summary(member.device, member.bytes, member.stats));
+            }
+        }
+        if devices.len() != self.lanes.len() {
+            devices.sort_unstable_by_key(|summary| summary.device);
+        }
         wire::success(
             header,
             &Inspection {

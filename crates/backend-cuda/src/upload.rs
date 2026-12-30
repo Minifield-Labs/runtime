@@ -317,14 +317,14 @@ impl ActiveUpload {
             Rc::clone(&self.buffer.allocation),
             Rc::clone(&self.pins[slot]),
         ));
-        if let Err(error) = device.raw.upload_pinned(raw, offset_usize, pinned, len) {
-            let _ = submission.result.set(Err(error.clone()));
-            device.serial.set(submission.serial);
-            device.pending.borrow_mut().push(submission);
-            return Err(error);
-        }
-        let result = device.record_submission(submission)?;
-        self.results[slot] = Some(result);
+        let copied = device.raw.upload_pinned(raw, offset_usize, pinned, len);
+        #[cfg(all(test, target_os = "linux"))]
+        let copied = copied.and_then(|()| tests::fail_after_copy(device));
+        // A copy error does not prove the stream is done with these buffers.
+        // Keep it separate from the retirement result so the event is still polled.
+        let retirement = device.record_submission(submission);
+        copied?;
+        self.results[slot] = Some(retirement?);
         self.offset = end;
         Ok(())
     }
@@ -394,5 +394,110 @@ impl WeightUpload<CudaBuffer> for CudaWeightUpload {
             }
             Err(error) => CompletionPoll::Ready(Err(error)),
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::graph::Fault;
+    use minifield_engine_api::{ResourceLimits, ResourceReport};
+    use std::time::{Duration, Instant};
+
+    const COPY_FAILURE: ExecutorError =
+        ExecutorError::BackendFailure("injected CUDA pinned HtoD copy failure");
+
+    pub(super) fn fail_after_copy(device: &Device) -> Result<()> {
+        if let Fault::WeightUpload { fail_record } = device.graphs.fault.get() {
+            device.graphs.fault.set(if fail_record {
+                Fault::Record
+            } else {
+                Fault::None
+            });
+            return Err(COPY_FAILURE);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires real native CUDA device"]
+    fn staged_upload_copy_error_retires_or_quarantines() -> Result<()> {
+        let limits = ResourceLimits {
+            max_allocation_bytes: STAGING_SLOT_CAPACITY,
+            max_total_bytes: 4 * STAGING_SLOT_CAPACITY,
+            max_pending_operations: 2,
+        };
+        let mut gpu = CudaBackend::new(80, limits)?;
+        let baseline = gpu.resource_report();
+        let shape = Shape::new(&[4])?;
+        let bytes = [17, 29, 41, 53];
+        for (fail_record, fail_query) in [(false, false), (true, false), (false, true)] {
+            let mut upload = gpu
+                .begin_weight_upload(shape, DType::U8)?
+                .ok_or(ExecutorError::ResourceLimit("expected staged upload"))?;
+            gpu.device
+                .graphs
+                .fault
+                .set(Fault::WeightUpload { fail_record });
+            assert_eq!(
+                upload.stage(WeightPiece::U8(&bytes)),
+                CompletionPoll::Ready(Err(COPY_FAILURE))
+            );
+            assert_eq!(
+                upload.stage(WeightPiece::U8(&bytes)),
+                CompletionPoll::Ready(Err(ExecutorError::CompletionConsumed))
+            );
+            assert!(matches!(
+                upload.finish(),
+                CompletionPoll::Ready(Err(ExecutorError::CompletionConsumed))
+            ));
+            drop(upload);
+
+            let held = ResourceReport {
+                resident_weight_bytes: 4,
+                pending_operation_bytes: STAGING_SLOT_CAPACITY,
+                scratch_bytes: STAGING_SLOT_CAPACITY,
+                pending_operations: u32::from(!fail_record),
+                ..baseline
+            };
+            if !fail_record {
+                gpu.device.graphs.fault.set(Fault::HoldEvent);
+            }
+            assert_eq!(gpu.resource_report(), held);
+            assert!(gpu.begin_weight_upload(shape, DType::U8)?.is_none());
+
+            if fail_query {
+                gpu.device.graphs.fault.set(Fault::Query);
+                let quarantined = ResourceReport {
+                    pending_operations: 0,
+                    ..held
+                };
+                assert_eq!(gpu.resource_report(), quarantined);
+                assert_eq!(gpu.resource_report(), quarantined);
+            }
+            if fail_record || fail_query {
+                // Only a later, successfully observed boundary can release quarantine.
+                gpu.device.graphs.fault.set(Fault::HoldEvent);
+                drop(gpu.fence()?);
+                assert_eq!(
+                    gpu.resource_report(),
+                    ResourceReport {
+                        pending_operations: 1,
+                        ..held
+                    }
+                );
+            }
+            gpu.device.graphs.fault.set(Fault::None);
+            let start = Instant::now();
+            while gpu.resource_report().pending_operations != 0 {
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "retirement stalled"
+                );
+                std::thread::yield_now();
+            }
+            assert_eq!(gpu.resource_report(), baseline);
+        }
+        Ok(())
     }
 }

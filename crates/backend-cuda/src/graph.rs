@@ -48,7 +48,11 @@ pub(super) enum Fault {
     None,
     HoldEvent,
     Query,
+    Record,
     Upload,
+    WeightUpload {
+        fail_record: bool,
+    },
     Launch,
 }
 

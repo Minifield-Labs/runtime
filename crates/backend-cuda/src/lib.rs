@@ -601,7 +601,18 @@ impl Device {
 
     fn record_submission(&self, submission: Submission) -> Result<SubmissionResult> {
         self.serial.set(submission.serial);
-        if let Err(err) = submission.event.record() {
+        #[cfg(all(test, target_os = "linux"))]
+        let result = if self.graphs.fault.get() == graph::Fault::Record {
+            self.graphs.fault.set(graph::Fault::None);
+            Err(ExecutorError::BackendFailure(
+                "injected CUDA event record failure",
+            ))
+        } else {
+            submission.event.record()
+        };
+        #[cfg(not(all(test, target_os = "linux")))]
+        let result = submission.event.record();
+        if let Err(err) = result {
             if !submission.graphs.is_empty() {
                 self.invalidate_graph();
             }

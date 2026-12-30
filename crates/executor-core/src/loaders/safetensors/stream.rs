@@ -9,7 +9,11 @@ use std::{
 #[cfg(not(target_arch = "wasm32"))]
 use std::{
     io::Cursor,
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
+    },
     thread::JoinHandle,
 };
 
@@ -124,14 +128,43 @@ pub(crate) fn stream_readahead(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-struct JoinGuard(Option<JoinHandle<()>>);
+struct JoinGuard {
+    cancelled: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl JoinGuard {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for JoinGuard {
     fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
+        self.cancel();
+        if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+    }
+}
+
+// Check at the underlying read boundary, including retries inside read_exact
+// and the final EOF probe. Cancellation only occurs after receiver disconnect.
+#[cfg(not(target_arch = "wasm32"))]
+struct ProducerReader {
+    stream: Box<dyn Read + Send>,
+    cancelled: Arc<AtomicBool>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Read for ProducerReader {
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        self.stream.read(dst)
     }
 }
 
@@ -139,6 +172,7 @@ enum Source {
     Direct(Box<dyn Read + Send>),
     #[cfg(not(target_arch = "wasm32"))]
     Prefetch {
+        // Fields drop in declaration order: disconnect a blocked send before joining.
         rx: Receiver<Result<Vec<u8>>>,
         current: Cursor<Vec<u8>>,
         _worker: JoinGuard,
@@ -192,27 +226,32 @@ impl Source {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn_producer(
-    mut stream: Box<dyn Read + Send>,
+    stream: Box<dyn Read + Send>,
     payload_bytes: u64,
 ) -> Result<(Receiver<Result<Vec<u8>>>, JoinGuard)> {
     let chunk_limit = u64::try_from(WEIGHT_CHUNK_BYTES)
         .map_err(|_| ExecutorError::Overflow("asset stream chunk size overflows u64"))?;
     let (sender, receiver) = mpsc::sync_channel(0);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut reader = ProducerReader {
+        stream,
+        cancelled: Arc::clone(&cancelled),
+    };
     let handle = std::thread::Builder::new()
         .name("minifield-asset-stream".into())
         .spawn(move || {
             let mut remaining = payload_bytes;
-            while remaining > 0 {
+            while remaining > 0 && !reader.cancelled.load(Ordering::Relaxed) {
                 let result = (|| -> Result<Vec<u8>> {
                     let take_bytes = remaining.min(chunk_limit);
                     let take = usize::try_from(take_bytes).map_err(|_| {
                         ExecutorError::Overflow("asset stream chunk size exceeds usize")
                     })?;
                     let mut chunk = blank(take)?;
-                    read_exact(&mut stream, &mut chunk)?;
+                    read_exact(&mut reader, &mut chunk)?;
                     remaining -= take_bytes;
                     if remaining == 0 {
-                        while !eof_step(stream.as_mut())? {}
+                        while !eof_step(&mut reader)? {}
                     }
                     Ok(chunk)
                 })();
@@ -223,12 +262,21 @@ fn spawn_producer(
             }
         })
         .map_err(|_| ExecutorError::BackendFailure("asset stream producer failed to start"))?;
-    Ok((receiver, JoinGuard(Some(handle))))
+    Ok((
+        receiver,
+        JoinGuard {
+            cancelled,
+            handle: Some(handle),
+        },
+    ))
 }
 
 /// Bounded streaming provider over a host-owned payload stream already
 /// positioned after the pre-read and validated prefix/header. Without
 /// read-ahead budget it serves checked direct ranges from the same descriptor.
+/// Dropping the prefetched source (including cancelling an outstanding read)
+/// disconnects the receiver and joins the producer. An in-progress host read
+/// must finish, but the producer checks cancellation before each retry or probe.
 pub(crate) struct StreamAssetProvider {
     declared_bytes: u64,
     next_offset: u64,
@@ -398,5 +446,62 @@ impl InferenceCompletion for StreamAssetRead {
         } else {
             Err(ExecutorError::CompletionConsumed)
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    struct ControlledRead {
+        calls: mpsc::Sender<()>,
+        resume: Receiver<()>,
+        pause_at_eof: bool,
+        interrupt: bool,
+    }
+
+    impl Read for ControlledRead {
+        fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+            self.calls.send(()).map_err(io::Error::other)?;
+            if self.pause_at_eof {
+                self.pause_at_eof = false;
+                dst.fill(1);
+                return Ok(dst.len());
+            }
+            // A second attempt fails immediately once the test drops the sender.
+            self.resume.recv().map_err(io::Error::other)?;
+            if self.interrupt {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            dst[0] = 1;
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn producer_cancellation_stops_short_reads_and_interrupted_payload_or_eof()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        for (pause_at_eof, interrupt) in [(false, false), (false, true), (true, true)] {
+            let (calls, entered) = mpsc::channel();
+            let (resume, wait) = mpsc::channel();
+            let reader = ControlledRead {
+                calls,
+                resume: wait,
+                pause_at_eof,
+                interrupt,
+            };
+            let (rx, worker) = spawn_producer(Box::new(reader), 2)?;
+            if pause_at_eof {
+                entered.recv()?;
+            }
+            entered.recv()?;
+            drop(rx);
+            worker.cancel();
+            resume.send(())?;
+            drop(resume);
+            drop(worker);
+            assert_eq!(entered.try_recv(), Err(TryRecvError::Disconnected));
+        }
+        Ok(())
     }
 }

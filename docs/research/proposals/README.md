@@ -1,6 +1,6 @@
 # Runtime experiments
 
-This directory owns the ordered runtime experiment plan. All experiments are planned and have no recorded runs. The [runtime procedure](../../procedure.md) owns product acceptance and release; the [Wafer reading](../../wafer-inference-experiments.md) and [xn reference](../../xn-optimization-reference.md) supply research context.
+This directory owns the ordered runtime experiment plan. Baseline profiles describe the control, not a result for the proposed change. The [runtime procedure](../../procedure.md) owns product acceptance and release; the [Wafer reading](../../wafer-inference-experiments.md) and [xn reference](../../xn-optimization-reference.md) supply research context.
 
 ## Order
 
@@ -13,6 +13,7 @@ This directory owns the ordered runtime experiment plan. All experiments are pla
 | 0005 | [Constrained action generation](0005-constrained-action-generation.md) | The baseline action format, parser, and retry policy are fixed | Planned |
 | 0006 | [KV-cache compression](0006-kv-cache-compression.md) | KV storage or traffic blocks a useful context length after earlier work | Planned, conditional |
 | 0007 | [Speculative decoding, including DSpark](0007-speculative-decoding.md) | Decode still accounts for enough action latency to justify extra work and memory | Planned, conditional |
+| 0008 | [Device-resident audio intermediates](0008-device-resident-audio.md) | The completion baseline is agreed and a fresh trace identifies redundant transfers | Planned, conditional |
 
 Start with 0001, then follow the order above. Each comparison uses a named control configuration. Earlier experiments can be rejected or deferred without blocking later independent work. Record the reason for any change in order; skip conditional experiments when their trigger is absent.
 

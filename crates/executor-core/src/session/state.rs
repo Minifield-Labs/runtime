@@ -83,6 +83,8 @@ pub(super) struct State<B: EncoderOps> {
     pub payload: Arc<FrozenStatePayload>,
     pub record: Option<Rc<Record<B>>>,
     pub mel: Option<MelSegment<B>>,
+    // Unlike a contiguous mel segment, this history survives root-only appends.
+    pub block_prefix: Option<SequencePrefix<B>>,
     pub cursor: usize,
     pub decoder: Option<DecoderState<B>>,
     pub rng: u64,
@@ -144,6 +146,7 @@ impl<B: EncoderOps> State<B> {
             payload: Arc::default(),
             record: None,
             mel: None,
+            block_prefix: None,
             cursor: 0,
             decoder: None,
             rng: 0,
@@ -171,8 +174,8 @@ impl<B: EncoderOps> State<B> {
             }
         }
         let prefix = transfer.root(graph, self.prefix.as_ref())?;
+        let nested = graph.audio.as_ref().and_then(AudioEncoder::sequence);
         let mel = if let Some(segment) = &self.mel {
-            let nested = graph.audio.as_ref().and_then(AudioEncoder::sequence);
             Some(MelSegment {
                 total: segment.total,
                 root_edge: transfer.root(graph, segment.root_edge.as_ref())?,
@@ -193,6 +196,7 @@ impl<B: EncoderOps> State<B> {
             payload: Arc::clone(&self.payload),
             record: self.record.clone(),
             mel,
+            block_prefix: transfer.prefix(nested, self.block_prefix.as_ref())?,
             cursor: self.cursor,
             decoder,
             rng: self.rng,

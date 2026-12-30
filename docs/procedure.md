@@ -74,6 +74,25 @@ MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-executor-core -
 
 Compare hidden rows, scores and the next token after uninterrupted and chunked token and embedding inputs. Check exact replay on restore and independent continuations after fork. Cancel during a later chunk and repeat with insufficient cache. Neither failure may change the previous continuation. A bad route on an earlier row must prevent publication even when the last row is finite and no scores were requested.
 
+## Streamed feature block checks
+
+Run the [block prefill](architecture.md#streamed-feature-blocks) cases with
+nonzero test counts:
+
+```sh
+cargo +1.89.0 test --locked -p minifield-executor-core --lib mel_block
+# Linux with CUDA
+MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-executor-core --lib mel_block -- --ignored --test-threads=1
+```
+
+Compare projected rows and full finite root scores against an independent
+calculation. Include asymmetric trims, a partial final pool group and a
+second block after tokens and advancing generation. Check native dispatch
+on CUDA. Vary the root limit independently of the encoder table. Verify that
+a stale position, an overrun of either limit and cancellation during reset
+leave both continuations unchanged. Compare fork and restore with serial
+replay under both prefix-sharing policies.
+
 ## Complete encoder and decoder check
 
 For a conditioned bundle, freeze the valid mel rows and numeric prompt from an

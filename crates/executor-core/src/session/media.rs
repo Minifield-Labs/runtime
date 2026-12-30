@@ -3,8 +3,8 @@
 use super::schema::MediaPlan;
 use crate::{ResolvedWeight, TypedWeights, WeightFormat};
 use minifield_engine_api::{
-    AllocationClass, BackendLease, CompletionPoll, EncoderOps, ExecutorError, FenceRetirement,
-    InferenceCompletion, Result, Shape, TokenIds,
+    AllocationClass, BackendCapabilities, BackendLease, CompletionPoll, EncoderOps, ExecutorError,
+    FenceRetirement, InferenceCompletion, Result, Shape, TokenIds,
 };
 use std::{
     cell::{Cell, RefCell, RefMut},
@@ -153,6 +153,10 @@ impl<B: EncoderOps> MediaWeights<B> {
         self.backend().map(drop)
     }
 
+    pub(crate) fn capabilities(&self) -> Result<BackendCapabilities> {
+        Ok(self.backend()?.capabilities())
+    }
+
     fn binding(&self, name: &str) -> Result<&Binding> {
         self.bindings
             .get(name)
@@ -188,7 +192,7 @@ impl<B: EncoderOps> MediaWeights<B> {
         Ok([shape.dim(0)?, shape.dim(1)?])
     }
 
-    fn written(&self, output: B::Buffer, result: Result<()>) -> Result<B::Buffer> {
+    pub(crate) fn written(&self, output: B::Buffer, result: Result<()>) -> Result<B::Buffer> {
         if let Err(error) = result {
             self.retained.borrow_mut().push(output);
             return Err(error);

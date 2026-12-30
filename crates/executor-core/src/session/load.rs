@@ -14,8 +14,8 @@ use crate::{
     },
 };
 use minifield_engine_api::{
-    CompletionPoll, EncoderOps, ExecutorError, InferenceCompletion, MemoryAssetProvider,
-    MemoryAssetRead, Result,
+    CompletionPoll, DType, EncoderOps, ExecutorError, InferenceCompletion, MemoryAssetProvider,
+    MemoryAssetRead, OperationKind as Op, Result,
 };
 use sha2::{Digest, Sha256};
 use std::{cell::RefCell, rc::Rc};
@@ -295,6 +295,24 @@ impl<B: EncoderOps> BundleLoadTask<B> {
             .map_err(|_| ExecutorError::BackendFailure("bundle backend is busy"))?
             .poll_retired_fences()?;
         let (mut reader, publication) = Reader::begin(source, options.loader)?;
+        if let Some(audio) = &publication.bundle.audio
+            && let Some(streamed) = &audio.streamed
+        {
+            let device = backend
+                .try_borrow()
+                .map_err(|_| ExecutorError::BackendFailure("bundle backend is busy"))?;
+            // The append stack also requires the dense, bias, GELU, add and copy
+            // operations used by the stem, position table and projector.
+            audio
+                .sequence
+                .as_ref()
+                .ok_or(ExecutorError::MissingRequiredTensor)?
+                .validate_stage_kernels(&*device, u64::from(streamed.max_positions))?;
+            let caps = device.capabilities();
+            for op in [Op::TemporalWindows, Op::Relu, Op::MeanPoolRows] {
+                caps.validate(DType::F32, op, 2, 0, 0)?;
+            }
+        }
         if let Some(head) = publication.head_request(policy) {
             match &mut reader {
                 Reader::Safe { task, .. } => task.select_head(Some(head)),

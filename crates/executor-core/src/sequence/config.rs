@@ -216,7 +216,17 @@ impl SequenceModelConfig {
 
 /// Parse the numerical configuration of one JSON sequence component.
 pub fn parse_sequence_config(bytes: &[u8]) -> Result<SequenceModelConfig> {
-    parse_sequence_object(&config_object(bytes)?)
+    parse_sequence_object(&standalone_object(bytes)?)
+}
+
+pub(super) fn standalone_object(bytes: &[u8]) -> Result<Map<String, Value>> {
+    let object = config_object(bytes)?;
+    if object.contains_key("streamed_encoder") {
+        return Err(ExecutorError::Unsupported(
+            "streamed encoder requires a complete bundle loader",
+        ));
+    }
+    Ok(object)
 }
 
 pub(crate) fn config_object(bytes: &[u8]) -> Result<Map<String, Value>> {

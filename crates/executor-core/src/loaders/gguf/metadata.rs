@@ -194,6 +194,11 @@ fn normalized(key: &str) -> Result<Option<String>> {
     let field = suffix(key);
     let mut path = key;
     loop {
+        if path == "streamed_encoder" || path.starts_with("streamed_encoder.") {
+            return Err(ExecutorError::Unsupported(
+                "streamed encoder requires JSON and SafeTensors",
+            ));
+        }
         match path {
             "has_audio_encoder" => return Ok(Some("audio.enabled".to_owned())),
             "has_gen_audio_encoder" => return Ok(Some("predictor.enabled".to_owned())),

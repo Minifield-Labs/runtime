@@ -1,6 +1,6 @@
 use crate::sequence::{
     SequenceModelConfig,
-    config::{config_object, parse_sequence_object},
+    config::{parse_sequence_object, standalone_object},
 };
 use minifield_engine_api::{ExecutorError, Result};
 use serde_json::{Map, Value};
@@ -14,7 +14,7 @@ pub struct EncoderConfig {
 
 /// Parse a complete-sequence token encoder with a joint pointer head.
 pub fn parse_encoder_config(bytes: &[u8]) -> Result<EncoderConfig> {
-    parse_encoder_object(&config_object(bytes)?)
+    parse_encoder_object(&standalone_object(bytes)?)
 }
 
 pub(crate) fn parse_encoder_object(object: &Map<String, Value>) -> Result<EncoderConfig> {

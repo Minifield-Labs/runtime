@@ -2,6 +2,7 @@
 
 mod downsampler;
 mod projector;
+mod temporal;
 #[cfg(test)]
 mod tests;
 
@@ -18,6 +19,7 @@ use minifield_engine_api::{
 };
 use projector::MlpProjector;
 use std::rc::Rc;
+use temporal::{Block, TemporalStem};
 
 const STRIDE: usize = 8;
 
@@ -43,6 +45,7 @@ pub(crate) struct AudioEncoder<B: EncoderOps> {
     sequence: Option<SequenceExecutor<B>>,
     mel_bins: u32,
     downsampler: Option<DownsamplerConfig>,
+    temporal: Option<Rc<TemporalStem>>,
     projector: Option<MlpProjector>,
     complete: bool,
 }
@@ -61,15 +64,21 @@ impl<B: EncoderOps> AudioEncoder<B> {
                 "audio sequence does not match its plan",
             ));
         }
+        let pool = config.streamed.as_ref().map(|s| s.mean_pool);
         let projector = config
             .projector
-            .map(|p| MlpProjector::new(&weights, p.norm_eps))
+            .map(|p| MlpProjector::new(&weights, p, pool))
+            .transpose()?;
+        let temporal = config
+            .streamed
+            .map(|s| TemporalStem::new(&weights, config.mel_bins, s).map(Rc::new))
             .transpose()?;
         Ok(Self {
             weights,
             sequence,
             mel_bins: config.mel_bins,
             downsampler: config.downsampler,
+            temporal,
             projector,
             complete: !config.causal,
         })
@@ -79,13 +88,22 @@ impl<B: EncoderOps> AudioEncoder<B> {
         let sequence = self
             .sequence
             .as_ref()
-            .map(|s| s.limited_view(max_tokens.min(s.limits().max_logical_tokens)))
+            .map(|s| {
+                let limit = s.limits().max_logical_tokens;
+                // A pooled root row and a positioned encoder row use independent cursors.
+                s.limited_view(if self.is_streamed() {
+                    limit
+                } else {
+                    max_tokens.min(limit)
+                })
+            })
             .transpose()?;
         Ok(Self {
             weights: Rc::clone(&self.weights),
             sequence,
             mel_bins: self.mel_bins,
             downsampler: self.downsampler,
+            temporal: self.temporal.clone(),
             projector: self.projector,
             complete: self.complete,
         })
@@ -111,12 +129,7 @@ impl<B: EncoderOps> AudioEncoder<B> {
         !self.downsampled() && self.sequence.is_none() && self.projector.is_none()
     }
 
-    pub(crate) fn begin(
-        &self,
-        source: Option<&SequencePrefix<B>>,
-        frames: Vec<Vec<f32>>,
-        skip_rows: usize,
-    ) -> Result<AudioTask<B>> {
+    fn validate_frames(&self, frames: &[Vec<f32>]) -> Result<()> {
         if frames.is_empty() || frames.iter().any(|row| row.len() != self.mel_bins as usize) {
             return Err(ExecutorError::InvalidShape(
                 "expected nonempty time-major mel rows",
@@ -125,6 +138,19 @@ impl<B: EncoderOps> AudioEncoder<B> {
         if frames.iter().flatten().any(|v| !v.is_finite()) {
             return Err(ExecutorError::InvalidArgument("mel values must be finite"));
         }
+        Ok(())
+    }
+
+    pub(crate) fn begin(
+        &self,
+        source: Option<&SequencePrefix<B>>,
+        frames: Vec<Vec<f32>>,
+        skip_rows: usize,
+    ) -> Result<AudioTask<B>> {
+        if self.is_streamed() {
+            return Err(ExecutorError::InvalidArgument("expected a feature block"));
+        }
+        self.validate_frames(&frames)?;
         if skip_rows != 0
             && (self.complete || !self.downsampled() || skip_rows != 1 || frames.len() <= STRIDE)
         {
@@ -171,17 +197,7 @@ impl<B: EncoderOps> AudioEncoder<B> {
                 skip_rows,
             )?)
         } else {
-            let mut input = frames.into_iter();
-            let mut rows = input
-                .next()
-                .ok_or(ExecutorError::InvalidShape("empty mel input"))?;
-            let total = elements(Shape::new(&[u64::from(count), u64::from(self.mel_bins)])?)?;
-            rows.try_reserve_exact(total - rows.len())
-                .map_err(|_| ExecutorError::ResourceLimit("mel rows"))?;
-            for row in input {
-                rows.extend(row);
-            }
-            Phase::Input(rows)
+            Phase::Input(flatten(frames, self.mel_bins)?)
         };
         Ok(AudioTask {
             weights: Rc::clone(&self.weights),
@@ -197,6 +213,20 @@ impl<B: EncoderOps> AudioEncoder<B> {
     }
 }
 
+fn flatten(frames: Vec<Vec<f32>>, width: u32) -> Result<Vec<f32>> {
+    let total = elements(Shape::new(&[frames.len() as u64, u64::from(width)])?)?;
+    let mut input = frames.into_iter();
+    let mut rows = input
+        .next()
+        .ok_or(ExecutorError::InvalidShape("empty mel input"))?;
+    rows.try_reserve_exact(total - rows.len())
+        .map_err(|_| ExecutorError::ResourceLimit("mel rows"))?;
+    for row in input {
+        rows.extend(row);
+    }
+    Ok(rows)
+}
+
 pub(crate) struct AudioRows<B: EncoderOps> {
     pub(crate) rows: Vec<f32>,
     pub(crate) stable_rows: usize,
@@ -209,11 +239,14 @@ pub(crate) struct AudioRows<B: EncoderOps> {
 enum Pass {
     Stable { edge: Vec<f32> },
     Edge { stable: Vec<f32> },
+    Block,
     Complete,
 }
 
 enum Phase<B: EncoderOps> {
     Downsample(Conv2dDownsampler<B>),
+    BlockInput(Block),
+    Positioned(MediaTask<B>),
     Input(Vec<f32>),
     Sequence(Box<ForwardTask<B>>, Pass),
     Project(MediaTask<B>),
@@ -279,6 +312,10 @@ impl<B: EncoderOps> AudioTask<B> {
     fn encoded(&mut self, pass: Pass, output: ForwardOutput<B>) -> Result<Option<Vec<f32>>> {
         match pass {
             Pass::Complete => self.project(output.hidden),
+            Pass::Block => {
+                self.prefix = output.prefix;
+                self.project(output.hidden)
+            }
             Pass::Stable { edge } => {
                 self.pre_edge = output.prefix;
                 if !edge.is_empty() {
@@ -312,6 +349,26 @@ impl<B: EncoderOps> AudioTask<B> {
             Phase::Downsample(task) => match task.poll_step() {
                 CompletionPoll::Pending => Ok(None),
                 CompletionPoll::Ready(rows) => self.start_sequence(rows?),
+            },
+            Phase::BlockInput(block) => {
+                self.phase = Phase::Positioned(block.record(&self.weights)?);
+                Ok(None)
+            }
+            Phase::Positioned(task) => match task.poll_step() {
+                CompletionPoll::Pending => Ok(None),
+                CompletionPoll::Ready(rows) => {
+                    let sequence = self
+                        .sequence
+                        .as_ref()
+                        .ok_or(ExecutorError::MissingRequiredTensor)?;
+                    let task = sequence.forward_embeddings(
+                        self.prefix.take().as_ref(),
+                        rows?,
+                        SequenceOutput::Hidden,
+                    )?;
+                    self.phase = Phase::Sequence(Box::new(task), Pass::Block);
+                    Ok(None)
+                }
             },
             Phase::Input(input) => {
                 let rows = std::mem::take(input);
@@ -358,9 +415,9 @@ impl<B: EncoderOps> InferenceCompletion for AudioTask<B> {
         self.prefix = None;
         match std::mem::replace(&mut self.phase, Phase::Terminal) {
             Phase::Downsample(mut task) => task.cancel(),
-            Phase::Input(_) => Ok(()),
+            Phase::Input(_) | Phase::BlockInput(_) => Ok(()),
             Phase::Sequence(mut task, _) => task.cancel(),
-            Phase::Project(mut task) => task.cancel(),
+            Phase::Positioned(mut task) | Phase::Project(mut task) => task.cancel(),
             Phase::Terminal => Err(ExecutorError::CompletionConsumed),
         }
     }

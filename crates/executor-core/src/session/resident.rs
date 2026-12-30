@@ -355,13 +355,25 @@ impl<B: EncoderOps> Graph<B> {
                 )
             };
             if let Some(mut config) = audio {
+                // Block positions count unpooled rows. Neither the root cursor
+                // ceiling nor its causal cache precision applies to this stack.
+                let (limit, use_root_kv) = match &config.streamed {
+                    Some(streamed) => (u64::from(streamed.max_positions), false),
+                    None => (max_tokens, config.causal),
+                };
                 let executor = config
                     .sequence
                     .take()
-                    .map(|plan| nested(&plan, max_tokens, config.causal))
+                    .map(|plan| nested(&plan, limit, use_root_kv))
                     .transpose()?;
-                graph.audio = Some(AudioEncoder::new(config, executor, Rc::clone(&operands))?);
-                capabilities.inputs.push("mel");
+                let encoder = AudioEncoder::new(config, executor, Rc::clone(&operands))?;
+                let input = if encoder.is_streamed() {
+                    "mel_block"
+                } else {
+                    "mel"
+                };
+                capabilities.inputs.push(input);
+                graph.audio = Some(encoder);
             }
             if let Some(config) = predictor {
                 // The predictor processes all books in one complete segment regardless
@@ -609,8 +621,11 @@ impl<B: EncoderOps> Views<B> {
                 return Ok(Self::stepped_only());
             }
             Root::Paired(_) => return Ok(Self::stepped_only()),
-            // Only a stepped session can bind encoder output to the first prompt.
-            Root::Sequence(executor) if executor.uses_source_memory() => {
+            // A root-only view can't carry source memory or an encoder cursor.
+            Root::Sequence(executor)
+                if executor.uses_source_memory()
+                    || graph.audio.as_ref().is_some_and(AudioEncoder::is_streamed) =>
+            {
                 return Ok(Self::stepped_only());
             }
             Root::Sequence(executor) if executor.config().num_labels.is_some() => {

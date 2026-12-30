@@ -105,7 +105,10 @@ enum Source<B: EncoderOps> {
         offset: usize,
     },
     Rows(IntoIter<Vec<f32>>),
-    Embeddings(IntoIter<f32>),
+    Embeddings {
+        values: IntoIter<f32>,
+        block_prefix: Option<SequencePrefix<B>>,
+    },
     Mel {
         frames: Vec<Vec<f32>>,
         skip: usize,
@@ -140,6 +143,9 @@ impl<B: EncoderOps> Prefill<B> {
 
     fn mel(graph: &Graph<B>, state: &State<B>, max: u64, frames: Vec<Vec<f32>>) -> Result<Self> {
         let encoder = graph.audio.as_ref().ok_or(UNAVAILABLE)?;
+        if encoder.is_streamed() {
+            return Err(UNAVAILABLE);
+        }
         if graph
             .root()
             .is_some_and(SequenceExecutor::uses_source_memory)
@@ -208,11 +214,19 @@ impl<B: EncoderOps> Prefill<B> {
     }
 
     fn projected(&mut self, output: AudioRows<B>) -> Result<()> {
-        let segment = self.mel.as_mut().ok_or(UNAVAILABLE)?;
-        segment.audio_edge = output.pre_edge;
-        segment.audio_final = output.prefix;
-        self.stable = output.stable_rows;
-        self.source = Source::Embeddings(output.rows.into_iter());
+        let block_prefix = if let Some(segment) = &mut self.mel {
+            segment.audio_edge = output.pre_edge;
+            segment.audio_final = output.prefix;
+            self.stable = output.stable_rows;
+            None
+        } else {
+            // Keep the encoder result private through every root quantum.
+            Some(output.prefix.ok_or(CONDITIONING)?)
+        };
+        self.source = Source::Embeddings {
+            values: output.rows.into_iter(),
+            block_prefix,
+        };
         Ok(())
     }
 
@@ -276,7 +290,7 @@ impl<B: EncoderOps> Prefill<B> {
                 };
                 self.task = Some(start(Input::Embeddings(values), output)?);
             }
-            Source::Embeddings(values) => {
+            Source::Embeddings { values, .. } => {
                 let output = select(values.len() / width);
                 let rows = bound.min(values.len() / width);
                 self.save_edge = self.stable > 0 && rows == self.stable;
@@ -296,7 +310,10 @@ impl<B: EncoderOps> Prefill<B> {
             if graph
                 .root()
                 .is_some_and(SequenceExecutor::uses_source_memory)
-                && let Source::Embeddings(rows) = &mut self.source
+                && let Source::Embeddings {
+                    values: rows,
+                    block_prefix: None,
+                } = &mut self.source
             {
                 // Unlike concatenated features these rows never enter causal attention.
                 // Commit only after the complete encoder and any projection have finished.
@@ -334,7 +351,7 @@ impl<B: EncoderOps> Prefill<B> {
             Source::Tokens(ids) => ids.len(),
             Source::Shared { ids, offset, .. } => ids.len() - offset,
             Source::Rows(rows) => rows.len(),
-            Source::Embeddings(values) => values.len(),
+            Source::Embeddings { values, .. } => values.len(),
             _ => return Err(UNAVAILABLE),
         };
         if self.save_edge
@@ -359,6 +376,9 @@ impl<B: EncoderOps> Prefill<B> {
             state.set_root(result, graph.sequence_config()?.hidden_size as usize);
             state.position = self.position;
             state.mel = self.mel.take();
+            if let Source::Embeddings { block_prefix, .. } = &mut self.source {
+                state.block_prefix = block_prefix.take();
+            }
             if let Some(frames) = self.retained_frames.take() {
                 Arc::make_mut(&mut state.payload).mel_frames = Some(frames);
             }
@@ -918,7 +938,7 @@ impl<B: EncoderOps> Session<B> {
             .domain
             .as_ref()
             .zip(root)
-            .filter(|(_, root)| !root.uses_source_memory())
+            .filter(|(_, root)| !root.uses_source_memory() && self.state.block_prefix.is_none())
             .and_then(|(domain, root)| {
                 let epoch = root.policy_epoch();
                 let eligible = position == 0
@@ -980,6 +1000,34 @@ impl<B: EncoderOps> Session<B> {
             }
             InputChunk::Mel(rows) => {
                 Job::Root(Box::new(Prefill::mel(graph, &self.state, max, rows)?))
+            }
+            InputChunk::MelBlock {
+                frames,
+                trim_left,
+                trim_right,
+                position: start,
+                reset,
+            } => {
+                let encoder = graph.audio.as_ref().ok_or(UNAVAILABLE)?;
+                if !encoder.is_streamed() {
+                    return Err(UNAVAILABLE);
+                }
+                let source = if reset {
+                    None
+                } else {
+                    self.state.block_prefix.as_ref()
+                };
+                if start != source.map_or(0, SequencePrefix::logical_length) {
+                    return Err(ExecutorError::InvalidArgument("stale encoder position"));
+                }
+                let rows = encoder.block_rows(frames.len() as u64, trim_left, trim_right, start)?;
+                let end = checked_end(position, rows, max)?;
+                let task = encoder.begin_block(source, frames, trim_left, trim_right, start)?;
+                Job::Root(Box::new(Prefill::new(
+                    Source::Encoding(Box::new(task)),
+                    self.state.prefix.clone(),
+                    end,
+                )))
             }
             InputChunk::Pointer(input) => {
                 checked_end(0, input.token_ids.len() as u64, max)?;

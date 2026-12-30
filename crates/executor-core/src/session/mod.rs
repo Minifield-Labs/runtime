@@ -102,6 +102,16 @@ pub enum InputChunk {
     Tokens(Vec<u32>),
     Embeddings(Vec<Vec<f32>>),
     Mel(Vec<Vec<f32>>),
+    /// One visibility block. Trim counts refer to rows after the temporal stem.
+    MelBlock {
+        frames: Vec<Vec<f32>>,
+        trim_left: u64,
+        trim_right: u64,
+        /// First retained encoder row, independent of the root cursor.
+        position: u64,
+        /// Start fresh encoder history at position zero without resetting the root.
+        reset: bool,
+    },
     Codes(Vec<Vec<u32>>),
     Pointer(EncoderInput),
 }

@@ -177,6 +177,45 @@ For example, `{"audio":{"sequence":{"use_cache":false}}}` supplies only a missin
 
 Consecutive mel chunks continue one segment. A downsampler may revise its last incomplete stride; a complete encoder can revisit its segment. Changing modality or advancing generation seals that segment.
 
+### Streamed feature blocks
+
+For a stepped session on one backend, declare `streamed_encoder` in JSON
+instead of `audio`. Use dense SafeTensors and a causal root without cross
+attention. This input is `mel_block`, not `mel`. The configuration has five
+required fields; physical names still start with `audio.`.
+
+1. `input_size` is the number of channels in each finite, time-major F32 row.
+2. `temporal_stem` is a nonempty array of stages. Each declares `output_size`
+   (`O`), `kernel_size` (`K`), `stride` (`S`), nonnegative `padding` (`D`)
+   and `activation: "gelu"`. For incoming width `C`, supply
+   `audio.temporal_stem.I.weight` `[O,K*C]` in tap-then-channel order and
+   `.bias` `[O]`, starting at `I = 0`. Each stage zero-pads both ends by
+   `D` and produces `1 + floor((T + 2*D - K)/S)` rows from `T` rows.
+   Apply the bias and GELU at every stage.
+3. `sequence` is the [append encoder](#full-visibility-within-an-append)
+   of width `A` matching the final stage. Supply `audio.sequence.` weights
+   and `audio.position.weight` `[max_position_embeddings,A]`.
+4. `projector` requires `hidden_size` (`J`), `normalization: "none"` and
+   `activation: "relu"`. Apply `audio.projector.linear1` `[J,A]`, ReLU and
+   `audio.projector.linear2` `[H,J]` with both output-width biases. Omit
+   normalization weights and epsilon.
+5. `mean_pool` is a positive integer window and stride. Average complete
+   groups of projected rows separately in each block.
+
+Pass `InputChunk::MelBlock { frames, trim_left, trim_right, position, reset }`
+to `prefill`. The trims remove rows from the **final stem output**, not from
+the input. Add the stored position rows starting at `position` to the `R`
+remaining rows and encode them as one block. `position` must equal the
+committed encoder length, or zero when `reset` starts a fresh encoder.
+All `R` rows count against the encoder position table, even if the last pool
+group is incomplete. Only `floor(R/mean_pool)` rows count against the root
+session limit. Both counts must be positive.
+
+`Prefilled` publishes both histories together. A failed or cancelled reset
+replaces neither. Reset never clears the root, and intervening tokens or
+generation never advance the encoder. Fork and restore preserve both cursors.
+Use the stepped interface, not an explicit root view.
+
 ### Full visibility within an append
 
 The continuous encoder can process a block of `R` already positioned rows
@@ -288,7 +327,7 @@ Under `a.gen.code.`, `embd.weight` and `out_embd.weight` split into contiguous b
 
 The server returns to the scheduler after every load, prefill or generation quantum. Once the lane has polled retired fences, it uses the pending operation count in its regular resource report to decide whether to delay the next poll. A zero count permits an immediate retry. Publication and memory release still require the original completion checks.
 
-Poll `BundleLoadTask` with `InferenceCompletion::poll_step` and yield on `Pending`. A `ResidentModel` shares immutable weights across opens on its creating backend lane. Check `capabilities()` for admitted inputs, outputs, sample rate and maximum context. `open(SessionLimits { max_tokens })` starts fresh state within that maximum. The session limit bounds both logical appends and the size of each attention cache, including branches. The root and causal audio encoder use at most `max_tokens` rows after any downsampling. The waveform decoder uses at most `max_tokens * frame_stack` spectral rows. Each sequence's own position limit and sliding windows can reduce these bounds further. No backend borrow spans a yield.
+Poll `BundleLoadTask` with `InferenceCompletion::poll_step` and yield on `Pending`. A `ResidentModel` shares immutable weights across opens on its creating backend lane. Check `capabilities()` for admitted inputs, outputs, sample rate and maximum context. `open(SessionLimits { max_tokens })` starts fresh state within that maximum. The root and causal `audio` encoder each use at most `max_tokens` rows after any downsampling, including on branches. The [streamed encoder](#streamed-feature-blocks) has its own position limit independent of `max_tokens`. The waveform decoder uses at most `max_tokens * frame_stack` spectral rows. Each sequence's own position limit and sliding windows can reduce these bounds further. No backend borrow spans a yield.
 
 Ordinary opens use `session::PrefixSharing::Isolated`. With `open_with_prefix_sharing(limits, PrefixSharing::Resident)`, compatible sessions on the same resident model and lane can reuse a completed token prefill. Both opens must opt in, with equal limits, matching starting state and the same tokens and prefill boundaries. This doesn't share mutable cursors, sampling state or snapshot IDs. Use it only within one trust boundary: timing and memory use can reveal a match. The [Unix host](serve-protocol.md) selects the policy for all opens at startup.
 

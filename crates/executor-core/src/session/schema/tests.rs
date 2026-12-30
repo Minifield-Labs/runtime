@@ -7,7 +7,11 @@ use minifield_engine_api::{ByteRange, Shape};
 use serde_json::json;
 
 use super::*;
-use crate::{ParsedTensor, loaders::gguf::GgufLoadTask};
+use crate::{
+    ParsedTensor,
+    loaders::gguf::GgufLoadTask,
+    session::{BundleLoadTask, fixtures},
+};
 
 mod companion;
 
@@ -98,6 +102,104 @@ fn block_attention_requires_explicit_equations_and_dense_inventory() {
         missing.remove(field);
         assert!(dense.nested(&missing, prefix).is_err(), "{field}");
     }
+}
+
+#[test]
+fn streamed_encoder_binds_exact_shapes_and_requires_the_whole_inventory() {
+    let fixture = fixtures::Fixture::text().streamed();
+    let position = "audio.position.weight";
+    let mut options = fixtures::options();
+    options.loader.max_source_tensor_bytes = fixture.tensors[position].1.len() as u64 * 4;
+    let start =
+        |options| BundleLoadTask::new(fixtures::backend(), fixture.clone().source(), options);
+    fixtures::finish_load(start(options).expect("exact position budget")).expect("complete graph");
+    options.loader.max_source_tensor_bytes -= 1;
+    assert!(matches!(
+        start(options),
+        Err(ExecutorError::ResourceLimit(_))
+    ));
+
+    let mut invalid = fixture.clone();
+    let (shape, data) = invalid.tensors.get_mut(position).expect("position table");
+    *shape = vec![data.len()];
+    assert!(matches!(
+        fixtures::load(invalid.source()),
+        Err(ExecutorError::InvalidShape(_))
+    ));
+    let mut invalid = fixture.clone();
+    invalid.config["streamed_encoder"]["temporal_stem"][1]["output_size"] = json!(3);
+    assert!(matches!(
+        fixtures::load(invalid.source()),
+        Err(ExecutorError::InvalidShape(_))
+    ));
+    for name in [
+        position,
+        "audio.temporal_stem.0.bias",
+        "audio.projector.linear2.bias",
+    ] {
+        let mut invalid = fixture.clone();
+        invalid.tensors.remove(name);
+        assert!(matches!(
+            fixtures::load(invalid.source()),
+            Err(ExecutorError::MissingRequiredTensor)
+        ));
+    }
+    let mut extra = fixture;
+    extra.tensors.insert(
+        "audio.projector.norm.weight".into(),
+        (vec![4], vec![1.0; 4]),
+    );
+    assert!(matches!(
+        fixtures::load(extra.source()),
+        Err(ExecutorError::UnexpectedTensor)
+    ));
+}
+
+#[test]
+fn streamed_encoder_rejects_conflicting_selectors_and_partial_loaders() {
+    let fixture = fixtures::Fixture::text().streamed();
+    for (path, value) in [
+        ("/mean_pool", json!(0)),
+        ("/input_size", json!(u32::MAX)),
+        ("/temporal_stem/0/activation", json!("relu")),
+        ("/temporal_stem/1/stride", json!(0)),
+        ("/projector/normalization", json!("layer_norm")),
+        ("/sequence/attention_visibility", json!("causal")),
+    ] {
+        let mut invalid = fixture.clone();
+        *invalid.config["streamed_encoder"]
+            .pointer_mut(path)
+            .expect("field") = value;
+        assert!(fixtures::load(invalid.source()).is_err(), "{path}");
+    }
+    let mut invalid = fixture.clone();
+    invalid.config["streamed_encoder"]["projector"]["norm_eps"] = json!(1e-5);
+    assert!(fixtures::load(invalid.source()).is_err());
+    assert!(fixtures::load(fixture.clone().direct().source()).is_err());
+
+    // Even when only root weights are present, never publish a text-only graph.
+    let mut root = Fixture::root();
+    root.config["streamed_encoder"] = fixture.config["streamed_encoder"].clone();
+    let bytes = root.config.to_string().into_bytes();
+    assert!(crate::parse_sequence_config(&bytes).is_err());
+    assert!(matches!(
+        BundlePlan::placed_safetensors(
+            &bytes,
+            &root.parsed(),
+            WeightFormat::Dense,
+            HashMap::new(),
+            LIMITS,
+        ),
+        Err(ExecutorError::Unsupported(_))
+    ));
+    let pointer = fixture.pointer().config.to_string();
+    assert!(crate::parse_encoder_config(pointer.as_bytes()).is_err());
+    root.kv
+        .insert("arbitrary.streamed_encoder.input_size".into(), json!(2));
+    assert!(matches!(
+        root.gguf(false),
+        Err(ExecutorError::Unsupported(_))
+    ));
 }
 
 // Express both physical layouts independently of the sequence and media planners.

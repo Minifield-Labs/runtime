@@ -43,6 +43,7 @@ pub(crate) struct BundlePlan {
 pub(crate) struct AudioConfig {
     pub(crate) mel_bins: u32,
     pub(crate) downsampler: Option<DownsamplerConfig>,
+    pub(crate) streamed: Option<StreamedConfig>,
     pub(crate) sequence: Option<ModelWeightPlan>,
     pub(crate) causal: bool,
     pub(crate) projector: Option<ProjectorConfig>,
@@ -54,9 +55,24 @@ pub(crate) struct DownsamplerConfig {
     pub(crate) output_size: u32,
 }
 
+pub(crate) struct StreamedConfig {
+    pub(crate) temporal_stem: Vec<TemporalStage>,
+    pub(crate) mean_pool: u32,
+    pub(crate) max_positions: u32,
+}
+
 #[derive(Clone, Copy)]
-pub(crate) struct ProjectorConfig {
-    pub(crate) norm_eps: f32,
+pub(crate) struct TemporalStage {
+    pub(crate) output_size: u32,
+    pub(crate) kernel_size: u32,
+    pub(crate) stride: u32,
+    pub(crate) padding: u32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ProjectorConfig {
+    LayerNormGelu { norm_eps: f32 },
+    Relu,
 }
 
 pub(crate) struct PredictorConfig {
@@ -393,7 +409,6 @@ impl<'a> Planner<'a> {
     }
 
     fn build(mut self, object: &Object) -> Result<BundlePlan> {
-        let audio = optional_object(object, "audio")?;
         let predictor = optional_object(object, "predictor")?;
         let codec = optional_object(object, "codec")?;
         let cross = object.contains_key("cross_attention");
@@ -405,7 +420,12 @@ impl<'a> Planner<'a> {
             ));
         }
         let root = if object.contains_key("pointer_head") {
-            if cross || audio.is_some() || predictor.is_some() || codec.is_some() {
+            if cross
+                || object.contains_key("audio")
+                || object.contains_key("streamed_encoder")
+                || predictor.is_some()
+                || codec.is_some()
+            {
                 return Err(ExecutorError::InvalidArgument(
                     "pointer input cannot feed media components",
                 ));
@@ -436,7 +456,7 @@ impl<'a> Planner<'a> {
         };
         let (audio, predictor, codec) = if let RootPlan::Sequence(plan) = &root {
             let config = plan.config();
-            let audio = self.plan_audio(audio, plan)?;
+            let audio = self.plan_audio(object, plan)?;
             let predictor = predictor
                 .map(|fields| self.predictor(fields, config.hidden_size))
                 .transpose()?;
@@ -520,6 +540,9 @@ impl<'a> Planner<'a> {
     }
 
     fn nested(&self, object: &Object, prefix: &str) -> Result<ModelWeightPlan> {
+        if object.contains_key("streamed_encoder") {
+            return Err(ExecutorError::Unsupported("nested streamed encoder"));
+        }
         if object.contains_key("attention_visibility") {
             if prefix != "audio.sequence." || !matches!(self.source, Source::Safe(_)) {
                 return Err(ExecutorError::Unsupported(
@@ -615,9 +638,24 @@ impl<'a> Planner<'a> {
 
     fn plan_audio(
         &mut self,
-        audio: Option<&Object>,
+        object: &Object,
         plan: &ModelWeightPlan,
     ) -> Result<Option<AudioConfig>> {
+        let audio = optional_object(object, "audio")?;
+        if let Some(fields) = optional_object(object, "streamed_encoder")? {
+            if !matches!(self.source, Source::Safe(_))
+                || audio.is_some()
+                || !matches!(plan.branches, Branches::Standard)
+                || cache_mode(object)? == Some(false)
+            {
+                return Err(ExecutorError::Unsupported(
+                    "streamed encoder requires an independent cached SafeTensors root",
+                ));
+            }
+            return self
+                .streamed_encoder(fields, plan.config().hidden_size)
+                .map(Some);
+        }
         let Branches::Cross { source_width, .. } = plan.branches else {
             return audio
                 .map(|fields| self.audio(fields, plan.config().hidden_size))
@@ -636,6 +674,14 @@ impl<'a> Planner<'a> {
     }
 
     fn audio(&mut self, fields: &Object, root_width: u32) -> Result<AudioConfig> {
+        if fields.contains_key("temporal_stem")
+            || fields.contains_key("mean_pool")
+            || fields.contains_key("streamed_encoder")
+        {
+            return Err(ExecutorError::Unsupported(
+                "temporal stem and pooling require a streamed encoder",
+            ));
+        }
         let mel_bins = positive(fields, "mel_bins")?;
         let downsampler = optional_object(fields, "downsampler")?
             .map(|down| self.downsampler(down, mel_bins))
@@ -664,7 +710,13 @@ impl<'a> Planner<'a> {
             ));
         }
         let projector = if let Some(proj) = optional_object(fields, "projector")? {
-            let hidden = positive(proj, "hidden_size")?;
+            if proj.get("normalization").is_some_and(|v| v != "layer_norm")
+                || proj.get("activation").is_some_and(|v| v != "gelu")
+            {
+                return Err(ExecutorError::Unsupported(
+                    "ordinary audio projector requires LayerNorm and GELU",
+                ));
+            }
             let norm_eps = proj
                 .get("norm_eps")
                 .and_then(|value| f32::deserialize(value).ok())
@@ -674,13 +726,8 @@ impl<'a> Planner<'a> {
                 ))?;
             self.dense("audio.projector.norm.weight", [width])?;
             self.dense("audio.projector.norm.bias", [width])?;
-            self.linear("audio.projector.linear1", hidden, width, true)?;
-            self.linear("audio.projector.linear2", root_width, hidden, true)?;
-            workspace(
-                self.limits,
-                &[(u64::from(hidden), 4), (u64::from(root_width), 4)],
-            )?;
-            Some(ProjectorConfig { norm_eps })
+            self.projector_layers(proj, width, root_width)?;
+            Some(ProjectorConfig::LayerNormGelu { norm_eps })
         } else {
             if width != root_width {
                 return Err(ExecutorError::InvalidShape(
@@ -696,10 +743,130 @@ impl<'a> Planner<'a> {
         Ok(AudioConfig {
             mel_bins,
             downsampler,
+            streamed: None,
             sequence,
             causal,
             projector,
         })
+    }
+
+    fn projector_layers(&mut self, fields: &Object, width: u32, root_width: u32) -> Result<()> {
+        let hidden = positive(fields, "hidden_size")?;
+        self.linear("audio.projector.linear1", hidden, width, true)?;
+        self.linear("audio.projector.linear2", root_width, hidden, true)?;
+        workspace(
+            self.limits,
+            &[(u64::from(hidden), 4), (u64::from(root_width), 4)],
+        )
+    }
+
+    fn streamed_encoder(&mut self, fields: &Object, root_width: u32) -> Result<AudioConfig> {
+        exact_fields(
+            fields,
+            &[
+                "input_size",
+                "temporal_stem",
+                "sequence",
+                "projector",
+                "mean_pool",
+            ],
+        )?;
+        let mel_bins = positive(fields, "input_size")?;
+        let mean_pool = positive(fields, "mean_pool")?;
+        let encoder = required_object(fields, "sequence")?;
+        let max_positions = positive(encoder, "max_position_embeddings")?;
+        if !encoder.contains_key("attention_visibility") || mean_pool > max_positions {
+            return Err(ExecutorError::InvalidArgument(
+                "streamed encoder requires append visibility and at least one pool window",
+            ));
+        }
+        let projector = required_object(fields, "projector")?;
+        exact_fields(projector, &["normalization", "activation", "hidden_size"])?;
+        if projector["normalization"] != "none" || projector["activation"] != "relu" {
+            return Err(ExecutorError::Unsupported(
+                "streamed projector requires ReLU without normalization",
+            ));
+        }
+        let sequence = self.nested(encoder, "audio.sequence.")?;
+        let width = sequence.config().hidden_size;
+        let temporal_stem = self.temporal_stem(fields, mel_bins, width)?;
+        workspace(
+            self.limits,
+            &[(u64::from(mel_bins), 4), (u64::from(width), 4)],
+        )?;
+        self.dense("audio.position.weight", [max_positions, width])?;
+        self.projector_layers(projector, width, root_width)?;
+        Ok(AudioConfig {
+            mel_bins,
+            downsampler: None,
+            streamed: Some(StreamedConfig {
+                temporal_stem,
+                mean_pool,
+                max_positions,
+            }),
+            sequence: Some(sequence),
+            causal: true,
+            projector: Some(ProjectorConfig::Relu),
+        })
+    }
+
+    fn temporal_stem(
+        &mut self,
+        fields: &Object,
+        mel_bins: u32,
+        width: u32,
+    ) -> Result<Vec<TemporalStage>> {
+        let stages = fields["temporal_stem"]
+            .as_array()
+            .filter(|items| !items.is_empty())
+            .ok_or(ExecutorError::InvalidArgument(
+                "empty or invalid temporal stem",
+            ))?;
+        if stages.len() > role_limit(self.limits) / 2 {
+            return Err(ExecutorError::ResourceLimit(
+                "temporal stem exceeds role limit",
+            ));
+        }
+        let mut temporal_stem = Vec::with_capacity(stages.len());
+        let mut input = mel_bins;
+        for (index, value) in stages.iter().enumerate() {
+            let fields = value
+                .as_object()
+                .ok_or(ExecutorError::InvalidArgument("invalid temporal stage"))?;
+            exact_fields(
+                fields,
+                &[
+                    "output_size",
+                    "kernel_size",
+                    "stride",
+                    "padding",
+                    "activation",
+                ],
+            )?;
+            if fields["activation"] != "gelu" {
+                return Err(ExecutorError::Unsupported("temporal stage requires GELU"));
+            }
+            let stage = TemporalStage {
+                output_size: positive(fields, "output_size")?,
+                kernel_size: positive(fields, "kernel_size")?,
+                stride: positive(fields, "stride")?,
+                padding: integer(fields, "padding")?,
+            };
+            self.linear(
+                &format!("audio.temporal_stem.{index}"),
+                stage.output_size,
+                width_product(stage.kernel_size, input)?,
+                true,
+            )?;
+            input = stage.output_size;
+            temporal_stem.push(stage);
+        }
+        if input != width {
+            return Err(ExecutorError::InvalidShape(
+                "temporal stem and sequence widths differ",
+            ));
+        }
+        Ok(temporal_stem)
     }
 
     fn downsampler(&mut self, fields: &Object, mel_bins: u32) -> Result<DownsamplerConfig> {
@@ -951,6 +1118,19 @@ fn workspace(limits: LoaderLimits, buffers: &[(u64, u64)]) -> Result<()> {
 fn width_product(left: u32, right: u32) -> Result<u32> {
     left.checked_mul(right)
         .ok_or(ExecutorError::Overflow("media projection width"))
+}
+
+fn exact_fields(object: &Object, required: &[&str]) -> Result<()> {
+    if object.len() != required.len() || required.iter().any(|key| !object.contains_key(*key)) {
+        return Err(ExecutorError::InvalidArgument(
+            "missing or unknown streamed encoder field",
+        ));
+    }
+    Ok(())
+}
+
+fn required_object<'a>(parent: &'a Object, name: &'static str) -> Result<&'a Object> {
+    optional_object(parent, name)?.ok_or(ExecutorError::InvalidArgument(name))
 }
 
 fn optional_object<'a>(parent: &'a Object, name: &'static str) -> Result<Option<&'a Object>> {

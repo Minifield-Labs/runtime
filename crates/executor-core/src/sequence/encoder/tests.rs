@@ -798,6 +798,29 @@ fn encoder_layer_slices_keep_one_fence_and_preserve_results_and_retirement() {
 }
 
 #[test]
+fn standalone_parsers_reject_partial_synthesis_declarations() {
+    let mut root: serde_json::Value = serde_json::from_slice(&tiny_config()).expect("json");
+    root["model_type"] = "condition".into();
+    let bytes = root.to_string();
+    assert!(crate::parse_sequence_config(bytes.as_bytes()).is_ok());
+    assert!(parse_encoder_config(bytes.as_bytes()).is_ok());
+    for name in [
+        "causal_synthesis",
+        "flow",
+        "harmonic",
+        "condition",
+        "flow.encoder",
+        "condition.prompt_codes",
+    ] {
+        let mut partial = root.clone();
+        partial[name] = serde_json::Value::Null;
+        let bytes = partial.to_string();
+        assert!(crate::parse_sequence_config(bytes.as_bytes()).is_err());
+        assert!(parse_encoder_config(bytes.as_bytes()).is_err());
+    }
+}
+
+#[test]
 fn encoder_accepts_opaque_or_absent_identity_and_rejects_bad_head_metadata() {
     let mut config: serde_json::Value = serde_json::from_slice(&tiny_config()).expect("json");
     let plain = parse_encoder_config(&tiny_config()).expect("no identity");

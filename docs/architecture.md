@@ -298,6 +298,62 @@ conventions.
 
 Under `predictor.`, `proj_in` `[K*U,H]` with `[K*U]` bias projects the last root hidden row. `mask_embd` `[1,U]` marks unknown codes. Each pass scores all books with `head_norm` `[K,U]` and tied `codebook_embds.I` `[V,U]` tables, revealing the scheduled count before the next pass. `I` is the decimal book index. EOS in any book ends the frame without decoding or feedback. Otherwise sum `out_embds.I` `[V,H]` rows for feedback. A compatible decoder needs the same book count and must admit every possible non-EOS code. Code prediction can coexist with a tied or independent LM head.
 
+### Conditioned synthesis inventory
+
+For a causal vocabulary root, the JSON bundle schema checks four objects
+together: `causal_synthesis`, `condition`, `flow` and `harmonic`. None can
+be supplied alone. Use SafeTensors with dense F32 storage for all four
+components and F32 caches. The root can have mixed storage and a tied or
+independent head. A `streamed_encoder` can supply input. Don't combine these
+objects with a classifier, pointer head, cross attention, `predictor` or
+`codec`. Inventory validation doesn't enable playback: the loader rejects
+these graphs before upload rather than exposing only their root.
+
+`causal_synthesis` contains four required objects:
+
+- `sequence` uses the [sequence roles](#roles-and-heads) under
+  `causal_synthesis.sequence.`. Declare a bounded context, full attention,
+  pre-normalization, both norm epsilons, unadjusted FFN width, full-head
+  rotary width, `qk_norm: false` and `tie_word_embeddings: false`. Omit
+  `use_cache`. Its input table and output head have `V` rows and width `U`.
+- `conditioning` maps a root hidden row of `input_width` through biased
+  `input` and `output` projections with `activation: "relu"` between them.
+  Supply weights `[intermediate_size,input_width]` and `[U,intermediate_size]`
+  and output-width biases under `causal_synthesis.conditioning.`. L2
+  normalization uses positive `l2_epsilon` before addition of a row from
+  `text.weight` `[text_vocab_size,U]`. The text table needn't cover the
+  root vocabulary. Both `text_eos_token_id` and `audio_bos_token_id` index
+  this table, not the code sequence.
+- `sampling` declares positive `temperature` and `repetition_penalty`,
+  `repetition_window`, `max_draws` of at least two, `eos_token_id: V-1`,
+  `eos_allowed: "first_or_final"` and `discard_last_draw: true`. Only the
+  preceding draws can enter the cache. EOS isn't a feature code.
+- `stream` starts with `prefix_codes` copies of `silence_code`. A nonfinal
+  call consumes `chunk_codes` and retains `flow.lookahead` additional codes.
+  The largest final call contains `chunk_codes + lookahead - 1` codes. Set
+  `floor_frames` within the prefix, `pad_first_nonfinal` as a boolean,
+  `notch_center_frames` in feature frames and positive `notch_half_samples`
+  in waveform samples.
+
+`flow.vocab_size` is `V-1`. At `R = flow.frames_per_code`, the old-first
+relative encoder's `history_codes` correspond to `estimator.history_frames`
+at the new-first estimator. The guided Euler solver uses a separate history
+for every step and guidance lane. `flow.feature_size`, `condition.bands`
+and `harmonic.input_size` must agree. The product of the harmonic stage
+repeats times `spectral.hop` gives `frame_hop`; `sample_rate` must be
+divisible by `R * frame_hop`.
+
+The `condition` object declares the following physical tables, **without**
+a `.weight` suffix. All dimensions are explicit.
+
+| Role | Shape | Constraint |
+| --- | --- | --- |
+| `condition.speaker` | `[speaker_width]` | Width equals `flow.speaker_size` |
+| `condition.prompt_codes` | `[prompt_codes]` | At least `flow.lookahead` entries, integral code IDs stored as F32 |
+| `condition.prompt_mel` | `[prompt_frames,bands]` | `prompt_frames = prompt_codes * R` |
+| `condition.flow_noise` | `[flow_noise_frames,bands]` | Covers the prompt, retained estimator history and largest final call together |
+| `condition.source_noise` | `[source_noise_samples,harmonics]` | Nonempty cyclic sample table with one column per oscillator partial |
+
 ### Waveform decoding
 
 For a standalone codes-to-waveform path, add this block to the sequence config and supply the two projections:

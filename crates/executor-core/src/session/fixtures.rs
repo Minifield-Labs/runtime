@@ -7,6 +7,8 @@ use minifield_engine_api::{CompletionPoll, InferenceCompletion, ResourceLimits, 
 use serde_json::{Value, json};
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
+mod synthesis;
+
 pub(super) fn backend() -> Rc<RefCell<CpuBackend>> {
     Rc::new(RefCell::new(CpuBackend::new(
         31,

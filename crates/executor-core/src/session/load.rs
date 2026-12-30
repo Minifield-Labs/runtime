@@ -313,6 +313,21 @@ impl<B: EncoderOps> BundleLoadTask<B> {
                 caps.validate(DType::F32, op, 2, 0, 0)?;
             }
         }
+        if let Some(plan) = &publication.bundle.synthesis {
+            if kv.precision != crate::KvPrecision::F32 {
+                return Err(ExecutorError::Unsupported("synthesis requires F32 caches"));
+            }
+            let device = backend
+                .try_borrow()
+                .map_err(|_| ExecutorError::BackendFailure("bundle backend is busy"))?;
+            publication
+                .bundle
+                .preflight_synthesis(plan, &*device, options.max_tokens)?;
+            // Structural admission alone must never publish a root-only graph.
+            return Err(ExecutorError::Unsupported(
+                "synthesis execution is unavailable",
+            ));
+        }
         if let Some(head) = publication.head_request(policy) {
             match &mut reader {
                 Reader::Safe { task, .. } => task.select_head(Some(head)),

@@ -5,6 +5,7 @@ use super::{
     ModelWeightPlan, NormStyle, NumericalMode, Result, SequenceModelConfig, SequenceStorageDType,
     Shape, Value, WeightFormat, reserved,
 };
+use crate::sequence::config::SYNTHESIS_COMPONENTS;
 use serde_json::{Map, Number};
 
 fn finite(value: f64) -> Result<Value> {
@@ -190,6 +191,15 @@ fn media_key(component: &str, local: &str, field: Option<&str>) -> Option<String
 fn normalized(key: &str) -> Result<Option<String>> {
     if matches!(key, "general.alignment" | "general.architecture") {
         return Ok(Some(key.to_owned()));
+    }
+    // Check complete scopes before a recognized suffix can be promoted to root geometry.
+    if key
+        .split('.')
+        .any(|part| SYNTHESIS_COMPONENTS.contains(&part))
+    {
+        return Err(ExecutorError::Unsupported(
+            "synthesis requires JSON and SafeTensors",
+        ));
     }
     let field = suffix(key);
     let mut path = key;

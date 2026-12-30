@@ -14,6 +14,7 @@ use crate::{
 };
 
 mod companion;
+mod synthesis;
 
 const LIMITS: LoaderLimits = LoaderLimits {
     max_asset_bytes: 1 << 20,

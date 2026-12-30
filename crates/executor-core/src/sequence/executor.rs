@@ -376,7 +376,9 @@ pub use verification::{VerifiedBatch, VerifyCommit, VerifyReadout, VerifyTask};
 pub use classifier_cache::{CachedClassifyTask, ClassifierCacheStats};
 pub use construction::SequenceClassifier;
 pub(super) use construction::validate_backbone;
+pub(crate) use execution::LAYERS_PER_STEP;
 pub use forward::{ForwardOutput, ForwardTask, SequenceOutput};
+pub(crate) use pages::PAGE_ROWS;
 #[cfg(test)]
 pub(crate) use pages::counts as page_counts;
 pub use prefix_task::PrefixTask;

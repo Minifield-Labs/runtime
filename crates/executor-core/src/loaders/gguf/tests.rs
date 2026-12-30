@@ -653,6 +653,28 @@ fn standard_media_geometry_stays_scoped_and_conflicting_aliases_reject() {
 }
 
 #[test]
+fn synthesis_scopes_cannot_be_discarded_or_promoted_to_root_geometry() {
+    let mut file = model();
+    file.meta("general.architecture", json!("flow"));
+    file.meta("opaque.conditioning", json!("harmonic"));
+    let config = file.config().expect("opaque strings");
+    assert_eq!(config.architecture.as_deref(), Some("flow"));
+    for key in [
+        "causal_synthesis.sequence.block_count",
+        "opaque.flow.encoder.hidden_size",
+        "harmonic",
+        "opaque.condition.prompt_length",
+    ] {
+        let mut invalid = model();
+        invalid.meta(key, json!(1));
+        assert!(matches!(
+            invalid.config(),
+            Err(ExecutorError::Unsupported(_))
+        ));
+    }
+}
+
+#[test]
 fn opaque_metadata_does_not_change_non_square_attention_logits() {
     let mut file = model();
     let reference = safe_scores(&file);

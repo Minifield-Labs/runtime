@@ -4,7 +4,7 @@ use super::{
     AllocationClass, DeltaCache, ExecutorError, InferenceOps, Rc, Result, Tensor, allocate, shape,
 };
 
-pub(super) const PAGE_ROWS: u64 = 32;
+pub(crate) const PAGE_ROWS: u64 = 32;
 const BITS: u32 = 4;
 const FANOUT: usize = 1 << BITS;
 pub(super) const SLAB_ROWS: u64 = PAGE_ROWS << BITS;

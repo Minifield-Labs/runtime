@@ -20,6 +20,7 @@ use crate::{
 };
 
 mod gguf;
+pub(crate) mod synthesis;
 #[cfg(test)]
 mod tests;
 
@@ -36,6 +37,7 @@ pub(crate) struct BundlePlan {
     pub(crate) audio: Option<AudioConfig>,
     pub(crate) predictor: Option<PredictorConfig>,
     pub(crate) codec: Option<CodecConfig>,
+    pub(crate) synthesis: Option<Box<synthesis::SynthesisPlan>>,
     pub(crate) media: MediaPlan,
     pub(crate) quantization: HashMap<String, WeightFormat>,
 }
@@ -242,6 +244,7 @@ impl BundlePlan {
                 .as_ref()
                 .and_then(|c| c.sequence.as_ref())
                 .map(ModelWeightPlan::generic_plan),
+            self.synthesis.as_ref().map(|s| s.sequence.generic_plan()),
             Some(self.media.generic_plan()),
         ]
         .into_iter()
@@ -454,6 +457,7 @@ impl<'a> Planner<'a> {
         } else {
             RootPlan::Sequence(self.root(object)?)
         };
+        let synthesis = synthesis::plan(&mut self, object, &root)?;
         let (audio, predictor, codec) = if let RootPlan::Sequence(plan) = &root {
             let config = plan.config();
             let audio = self.plan_audio(object, plan)?;
@@ -494,6 +498,7 @@ impl<'a> Planner<'a> {
             audio,
             predictor,
             codec,
+            synthesis,
             media: self.media,
             quantization: self.overrides,
         };
@@ -540,8 +545,8 @@ impl<'a> Planner<'a> {
     }
 
     fn nested(&self, object: &Object, prefix: &str) -> Result<ModelWeightPlan> {
-        if object.contains_key("streamed_encoder") {
-            return Err(ExecutorError::Unsupported("nested streamed encoder"));
+        if object.contains_key("streamed_encoder") || synthesis::declared(object)? {
+            return Err(ExecutorError::Unsupported("nested media component"));
         }
         if object.contains_key("attention_visibility") {
             if prefix != "audio.sequence." || !matches!(self.source, Source::Safe(_)) {
@@ -1123,7 +1128,7 @@ fn width_product(left: u32, right: u32) -> Result<u32> {
 fn exact_fields(object: &Object, required: &[&str]) -> Result<()> {
     if object.len() != required.len() || required.iter().any(|key| !object.contains_key(*key)) {
         return Err(ExecutorError::InvalidArgument(
-            "missing or unknown streamed encoder field",
+            "missing or unknown media field",
         ));
     }
     Ok(())

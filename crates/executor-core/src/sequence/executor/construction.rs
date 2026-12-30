@@ -567,7 +567,11 @@ impl ModelWeightPlan {
             &kernels,
             self.branches,
             range.start == 0,
-            (range.end == self.global_layers()).then_some(ModelWeightRole::UntiedLmHead),
+            (range.end == self.global_layers()).then_some(if self.config().tie_embedding {
+                ModelWeightRole::TiedLmHead
+            } else {
+                ModelWeightRole::UntiedLmHead
+            }),
             Some(capacity),
             |_| Ok(false),
         )?;

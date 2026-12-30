@@ -219,8 +219,19 @@ pub fn parse_sequence_config(bytes: &[u8]) -> Result<SequenceModelConfig> {
     parse_sequence_object(&standalone_object(bytes)?)
 }
 
+pub(crate) const SYNTHESIS_COMPONENTS: [&str; 4] =
+    ["causal_synthesis", "flow", "harmonic", "condition"];
+
 pub(super) fn standalone_object(bytes: &[u8]) -> Result<Map<String, Value>> {
     let object = config_object(bytes)?;
+    if object.keys().any(|key| {
+        let scope = key.split_once('.').map_or(key.as_str(), |(scope, _)| scope);
+        SYNTHESIS_COMPONENTS.contains(&scope)
+    }) {
+        return Err(ExecutorError::Unsupported(
+            "synthesis requires a complete bundle loader",
+        ));
+    }
     if object.contains_key("streamed_encoder") {
         return Err(ExecutorError::Unsupported(
             "streamed encoder requires a complete bundle loader",

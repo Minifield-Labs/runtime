@@ -446,6 +446,44 @@ fn loader_expands_independent_f32_and_bf16_bits_before_f32_compute_upload() {
     }
 }
 
+#[test]
+fn nonfinite_dense_weights_reject_at_decode_and_release_staged_weights() {
+    for (dtype, word) in [
+        ("F32", &f32::INFINITY.to_le_bytes()[..]),
+        ("BF16", &0x7fc0_u16.to_le_bytes()[..]),
+        ("F16", &0xfc00_u16.to_le_bytes()[..]),
+    ] {
+        let end = 4 + 2 * word.len();
+        let header = json!({
+            "norm": {"dtype":"F32", "shape":[1], "data_offsets":[0,4]},
+            "table": {"dtype":dtype, "shape":[1,2], "data_offsets":[4,end]},
+        });
+        let mut asset = zero_asset(header.as_object().expect("header"), end as u64);
+        let last = asset.len() - word.len();
+        asset[last..].copy_from_slice(word);
+        let (length, header) = prefix_and_header(&asset).expect("header");
+        let parsed = parse_safetensors_header(header, length, asset.len() as u64, limits())
+            .expect("valid inventory");
+        let mut plan = plan_from_parsed("format", &parsed);
+        for requirement in &mut plan.requirements {
+            if requirement.storage_dtype != StorageDType::F32 {
+                requirement.layout = WeightLayout::Dense16;
+            }
+        }
+        let task =
+            WeightLoadTask::begin(request("format", b"{}", &asset, plan, limits())).expect("task");
+        let mut provider = MemoryAssetProvider::new(asset, 4096);
+        let mut runtime = backend(4096);
+        let error = drive_immediate(task, &mut provider, &mut runtime).expect_err(dtype);
+        assert_eq!(error.stage, LoaderStage::TensorDecode, "{dtype}");
+        assert!(
+            matches!(error.cause, ExecutorError::InvalidLayout(_)),
+            "{dtype}"
+        );
+        assert_eq!(runtime.resource_report().total_owned_bytes(), Ok(0));
+    }
+}
+
 #[derive(Debug)]
 struct ScriptedRead {
     result: Option<core::result::Result<minifield_engine_api::AssetBytes, ExecutorError>>,
@@ -594,6 +632,7 @@ fn deferred_reading_stays_pollable_and_read_failures_or_cancellation_never_publi
     .expect("task");
     let error = drive_scripted(task, &mut provider, &mut runtime).expect_err("late read failure");
     assert_eq!(error.stage, LoaderStage::TensorRead);
+    assert!(matches!(error.cause, ExecutorError::BackendFailure(_)));
     assert_eq!(runtime.resource_report().total_owned_bytes(), Ok(0));
 
     let mut runtime = backend(64 * 1024);

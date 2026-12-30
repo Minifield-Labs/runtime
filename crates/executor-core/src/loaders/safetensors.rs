@@ -466,8 +466,6 @@ pub(super) fn f16_to_f32(bits: u16) -> f32 {
     f32::from_bits(value.to_bits() | sign)
 }
 
-const DECODED_NONFINITE: &str = "decoded model tensor contains non-finite values";
-
 /// F32 decoded values and their explicitly converted operator shape.
 /// U8 packed payloads do not pass through here; they upload byte-exact.
 fn decode_tensor(
@@ -515,8 +513,15 @@ fn decode_tensor(
             ));
         }
     }
-    if values.len() != element_count || !values.iter().all(|value| value.is_finite()) {
-        return Err(ExecutorError::BackendFailure(DECODED_NONFINITE));
+    if values.len() != element_count {
+        return Err(ExecutorError::InvalidShape(
+            "decoded tensor length differs from source shape",
+        ));
+    }
+    if !values.iter().all(|value| value.is_finite()) {
+        return Err(ExecutorError::InvalidLayout(
+            "decoded model tensor contains non-finite values",
+        ));
     }
     if output_shape.element_count()?
         != u64::try_from(values.len())
@@ -1092,12 +1097,7 @@ where
                 .map_err(at(LoaderStage::TensorDecode))?;
             let buffer = backend
                 .upload_dense_weight(operator_shape, upload.as_dtype(), bytes)
-                .map_err(|cause| match cause {
-                    ExecutorError::InvalidLayout(_) => at(LoaderStage::TensorDecode)(
-                        ExecutorError::BackendFailure(DECODED_NONFINITE),
-                    ),
-                    cause => at(upload_error_stage(&cause))(cause),
-                })?;
+                .map_err(|cause| at(upload_error_stage(&cause))(cause))?;
             (operator_shape, buffer)
         } else {
             let (operator_shape, values) =

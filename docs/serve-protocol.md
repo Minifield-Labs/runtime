@@ -245,7 +245,7 @@ A final error is an object such as `{"code":"invalid_request"}`. It never contai
 | Code | Meaning |
 | --- | --- |
 | `unsupported_version` | Unsupported header version; a v1 error precedes disconnect |
-| `invalid_request` | Bad header role, flags, JSON, field, shape, combination or asset |
+| `invalid_request` | Bad header role, flags, JSON, field, shape, combination or asset, including nonfinite model weights |
 | `resource_limit` | Frame, projection, registry, device, context or host budget exceeded |
 | `not_found` | Missing model, file, session, snapshot or active target, including foreign or expired handles |
 | `already_exists` | Conflicting model ID |

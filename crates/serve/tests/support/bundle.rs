@@ -106,12 +106,36 @@ impl Bundle {
     pub fn save(&self, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         fs::create_dir(path)?;
         fs::write(path.join("config.json"), serde_json::to_vec(&self.config)?)?;
+        self.save_weights(path, None)
+    }
+
+    pub fn save_weights(
+        &self,
+        path: &Path,
+        bf16: Option<&str>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let mut header = json!({});
+        if let Some(name) = bf16 {
+            header["__metadata__"] = json!({
+                "format":"minifield.mixed.v1",
+                "tensor_quantization":json!({(name):"bf16"}).to_string()
+            });
+        }
         let mut data = Vec::new();
         for (name, (shape, values)) in &self.tensors {
             let start = data.len();
-            data.extend(values.iter().copied().flat_map(f32::to_le_bytes));
-            header[name] = json!({"dtype":"F32", "shape":shape, "data_offsets":[start,data.len()]});
+            let dtype = if bf16 == Some(name.as_str()) {
+                for value in values {
+                    let [a, b, lo, hi] = value.to_le_bytes();
+                    assert_eq!([a, b], [0, 0], "fixture must be exactly representable");
+                    data.extend([lo, hi]);
+                }
+                "BF16"
+            } else {
+                data.extend(values.iter().copied().flat_map(f32::to_le_bytes));
+                "F32"
+            };
+            header[name] = json!({"dtype":dtype, "shape":shape, "data_offsets":[start,data.len()]});
         }
         let mut header = serde_json::to_vec(&header)?;
         header.resize(header.len().next_multiple_of(8), b' ');

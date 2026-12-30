@@ -1,8 +1,10 @@
 //! Persistent radix table for lane-local, paired F32 cache allocations.
 
-use super::{AllocationClass, ExecutorError, InferenceOps, Rc, Result, Tensor, allocate, shape};
+use super::{
+    AllocationClass, DeltaCache, ExecutorError, InferenceOps, Rc, Result, Tensor, allocate, shape,
+};
 
-pub(super) const PAGE_ROWS: u64 = 32;
+pub(crate) const PAGE_ROWS: u64 = 32;
 const BITS: u32 = 4;
 const FANOUT: usize = 1 << BITS;
 pub(super) const SLAB_ROWS: u64 = PAGE_ROWS << BITS;
@@ -253,6 +255,7 @@ pub(super) struct Retained<B: InferenceOps> {
     nodes: Vec<Rc<Node<B>>>,
     pages: Vec<Rc<Page<B>>>,
     tensors: Vec<Rc<Tensor<B>>>,
+    deltas: Vec<Rc<DeltaCache<B>>>,
 }
 
 impl<B: InferenceOps> Default for Retained<B> {
@@ -261,25 +264,37 @@ impl<B: InferenceOps> Default for Retained<B> {
             nodes: Vec::new(),
             pages: Vec::new(),
             tensors: Vec::new(),
+            deltas: Vec::new(),
         }
     }
 }
 
 impl<B: InferenceOps> Retained<B> {
     pub(super) fn is_empty(&self) -> bool {
-        self.nodes.is_empty() && self.pages.is_empty() && self.tensors.is_empty()
+        self.nodes.is_empty()
+            && self.pages.is_empty()
+            && self.tensors.is_empty()
+            && self.deltas.is_empty()
     }
 
     pub(super) fn clear(&mut self) {
         self.nodes.clear();
         self.pages.clear();
         self.tensors.clear();
+        self.deltas.clear();
     }
 
     pub(super) fn retire_tensor(&mut self, tensor: Rc<Tensor<B>>, buffers: &mut Vec<B::Buffer>) {
         match Rc::try_unwrap(tensor) {
             Ok(tensor) => buffers.push(tensor.buffer),
             Err(shared) => self.tensors.push(shared),
+        }
+    }
+
+    pub(super) fn retire_delta(&mut self, delta: Rc<DeltaCache<B>>, buffers: &mut Vec<B::Buffer>) {
+        match Rc::try_unwrap(delta) {
+            Ok(delta) => buffers.extend([delta.history.buffer, delta.matrix.buffer]),
+            Err(shared) => self.deltas.push(shared),
         }
     }
 

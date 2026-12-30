@@ -61,10 +61,12 @@ fn native_host_reports_once_for_generation_and_failure_without_changing_output()
         repack_int8: false,
         add_bos: true,
         max_output_tokens: 3,
+        seed: None,
         max_context_tokens: 16,
         max_prompt_bytes: 1024,
         max_asset_bytes: 1 << 20,
         max_runtime_bytes: 1 << 25,
+        continuation_max_runtime_bytes: None,
     };
     let mut output = Vec::new();
     let mut records = Vec::new();
@@ -152,10 +154,12 @@ fn numeric_text_decodes_all_steps_and_both_text_paths_stop_on_configured_eos() {
         repack_int8: false,
         add_bos: false,
         max_output_tokens: 3,
+        seed: None,
         max_context_tokens: 16,
         max_prompt_bytes: 1024,
         max_asset_bytes: 1 << 20,
         max_runtime_bytes: 1 << 25,
+        continuation_max_runtime_bytes: None,
     };
     let mut records = Vec::new();
     let mut output = Vec::new();

@@ -7,7 +7,7 @@ use super::{
     CompletionPoll, ExecutorError, InferenceCompletion, InferenceOps, Rc, RectCopy2d, Result,
     SequenceExecutor, SequencePrefix, Shape, TokenChunk, TokenId,
     execution::{LAYERS_PER_STEP, LayerCursor, Recorder, positions},
-    prefix_task::{Boundary, CopyState, INVALID_SAMPLE, Submission},
+    prefix_task::{Boundary, CausalState, CopyState, INVALID_SAMPLE, Submission},
     sample_epilogue,
     scratch::compute,
 };
@@ -76,8 +76,7 @@ fn readback_count(rows: usize, width: usize) -> Result<usize> {
 
 impl<B: DecodeBatchOps> SequenceExecutor<B> {
     /// Score one to sixteen token inputs in one causal traversal, in decode order.
-    /// Packed causal attention cannot isolate numerical errors by row. Use
-    /// ordinary appends when [`Self::supports_batched_verification`] is false.
+    /// Use ordinary appends when [`Self::supports_batched_verification`] is false.
     pub fn verify_tokens(
         &self,
         prefix: &SequencePrefix<B>,
@@ -88,7 +87,7 @@ impl<B: DecodeBatchOps> SequenceExecutor<B> {
         context.require_generation()?;
         if !self.supports_batched_verification() {
             return Err(ExecutorError::Unsupported(
-                "packed KV lacks row-local verification errors",
+                "sequence does not support row-local suffix verification",
             ));
         }
         let source = self.snapshot_state(prefix)?;
@@ -200,7 +199,11 @@ impl<B: DecodeBatchOps> Branch<B> {
                     context,
                     &mut *backend,
                     &mut task.scratch,
-                    state,
+                    CausalState {
+                        state,
+                        prior: None,
+                        fault: None,
+                    },
                     positions,
                     rows,
                 )

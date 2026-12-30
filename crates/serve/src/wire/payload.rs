@@ -1,6 +1,9 @@
 //! Closed JSON object shapes and the lossless conversion to and from session types.
 
-use super::{Device, Fault, LoadSource, MAX_PAYLOAD, MAX_TOKENS, Op, Priority, SCORE_BYTES};
+use super::{
+    Device, Fault, LoadSource, MAX_PAYLOAD, MAX_TOKENS, Op, Placement, Priority, SCORE_BYTES,
+    Version,
+};
 use minifield_engine_api::EncoderSegments;
 use minifield_executor_core::{
     EncoderInput, KvPrecision, PointerAnswer, PointerOutput, PointerQuestion, PointerQuestionKind,
@@ -63,6 +66,10 @@ struct Load {
     model_id: String,
     path: String,
     device: String,
+    #[serde(default, deserialize_with = "present")]
+    continuation_device: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    max_tokens: Option<NonZeroU64>,
     #[serde(default, deserialize_with = "present")]
     companion: Option<String>,
     #[serde(default, deserialize_with = "present")]
@@ -143,41 +150,69 @@ fn identifier(id: String) -> Result<String, Fault> {
     }
 }
 
-pub(super) fn decode(op: u8, body: &[u8]) -> Result<Op, Fault> {
-    match op {
-        1 => {
-            let load: Load = object(body)?;
-            if load.companion_config.is_some() && load.companion.is_none() {
-                return Err(Fault::InvalidRequest);
-            }
-            let device = load.device.parse()?;
-            let kv_precision = match load.kv_precision.as_deref() {
-                None => None,
-                Some("f32") => Some(KvPrecision::F32),
-                Some("int8_g64") => Some(KvPrecision::Int8G64),
-                Some(_) => return Err(Fault::InvalidRequest),
-            };
-            if load.free_vram_reserve_bytes.is_some()
-                && !matches!(
-                    (device, kv_precision),
-                    (Device::Cuda(_), Some(KvPrecision::Int8G64))
-                )
-            {
-                return Err(Fault::InvalidRequest);
-            }
-            Ok(Op::Load {
-                model_id: identifier(load.model_id)?,
-                source: LoadSource {
-                    path: source_path(load.path)?,
-                    companion: load.companion.map(source_path).transpose()?,
-                    companion_config: load.companion_config.map(source_path).transpose()?,
-                    repack_int8: load.repack_int8,
-                    kv_precision,
-                    free_vram_reserve_bytes: load.free_vram_reserve_bytes,
-                },
-                device,
-            })
+impl Load {
+    fn into_op(self, version: Version) -> Result<Op, Fault> {
+        if self.companion_config.is_some() && self.companion.is_none() {
+            return Err(Fault::InvalidRequest);
         }
+        let device = self.device.parse()?;
+        let kv_precision = match self.kv_precision.as_deref() {
+            None => None,
+            Some("f32") => Some(KvPrecision::F32),
+            Some("int8_g64") => Some(KvPrecision::Int8G64),
+            Some(_) => return Err(Fault::InvalidRequest),
+        };
+        let placement = match (self.continuation_device, self.max_tokens) {
+            (None, None) => {
+                if self.free_vram_reserve_bytes.is_some()
+                    && !matches!(
+                        (device, kv_precision),
+                        (Device::Cuda(_), Some(KvPrecision::Int8G64))
+                    )
+                {
+                    return Err(Fault::InvalidRequest);
+                }
+                None
+            }
+            (Some(next), Some(limit)) if version == Version::V2 => {
+                let continuation_device = next.parse()?;
+                if !matches!(
+                    (device, continuation_device),
+                    (Device::Cuda(_), Device::Cuda(_))
+                ) || device == continuation_device
+                    || limit.get() > MAX_TOKENS
+                    || self.companion.is_some()
+                    || self.repack_int8.is_some()
+                    || kv_precision == Some(KvPrecision::Int8G64)
+                {
+                    return Err(Fault::InvalidRequest);
+                }
+                Some(Placement {
+                    continuation_device,
+                    max_tokens: limit.get(),
+                })
+            }
+            _ => return Err(Fault::InvalidRequest),
+        };
+        Ok(Op::Load {
+            model_id: identifier(self.model_id)?,
+            source: LoadSource {
+                path: source_path(self.path)?,
+                companion: self.companion.map(source_path).transpose()?,
+                companion_config: self.companion_config.map(source_path).transpose()?,
+                repack_int8: self.repack_int8,
+                kv_precision,
+                free_vram_reserve_bytes: self.free_vram_reserve_bytes,
+                placement,
+            },
+            device,
+        })
+    }
+}
+
+pub(super) fn decode(version: Version, op: u8, body: &[u8]) -> Result<Op, Fault> {
+    match op {
+        1 => object::<Load>(body)?.into_op(version),
         2 => Ok(Op::Unload {
             model_id: identifier(object::<Unload>(body)?.model_id)?,
         }),
@@ -193,9 +228,9 @@ pub(super) fn decode(op: u8, body: &[u8]) -> Result<Op, Fault> {
             // Externally tagged: the object must have exactly one variant key.
             let prefill: Prefill =
                 serde_json::from_slice(body).map_err(|_| Fault::InvalidRequest)?;
-            prefill.into_input().map(Op::Prefill)
+            prefill.into_input(version).map(Op::Prefill)
         }
-        6 => object::<Generate>(body)?.into_op(),
+        6 => object::<Generate>(body)?.into_op(version),
         7 => object::<Empty>(body).map(|_| Op::Snapshot),
         8 => Ok(Op::Restore {
             snapshot_id: object::<Restore>(body)?.snapshot_id.get(),
@@ -258,12 +293,33 @@ impl<'de, T: Deserialize<'de>, const LIMIT: u64> Deserialize<'de> for Batch<T, L
     }
 }
 
+type MelFrames = Batch<Vec<f32>, 1_048_576>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MelBlock {
+    frames: MelFrames,
+    trim_left: u64,
+    trim_right: u64,
+    position: u64,
+    reset: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConditionedTokens {
+    tokens: Batch<u32>,
+    indices: Batch<u32>,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Prefill {
     Tokens(Batch<u32>),
+    ConditionedTokens(Object<ConditionedTokens>),
     Embeddings(Batch<Vec<f32>>),
-    Mel(Batch<Vec<f32>, 1_048_576>),
+    Mel(MelFrames),
+    MelBlock(Object<MelBlock>),
     Codes(Batch<Vec<u32>>),
     Pointers(Object<PointerInput>),
 }
@@ -281,7 +337,7 @@ fn features(rows: Vec<Vec<f32>>) -> Result<Vec<Vec<f32>>, Fault> {
 }
 
 impl Prefill {
-    fn into_input(self) -> Result<InputChunk, Fault> {
+    fn into_input(self, version: Version) -> Result<InputChunk, Fault> {
         match self {
             Self::Tokens(Batch(tokens)) => {
                 let tokens = tokens?;
@@ -290,8 +346,39 @@ impl Prefill {
                 }
                 Ok(InputChunk::Tokens(tokens))
             }
+            Self::ConditionedTokens(Object(input)) => {
+                if version != Version::V2 {
+                    return Err(Fault::InvalidRequest);
+                }
+                let tokens = input.tokens.0?;
+                let indices = input.indices.0?;
+                if tokens.is_empty()
+                    || indices
+                        .last()
+                        .is_some_and(|&i| u64::from(i) >= tokens.len() as u64)
+                    || indices.windows(2).any(|pair| pair[0] >= pair[1])
+                {
+                    return Err(Fault::InvalidRequest);
+                }
+                Ok(InputChunk::ConditionedTokens { tokens, indices })
+            }
             Self::Embeddings(Batch(rows)) => features(rows?).map(InputChunk::Embeddings),
             Self::Mel(Batch(rows)) => features(rows?).map(InputChunk::Mel),
+            Self::MelBlock(Object(block)) => {
+                if version != Version::V2
+                    || (block.reset && block.position != 0)
+                    || block.trim_left.checked_add(block.trim_right).is_none()
+                {
+                    return Err(Fault::InvalidRequest);
+                }
+                Ok(InputChunk::MelBlock {
+                    frames: features(block.frames.0?)?,
+                    trim_left: block.trim_left,
+                    trim_right: block.trim_right,
+                    position: block.position,
+                    reset: block.reset,
+                })
+            }
             Self::Codes(Batch(rows)) => {
                 let rows = rows?;
                 if !rectangular(&rows) {
@@ -461,7 +548,11 @@ struct Generate {
     priority: String,
     credits: u32,
     #[serde(default, deserialize_with = "present")]
-    max_steps: Option<NonZeroU64>,
+    max_steps: Option<u64>,
+    #[serde(default, deserialize_with = "present")]
+    min_steps: Option<u32>,
+    #[serde(default, deserialize_with = "present")]
+    seed: Option<u64>,
     #[serde(default, deserialize_with = "present")]
     sampling: Option<Object<Distribution>>,
     #[serde(default, deserialize_with = "present")]
@@ -488,18 +579,60 @@ fn default_penalty() -> f32 {
 }
 
 impl Generate {
-    fn into_op(self) -> Result<Op, Fault> {
+    fn into_op(self, version: Version) -> Result<Op, Fault> {
         let priority = match self.priority.as_str() {
             "Live" => Priority::Live,
             "Speculative" => Priority::Speculative,
             "Warmup" => Priority::Warmup,
             _ => return Err(Fault::InvalidRequest),
         };
-        let max_steps = self.max_steps.map(NonZeroU64::get);
+        let credits = self.credits;
+        let params = if self.output == "conditioned_pcm" && version == Version::V2 {
+            self.conditioned_pcm()?
+        } else {
+            self.standard(version)?
+        };
+        Ok(Op::Generate {
+            params,
+            priority,
+            credits,
+        })
+    }
+
+    fn conditioned_pcm(&self) -> Result<GenerateParams, Fault> {
+        let (Some(max), Some(min_steps), Some(seed), Some(finish)) =
+            (self.max_steps, self.min_steps, self.seed, self.finish)
+        else {
+            return Err(Fault::InvalidRequest);
+        };
+        if self.sampling.is_some()
+            || u32::try_from(max).is_err()
+            || (max == 0 && !finish)
+            || (min_steps != 0 && (finish || u64::from(min_steps) != max))
+        {
+            return Err(Fault::InvalidRequest);
+        }
+        Ok(GenerateParams {
+            output: OutputKind::ConditionedPcm { min_steps },
+            max_steps: Some(max),
+            sampling: Sampling {
+                seed: Some(seed),
+                ..Sampling::default()
+            },
+            advance: true,
+            finish,
+        })
+    }
+
+    fn standard(self, version: Version) -> Result<GenerateParams, Fault> {
+        let max_steps = self.max_steps;
+        if max_steps == Some(0) || self.min_steps.is_some() || self.seed.is_some() {
+            return Err(Fault::InvalidRequest);
+        }
         let advance = max_steps.is_some();
         let output = match self.output.as_str() {
             "tokens" if advance => OutputKind::Tokens,
-            "logits" if advance => OutputKind::Logits,
+            "logits" if advance || version == Version::V2 => OutputKind::Logits,
             "codes" if advance => OutputKind::Codes,
             "classes" if !advance => OutputKind::Classes,
             "pointers" if !advance => OutputKind::Pointers,
@@ -536,16 +669,18 @@ impl Generate {
         } else {
             Sampling::default()
         };
-        Ok(Op::Generate {
-            params: GenerateParams {
-                output,
-                max_steps,
-                sampling,
-                advance,
-                finish: self.finish.unwrap_or(false),
-            },
-            priority,
-            credits: self.credits,
+        // The session API bounds even a nonadvancing score read to one row.
+        let max_steps = if output == OutputKind::Logits && !advance {
+            Some(1)
+        } else {
+            max_steps
+        };
+        Ok(GenerateParams {
+            output,
+            max_steps,
+            sampling,
+            advance,
+            finish: self.finish.unwrap_or(false),
         })
     }
 }

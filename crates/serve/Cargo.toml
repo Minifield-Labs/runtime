@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [features]
 default = []
-cuda = ["dep:minifield-backend-cuda"]
+cuda = ["dep:minifield-backend-cuda", "minifield-native-bundle/cuda"]
 metal = ["dep:minifield-backend-metal"]
 wgpu = ["dep:minifield-backend-wgpu", "dep:wgpu-types"]
 
@@ -21,6 +21,7 @@ libc = "=0.2.189"
 minifield-engine-api = { path = "../engine-api" }
 minifield-kernel-cache = { path = "../kernel-cache" }
 minifield-executor-core = { path = "../executor-core" }
+minifield-native-bundle = { path = "../native-bundle" }
 minifield-backend-cpu = { path = "../backend-cpu" }
 minifield-backend-wgpu = { path = "../backend-wgpu", optional = true }
 rustix = { version = "=1.1.6", features = ["event", "net"] }

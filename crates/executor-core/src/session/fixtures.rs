@@ -1,11 +1,13 @@
 //! In-memory bundles with independently specified physical tensors.
 
 use super::{BundleLoadTask, BundleOptions, BundleSource, ResidentModel};
-use crate::LoaderLimits;
+use crate::{LoaderLimits, loaders::safetensors, session::schema::BundlePlan};
 use minifield_backend_cpu::CpuBackend;
 use minifield_engine_api::{CompletionPoll, InferenceCompletion, ResourceLimits, Result};
 use serde_json::{Value, json};
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+
+mod synthesis;
 
 pub(super) fn backend() -> Rc<RefCell<CpuBackend>> {
     Rc::new(RefCell::new(CpuBackend::new(
@@ -50,12 +52,7 @@ pub(super) fn finish_load(
     panic!("bundle did not reach a terminal state");
 }
 
-#[derive(Clone)]
-#[must_use]
-pub(super) struct Fixture {
-    pub config: Value,
-    pub tensors: BTreeMap<String, (Vec<usize>, Vec<f32>)>,
-}
+pub(super) use synthesis::Fixture;
 
 impl Fixture {
     pub fn text() -> Self {
@@ -74,35 +71,18 @@ impl Fixture {
         fixture
     }
 
-    fn tensor(&mut self, name: &str, shape: &[usize]) {
-        let len = shape.iter().product::<usize>();
-        // The independent decoder is a physical copy of the root backbone. Its
-        // namespace must not change the values in the shared-vs-separate PCM test.
-        let role = name.strip_prefix("codec.sequence.").unwrap_or(name);
-        let phase = role.bytes().map(usize::from).sum::<usize>();
-        let values = (0..len)
-            .map(|i| {
-                let Ok(sample) = u8::try_from((i * 17 + phase) % 31) else {
-                    unreachable!()
-                };
-                let value = (f32::from(sample) - 15.0) / 64.0;
-                if name.contains("norm.weight") {
-                    1.0 + value
-                } else {
-                    value
-                }
-            })
-            .collect();
-        assert!(
-            self.tensors
-                .insert(name.to_owned(), (shape.to_vec(), values))
-                .is_none()
-        );
-    }
-
-    fn linear(&mut self, name: &str, output: usize, input: usize) {
-        self.tensor(&format!("{name}.weight"), &[output, input]);
-        self.tensor(&format!("{name}.bias"), &[output]);
+    pub(super) fn plan(self, limits: LoaderLimits) -> Result<BundlePlan> {
+        let BundleSource::Safetensors { config, weights } = self.source() else {
+            unreachable!()
+        };
+        let stored = safetensors::inspect(config.len(), &weights, limits)?;
+        BundlePlan::safetensors(
+            &config,
+            &stored.header.parsed,
+            stored.format,
+            stored.quantization,
+            limits,
+        )
     }
 
     fn sequence(&mut self, prefix: &str, width: usize, hybrid: bool) -> Value {
@@ -164,6 +144,10 @@ impl Fixture {
     pub fn direct(mut self) -> Self {
         self.config["audio"] = json!({"mel_bins":4});
         self
+    }
+
+    pub fn streamed(self) -> Self {
+        self.streamed_to(4)
     }
 
     pub fn conditioned(mut self) -> Self {

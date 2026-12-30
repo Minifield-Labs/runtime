@@ -5,6 +5,7 @@ use super::{
     ModelWeightPlan, NormStyle, NumericalMode, Result, SequenceModelConfig, SequenceStorageDType,
     Shape, StorageDType, Value, WeightFormat, reserved,
 };
+use crate::sequence::config::SYNTHESIS_COMPONENTS;
 use serde_json::{Map, Number};
 
 fn finite(value: f64) -> Result<Value> {
@@ -191,9 +192,23 @@ fn normalized(key: &str) -> Result<Option<String>> {
     if matches!(key, "general.alignment" | "general.architecture") {
         return Ok(Some(key.to_owned()));
     }
+    // Check complete scopes before a recognized suffix can be promoted to root geometry.
+    if key
+        .split('.')
+        .any(|part| SYNTHESIS_COMPONENTS.contains(&part))
+    {
+        return Err(ExecutorError::Unsupported(
+            "synthesis requires JSON and SafeTensors",
+        ));
+    }
     let field = suffix(key);
     let mut path = key;
     loop {
+        if path == "streamed_encoder" || path.starts_with("streamed_encoder.") {
+            return Err(ExecutorError::Unsupported(
+                "streamed encoder requires JSON and SafeTensors",
+            ));
+        }
         match path {
             "has_audio_encoder" => return Ok(Some("audio.enabled".to_owned())),
             "has_gen_audio_encoder" => return Ok(Some("predictor.enabled".to_owned())),

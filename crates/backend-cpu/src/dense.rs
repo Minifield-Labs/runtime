@@ -3,8 +3,84 @@
 use super::{CpuBackend, CpuBuffer, dispatch::RowErrors};
 use minifield_engine_api::{
     BufferAccess, ExecutorError, OperationKind, PackedHeadSpec, RectCopy2d, Result, Shape, TokenId,
-    TokenIds,
+    TokenIds, validate_f32_span,
 };
+
+pub(super) fn copy_f32_span(
+    cpu: &CpuBackend,
+    output: &mut CpuBuffer,
+    input: &CpuBuffer,
+    source_offset: u64,
+    elements: u64,
+) -> Result<()> {
+    cpu.check_operation(OperationKind::CopyF32Span)?;
+    let shape = output.descriptor.layout.shape();
+    cpu.check_unary_output(output, input, shape)?;
+    validate_f32_span(
+        shape,
+        input.descriptor.layout.shape(),
+        source_offset,
+        elements,
+    )?;
+    let start = usize::try_from(source_offset)
+        .map_err(|_| ExecutorError::Overflow("span offset exceeds usize"))?;
+    // The validated span fits the input storage, including on 32-bit hosts.
+    let end = start + output.len();
+    output.values.copy_from_slice(&input.values[start..end]);
+    Ok(())
+}
+
+pub(super) fn relu(cpu: &CpuBackend, output: &mut CpuBuffer, input: &CpuBuffer) -> Result<()> {
+    cpu.check_operation(OperationKind::Relu)?;
+    cpu.check_unary_output(output, input, input.descriptor.layout.shape())?;
+    for (dst, &value) in output.values.iter_mut().zip(&input.values) {
+        // Unlike max, comparison propagates NaN to the numerical fault check.
+        *dst = if value < 0.0 { 0.0 } else { value };
+    }
+    Ok(())
+}
+
+pub(super) fn mean_pool_rows(
+    cpu: &CpuBackend,
+    output: &mut CpuBuffer,
+    input: &CpuBuffer,
+    width: u64,
+) -> Result<()> {
+    cpu.check_operation(OperationKind::MeanPoolRows)?;
+    let shape = input.descriptor.layout.shape();
+    let rows = shape.dim(0)?;
+    let channels = shape.dim(1)?;
+    if shape.rank() != 2 || width == 0 || width > rows {
+        return Err(ExecutorError::InvalidShape("invalid row pooling geometry"));
+    }
+    cpu.check_unary_output(output, input, Shape::new(&[rows / width, channels])?)?;
+    // A complete group is bounded by the validated input extent.
+    let group = usize::try_from(width * channels)
+        .map_err(|_| ExecutorError::Overflow("pooling group exceeds usize"))?;
+    let channels = usize::try_from(channels)
+        .map_err(|_| ExecutorError::Overflow("pooling channels exceed usize"))?;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "mean divisor rounds to F32 by contract"
+    )]
+    let divisor = width as f32;
+    for (dst, source) in output
+        .values
+        .chunks_exact_mut(channels)
+        .zip(input.values.chunks_exact(group))
+    {
+        dst.fill(0.0);
+        for row in source.chunks_exact(channels) {
+            for (sum, value) in dst.iter_mut().zip(row) {
+                *sum += value;
+            }
+        }
+        for sum in dst {
+            *sum /= divisor;
+        }
+    }
+    super::storage::check_finite(&output.values)
+}
 
 impl CpuBackend {
     pub fn copy(&self, output: &mut CpuBuffer, input: &CpuBuffer) -> Result<()> {

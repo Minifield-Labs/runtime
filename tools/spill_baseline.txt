@@ -92,3 +92,5 @@ packed_pair_gemv_b4 8 8 8 0 255
 packed_pair_gemv_k4_b2 0 0 0 0 64
 packed_pair_gemv_k4_b3 0 0 0 0 79
 packed_pair_gemv_k4_b4 0 0 0 0 80
+harmonic_source 0 0 48 0 40
+centered_waveform 0 0 32 0 41

@@ -1,18 +1,24 @@
 //! Checked finite CUDA operations.
 
+mod delta;
 mod greedy;
 mod int8;
+mod precise;
+mod routing;
 
 use crate::{
-    CudaBackend, CudaBuffer, CudaFence, CudaFenceRetirement, CudaReadback, encode_words,
-    kernels::Kernel, p, product,
+    CudaBackend, CudaBuffer, CudaFence, CudaFenceRetirement, CudaReadback, CudaWeightWriter,
+    encode_words, kernels::Kernel, p, product,
 };
 use minifield_engine_api::{
-    AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, BitplaneHeadRef,
-    BitplaneLayout, Conv2dStride2Spec, DType, DecodeAttentionOps, DecodeBatchOps, DecodeConvOps,
-    DecodeDenseOps, DecodePackedOps, ExecutorError, FenceRetirement, GatedShortConvSpec, GqaSpec,
-    GreedyDecision, GreedyStep, InferenceOps, PackedHeadSpec, RectCopy2d, ResourceReport, Result,
-    RotarySpec, Shape, TokenId, TokenIds, VerificationStatus,
+    AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, BankRef, BitplaneHeadRef,
+    BitplaneLayout, CenteredSpectrumSpec, Conv2dStride2Spec, DType, DecodeAttentionOps,
+    DecodeBatchOps, DecodeConvOps, DecodeDenseOps, DecodePackedOps, DeltaSpec, DeltaStep,
+    ExecutorError, FenceRetirement, FilterStep, GatedShortConvSpec, GqaSpec, GreedyDecision,
+    GreedyStep, HarmonicSource, HarmonicSpec, IndexedRows, InferenceOps, PackedHeadSpec,
+    PreciseTemporal, RangedWeightOps, RectCopy2d, RelativeAttention, ResourceReport, Result,
+    RotarySpec, RouterSpec, Routes, RoutesMut, RowModulation, Shape, SignalActivation,
+    TemporalWindowSpec, TokenId, TokenIds, VerificationStatus, WeightChunk, validate_f32_span,
 };
 use std::rc::Rc;
 
@@ -195,6 +201,142 @@ impl CudaIds<'_> {
 impl CudaBackend {
     pub(super) fn shape(b: &CudaBuffer) -> Shape {
         b.descriptor.layout.shape()
+    }
+
+    fn temporal_input(&self, input: &CudaBuffer) -> Result<(u64, u64)> {
+        self.check(input, DType::F32)?;
+        let shape = Self::shape(input);
+        if shape.rank() != 2 || shape.dim(0)? == 0 || shape.dim(1)? == 0 {
+            return Err(ExecutorError::InvalidShape(
+                "CUDA temporal input must be a nonempty matrix",
+            ));
+        }
+        Ok((shape.dim(0)?, shape.dim(1)?))
+    }
+
+    fn signal_shape(&self, output: &CudaBuffer, input: &CudaBuffer) -> Result<(u32, u32, u32)> {
+        let (rows, width) = self.temporal_input(input)?;
+        let shape = Self::shape(input);
+        self.output(output, shape)?;
+        Self::distinct(output, &[input])?;
+        Ok((p(rows)?, p(width)?, p(shape.element_count()?)?))
+    }
+
+    fn signal_operand(
+        &self,
+        output: &CudaBuffer,
+        operand: &CudaBuffer,
+        expected: Shape,
+    ) -> Result<()> {
+        self.check(operand, DType::F32)?;
+        if Self::shape(operand) != expected {
+            return Err(ExecutorError::InvalidShape(
+                "CUDA signal operand shape differs",
+            ));
+        }
+        Self::distinct(output, &[operand])
+    }
+
+    fn signal_epsilon(epsilon: f32) -> Result<u32> {
+        if !epsilon.is_finite() || epsilon <= 0.0 {
+            return Err(ExecutorError::InvalidArgument(
+                "CUDA invalid signal epsilon",
+            ));
+        }
+        Ok(epsilon.to_bits())
+    }
+
+    fn dispatch_centered(
+        &self,
+        output: &CudaBuffer,
+        input: &CudaBuffer,
+        plan: &CudaBuffer,
+        spec: CenteredSpectrumSpec,
+        magnitude_limit: Option<f32>,
+    ) -> Result<()> {
+        let (rows, columns) = self.temporal_input(input)?;
+        self.signal_operand(output, plan, Shape::new(&spec.plan_shape()?)?)?;
+        let size = spec.fft_size;
+        let (kernel, width, shape, lanes) = match magnitude_limit {
+            Some(limit) => (
+                Kernel::CenteredWaveform,
+                u64::from(size) + 2,
+                spec.waveform_shape(rows, limit)?,
+                size,
+            ),
+            None => (
+                Kernel::CenteredSpectrum,
+                1,
+                spec.spectrum_shape(rows)?,
+                size / 2 + 1,
+            ),
+        };
+        if columns != width {
+            return Err(ExecutorError::InvalidShape("CUDA centered input width"));
+        }
+        self.output(output, Shape::new(&shape)?)?;
+        Self::distinct(output, &[input])?;
+        let threads = lanes.next_multiple_of(32).min(256);
+        let blocks = if magnitude_limit.is_some() {
+            shape[0].div_ceil(u64::from(threads))
+        } else {
+            shape[0]
+        };
+        if blocks > i32::MAX as u64 {
+            return Err(ExecutorError::ResourceLimit("CUDA centered grid"));
+        }
+        // The checked size bounds the shared plan plus one window or complex row.
+        let shared_bytes = 4 * (4 * size + 2 * u32::from(magnitude_limit.is_some()));
+        self.device.launch(
+            kernel,
+            &[output, input, plan],
+            &[
+                p(rows)?,
+                size,
+                spec.hop,
+                magnitude_limit.map_or(0, f32::to_bits),
+            ],
+            [p(blocks)?, 1, 1],
+            [threads, 1, 1],
+            shared_bytes,
+        )
+    }
+
+    fn dispatch_temporal<const N: usize>(
+        &self,
+        kernel: Kernel,
+        output: &CudaBuffer,
+        input: &CudaBuffer,
+        expected: Shape,
+        params: [u64; N],
+    ) -> Result<()> {
+        self.output(output, expected)?;
+        Self::distinct(output, &[input])?;
+        let elements = expected.element_count()?;
+        if elements == 0 {
+            return Err(ExecutorError::InvalidShape("CUDA empty temporal output"));
+        }
+        let blocks = elements.div_ceil(256);
+        if blocks > i32::MAX as u64 {
+            return Err(ExecutorError::ResourceLimit("CUDA temporal grid"));
+        }
+        // Low word first, including the output extent used by the last block.
+        let mut words = [0; 16];
+        for (pair, value) in words[..2 * (N + 1)]
+            .chunks_exact_mut(2)
+            .zip(std::iter::once(elements).chain(params))
+        {
+            pair[0] = p(value & 0xffff_ffff)?;
+            pair[1] = p(value >> 32)?;
+        }
+        self.device.launch(
+            kernel,
+            &[output, input],
+            &words,
+            [p(blocks)?, 1, 1],
+            [256, 1, 1],
+            0,
+        )
     }
 
     fn equal(&self, output: &CudaBuffer, a: &CudaBuffer, b: &CudaBuffer) -> Result<u64> {
@@ -674,6 +816,12 @@ impl CudaBackend {
         )
     }
 
+    // Rotary phases use F32 even when absolute positions exceed its exact integer range.
+    #[allow(clippy::cast_precision_loss)]
+    fn rotary_coordinate(value: u64) -> f32 {
+        value as f32
+    }
+
     fn stage_rotary_table(
         &self,
         tokens: u64,
@@ -695,8 +843,7 @@ impl CudaBackend {
         let half_usize = usize::try_from(half)
             .map_err(|_| ExecutorError::ResourceLimit("CUDA rotary half exceeds address space"))?;
         for (token, position) in positions.enumerate() {
-            #[allow(clippy::cast_precision_loss)]
-            let position_f32 = position as f32;
+            let position_f32 = Self::rotary_coordinate(position);
             if !position_f32.is_finite() {
                 return Err(ExecutorError::InvalidArgument(
                     "CUDA rotary position is non-finite",
@@ -1047,9 +1194,11 @@ impl CudaBackend {
         spec: GqaSpec,
         policy: RowPolicy,
     ) -> Result<()> {
-        for buffer in [query, key, value, &*key_cache, &*value_cache] {
+        for buffer in [query, key, value] {
             self.check(buffer, DType::F32)?;
         }
+        self.writable(key_cache, DType::F32)?;
+        self.writable(value_cache, DType::F32)?;
         let tokens = spec.query_heads().validate_packed(Self::shape(query))?;
         let width = spec.key_value_heads().packed_width()?;
         for buffer in [key, value] {
@@ -1318,6 +1467,77 @@ impl DecodeAttentionOps for CudaBackend {
 impl DecodeConvOps for CudaBackend {}
 impl DecodeBatchOps for CudaBackend {}
 
+impl RangedWeightOps for CudaBackend {
+    type WeightWriter = CudaWeightWriter;
+
+    fn begin_weight(&self, shape: Shape, dtype: DType) -> Result<CudaWeightWriter> {
+        self.device.reject_trace()?;
+        if !matches!(dtype, DType::F32 | DType::U8) {
+            return Err(ExecutorError::InvalidDType("unsupported CUDA weight dtype"));
+        }
+        if shape.element_count()? == 0 {
+            return Err(ExecutorError::InvalidShape("empty CUDA weight"));
+        }
+        Ok(CudaWeightWriter {
+            buffer: self.allocate_uninit(shape, dtype, AllocationClass::Weight)?,
+            written: Some(0),
+            last: None,
+        })
+    }
+
+    fn append_weight(
+        &self,
+        writer: &mut CudaWeightWriter,
+        offset_bytes: u64,
+        chunk: WeightChunk<'_>,
+    ) -> Result<CudaFence> {
+        // Leave the cursor poisoned on any failure, including after enqueue.
+        let written = writer
+            .written
+            .take()
+            .ok_or(ExecutorError::InvalidArgument("failed CUDA weight writer"))?;
+        let layout = writer.buffer.descriptor.layout;
+        self.writable(&writer.buffer, layout.dtype())?;
+        writer.require_completed()?;
+        let end = chunk.checked_end(layout, written, offset_bytes)?;
+        let len = usize::try_from(end - written)
+            .map_err(|_| ExecutorError::ResourceLimit("CUDA upload exceeds address space"))?;
+        let dest = &writer.buffer.allocation;
+        let raw = dest.raw()?;
+        let mut submission = self.device.prepare_submission()?;
+        let mut staging = Rc::new(self.device.pinned_staging(len, 0)?);
+        let pin = Rc::get_mut(&mut staging)
+            .ok_or(ExecutorError::BackendFailure("CUDA upload pin in use"))?;
+        let copied = self
+            .device
+            .raw
+            .upload_range(raw, offset_bytes, &mut pin.pinned, chunk);
+        #[cfg(all(test, target_os = "linux"))]
+        let copied =
+            copied.and_then(|()| self.device.graphs.fail_after(crate::graph::Fault::Upload));
+        // A copy error can report asynchronous work. Record the retirement
+        // boundary even then, and quarantine both owners if recording fails.
+        submission.transfer = Some((Rc::clone(dest), staging));
+        let result = self.device.submit(submission)?;
+        copied?;
+        writer.last = Some(Rc::clone(&result));
+        writer.written = Some(end);
+        Ok(CudaFence::new(Rc::clone(&self.device), result))
+    }
+
+    fn finish_weight(&self, writer: CudaWeightWriter) -> Result<CudaBuffer> {
+        let layout = writer.buffer.descriptor.layout;
+        self.writable(&writer.buffer, layout.dtype())?;
+        writer.require_completed()?;
+        if writer.written != Some(layout.byte_extent()) {
+            return Err(ExecutorError::InvalidArgument("incomplete CUDA weight"));
+        }
+        let mut buffer = writer.buffer;
+        buffer.descriptor.access = minifield_engine_api::BufferAccess::ReadOnly;
+        Ok(buffer)
+    }
+}
+
 impl InferenceOps for CudaBackend {
     type Buffer = CudaBuffer;
     type Fence = CudaFence;
@@ -1370,6 +1590,34 @@ impl InferenceOps for CudaBackend {
             .report_with_pool(self.device.pool.borrow().total_bytes)
     }
 
+    fn driver_free_bytes(&self) -> Result<Option<u64>> {
+        self.memory_info().map(|(free, _)| Some(free))
+    }
+
+    fn release_idle_device_scratch(&self) -> Result<bool> {
+        self.device.reject_trace()?;
+        let mut pool = self.device.pool.borrow_mut();
+        if pool.buckets.is_empty() {
+            return Ok(false);
+        }
+        // Pending batches retain Allocation handles, not pooled blocks.
+        // The idle readback pin is accounted but cannot free device memory.
+        pool.buckets.clear();
+        pool.total_bytes = pool.readback.as_ref().map_or(0, |(bytes, _)| *bytes);
+        Ok(true)
+    }
+
+    fn admission_report(&self) -> Result<ResourceReport> {
+        self.device.reap();
+        for batch in self.device.pending.borrow().iter() {
+            if let Some(Err(error)) = batch.result.get() {
+                return Err(error.clone());
+            }
+        }
+        // reserve_buffers evicts idle blocks to enforce the accounted limit.
+        Ok(self.device.accounting.borrow().report)
+    }
+
     fn peak_accounted_bytes(&self) -> Result<u64> {
         Ok(self.device.accounting.borrow().peak)
     }
@@ -1393,6 +1641,14 @@ impl InferenceOps for CudaBackend {
         class: AllocationClass,
     ) -> Result<CudaBuffer> {
         self.allocate(shape, DType::F32, class, None)
+    }
+
+    fn allocate_u8_classified(
+        &mut self,
+        shape: Shape,
+        class: AllocationClass,
+    ) -> Result<CudaBuffer> {
+        self.allocate_uninit(shape, DType::U8, class)
     }
 
     fn allocate_f32_uninit(&mut self, shape: Shape, class: AllocationClass) -> Result<CudaBuffer> {
@@ -1475,7 +1731,7 @@ impl InferenceOps for CudaBackend {
         let source = buffer.allocation.raw()?;
         let mut submission = self.device.prepare_submission()?;
         let staging = Rc::new(self.device.pinned_staging(copy_len, bytes)?);
-        submission.readback = Some((Rc::clone(&buffer.allocation), Rc::clone(&staging)));
+        submission.transfer = Some((Rc::clone(&buffer.allocation), Rc::clone(&staging)));
         self.device
             .raw
             .copy_dtoh_async(&staging.pinned, source, copy_len)?;
@@ -1486,7 +1742,7 @@ impl InferenceOps for CudaBackend {
     fn copy(&self, output: &mut CudaBuffer, input: &CudaBuffer) -> Result<()> {
         self.device.reject_trace()?;
         self.check(input, input.descriptor.layout.dtype())?;
-        self.check(output, input.descriptor.layout.dtype())?;
+        self.writable(output, input.descriptor.layout.dtype())?;
         if Self::shape(input) != Self::shape(output) {
             return Err(ExecutorError::InvalidShape("CUDA copy shapes differ"));
         }
@@ -1505,6 +1761,44 @@ impl InferenceOps for CudaBackend {
         Ok(())
     }
 
+    fn copy_f32_span(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        source_offset: u64,
+        elements: u64,
+    ) -> Result<()> {
+        self.device.reject_trace()?;
+        self.check(input, DType::F32)?;
+        self.writable(output, DType::F32)?;
+        Self::distinct(output, &[input])?;
+        // CUDA allocations always carry zero-offset contiguous layouts.
+        validate_f32_span(
+            Self::shape(output),
+            Self::shape(input),
+            source_offset,
+            elements,
+        )?;
+        let offset = product(source_offset, DType::F32.byte_width())?;
+        let len = usize::try_from(output.descriptor.layout.byte_extent())
+            .map_err(|_| ExecutorError::ResourceLimit("CUDA span exceeds address space"))?;
+        self.device.reap();
+        if output.graph.is_some() || input.graph.is_some() {
+            self.device.invalidate_graph();
+        }
+        self.device.raw.copy_dtod_range(
+            output.allocation.raw()?,
+            input.allocation.raw()?,
+            offset,
+            len,
+        )?;
+        self.device
+            .retain(&[Rc::clone(&output.allocation), Rc::clone(&input.allocation)]);
+        let mut counts = self.device.counts.borrow_mut();
+        *counts.entry("copy_f32_span").or_default() += 1;
+        Ok(())
+    }
+
     fn copy_rect_2d(
         &self,
         output: &mut CudaBuffer,
@@ -1512,7 +1806,7 @@ impl InferenceOps for CudaBackend {
         r: RectCopy2d,
     ) -> Result<()> {
         self.check(input, DType::F32)?;
-        self.check(output, DType::F32)?;
+        self.writable(output, DType::F32)?;
         Self::distinct(output, &[input])?;
         r.validate(Self::shape(input), Self::shape(output))?;
         self.device.dispatch(
@@ -2002,6 +2296,19 @@ impl InferenceOps for CudaBackend {
         )
     }
 
+    fn cross_gqa_workspace(&self, rows: u64, memory: u64, spec: GqaSpec) -> Result<u64> {
+        if Self::flash_attention_admitted(spec).is_some() {
+            if rows > u64::from(u16::MAX) {
+                return Err(ExecutorError::ResourceLimit("cross attention grid"));
+            }
+            return Ok(0);
+        }
+        let queries = product(rows, u64::from(spec.query_heads().heads()))?;
+        let scores = product(queries, memory)?;
+        p(scores)?;
+        Ok(scores)
+    }
+
     fn cross_gqa(
         &self,
         output: &mut CudaBuffer,
@@ -2139,6 +2446,63 @@ impl InferenceOps for CudaBackend {
         )
     }
 
+    fn prefix_rotary(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        positions: &[u64],
+        spec: RotarySpec,
+    ) -> Result<()> {
+        self.device.reject_trace()?;
+        self.check(input, DType::F32)?;
+        let shape = Self::shape(input);
+        let heads = spec.heads();
+        let tokens = heads.validate_packed(shape)?;
+        self.output(output, shape)?;
+        Self::distinct(output, &[input])?;
+        if usize::try_from(tokens) != Ok(positions.len()) {
+            return Err(ExecutorError::InvalidShape(
+                "CUDA rotary positions count differs",
+            ));
+        }
+        if tokens == 0 {
+            return Ok(());
+        }
+        let pairs = p(shape.element_count()?)? / 2;
+        let width = u64::from(spec.rotary_dim());
+        let table_shape = Shape::new(&[tokens, width])?;
+        self.preflight_allocation(table_shape, DType::F32, AllocationClass::Scratch)?;
+        let bytes = usize::try_from(product(table_shape.element_count()?, 4)?)
+            .map_err(|_| ExecutorError::ResourceLimit("CUDA rotary table exceeds address space"))?;
+        let mut table = Vec::new();
+        table
+            .try_reserve_exact(bytes)
+            .map_err(|_| ExecutorError::ResourceLimit("CUDA rotary table allocation failed"))?;
+        let denominator = Self::rotary_coordinate(width);
+        for &position in positions {
+            let position = Self::rotary_coordinate(position);
+            for pair in 0..width / 2 {
+                let exponent = Self::rotary_coordinate(2 * pair) / denominator;
+                let phase = position * spec.theta().powf(exponent).recip();
+                let (sine, cosine) = phase.sin_cos();
+                table.extend_from_slice(&cosine.to_le_bytes());
+                table.extend_from_slice(&sine.to_le_bytes());
+            }
+        }
+        let staged = self.allocate(
+            table_shape,
+            DType::F32,
+            AllocationClass::Scratch,
+            Some(&table),
+        )?;
+        self.device.dispatch(
+            Kernel::PrefixRotary,
+            &[output, input, &staged],
+            &[pairs, heads.heads(), heads.head_dim(), spec.rotary_dim()],
+            u64::from(pairs),
+        )
+    }
+
     fn causal_gqa(
         &self,
         output: &mut CudaBuffer,
@@ -2163,6 +2527,95 @@ impl InferenceOps for CudaBackend {
         )
     }
 
+    fn relative_attention(
+        &self,
+        output: &mut CudaBuffer,
+        input: RelativeAttention<'_, CudaBuffer>,
+    ) -> Result<()> {
+        let buffers = [
+            &*output,
+            input.query,
+            input.key,
+            input.value,
+            input.positions,
+            input.content_bias,
+            input.position_bias,
+        ];
+        self.writable(output, DType::F32)?;
+        for buffer in &buffers[1..] {
+            self.check(buffer, DType::F32)?;
+        }
+        Self::distinct(output, &buffers[1..])?;
+        let spec = input.validate_shapes(output, Self::shape)?;
+        let blocks = product(spec.rows, spec.heads)?;
+        if blocks > i32::MAX as u64 {
+            return Err(ExecutorError::ResourceLimit("CUDA relative attention grid"));
+        }
+        // Row offsets are wide, but the kernel uses a u32 packed row stride.
+        p(product(spec.heads, spec.head_dim)?)?;
+        self.device.launch(
+            Kernel::RelativeAttention,
+            &buffers,
+            &[
+                p(spec.rows)?,
+                p(spec.memory)?,
+                p(spec.heads)?,
+                p(spec.head_dim)?,
+            ],
+            [p(blocks)?, 1, 1],
+            [128, 1, 1],
+            0,
+        )
+    }
+
+    fn causal_depthwise_silu(
+        &self,
+        output: &mut CudaBuffer,
+        op: FilterStep<'_, CudaBuffer>,
+    ) -> Result<()> {
+        self.dispatch_causal_filter(output, op)
+    }
+
+    fn gated_delta(
+        &self,
+        output: &mut CudaBuffer,
+        op: DeltaStep<'_, CudaBuffer>,
+        spec: DeltaSpec,
+    ) -> Result<()> {
+        self.dispatch_gated_delta(output, op, spec)
+    }
+
+    fn softmax_topk(
+        &self,
+        dst: RoutesMut<'_, CudaBuffer>,
+        logits: &CudaBuffer,
+        spec: RouterSpec,
+    ) -> Result<()> {
+        self.dispatch_softmax_topk(dst, logits, spec)
+    }
+
+    fn indexed_linear(
+        &self,
+        out: &mut CudaBuffer,
+        x: &CudaBuffer,
+        routes: Routes<'_, CudaBuffer>,
+        bank: BankRef<'_, CudaBuffer>,
+        rows: IndexedRows,
+        spec: RouterSpec,
+    ) -> Result<()> {
+        self.dispatch_indexed_linear(out, x, routes, &bank, rows, spec)
+    }
+
+    fn weighted_rows(
+        &self,
+        out: &mut CudaBuffer,
+        values: &CudaBuffer,
+        probs: &CudaBuffer,
+        fault: &mut CudaBuffer,
+    ) -> Result<()> {
+        self.dispatch_weighted_rows(out, values, probs, fault)
+    }
+
     fn gated_short_convolution(
         &self,
         output: &mut CudaBuffer,
@@ -2173,7 +2626,7 @@ impl InferenceOps for CudaBackend {
     ) -> Result<()> {
         self.check(projection, DType::F32)?;
         self.check(kernel, DType::F32)?;
-        self.check(history, DType::F32)?;
+        self.writable(history, DType::F32)?;
         let hidden = u64::from(spec.hidden());
         let width = u64::from(spec.width());
         let s = Self::shape(projection);
@@ -2448,6 +2901,212 @@ impl InferenceOps for CudaBackend {
         }
         self.device
             .dispatch(Kernel::Silu, &[output, input], &[p(n)?], n)
+    }
+
+    fn temporal_windows(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        spec: TemporalWindowSpec,
+        first_row: u64,
+    ) -> Result<()> {
+        let (rows, channels) = self.temporal_input(input)?;
+        let available = spec.output_rows(rows)?;
+        let columns = spec.output_columns(channels)?;
+        let count = Self::shape(output).dim(0)?;
+        let end = first_row
+            .checked_add(count)
+            .ok_or(ExecutorError::Overflow("CUDA temporal tile end"))?;
+        if end > available {
+            return Err(ExecutorError::OutOfBounds(
+                "CUDA temporal tile exceeds rows",
+            ));
+        }
+        // Only the physical channel and tap counts share a parameter slot.
+        let dimensions = u64::from(p(channels)?) | (u64::from(p(spec.kernel)?) << 32);
+        self.dispatch_temporal(
+            Kernel::TemporalWindows,
+            output,
+            input,
+            Shape::new(&[count, columns])?,
+            [
+                dimensions,
+                rows,
+                first_row,
+                spec.stride,
+                spec.dilation,
+                spec.repeat,
+                spec.pad_left,
+            ],
+        )
+    }
+
+    fn relu(&self, output: &mut CudaBuffer, input: &CudaBuffer) -> Result<()> {
+        self.check(input, DType::F32)?;
+        self.dispatch_temporal(Kernel::Relu, output, input, Self::shape(input), [])
+    }
+
+    fn mean_pool_rows(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        width: u64,
+    ) -> Result<()> {
+        let (rows, channels) = self.temporal_input(input)?;
+        let groups = rows
+            .checked_div(width)
+            .ok_or(ExecutorError::InvalidArgument("CUDA zero pooling width"))?;
+        self.dispatch_temporal(
+            Kernel::MeanPoolRows,
+            output,
+            input,
+            Shape::new(&[groups, channels])?,
+            [channels, width],
+        )
+    }
+
+    fn prefix_min_rows(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        rows: u64,
+    ) -> Result<()> {
+        let (total, channels, _) = self.signal_shape(output, input)?;
+        if !(1..=u64::from(total)).contains(&rows) {
+            return Err(ExecutorError::InvalidArgument("CUDA invalid row prefix"));
+        }
+        self.device.dispatch(
+            Kernel::PrefixMinRows,
+            &[output, input],
+            &[total, channels, p(rows)?],
+            u64::from(channels),
+        )
+    }
+
+    fn precise_temporal(
+        &self,
+        output: &mut CudaBuffer,
+        step: PreciseTemporal<'_, CudaBuffer>,
+    ) -> Result<()> {
+        self.dispatch_precise_temporal(output, &step)
+    }
+
+    fn harmonic_source(
+        &self,
+        output: &mut CudaBuffer,
+        source: HarmonicSource<'_, CudaBuffer>,
+        spec: HarmonicSpec,
+    ) -> Result<()> {
+        self.dispatch_harmonic_source(output, &source, spec)
+    }
+
+    fn centered_spectrum(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        plan: &CudaBuffer,
+        spec: CenteredSpectrumSpec,
+    ) -> Result<()> {
+        self.dispatch_centered(output, input, plan, spec, None)
+    }
+
+    fn centered_waveform(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        plan: &CudaBuffer,
+        spec: CenteredSpectrumSpec,
+        magnitude_limit: f32,
+    ) -> Result<()> {
+        self.dispatch_centered(output, input, plan, spec, Some(magnitude_limit))
+    }
+
+    fn signal_rows(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        activation: SignalActivation<'_, CudaBuffer>,
+    ) -> Result<()> {
+        let (_, width, count) = self.signal_shape(output, input)?;
+        let (kernel, scalar) = match activation {
+            SignalActivation::LeakyRelu { negative_slope } => {
+                if !negative_slope.is_finite() || negative_slope < 0.0 {
+                    return Err(ExecutorError::InvalidArgument(
+                        "CUDA invalid negative slope",
+                    ));
+                }
+                (Kernel::SignalLeakyRelu, negative_slope.to_bits())
+            }
+            SignalActivation::Mish => (Kernel::SignalMish, 0),
+            SignalActivation::Tanh => (Kernel::SignalTanh, 0),
+            SignalActivation::GeluTanh => (Kernel::SignalGeluTanh, 0),
+            SignalActivation::Snake { alpha, epsilon } => {
+                self.signal_operand(output, alpha, Shape::new(&[u64::from(width)])?)?;
+                return self.device.dispatch(
+                    Kernel::SignalSnake,
+                    &[output, input, alpha],
+                    &[count, width, Self::signal_epsilon(epsilon)?],
+                    u64::from(count),
+                );
+            }
+        };
+        self.device.dispatch(
+            kernel,
+            &[output, input],
+            &[count, width, scalar],
+            u64::from(count),
+        )
+    }
+
+    fn normalize_rows(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        epsilon: f32,
+    ) -> Result<()> {
+        let (rows, width, _) = self.signal_shape(output, input)?;
+        self.device.dispatch(
+            Kernel::NormalizeRows,
+            &[output, input],
+            &[rows, width, Self::signal_epsilon(epsilon)?],
+            u64::from(rows) * 32,
+        )
+    }
+
+    fn modulate_rows(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        mode: RowModulation<'_, CudaBuffer>,
+    ) -> Result<()> {
+        let (rows, width, count) = self.signal_shape(output, input)?;
+        let vector = Shape::new(&[u64::from(width)])?;
+        match mode {
+            RowModulation::Normalize {
+                shift,
+                scale,
+                epsilon,
+            } => {
+                self.signal_operand(output, shift, vector)?;
+                self.signal_operand(output, scale, vector)?;
+                self.device.dispatch(
+                    Kernel::ModulateNormalizeRows,
+                    &[output, input, shift, scale],
+                    &[rows, width, Self::signal_epsilon(epsilon)?],
+                    u64::from(rows) * 32,
+                )
+            }
+            RowModulation::Residual { skip, gate } => {
+                self.signal_operand(output, skip, Self::shape(input))?;
+                self.signal_operand(output, gate, vector)?;
+                self.device.dispatch(
+                    Kernel::ModulateResidualRows,
+                    &[output, input, skip, gate],
+                    &[count, width],
+                    u64::from(count),
+                )
+            }
+        }
     }
 
     fn conv2d_3x3_stride2(

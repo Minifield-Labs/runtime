@@ -5,9 +5,8 @@ use minifield_executor_core::{
     session::{BundleOptions, BundleSource},
 };
 use std::{
-    fs::{self, File},
+    fs,
     io::{self, Read},
-    os::unix::fs::OpenOptionsExt,
     path::Path,
 };
 
@@ -109,18 +108,9 @@ fn file_fault(kind: io::ErrorKind) -> Fault {
 }
 
 fn regular(path: &Path, limit: u64) -> Result<Vec<u8>, Fault> {
-    // A path can become a FIFO even after a successful regular-file stat.
-    // Never wait for a writer, and trust only the descriptor we will read.
-    let file = File::options()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(path)
-        .map_err(|error| file_fault(error.kind()))?;
-    let metadata = file.metadata().map_err(|error| file_fault(error.kind()))?;
-    if !metadata.is_file() {
-        return Err(Fault::InvalidRequest);
-    }
-    read_bounded(file, metadata.len(), limit)
+    let (file, size) =
+        minifield_native_bundle::open_regular(path).map_err(|error| file_fault(error.kind()))?;
+    read_bounded(file, size, limit)
 }
 
 pub(super) fn read_bounded(mut reader: impl Read, size: u64, limit: u64) -> Result<Vec<u8>, Fault> {

@@ -10,7 +10,7 @@ use std::{
 
 use minifield_executor_core::session::{GenerateParams, InputChunk, PrefixSharing, SessionStep};
 
-use crate::wire::{Adapter, Device, Fault, Frame, LoadSource, Rejection, Request};
+use crate::wire::{Adapter, Device, Fault, Frame, LoadSource, ModelPlacement, Rejection, Request};
 
 pub(crate) const WRITER_CAPACITY: usize = 16;
 
@@ -19,6 +19,7 @@ pub(crate) struct Config {
     pub socket: PathBuf,
     pub kernel_cache: Arc<minifield_engine_api::KernelCacheConfig>,
     pub limits: BTreeMap<Device, u64>,
+    pub cuda_pair: Option<[Device; 2]>,
     pub max_sessions: usize,
     pub max_sessions_per_model: usize,
     pub prefix_sharing: PrefixSharing,
@@ -73,6 +74,7 @@ pub(crate) enum Action {
     Generate(GenerateParams),
     Decode(Vec<DecodeTurn>),
     Poll,
+    Retire,
     Snapshot,
     Restore(u64),
     Cancel,
@@ -87,11 +89,14 @@ pub(crate) enum Outcome {
         max_tokens: u64,
         sample_rate: Option<u32>,
         resident_bytes: u64,
+        placement: Option<Box<ModelPlacement>>,
     },
     // A bounded quantum ended, but its continuation can run immediately.
     Yielded,
     // The backend may still be waiting for an asynchronous completion.
     Pending,
+    // Another paired operation owns the allowance for both devices.
+    WaitingForStage,
     // The next quantum can start an independent root append.
     Backbone,
     Decode(Vec<DecodeReply>),
@@ -104,7 +109,17 @@ pub(crate) enum Outcome {
 pub(crate) struct Stats {
     pub resident_bytes: u64,
     pub peak_bytes: u64,
+    pub report: minifield_engine_api::ResourceReport,
+    pub dispatches: Option<u64>,
     pub adapter: Option<Adapter>,
+}
+
+#[derive(Debug)]
+pub(crate) struct PairStats {
+    pub continuation: Stats,
+    pub reserved: bool,
+    // Abandoned work still needs a retirement poll even if the lane goes idle.
+    pub retire: bool,
 }
 
 #[derive(Debug)]
@@ -113,6 +128,7 @@ pub(crate) struct Reply {
     pub key: Key,
     pub result: Result<Outcome, Fault>,
     pub stats: Stats,
+    pub pair: Option<Box<PairStats>>,
 }
 
 pub(crate) enum Event {

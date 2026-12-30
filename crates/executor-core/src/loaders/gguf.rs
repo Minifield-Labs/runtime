@@ -478,11 +478,19 @@ impl Destination {
     fn stage<B: InferenceOps>(
         self,
         buffer: B::Buffer,
+        actual: StorageDType,
         publication: &mut Publication<B::Fence, B::Buffer>,
     ) -> Result<()> {
         publication.stage(
             self.index,
-            LoadedTensor::new(self.name, self.storage, self.source, self.operator, buffer),
+            LoadedTensor::new(
+                self.name,
+                self.storage,
+                self.source,
+                self.operator,
+                actual,
+                buffer,
+            ),
         )
     }
 }
@@ -627,23 +635,24 @@ impl Source {
                     .upload_u8_classified(target.operator, &codes, AllocationClass::Weight)
                     .map_err(upload_error)?;
                 target
-                    .stage::<B>(buffer, publication)
+                    .stage::<B>(buffer, StorageDType::U8, publication)
                     .map_err(upload_error)?;
                 self.pending_scales = Some((scales_target, values));
                 return Ok(false);
             }
-            if matches!(target.upload, StorageDType::F16 | StorageDType::BF16) {
-                if tensor.storage_dtype() != target.upload {
+            let upload = target.upload;
+            if matches!(upload, StorageDType::F16 | StorageDType::BF16) {
+                if tensor.storage_dtype() != upload {
                     return Err(decode_error(ExecutorError::InvalidLayout(
                         "GGUF native upload dtype differs from source",
                     )));
                 }
                 let raw = tensor.bytes(bytes).map_err(decode_error)?;
                 let buffer = backend
-                    .upload_dense_weight(target.operator, target.upload.as_dtype(), raw)
+                    .upload_dense_weight(target.operator, upload.as_dtype(), raw)
                     .map_err(native_upload_error)?;
                 target
-                    .stage::<B>(buffer, publication)
+                    .stage::<B>(buffer, upload, publication)
                     .map_err(upload_error)?;
                 return Ok(false);
             }
@@ -655,7 +664,7 @@ impl Source {
             .upload_f32_classified(target.operator, &values, AllocationClass::Weight)
             .map_err(upload_error)?;
         target
-            .stage::<B>(buffer, publication)
+            .stage::<B>(buffer, StorageDType::F32, publication)
             .map_err(upload_error)?;
         Ok(false)
     }

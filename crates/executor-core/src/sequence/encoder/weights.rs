@@ -59,6 +59,11 @@ impl EncoderWeightPlan {
         overrides: &HashMap<String, WeightFormat>,
         dense_dtype: Option<DenseDtypeResolver<'_>>,
     ) -> Result<Self> {
+        if config.backbone.is_composed() {
+            return Err(ExecutorError::Unsupported(
+                "pointer encoder requires complete sequence blocks",
+            ));
+        }
         if !(1..=4096).contains(&config.pointer_width) {
             return Err(ExecutorError::InvalidShape(
                 "pointer projection width must be in 1..=4096",
@@ -133,7 +138,7 @@ impl EncoderLoadRequest {
         limits: LoaderLimits,
     ) -> Result<Self> {
         let stored = inspect(config_bytes.len(), asset, limits)?;
-        let mut request = Self::new_with_quantization(
+        let mut request = Self::with_dtype(
             config_bytes,
             expected_config_sha256,
             stored.header.parsed.asset_bytes,
@@ -141,6 +146,7 @@ impl EncoderLoadRequest {
             limits,
             stored.format,
             &stored.quantization,
+            Some(&|name| stored.dense_dtypes.get(name).copied()),
         )?;
         request.checked_header = Some(stored.header);
         Ok(request)
@@ -156,9 +162,37 @@ impl EncoderLoadRequest {
         format: WeightFormat,
         overrides: &HashMap<String, WeightFormat>,
     ) -> Result<Self> {
+        Self::with_dtype(
+            config_bytes,
+            expected_config_sha256,
+            declared_asset_bytes,
+            expected_asset_sha256,
+            limits,
+            format,
+            overrides,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_dtype(
+        config_bytes: Vec<u8>,
+        expected_config_sha256: [u8; 32],
+        declared_asset_bytes: u64,
+        expected_asset_sha256: [u8; 32],
+        limits: LoaderLimits,
+        format: WeightFormat,
+        overrides: &HashMap<String, WeightFormat>,
+        dense_dtype: Option<DenseDtypeResolver<'_>>,
+    ) -> Result<Self> {
         limits.config_size(config_bytes.len())?;
         let config = parse_encoder_config(&config_bytes)?;
-        let plan = EncoderWeightPlan::from_config_with_quantization(config, format, overrides)?;
+        let plan = EncoderWeightPlan::from_config_with_quantization_and_dtype(
+            config,
+            format,
+            overrides,
+            dense_dtype,
+        )?;
         plan.generic_plan().validate_quantization(overrides)?;
         let request = LoadRequest {
             config_name: plan.generic_plan().config_name.clone(),

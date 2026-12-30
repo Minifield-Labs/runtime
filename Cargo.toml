@@ -8,6 +8,7 @@ members = [
     "crates/backend-cpu",
     "crates/kernels-simd",
     "crates/executor-core",
+    "crates/native-bundle",
     "crates/text-tokenizer",
     "crates/text-generation",
     "crates/infer-cli",

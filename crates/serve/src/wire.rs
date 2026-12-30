@@ -1,9 +1,10 @@
-//! MFRT v1 framing. Only complete, bounded requests cross into the coordinator.
+//! MFRT framing. Only complete, bounded requests cross into the coordinator.
 
 mod payload;
 #[cfg(test)]
 mod tests;
 
+use minifield_engine_api::ResourceReport;
 use minifield_executor_core::{
     KvPrecision, SequenceModelConfig,
     session::{GenerateParams, InputChunk, OutputChunk, OutputKind},
@@ -18,10 +19,16 @@ use std::{
 };
 
 const MAGIC: &[u8; 4] = b"MFRT";
-const VERSION: u8 = 1;
 const HEADER_LEN: usize = 28;
 pub const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
 pub const MAX_TOKENS: u64 = 131_072;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum Version {
+    V1 = 1,
+    V2 = 2,
+}
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Device {
@@ -75,6 +82,7 @@ pub enum Priority {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Header {
+    pub version: Version,
     pub op: u8,
     pub flags: u16,
     pub request_id: u64,
@@ -97,6 +105,13 @@ pub struct LoadSource {
     pub repack_int8: Option<bool>,
     pub kv_precision: Option<KvPrecision>,
     pub free_vram_reserve_bytes: Option<u64>,
+    pub placement: Option<Placement>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Placement {
+    pub continuation_device: Device,
+    pub max_tokens: u64,
 }
 
 #[derive(Debug)]
@@ -167,6 +182,36 @@ pub struct ModelSummary<'a> {
     pub max_tokens: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sample_rate: Option<u32>,
+    #[serde(flatten)]
+    pub placement: Option<ModelPlacement>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct ModelPlacement {
+    pub continuation_device: Device,
+    pub stages: [StageSummary; 2],
+    #[serde(serialize_with = "digest")]
+    pub config_sha256: [u8; 32],
+    #[serde(serialize_with = "digest")]
+    pub asset_sha256: [u8; 32],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct StageSummary {
+    pub device: Device,
+    pub start: usize,
+    pub end: usize,
+    pub weight_bytes: u64,
+}
+
+fn digest<S: Serializer>(bytes: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut text = [0; 64];
+    for (pair, &byte) in text.chunks_exact_mut(2).zip(bytes) {
+        pair[0] = HEX[usize::from(byte >> 4)];
+        pair[1] = HEX[usize::from(byte & 15)];
+    }
+    serializer.serialize_str(str::from_utf8(&text).map_err(serde::ser::Error::custom)?)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -191,6 +236,43 @@ pub struct DeviceSummary {
     pub peak_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adapter: Option<Adapter>,
+    #[serde(flatten)]
+    pub telemetry: Option<Telemetry>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Telemetry {
+    limit_bytes: u64,
+    available: bool,
+    resident_weight_bytes: u64,
+    cache_bytes: u64,
+    scratch_bytes: u64,
+    staged_branch_bytes: u64,
+    pending_operation_bytes: u64,
+    pending_operations: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dispatches: Option<u64>,
+}
+
+impl Telemetry {
+    pub fn new(
+        limit_bytes: u64,
+        available: bool,
+        report: ResourceReport,
+        dispatches: Option<u64>,
+    ) -> Self {
+        Self {
+            limit_bytes,
+            available,
+            resident_weight_bytes: report.resident_weight_bytes,
+            cache_bytes: report.cache_bytes,
+            scratch_bytes: report.scratch_bytes,
+            staged_branch_bytes: report.staged_branch_bytes,
+            pending_operation_bytes: report.pending_operation_bytes,
+            pending_operations: report.pending_operations,
+            dispatches,
+        }
+    }
 }
 
 impl DeviceSummary {
@@ -200,6 +282,17 @@ impl DeviceSummary {
             device,
             resident_bytes: u64::MAX,
             peak_bytes: u64::MAX,
+            telemetry: Some(Telemetry {
+                limit_bytes: u64::MAX,
+                available: false,
+                resident_weight_bytes: u64::MAX,
+                cache_bytes: u64::MAX,
+                scratch_bytes: u64::MAX,
+                staged_branch_bytes: u64::MAX,
+                pending_operation_bytes: u64::MAX,
+                pending_operations: u32::MAX,
+                dispatches: matches!(device, Device::Cuda(_)).then_some(u64::MAX),
+            }),
             adapter: (device == Device::Wgpu).then_some(Adapter {
                 device_type: AdapterType::IntegratedGpu,
                 vendor: u32::MAX,
@@ -236,7 +329,10 @@ fn request_role(header: Header) -> Result<(), Fault> {
     Ok(())
 }
 
-pub fn read(input: &mut impl Read) -> io::Result<Option<Result<Request, Rejection>>> {
+pub fn read(
+    input: &mut impl Read,
+    bound: &mut Option<Version>,
+) -> io::Result<Option<Result<Request, Rejection>>> {
     let mut bytes = [0; HEADER_LEN];
     let (first, rest) = bytes.split_at_mut(1);
     match input.read_exact(first) {
@@ -246,8 +342,16 @@ pub fn read(input: &mut impl Read) -> io::Result<Option<Result<Request, Rejectio
     input.read_exact(rest)?;
     let mut fields = bytes.as_slice();
     let magic = field::<4>(&mut fields)?;
-    let [version, op] = field(&mut fields)?;
+    let [requested, op] = field(&mut fields)?;
+    // A malformed first header has no negotiated version. Unknown versions
+    // receive the original v1 error; once bound, even errors use that version.
+    let version = *bound.get_or_insert(if requested == Version::V2 as u8 {
+        Version::V2
+    } else {
+        Version::V1
+    });
     let header = Header {
+        version,
         op,
         flags: u16::from_le_bytes(field(&mut fields)?),
         request_id: u64::from_le_bytes(field(&mut fields)?),
@@ -264,7 +368,7 @@ pub fn read(input: &mut impl Read) -> io::Result<Option<Result<Request, Rejectio
     if &magic != MAGIC {
         return fatal(Fault::InvalidRequest);
     }
-    if version != VERSION {
+    if requested != version as u8 {
         return fatal(Fault::UnsupportedVersion);
     }
     if header.payload_len == 0 {
@@ -290,7 +394,7 @@ pub fn read(input: &mut impl Read) -> io::Result<Option<Result<Request, Rejectio
         }
         body.resize(len, 0);
         input.read_exact(&mut body)?;
-        payload::decode(op, &body)
+        payload::decode(version, op, &body)
     };
     Ok(Some(body.map(|body| Request { header, body }).map_err(
         |code| Rejection {
@@ -352,6 +456,7 @@ pub fn encoded_len(value: &impl Serialize) -> Result<usize, Fault> {
 
 #[derive(Debug)]
 pub struct Frame {
+    version: Version,
     op: u8,
     flags: u16,
     request_id: u64,
@@ -362,6 +467,7 @@ pub struct Frame {
 impl Frame {
     fn new(header: Header, flags: u16, payload: Cow<'static, [u8]>) -> Self {
         Self {
+            version: header.version,
             op: header.op,
             flags,
             request_id: header.request_id,
@@ -389,7 +495,7 @@ impl Frame {
         let mut bytes = [0; HEADER_LEN];
         let mut fields = bytes.as_mut_slice();
         fields.write_all(MAGIC)?;
-        fields.write_all(&[VERSION, self.op])?;
+        fields.write_all(&[self.version as u8, self.op])?;
         fields.write_all(&self.flags.to_le_bytes())?;
         fields.write_all(&self.request_id.to_le_bytes())?;
         fields.write_all(&self.session_id.to_le_bytes())?;

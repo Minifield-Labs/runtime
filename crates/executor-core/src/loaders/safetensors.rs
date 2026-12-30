@@ -20,8 +20,10 @@ use super::{
 use crate::WeightFormat;
 
 mod header;
+pub(crate) mod ranged;
 
 pub use header::parse_safetensors_header;
+pub use ranged::RangedWeightLoadTask;
 
 impl StorageDType {
     fn parse(text: &str) -> Result<Self> {
@@ -286,20 +288,7 @@ fn validate_inventory(
             };
             let scheme = overrides.get(base).copied();
             matched += usize::from(scheme.is_some());
-            let (layout, group_bytes) = WeightLayout::for_codes(scheme.unwrap_or(format))?;
-            layout.output_shape(tensor.source_shape)?;
-            if tensor.storage_dtype != StorageDType::U8
-                || scales.storage_dtype != StorageDType::F16
-                || scales.source_shape
-                    != Shape::new(&[
-                        tensor.source_shape.dim(0)?,
-                        tensor.source_shape.dim(1)? / group_bytes,
-                    ])?
-            {
-                return Err(ExecutorError::InvalidLayout(
-                    "packed code and scale tensors disagree with declared encoding",
-                ));
-            }
+            validate_pair(tensor, scales, scheme.unwrap_or(format))?;
         } else if let Some(&declared) = overrides.get(name) {
             if declared != WeightFormat::Dense {
                 return Err(ExecutorError::InvalidLayout(
@@ -313,6 +302,24 @@ fn validate_inventory(
         return Err(ExecutorError::UnexpectedTensor);
     }
     Ok((overrides, dense_dtypes))
+}
+
+fn validate_pair(tensor: &ParsedTensor, scales: &ParsedTensor, scheme: WeightFormat) -> Result<()> {
+    let (layout, group_bytes) = WeightLayout::for_codes(scheme)?;
+    layout.output_shape(tensor.source_shape)?;
+    if tensor.storage_dtype != StorageDType::U8
+        || scales.storage_dtype != StorageDType::F16
+        || scales.source_shape
+            != Shape::new(&[
+                tensor.source_shape.dim(0)?,
+                tensor.source_shape.dim(1)? / group_bytes,
+            ])?
+    {
+        return Err(ExecutorError::InvalidLayout(
+            "packed code and scale tensors disagree with declared encoding",
+        ));
+    }
+    Ok(())
 }
 
 /// Diagnostic marker lookup. Production discovery always uses caller-bounded `inspect`.
@@ -366,6 +373,17 @@ impl CheckedHeader {
         let prefix = asset.get(..8).ok_or(ExecutorError::OutOfBounds(
             "asset is shorter than a safetensors prefix",
         ))?;
+        let length = Self::header_length(prefix, config_size, asset.len() as u64, limits)?;
+        let header = &asset[8..8 + length];
+        Self::from_parts(header, asset.len() as u64, limits)
+    }
+
+    fn header_length(
+        prefix: &[u8],
+        config_size: u64,
+        asset_bytes: u64,
+        limits: LoaderLimits,
+    ) -> Result<usize> {
         let header_bytes = u64::from_le_bytes(
             prefix
                 .try_into()
@@ -390,21 +408,17 @@ impl CheckedHeader {
                 "config and header exceed retained host byte limit",
             ));
         }
-        let header = asset
-            .get(
-                8..usize::try_from(end)
-                    .map_err(|_| ExecutorError::Overflow("header end exceeds usize"))?,
-            )
-            .ok_or(ExecutorError::OutOfBounds(
+        if end > asset_bytes {
+            return Err(ExecutorError::OutOfBounds(
                 "header extends beyond asset bytes",
-            ))?;
-        let parsed = parse_safetensors_header(
-            header,
-            header_bytes,
-            u64::try_from(asset.len())
-                .map_err(|_| ExecutorError::Overflow("asset length exceeds u64"))?,
-            limits,
-        )?;
+            ));
+        }
+        usize::try_from(header_bytes)
+            .map_err(|_| ExecutorError::Overflow("header length exceeds usize"))
+    }
+
+    fn from_parts(header: &[u8], asset_bytes: u64, limits: LoaderLimits) -> Result<Self> {
+        let parsed = parse_safetensors_header(header, header.len() as u64, asset_bytes, limits)?;
         Ok(Self {
             parsed,
             digest: Sha256::digest(header).into(),
@@ -422,6 +436,23 @@ impl CheckedHeader {
 }
 
 impl ParsedAsset {
+    fn bindings(
+        &self,
+        plan: &WeightPlan,
+        limits: LoaderLimits,
+    ) -> Result<Vec<minifield_engine_api::TensorBinding>> {
+        minifield_engine_api::validate_asset_manifest(
+            &self.as_manifest(&plan.config_name),
+            &plan.config_name,
+            &plan.manifest_requirements(),
+            minifield_engine_api::AssetLimits {
+                max_asset_bytes: limits.max_asset_bytes,
+                max_tensor_bytes: limits.max_source_tensor_bytes,
+                max_tensors: limits.max_tensors,
+            },
+        )
+    }
+
     fn sorted_tensor_indexes(&self) -> Vec<usize> {
         let mut indexes: Vec<usize> = (0..self.tensors.len()).collect();
         indexes.sort_unstable_by_key(|index| {
@@ -483,11 +514,21 @@ fn decode_tensor(
     let output_shape = layout.output_shape(tensor.source_shape)?;
     let element_count = usize::try_from(tensor.source_shape.element_count()?)
         .map_err(|_| ExecutorError::Overflow("tensor element count exceeds usize"))?;
+    let values = decode_values(bytes, tensor.storage_dtype, element_count)?;
+    if output_shape.element_count()? != element_count as u64 {
+        return Err(ExecutorError::InvalidShape(
+            "owned tensor layout conversion changes element count",
+        ));
+    }
+    Ok((output_shape, values))
+}
+
+fn decode_values(bytes: &[u8], storage: StorageDType, element_count: usize) -> Result<Vec<f32>> {
     let mut values = Vec::new();
     values
         .try_reserve_exact(element_count)
         .map_err(|_| ExecutorError::ResourceLimit("decoded f32 allocation failed"))?;
-    match tensor.storage_dtype {
+    match storage {
         StorageDType::F32 => {
             for chunk in bytes.chunks_exact(4) {
                 values.push(f32::from_bits(u32::from_le_bytes([
@@ -523,15 +564,19 @@ fn decode_tensor(
             "decoded model tensor contains non-finite values",
         ));
     }
-    if output_shape.element_count()?
-        != u64::try_from(values.len())
-            .map_err(|_| ExecutorError::Overflow("decoded value count exceeds u64"))?
+    Ok(values)
+}
+
+fn validate_codes(bytes: &[u8], layout: WeightLayout) -> Result<()> {
+    if layout == WeightLayout::TernaryCodes
+        && bytes.iter().any(|&byte| (byte & (byte >> 1)) & 0x55 != 0)
     {
-        return Err(ExecutorError::InvalidShape(
-            "owned tensor layout conversion changes element count",
-        ));
+        return Err(ExecutorError::InvalidArgument("ternary lane 3 is reserved"));
     }
-    Ok((output_shape, values))
+    if layout == WeightLayout::SignedInt8Codes && bytes.contains(&128) {
+        return Err(ExecutorError::InvalidArgument("INT8 -128 code is reserved"));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -589,6 +634,43 @@ pub struct WeightLoadTask<Read, Fence, Buffer> {
     head: Option<Box<SafeHead>>,
 }
 
+fn validate_request(
+    request: &LoadRequest,
+    checked_header: Option<&CheckedHeader>,
+) -> core::result::Result<u64, LoaderError> {
+    let config_len = request
+        .limits
+        .config_size(request.config_bytes.len())
+        .map_err(at(LoaderStage::Begin))?;
+    request
+        .plan
+        .validate(request.limits)
+        .map_err(at(LoaderStage::Begin))?;
+    if request.config_name != request.plan.config_name {
+        return Err(at(LoaderStage::Begin)(ExecutorError::InvalidArgument(
+            "load request config name differs from weight plan",
+        )));
+    }
+    if checked_header
+        .is_some_and(|header| header.parsed.asset_bytes != request.declared_asset_bytes)
+    {
+        return Err(at(LoaderStage::Identity)(ExecutorError::InvalidArgument(
+            "asset length differs from discovered representation",
+        )));
+    }
+    if request.declared_asset_bytes > request.limits.max_asset_bytes {
+        return Err(at(LoaderStage::Begin)(ExecutorError::ResourceLimit(
+            "asset exceeds configured byte limit",
+        )));
+    }
+    if Sha256::digest(&request.config_bytes).as_slice() != request.expected_config_sha256 {
+        return Err(at(LoaderStage::Identity)(ExecutorError::InvalidArgument(
+            "config content digest mismatch",
+        )));
+    }
+    Ok(config_len)
+}
+
 impl<Read, Fence, Buffer> WeightLoadTask<Read, Fence, Buffer>
 where
     Read: InferenceCompletion<Output = AssetBytes>,
@@ -614,48 +696,7 @@ where
         checked_header: Option<CheckedHeader>,
         sequence_inventory: bool,
     ) -> core::result::Result<Self, LoaderError> {
-        let config_len = request
-            .limits
-            .config_size(request.config_bytes.len())
-            .map_err(at(LoaderStage::Begin))?;
-        request
-            .plan
-            .validate(request.limits)
-            .map_err(|cause| LoaderError {
-                stage: LoaderStage::Begin,
-                cause,
-            })?;
-        if request.config_name != request.plan.config_name {
-            return Err(LoaderError {
-                stage: LoaderStage::Begin,
-                cause: ExecutorError::InvalidArgument(
-                    "load request config name differs from weight plan",
-                ),
-            });
-        }
-        if checked_header
-            .as_ref()
-            .is_some_and(|header| header.parsed.asset_bytes != request.declared_asset_bytes)
-        {
-            return Err(LoaderError {
-                stage: LoaderStage::Identity,
-                cause: ExecutorError::InvalidArgument(
-                    "asset length differs from discovered representation",
-                ),
-            });
-        }
-        if request.declared_asset_bytes > request.limits.max_asset_bytes {
-            return Err(LoaderError {
-                stage: LoaderStage::Begin,
-                cause: ExecutorError::ResourceLimit("asset exceeds configured byte limit"),
-            });
-        }
-        if Sha256::digest(&request.config_bytes).as_slice() != request.expected_config_sha256 {
-            return Err(LoaderError {
-                stage: LoaderStage::Identity,
-                cause: ExecutorError::InvalidArgument("config content digest mismatch"),
-            });
-        }
+        let config_len = validate_request(&request, checked_header.as_ref())?;
         Ok(Self {
             request,
             phase: LoadPhase::NeedPrefix,
@@ -1011,16 +1052,7 @@ where
             }
             parsed
         };
-        let bindings = minifield_engine_api::validate_asset_manifest(
-            &parsed.as_manifest(&self.request.config_name),
-            &self.request.config_name,
-            &self.request.plan.manifest_requirements(),
-            minifield_engine_api::AssetLimits {
-                max_asset_bytes: limits.max_asset_bytes,
-                max_tensor_bytes: limits.max_source_tensor_bytes,
-                max_tensors: limits.max_tensors,
-            },
-        )?;
+        let bindings = parsed.bindings(&self.request.plan, limits)?;
         self.publication.prepare_with(
             &self.request.plan,
             bindings,
@@ -1063,52 +1095,33 @@ where
             .upload_dtype(index)
             .map_err(at(LoaderStage::TensorDecode))?;
         self.report.retained_source_bytes += tensor.bytes.len;
-        let (operator_shape, buffer) = if tensor.storage_dtype == StorageDType::U8 {
-            if layout == WeightLayout::TernaryCodes
-                && bytes.iter().any(|&byte| (byte & (byte >> 1)) & 0x55 != 0)
-            {
-                return Err(at(LoaderStage::TensorDecode)(
-                    ExecutorError::InvalidArgument("ternary lane 3 is reserved"),
-                ));
+        let (operator_shape, buffer) = match upload {
+            StorageDType::U8 => {
+                validate_codes(bytes, layout).map_err(at(LoaderStage::TensorDecode))?;
+                let shape = tensor.source_shape;
+                let buffer = backend
+                    .upload_u8_classified(shape, bytes, AllocationClass::Weight)
+                    .map_err(at(LoaderStage::Upload))?;
+                (shape, buffer)
             }
-            if layout == WeightLayout::SignedInt8Codes && bytes.contains(&128) {
-                return Err(at(LoaderStage::TensorDecode)(
-                    ExecutorError::InvalidArgument("INT8 -128 code is reserved"),
-                ));
+            StorageDType::F16 | StorageDType::BF16 => {
+                let shape = tensor.source_shape;
+                let buffer = backend
+                    .upload_dense_weight(shape, upload.as_dtype(), bytes)
+                    .map_err(|cause| at(upload_error_stage(&cause))(cause))?;
+                (shape, buffer)
             }
-            let operator_shape = layout
-                .output_shape(tensor.source_shape)
-                .map_err(at(LoaderStage::TensorDecode))?;
-            if operator_shape != tensor.source_shape {
-                return Err(at(LoaderStage::TensorDecode)(ExecutorError::InvalidShape(
-                    "u8 packed payloads require an identity layout",
-                )));
+            StorageDType::F32 => {
+                let (shape, values) =
+                    decode_tensor(bytes, tensor, layout).map_err(at(LoaderStage::TensorDecode))?;
+                self.report.decoded_f32_bytes = tensor
+                    .uploaded_byte_len(StorageDType::F32)
+                    .map_err(at(LoaderStage::TensorDecode))?;
+                let buffer = backend
+                    .upload_f32_classified(shape, &values, AllocationClass::Weight)
+                    .map_err(at(LoaderStage::Upload))?;
+                (shape, buffer)
             }
-            let buffer = backend
-                .upload_u8_classified(operator_shape, bytes, AllocationClass::Weight)
-                .map_err(at(LoaderStage::Upload))?;
-            (operator_shape, buffer)
-        } else if layout == WeightLayout::Dense16
-            && upload == tensor.storage_dtype
-            && matches!(upload, StorageDType::F16 | StorageDType::BF16)
-        {
-            let operator_shape = layout
-                .output_shape(tensor.source_shape)
-                .map_err(at(LoaderStage::TensorDecode))?;
-            let buffer = backend
-                .upload_dense_weight(operator_shape, upload.as_dtype(), bytes)
-                .map_err(|cause| at(upload_error_stage(&cause))(cause))?;
-            (operator_shape, buffer)
-        } else {
-            let (operator_shape, values) =
-                decode_tensor(bytes, tensor, layout).map_err(at(LoaderStage::TensorDecode))?;
-            self.report.decoded_f32_bytes = tensor
-                .uploaded_byte_len(StorageDType::F32)
-                .map_err(at(LoaderStage::TensorDecode))?;
-            let buffer = backend
-                .upload_f32_classified(operator_shape, &values, AllocationClass::Weight)
-                .map_err(at(LoaderStage::Upload))?;
-            (operator_shape, buffer)
         };
         self.publication
             .stage(
@@ -1118,6 +1131,7 @@ where
                     tensor.storage_dtype,
                     tensor.source_shape,
                     operator_shape,
+                    upload,
                     buffer,
                 ),
             )

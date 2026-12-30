@@ -316,6 +316,13 @@ mod native {
         }
     }
 
+    #[cfg(test)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum BufferReleaseFault {
+        Activate,
+        Free,
+    }
+
     /// Shared CUDA context ownership so buffers/events/staging dropped after
     /// `CudaBackend` still free cleanly before `cuCtxDestroy_v2`.
     struct ContextHandle {
@@ -328,9 +335,20 @@ mod native {
         stream: CuStream,
         module: CuModule,
         defer_frees: Cell<bool>,
+        #[cfg(test)]
+        release_fault: Cell<Option<(usize, BufferReleaseFault)>>,
     }
 
     impl ContextHandle {
+        fn require_allocation_context(&self) -> Result<()> {
+            if self.defer_frees.get() {
+                return Err(ExecutorError::BackendFailure(
+                    "CUDA context has unconfirmed frees",
+                ));
+            }
+            Ok(())
+        }
+
         fn make_current(&self) -> Result<()> {
             // SAFETY: `self.ctx` is a live CUDA context.
             let rc = unsafe { (self.fns.cu_ctx_set_current)(self.ctx) };
@@ -385,17 +403,43 @@ mod native {
         }
 
         pub(crate) fn free_table(&mut self) -> Result<()> {
-            self.ctx
-                .make_current()
-                .inspect_err(|_| self.ctx.defer_frees.set(true))?;
-            // SAFETY: the cache no longer has any pending pins, and this is
-            // the last reference to the table allocation.
-            if unsafe { (self.ctx.fns.cu_mem_free)(self.ptr) } != CUDA_SUCCESS {
-                self.ctx.defer_frees.set(true);
-                return Err(ExecutorError::BackendFailure(
-                    "CUDA KV page table free failed",
-                ));
-            }
+            self.free_confirmed("CUDA KV page table free failed")
+        }
+
+        pub(crate) fn free_idle_scratch(&mut self) -> Result<()> {
+            self.ctx.require_allocation_context()?;
+            self.free_confirmed("CUDA idle scratch free failed")
+        }
+
+        // Only a last-reference table or a retired pooled block reaches here.
+        fn free_confirmed(&mut self, failure: &'static str) -> Result<()> {
+            #[cfg(test)]
+            let fault = self.ctx.release_fault.get().and_then(|(remaining, fault)| {
+                self.ctx
+                    .release_fault
+                    .set(remaining.checked_sub(1).map(|n| (n, fault)));
+                (remaining == 0).then_some(fault)
+            });
+            let release = || {
+                #[cfg(test)]
+                if fault == Some(BufferReleaseFault::Activate) {
+                    return Err(ExecutorError::BackendFailure(
+                        "CUDA context activation failed",
+                    ));
+                }
+                self.ctx.make_current()?;
+                #[cfg(test)]
+                if fault == Some(BufferReleaseFault::Free) {
+                    return Err(ExecutorError::BackendFailure(failure));
+                }
+                // SAFETY: this unique buffer is retired and was allocated in
+                // the now-current context. No submitted work retains it.
+                if unsafe { (self.ctx.fns.cu_mem_free)(self.ptr) } != CUDA_SUCCESS {
+                    return Err(ExecutorError::BackendFailure(failure));
+                }
+                Ok(())
+            };
+            release().inspect_err(|_| self.ctx.defer_frees.set(true))?;
             self.ptr = 0;
             Ok(())
         }
@@ -669,6 +713,8 @@ mod native {
                 stream,
                 module: ptr::null_mut(),
                 defer_frees: Cell::new(false),
+                #[cfg(test)]
+                release_fault: Cell::new(None),
             };
             let info = CudaDeviceInfo {
                 name,
@@ -713,6 +759,19 @@ mod native {
                 info,
                 report,
             ))
+        }
+
+        pub(crate) fn require_allocation_context(&self) -> Result<()> {
+            self.ctx.require_allocation_context()
+        }
+
+        #[cfg(test)]
+        pub(crate) fn fail_buffer_release_after(
+            &self,
+            successful: usize,
+            fault: BufferReleaseFault,
+        ) {
+            self.ctx.release_fault.set(Some((successful, fault)));
         }
 
         pub(crate) fn allocate(&self, len: usize) -> Result<Buffer> {
@@ -761,6 +820,39 @@ mod native {
             // SAFETY: both device pointers have at least `len` bytes.
             if unsafe {
                 (self.ctx.fns.cu_memcpy_dtod_async)(dst.ptr, src.ptr, len, self.ctx.stream)
+            } != CUDA_SUCCESS
+            {
+                return Err(ExecutorError::BackendFailure("CUDA DtoD copy failed"));
+            }
+            Ok(())
+        }
+
+        pub(crate) fn copy_dtod_range(
+            &self,
+            dst: &Buffer,
+            src: &Buffer,
+            offset: u64,
+            len: usize,
+        ) -> Result<()> {
+            if !Rc::ptr_eq(&self.ctx, &dst.ctx) || !Rc::ptr_eq(&self.ctx, &src.ctx) {
+                return Err(ExecutorError::WrongBackend);
+            }
+            if len == 0
+                || len > dst.len
+                || offset
+                    .checked_add(len as u64)
+                    .is_none_or(|end| end > src.len as u64)
+            {
+                return Err(ExecutorError::OutOfBounds("CUDA DtoD copy exceeds buffer"));
+            }
+            let address = src
+                .ptr
+                .checked_add(offset)
+                .ok_or(ExecutorError::Overflow("CUDA DtoD address overflows"))?;
+            self.ctx.make_current()?;
+            // SAFETY: the checked source range and destination both cover `len` bytes.
+            if unsafe {
+                (self.ctx.fns.cu_memcpy_dtod_async)(dst.ptr, address, len, self.ctx.stream)
             } != CUDA_SUCCESS
             {
                 return Err(ExecutorError::BackendFailure("CUDA DtoD copy failed"));
@@ -948,6 +1040,10 @@ mod unsupported {
             Err(ExecutorError::Unsupported("native CUDA requires Linux"))
         }
 
+        pub(crate) fn free_idle_scratch(&mut self) -> Result<()> {
+            Err(ExecutorError::Unsupported("native CUDA requires Linux"))
+        }
+
         pub(crate) const fn byte_len(&self) -> usize {
             self.len
         }
@@ -1038,6 +1134,10 @@ mod unsupported {
     pub(crate) struct Device;
 
     impl Device {
+        pub(crate) fn require_allocation_context(&self) -> Result<()> {
+            Err(ExecutorError::Unsupported("native CUDA requires Linux"))
+        }
+
         pub(crate) fn reserve_memory(&self, _bytes: u64, _enable: bool) -> Result<Memory> {
             Err(ExecutorError::Unsupported("native CUDA requires Linux"))
         }
@@ -1078,11 +1178,31 @@ mod unsupported {
             Err(ExecutorError::Unsupported("native CUDA requires Linux"))
         }
 
+        pub(crate) fn upload_range(
+            &self,
+            _dst: &Buffer,
+            _offset: u64,
+            _pin: &mut PinnedHost,
+            _chunk: minifield_engine_api::WeightChunk<'_>,
+        ) -> Result<()> {
+            Err(ExecutorError::Unsupported("native CUDA requires Linux"))
+        }
+
         pub(crate) fn zero_fill(&self, _dst: &Buffer, _len: usize) -> Result<()> {
             Err(ExecutorError::Unsupported("native CUDA requires Linux"))
         }
 
         pub(crate) fn copy_dtod(&self, _dst: &Buffer, _src: &Buffer, _len: usize) -> Result<()> {
+            Err(ExecutorError::Unsupported("native CUDA requires Linux"))
+        }
+
+        pub(crate) fn copy_dtod_range(
+            &self,
+            _dst: &Buffer,
+            _src: &Buffer,
+            _offset: u64,
+            _len: usize,
+        ) -> Result<()> {
             Err(ExecutorError::Unsupported("native CUDA requires Linux"))
         }
 
@@ -1139,6 +1259,8 @@ mod unsupported {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use native::BufferReleaseFault;
 #[cfg(target_os = "linux")]
 pub(crate) use native::{Buffer, Device, Event, GraphExec, Memory, Params, PinnedHost};
 #[cfg(not(target_os = "linux"))]

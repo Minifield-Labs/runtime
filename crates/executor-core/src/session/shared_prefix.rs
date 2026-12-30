@@ -1,6 +1,10 @@
 //! Lane-local publication directory. No key or device page is owned by the index.
-use super::{Graph, checkpoint::HiddenRow, state::State};
-use crate::{ForwardOutput, SequenceExecutor, SequencePrefix};
+use super::{
+    Graph,
+    checkpoint::HiddenRow,
+    state::{RootOutput, RootPrefix, State},
+};
+use crate::{SequenceExecutor, SequencePrefix};
 use minifield_engine_api::{EncoderOps, ExecutorError, Result};
 use std::{
     cell::RefCell,
@@ -75,7 +79,7 @@ impl<B: EncoderOps> Record<B> {
         let payload = Arc::make_mut(&mut state.payload);
         payload.hidden.clone_from(&self.hidden);
         payload.scores.clone_from(&self.scores);
-        state.prefix = prefix;
+        state.prefix = prefix.map(RootPrefix::Single);
         state.position = self.position;
         state.token_eos = false;
         state.frame_eos = false;
@@ -101,7 +105,7 @@ impl<B: EncoderOps> Domain<B> {
         root: &SequenceExecutor<B>,
         ids: Vec<u32>,
         position: u64,
-        result: ForwardOutput<B>,
+        result: RootOutput<B>,
     ) -> Result<()> {
         // Another slot may have completed the same request between polls.
         let epoch = root.policy_epoch();
@@ -111,6 +115,12 @@ impl<B: EncoderOps> Domain<B> {
         let mut records = self.records.borrow_mut();
         records.try_reserve(1).map_err(|_| FULL)?;
         let base = state.record.as_ref().map(Rc::downgrade).unwrap_or_default();
+        let prefix = result
+            .prefix
+            .as_ref()
+            .map(RootPrefix::single)
+            .transpose()?
+            .cloned();
         state.set_root(result, root.config().hidden_size as usize);
         state.position = position;
         let record = Rc::new(Record {
@@ -118,7 +128,7 @@ impl<B: EncoderOps> Domain<B> {
             epoch,
             ids,
             position,
-            prefix: state.prefix.clone(),
+            prefix,
             hidden: state.payload.hidden.clone(),
             scores: Arc::clone(&state.payload.scores),
         });

@@ -269,6 +269,30 @@ fn check_stream_budget(
 }
 
 #[test]
+fn streamed_safetensors_rejects_packed_synthesis_caches_before_upload() {
+    let BundleSource::Safetensors { config, weights } = Fixture::text().synthesis().source() else {
+        panic!("expected SafeTensors fixture");
+    };
+    let lane = backend();
+    let result = BundleLoadTask::new_safetensors_stream(
+        Rc::clone(&lane),
+        config,
+        weights.len() as u64,
+        Cursor::new(weights),
+        options(),
+        crate::KvOptions {
+            precision: crate::KvPrecision::Int8G64,
+            ..crate::KvOptions::default()
+        },
+    );
+    assert!(matches!(
+        result,
+        Err(ExecutorError::Unsupported("synthesis requires F32 caches"))
+    ));
+    assert_eq!(lane.borrow().resource_report().resident_weight_bytes, 0);
+}
+
+#[test]
 fn streamed_safetensors_short_reads_eof_failure_budget_and_retry() -> Result<()> {
     let fixture = Fixture::text();
     let BundleSource::Safetensors { config, weights } = fixture.clone().source() else {

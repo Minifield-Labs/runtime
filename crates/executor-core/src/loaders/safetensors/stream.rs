@@ -22,7 +22,7 @@ use minifield_engine_api::{
     Result, WEIGHT_CHUNK_BYTES,
 };
 
-use super::checked_header_extent;
+use super::{check_asset_bytes, check_header_retained, check_prefix_extent, prefix_payload_start};
 use crate::loaders::LoaderLimits;
 
 fn blank(len: usize) -> Result<Vec<u8>> {
@@ -65,30 +65,15 @@ pub(crate) fn read_stream_header<R: Read>(
     limits: LoaderLimits,
 ) -> Result<Vec<u8>> {
     let config_size = limits.config_size(config_len)?;
-    if declared_bytes > limits.max_asset_bytes {
-        return Err(ExecutorError::ResourceLimit(
-            "asset exceeds configured byte limit",
-        ));
-    }
-    if declared_bytes < 8 {
-        return Err(ExecutorError::OutOfBounds(
-            "asset is shorter than a safetensors prefix",
-        ));
-    }
-    let prefix_retained = config_size.checked_add(8).ok_or(ExecutorError::Overflow(
-        "retained header bytes overflow u64",
-    ))?;
-    if prefix_retained > limits.max_retained_host_bytes {
-        return Err(ExecutorError::ResourceLimit(
-            "config and header exceed retained host byte limit",
-        ));
-    }
+    check_asset_bytes(declared_bytes, limits)?;
+    check_prefix_extent(declared_bytes)?;
+    check_header_retained(config_size, 8, limits)?;
     let header_bytes = {
         let mut prefix = [0_u8; 8];
         read_exact(stream, &mut prefix)?;
-        u64::from_le_bytes(prefix)
+        prefix_payload_start(&prefix, declared_bytes, limits)? - 8
     };
-    checked_header_extent(config_len, declared_bytes, header_bytes, limits)?;
+    check_header_retained(config_size, header_bytes, limits)?;
     let header_len = usize::try_from(header_bytes)
         .map_err(|_| ExecutorError::Overflow("header length exceeds address space"))?;
     let mut header = blank(header_len)?;
@@ -502,6 +487,106 @@ mod tests {
             drop(worker);
             assert_eq!(entered.try_recv(), Err(TryRecvError::Disconnected));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn stream_seed_binds_exact_header_bytes_before_payload()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use super::super::{StreamSeed, inspect_stream};
+        use crate::{
+            LoaderError, LoaderPoll, LoaderStage, StorageDType, WeightLayout, WeightLoadTask,
+            WeightPlan, WeightRequirement,
+        };
+        use minifield_backend_cpu::CpuBackend;
+        use minifield_engine_api::{ResourceLimits, Shape};
+        use sha2::{Digest, Sha256};
+
+        let header = br#"{"table":{"dtype":"F16","shape":[1,1],"data_offsets":[0,2]}} "#;
+        let mut changed = *header;
+        let [.., padding] = &mut changed;
+        *padding = b'\t';
+        let config = b"{}";
+        let payload = 1_u16.to_le_bytes(); // Smallest positive binary16 subnormal.
+        let prefix = (header.len() as u64).to_le_bytes();
+        let start = 8 + header.len() as u64;
+        let declared = start + payload.len() as u64;
+        let limits = LoaderLimits {
+            max_asset_bytes: declared,
+            max_header_bytes: header.len() as u64,
+            max_source_tensor_bytes: payload.len() as u64,
+            max_retained_host_bytes: (config.len() + header.len()) as u64,
+            max_tensor_name_bytes: 16,
+            max_tensors: 1,
+            max_rank: 2,
+        };
+        let plan = WeightPlan {
+            config_name: "stream".into(),
+            requirements: vec![WeightRequirement {
+                role: "table".into(),
+                tensor_name: "table".into(),
+                storage_dtype: StorageDType::F16,
+                source_shape: Shape::new(&[1, 1])?,
+                layout: WeightLayout::Dense16,
+                tied_to_role: None,
+            }],
+        };
+        let mut cpu = CpuBackend::new(
+            1,
+            ResourceLimits {
+                max_allocation_bytes: 64,
+                max_total_bytes: 64,
+                max_pending_operations: 1,
+            },
+        );
+        let checked = inspect_stream(config.len(), header, declared, limits)?.header;
+        let admit = |seed: &[u8]| {
+            WeightLoadTask::<StreamAssetRead, _, _>::begin_streamed(
+                config.to_vec(),
+                declared,
+                plan.clone(),
+                limits,
+                checked.clone(),
+                StreamSeed {
+                    header: seed,
+                    provider_retained: 0,
+                },
+                &cpu,
+            )
+        };
+        assert!(matches!(
+            admit(&changed),
+            Err(LoaderError {
+                stage: LoaderStage::Inventory,
+                cause: ExecutorError::InvalidArgument(
+                    "asset header differs from discovered representation"
+                ),
+            })
+        ));
+
+        let mut task = admit(header)?;
+        let mut provider =
+            StreamAssetProvider::new(Cursor::new(payload), start, declared, limits, false)?;
+        let weights = (0..16)
+            .find_map(|_| match task.poll_step(&mut provider, &mut cpu) {
+                LoaderPoll::Pending => None,
+                LoaderPoll::Ready(result) => Some(result),
+            })
+            .ok_or(ExecutorError::BackendFailure(
+                "stream load did not terminate within 16 polls",
+            ))??;
+        let expected: [u8; 32] = Sha256::new()
+            .chain_update(prefix)
+            .chain_update(header)
+            .chain_update(payload)
+            .finalize()
+            .into();
+        assert_eq!(weights.asset_sha256(), expected);
+        assert_eq!(weights.tensors()[0].upload_dtype(), StorageDType::F32);
+        assert_eq!(
+            weights.buffer_for_role("table")?.as_slice()[0].to_bits(),
+            2_f32.powi(-24).to_bits(),
+        );
         Ok(())
     }
 

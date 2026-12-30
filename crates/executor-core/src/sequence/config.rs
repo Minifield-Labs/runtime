@@ -2,7 +2,12 @@
 //! descriptive metadata only; operators and dimensions come from the component itself.
 
 use minifield_engine_api::{ExecutorError, GatedShortConvSpec, GqaSpec, Result, RotarySpec};
+use serde::de::DeserializeSeed;
 use serde_json::{Map, Value};
+
+mod blocks;
+mod json;
+pub use blocks::{BlockSpec, FeedForward, Gate, Mixer, RotaryBasis};
 
 /// Mixing operator in one sequence block, in execution order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -10,6 +15,9 @@ pub enum LayerKind {
     ShortConv,
     FullAttention,
     SlidingAttention,
+    /// Explicit causal composition. Exhaustive consumers can use [`SequenceModelConfig::block`]
+    /// to handle both flat and composed declarations.
+    Composed(BlockSpec),
 }
 
 /// Placement of normalization relative to the two residual branches in a block.
@@ -71,9 +79,45 @@ pub struct SequenceModelConfig {
     pub weight_storage_dtype: SequenceStorageDType,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PositionEmbedding {
+    Rotary,
+    Absolute,
+}
+
 impl SequenceModelConfig {
     /// Check the same geometry for JSON, other format adapters and programmatic callers.
     pub fn validate(&self) -> Result<()> {
+        self.validate_for(PositionEmbedding::Rotary)
+    }
+
+    pub(super) fn validate_append(&self) -> Result<()> {
+        if self
+            .layers
+            .iter()
+            .any(|&kind| kind != LayerKind::FullAttention)
+            || self.norm_style != NormStyle::PreNorm
+            || self.qk_norm
+            || self.attention_gate
+            || self.vocab_size != 0
+            || self.num_labels.is_some()
+            || self.conv_width.is_some()
+            || self.sliding_window.is_some()
+            || self.rope_theta != 0.0
+            || self.rope_dim != 0
+            || self.sliding_rope_theta != 0.0
+            || self.sliding_rope_dim != 0
+            || self.weight_storage_dtype != SequenceStorageDType::F32
+            || self.effective_intermediate_size != self.raw_intermediate_size
+        {
+            return Err(ExecutorError::InvalidArgument(
+                "append attention requires a continuous pre-norm F32 stack without rotary or gates",
+            ));
+        }
+        self.validate_for(PositionEmbedding::Absolute)
+    }
+
+    fn validate_for(&self, position: PositionEmbedding) -> Result<()> {
         if self.hidden_size == 0
             || self.raw_intermediate_size == 0
             || self.effective_intermediate_size == 0
@@ -117,7 +161,19 @@ impl SequenceModelConfig {
                 "token ID outside vocabulary",
             ));
         }
-        if self.layers.contains(&LayerKind::ShortConv) {
+        self.validate_layers(position)
+    }
+
+    fn validate_layers(&self, position: PositionEmbedding) -> Result<()> {
+        if self.attention_gate && self.is_composed() && !self.has_attention() {
+            return Err(ExecutorError::InvalidArgument("unused attention gate"));
+        }
+        for &layer in &self.layers {
+            if let LayerKind::Composed(block) = layer {
+                self.validate_composition(block)?;
+            }
+        }
+        if self.layers.iter().copied().any(LayerKind::is_conv) {
             let width = self.conv_width.ok_or(ExecutorError::InvalidArgument(
                 "short convolution requires conv_width",
             ))?;
@@ -128,8 +184,8 @@ impl SequenceModelConfig {
                     "short convolution projection width exceeds u32",
                 ))?;
         }
-        let full = self.layers.contains(&LayerKind::FullAttention);
-        let sliding = self.layers.contains(&LayerKind::SlidingAttention);
+        let full = self.blocks().any(|block| block.mixer.is_full());
+        let sliding = self.layers.iter().copied().any(LayerKind::is_sliding);
         if full || sliding {
             let attention =
                 GqaSpec::new(self.attention_heads, self.key_value_heads, self.head_dim)?;
@@ -140,7 +196,7 @@ impl SequenceModelConfig {
                         "attention projection width exceeds u32",
                     ))?;
             }
-            if full {
+            if full && position == PositionEmbedding::Rotary {
                 RotarySpec::new_partial(attention.query_heads(), self.rope_theta, self.rope_dim)?;
             }
             if sliding {
@@ -161,16 +217,122 @@ impl SequenceModelConfig {
 
 /// Parse the numerical configuration of one JSON sequence component.
 pub fn parse_sequence_config(bytes: &[u8]) -> Result<SequenceModelConfig> {
-    parse_sequence_object(&config_object(bytes)?)
+    parse_sequence_object(&standalone_object(bytes)?)
+}
+
+pub(crate) const SYNTHESIS_COMPONENTS: [&str; 4] =
+    ["causal_synthesis", "flow", "harmonic", "condition"];
+
+pub(super) fn standalone_object(bytes: &[u8]) -> Result<Map<String, Value>> {
+    let object = config_object(bytes)?;
+    if object.keys().any(|key| {
+        let scope = key.split_once('.').map_or(key.as_str(), |(scope, _)| scope);
+        SYNTHESIS_COMPONENTS.contains(&scope)
+    }) {
+        return Err(ExecutorError::Unsupported(
+            "synthesis requires a complete bundle loader",
+        ));
+    }
+    if object.contains_key("streamed_encoder") {
+        return Err(ExecutorError::Unsupported(
+            "streamed encoder requires a complete bundle loader",
+        ));
+    }
+    Ok(object)
 }
 
 pub(crate) fn config_object(bytes: &[u8]) -> Result<Map<String, Value>> {
-    serde_json::from_slice(bytes)
-        .map_err(|_| ExecutorError::InvalidArgument("configuration must be a JSON object"))
+    let mut input = serde_json::Deserializer::from_slice(bytes);
+    match json::Unique.deserialize(&mut input) {
+        Ok(Value::Object(object)) if input.end().is_ok() => Ok(object),
+        _ => Err(ExecutorError::InvalidArgument(
+            "configuration must be a JSON object with unique keys",
+        )),
+    }
 }
+
+const APPEND_FIELDS: &[&str] = &[
+    "attention_visibility",
+    "position_embedding",
+    "normalization",
+    "feed_forward_activation",
+    "attention_bias",
+    "feed_forward_bias",
+];
 
 /// Normalize an already parsed component, including nested towers and pointer backbones.
 pub(crate) fn parse_sequence_object(object: &Map<String, Value>) -> Result<SequenceModelConfig> {
+    if APPEND_FIELDS.iter().any(|key| object.contains_key(*key)) {
+        return Err(ExecutorError::Unsupported(
+            "append equations require a positioned continuous input",
+        ));
+    }
+    let config = parse_geometry(object, PositionEmbedding::Rotary)?;
+    config.validate()?;
+    Ok(config)
+}
+
+pub(crate) fn parse_append_object(object: &Map<String, Value>) -> Result<SequenceModelConfig> {
+    // Use a closed schema: even an explicit zero rotary width is a conflicting declaration.
+    const GEOMETRY: &[&str] = &[
+        "architecture",
+        "architectures",
+        "model_type",
+        "hidden_size",
+        "intermediate_size",
+        "num_hidden_layers",
+        "layer_types",
+        "num_attention_heads",
+        "num_heads",
+        "num_key_value_heads",
+        "head_dim",
+        "max_position_embeddings",
+        "norm_eps",
+        "block_norm_eps",
+        "norm_style",
+        "block_auto_adjust_ff_dim",
+        "qk_norm",
+        "use_cache",
+        "dtype",
+    ];
+    let valid_keys = object
+        .keys()
+        .all(|key| GEOMETRY.contains(&key.as_str()) || APPEND_FIELDS.contains(&key.as_str()));
+    let equations = [
+        ("attention_visibility", "append"),
+        ("position_embedding", "absolute"),
+        ("normalization", "layer_norm"),
+        ("feed_forward_activation", "gelu"),
+    ];
+    let biases = object.get("attention_bias").and_then(Value::as_array);
+    let valid_biases = biases.is_some_and(|items| {
+        items.len() == 3
+            && ["q", "v", "out"]
+                .into_iter()
+                .all(|key| items.iter().any(|item| item.as_str() == Some(key)))
+    });
+    if !valid_keys
+        || !valid_biases
+        || equations
+            .into_iter()
+            .any(|(key, value)| object.get(key).and_then(Value::as_str) != Some(value))
+        || optional_bool(object, "feed_forward_bias")? != Some(true)
+        || optional_bool(object, "use_cache")? != Some(true)
+        || optional_bool(object, "block_auto_adjust_ff_dim")? == Some(true)
+    {
+        return Err(ExecutorError::InvalidArgument(
+            "invalid append attention declaration",
+        ));
+    }
+    let config = parse_geometry(object, PositionEmbedding::Absolute)?;
+    config.validate_append()?;
+    Ok(config)
+}
+
+fn parse_geometry(
+    object: &Map<String, Value>,
+    position: PositionEmbedding,
+) -> Result<SequenceModelConfig> {
     if optional_bool(object, "block_use_swiglu")? == Some(false) {
         return Err(ExecutorError::Unsupported(
             "only SwiGLU blocks are supported",
@@ -203,8 +365,13 @@ pub(crate) fn parse_sequence_object(object: &Map<String, Value>) -> Result<Seque
         }
         None => 0,
     };
-    let rope_theta = resolve_rope_theta(object)?.unwrap_or(0.0);
-    let rope_dim = u32_alias(object, "rope_dim", "full_attn_rotary_dim")?.unwrap_or(head_dim);
+    let (rope_theta, rope_dim) = match position {
+        PositionEmbedding::Rotary => (
+            resolve_rope_theta(object)?.unwrap_or(0.0),
+            u32_alias(object, "rope_dim", "full_attn_rotary_dim")?.unwrap_or(head_dim),
+        ),
+        PositionEmbedding::Absolute => (0.0, 0),
+    };
     let vocab_size = optional_u32(object, "vocab_size")?.unwrap_or(0);
     let tie_embedding = bool_alias(object, "tie_embedding", "tie_word_embeddings")?;
     if vocab_size != 0 && tie_embedding.is_none() {
@@ -213,6 +380,7 @@ pub(crate) fn parse_sequence_object(object: &Map<String, Value>) -> Result<Seque
         ));
     }
     let norm_epsilon = required_f32(object, "norm_eps")?;
+    let attention_gate = bool_alias(object, "attention_gate", "use_attn_gate")?;
     let config = SequenceModelConfig {
         architecture: architecture(object).map(str::to_owned),
         hidden_size,
@@ -224,7 +392,7 @@ pub(crate) fn parse_sequence_object(object: &Map<String, Value>) -> Result<Seque
         conv_width: u32_alias(object, "conv_width", "conv_L_cache")?,
         sliding_window: optional_u32(object, "sliding_window")?,
         vocab_size,
-        layers: parse_layers(object)?,
+        layers: parse_layers(object, attention_gate)?,
         rope_theta,
         rope_dim,
         sliding_rope_theta: aliases(
@@ -235,7 +403,8 @@ pub(crate) fn parse_sequence_object(object: &Map<String, Value>) -> Result<Seque
         .unwrap_or(rope_theta),
         sliding_rope_dim: u32_alias(object, "sliding_rope_dim", "sliding_attn_rotary_dim")?
             .unwrap_or(rope_dim),
-        attention_gate: bool_alias(object, "attention_gate", "use_attn_gate")?.unwrap_or(false),
+        // Routed blocks have already lowered any legacy gate into their mixer.
+        attention_gate: !object.contains_key("feed_forward") && attention_gate.unwrap_or(false),
         qk_norm: optional_bool(object, "qk_norm")?.unwrap_or(true),
         tie_embedding: tie_embedding.unwrap_or(false),
         norm_style: norm_style(object)?,
@@ -248,7 +417,16 @@ pub(crate) fn parse_sequence_object(object: &Map<String, Value>) -> Result<Seque
         numerical_mode: NumericalMode::F32ReciprocalSqrtMultiply,
         weight_storage_dtype: parse_weight_storage_dtype(object)?,
     };
-    config.validate()?;
+    if config.is_composed()
+        && (optional_bool(object, "use_cache")? == Some(false)
+            || object.contains_key("expanded_block")
+            || object.contains_key("cross_attention")
+            || object.contains_key("pointer_head"))
+    {
+        return Err(ExecutorError::Unsupported(
+            "composed blocks require standard causal execution",
+        ));
+    }
     Ok(config)
 }
 
@@ -260,7 +438,7 @@ fn architecture(object: &Map<String, Value>) -> Option<&str> {
         .or_else(|| object.get("architectures")?.as_array()?.first()?.as_str())
 }
 
-fn parse_layers(object: &Map<String, Value>) -> Result<Vec<LayerKind>> {
+fn parse_layers(object: &Map<String, Value>, gate: Option<bool>) -> Result<Vec<LayerKind>> {
     let count = required_u32(object, "num_hidden_layers")?;
     let values = object
         .get("layer_types")
@@ -274,15 +452,7 @@ fn parse_layers(object: &Map<String, Value>) -> Result<Vec<LayerKind>> {
             "layer_types length differs from num_hidden_layers",
         ));
     }
-    values
-        .iter()
-        .map(|value| match value.as_str() {
-            Some("conv" | "short_conv") => Ok(LayerKind::ShortConv),
-            Some("full_attention") => Ok(LayerKind::FullAttention),
-            Some("sliding_attention") => Ok(LayerKind::SlidingAttention),
-            _ => Err(ExecutorError::Unsupported("unsupported layer type")),
-        })
-        .collect()
+    blocks::compose(object, values, gate)
 }
 
 fn norm_style(object: &Map<String, Value>) -> Result<NormStyle> {

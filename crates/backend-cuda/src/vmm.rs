@@ -60,6 +60,7 @@ struct Mapping {
 
 impl Mapping {
     fn reserve(gpu: &CudaBackend, capacity: u64, enable: bool) -> Result<Owner> {
+        gpu.device.raw.require_allocation_context()?;
         let memory = gpu.device.raw.reserve_memory(capacity, enable)?;
         Ok(Rc::new(RefCell::new(Self {
             memory,
@@ -95,6 +96,7 @@ impl Mapping {
         if target <= self.physical {
             return Ok(());
         }
+        device.raw.require_allocation_context()?;
         let growth = target - self.physical;
         self.accounting.borrow_mut().reserve_buffers(
             CACHE,
@@ -477,6 +479,7 @@ impl CudaBackend {
     ) -> Result<KvSlot> {
         options.validate_packed()?;
         self.device.reap();
+        self.device.raw.require_allocation_context()?;
         let source = self.kv_storage(src)?.state.borrow();
         let shared = src.validate_branch(base)?;
         let runs = source.export(u64::from(shared / KV_PAGE_ROWS))?;

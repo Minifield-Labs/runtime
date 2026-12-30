@@ -15,6 +15,7 @@ use minifield_engine_api::{MemoryAssetProvider, ResourceLimits};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
+mod block_attention;
 mod cow;
 mod decode_rows;
 

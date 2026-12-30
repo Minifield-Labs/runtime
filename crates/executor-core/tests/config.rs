@@ -2,8 +2,8 @@
 
 use minifield_engine_api::ExecutorError;
 use minifield_executor_core::{
-    LayerKind, ModelWeightPlan, NormStyle, NumericalMode, SequenceModelConfig,
-    SequenceStorageDType, parse_encoder_config, parse_sequence_config,
+    FeedForward, Gate, LayerKind, Mixer, ModelWeightPlan, NormStyle, NumericalMode, RotaryBasis,
+    SequenceModelConfig, SequenceStorageDType, parse_encoder_config, parse_sequence_config,
 };
 use serde_json::{Value, json};
 
@@ -21,6 +21,93 @@ fn attention() -> Value {
         "rope_theta": 10000, "norm_eps": 0.00001, "block_norm_eps": 0.00002,
         "tie_word_embeddings": true, "vocab_size": 9, "bos_token_id": 0, "eos_token_id": 8
     })
+}
+
+#[test]
+fn composed_geometry() {
+    let mut root = attention();
+    root["num_hidden_layers"] = json!(2);
+    root["layer_types"] = json!(["gated_delta", "full_attention"]);
+    root["gated_delta"] = json!({
+        "key_heads": 2, "key_dim": 3, "value_heads": 4, "value_dim": 5,
+        "kernel_size": 1, "l2_epsilon": 0.0001
+    });
+    root["attention_output"] = json!({"gate": "element", "rotary_basis": "prefix"});
+    root["rope_dim"] = json!(2);
+    root["feed_forward"] = json!({
+        "kind": "routed_shared", "experts": 3, "selected": 2, "expert_width": 7
+    });
+    let config = parsed(&root).expect("composed sequence");
+    let first = config.block(0).expect("recurrent layer");
+    let second = config.block(1).expect("attention layer");
+    let Mixer::GatedDelta(delta) = first.mixer else {
+        panic!("missing recurrence")
+    };
+    assert_eq!(delta.channels(), 32);
+    assert_eq!(delta.l2_epsilon().to_bits(), 0.0001_f32.to_bits());
+    assert_eq!(
+        second.mixer,
+        Mixer::Full {
+            gate: Gate::Element,
+            basis: RotaryBasis::Prefix
+        }
+    );
+    let FeedForward::RoutedShared(router) = first.ffn else {
+        panic!("missing router")
+    };
+    assert_eq!(second.ffn, first.ffn);
+    assert_eq!(
+        (router.width(), config.effective_intermediate_size),
+        (7, 17)
+    );
+    assert!(config.block(2).is_err());
+
+    for (path, value) in [
+        ("/gated_delta/key_heads", json!(0)),
+        ("/gated_delta/value_heads", json!(3)),
+        ("/gated_delta/kernel_size", json!(u32::MAX)),
+        ("/gated_delta/l2_epsilon", json!(0)),
+        ("/feed_forward/selected", json!(4)),
+        ("/feed_forward/expert_width", json!(u32::MAX)),
+        ("/attention_output/gate", json!(true)),
+        ("/rope_dim", json!(3)),
+        ("/layer_types/0", json!("full_attention")),
+        ("/layer_types/1", json!("gated_delta")),
+    ] {
+        let mut bad = root.clone();
+        *bad.pointer_mut(path).expect("existing field") = value;
+        assert!(parsed(&bad).is_err(), "{path}");
+    }
+    for key in ["attention_gate", "use_attn_gate", "use_cache"] {
+        let mut bad = root.clone();
+        bad[key] = json!(false);
+        assert!(parsed(&bad).is_err(), "{key}");
+    }
+    let duplicate = root
+        .to_string()
+        .replace("\"selected\":2", "\"selected\":1,\"selected\":2");
+    assert!(parse_sequence_config(duplicate.as_bytes()).is_err());
+    let mut recurrent = root.clone();
+    recurrent["layer_types"] = json!(["gated_delta", "gated_delta"]);
+    recurrent
+        .as_object_mut()
+        .expect("root")
+        .remove("attention_output");
+    let mut direct = parsed(&recurrent).expect("recurrent stack");
+    direct.attention_gate = true;
+    assert!(direct.validate().is_err());
+    recurrent["use_attn_gate"] = json!(true);
+    assert!(parsed(&recurrent).is_err());
+    recurrent
+        .as_object_mut()
+        .expect("root")
+        .remove("feed_forward");
+    assert!(parsed(&recurrent).is_err());
+    let mut bad = root.clone();
+    bad["feed_forward"]["unknown"] = json!(1);
+    assert!(parsed(&bad).is_err());
+    root.as_object_mut().expect("root").remove("gated_delta");
+    assert!(parsed(&root).is_err());
 }
 
 #[test]

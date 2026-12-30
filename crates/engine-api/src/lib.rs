@@ -18,37 +18,48 @@ mod greedy;
 mod inference;
 mod kernel_cache;
 mod kv;
+mod precise;
 mod resources;
+mod spectrum;
 mod tensor;
 mod tokens;
 mod verification;
 
 pub use assets::{
-    AssetBytes, AssetLimits, AssetManifest, AssetProvider, MAX_TENSOR_REQUIREMENTS,
-    MemoryAssetProvider, MemoryAssetRead, TensorBinding, TensorRecord, TensorRequirement,
-    validate_asset_manifest,
+    AssetBytes, AssetLimits, AssetManifest, AssetProvider, CallbackAssetProvider,
+    MAX_TENSOR_REQUIREMENTS, MemoryAssetProvider, MemoryAssetRead, TensorBinding, TensorRecord,
+    TensorRequirement, validate_asset_manifest,
 };
 pub use backend::{
-    BackendCapabilities, BackendIdentity, BackendKind, BackendLease, Conv2dStride2Spec,
-    GatedShortConvSpec, GqaSpec, OperationKind, OperationSet, PackedHeadSpec, PrecisionPolicy,
-    RectCopy2d, RotarySpec,
+    BackendCapabilities, BackendIdentity, BackendKind, BackendLease, BackendReservation,
+    Conv2dStride2Spec, DeltaSpec, GatedShortConvSpec, GqaSpec, OperationKind, OperationSet,
+    PackedHeadSpec, PrecisionPolicy, RectCopy2d, RotarySpec, RouterSpec, TemporalWindowSpec,
 };
 pub use bitplane::{BitplaneHeadRef, BitplaneLayout, BitplaneScale, BitplaneSpec};
 pub use encoder::{EncoderOps, EncoderSegments};
 pub use error::{ExecutorError, Result};
 pub use greedy::{GreedyDecision, GreedyStep};
-pub use inference::{InferenceOps, TokenIds, WEIGHT_CHUNK_BYTES, WeightPiece, WeightUpload};
+pub use inference::{
+    BankRef, DeltaStep, FilterStep, IndexedRows, InferenceOps, RangedWeightOps, RelativeAttention,
+    RelativeAttentionSpec, Routes, RoutesMut, RowModulation, SignalActivation, TokenIds,
+    WEIGHT_CHUNK_BYTES, WeightChunk, WeightPiece, WeightUpload,
+};
 pub use kernel_cache::KernelCacheConfig;
 pub use kv::{
     KV_GROUP_SIZE, KV_PAGE_ROWS, KvBacking, KvLayout, KvOffsets, KvOps, KvOptions, KvPrecision,
     KvRead, KvSharePin, KvSlot, KvStats, KvWrite,
 };
+pub use precise::{
+    HarmonicGeometry, HarmonicSource, HarmonicSpec, PreciseGeometry, PreciseMode, PreciseTemporal,
+};
 pub use resources::{
     AllocationClass, CompletionPoll, FenceRetirement, InferenceCompletion, ReadyCompletion,
     ResourceLimits, ResourceReport, RetirementRejection,
 };
+pub use spectrum::CenteredSpectrumSpec;
 pub use tensor::{
     BufferAccess, BufferDescriptor, ByteRange, DType, DTypeSet, MAX_RANK, Shape, TensorLayout,
+    validate_f32_span,
 };
 pub use tokens::{
     CandidateScore, DecodeConstraint, TokenChoiceExecutor, TokenChunk, TokenExecutor, TokenId,

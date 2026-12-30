@@ -9,7 +9,7 @@ use std::{
 };
 
 use minifield_engine_api::{
-    AllocationClass, CompletionPoll, DType, ExecutorError, InferenceOps, MAX_RANK, Result, Shape,
+    AllocationClass, CompletionPoll, ExecutorError, InferenceOps, MAX_RANK, Result, Shape,
     WEIGHT_CHUNK_BYTES, WeightPiece, WeightUpload,
 };
 use serde_json::Value;
@@ -484,11 +484,19 @@ impl Destination {
     fn stage<B: InferenceOps>(
         self,
         buffer: B::Buffer,
+        actual: StorageDType,
         publication: &mut Publication<B::Fence, B::Buffer>,
     ) -> Result<()> {
         publication.stage(
             self.index,
-            LoadedTensor::new(self.name, self.storage, self.source, self.operator, buffer),
+            LoadedTensor::new(
+                self.name,
+                self.storage,
+                self.source,
+                self.operator,
+                actual,
+                buffer,
+            ),
         )
     }
 }
@@ -607,6 +615,7 @@ fn native_upload_error(cause: ExecutorError) -> LoaderError {
 
 struct PendingUpload<B: InferenceOps> {
     upload: Box<dyn WeightUpload<B::Buffer>>,
+    dtype: StorageDType,
     values: StagedValues,
     offset: usize,
     target: Destination,
@@ -661,7 +670,7 @@ impl<B: InferenceOps> Source<B> {
         };
         let (dtype, bytes, native) = match &values {
             StagedValues::F32(values) => (
-                DType::F32,
+                StorageDType::F32,
                 u64::try_from(values.len())
                     .map_err(|_| {
                         upload_error(ExecutorError::Overflow("GGUF F32 count overflows u64"))
@@ -673,7 +682,7 @@ impl<B: InferenceOps> Source<B> {
                 false,
             ),
             StagedValues::U8(codes) => (
-                DType::U8,
+                StorageDType::U8,
                 u64::try_from(codes.len()).map_err(|_| {
                     upload_error(ExecutorError::Overflow("GGUF code bytes overflow u64"))
                 })?,
@@ -691,7 +700,7 @@ impl<B: InferenceOps> Source<B> {
                 let bytes = u64::try_from(raw.len()).map_err(|_| {
                     upload_error(ExecutorError::Overflow("GGUF native bytes overflow u64"))
                 })?;
-                (target.upload.as_dtype(), bytes, true)
+                (tensor.storage_dtype(), bytes, true)
             }
         };
         let map_error: fn(ExecutorError) -> LoaderError = if native {
@@ -703,11 +712,12 @@ impl<B: InferenceOps> Source<B> {
             .map_err(|_| upload_error(ExecutorError::Overflow("GGUF chunk bytes overflow u64")))?;
         if bytes >= chunk_bytes
             && let Some(upload) = backend
-                .begin_weight_upload(target.operator, dtype)
+                .begin_weight_upload(target.operator, dtype.as_dtype())
                 .map_err(map_error)?
         {
             self.pending_upload = Some(PendingUpload {
                 upload,
+                dtype,
                 values,
                 offset: 0,
                 target,
@@ -725,12 +735,12 @@ impl<B: InferenceOps> Source<B> {
                 let raw = tensor
                     .bytes(self.bytes.for_origin(tensor.origin).map_err(decode_error)?)
                     .map_err(decode_error)?;
-                backend.upload_dense_weight(target.operator, dtype, raw)
+                backend.upload_dense_weight(target.operator, dtype.as_dtype(), raw)
             }
         }
         .map_err(map_error)?;
         target
-            .stage::<B>(buffer, publication)
+            .stage::<B>(buffer, dtype, publication)
             .map_err(upload_error)?;
         Ok(())
     }
@@ -752,11 +762,10 @@ impl<B: InferenceOps> Source<B> {
                 CompletionPoll::Pending => return Ok(()),
                 CompletionPoll::Ready(Err(cause)) => return Err(map_error(cause)),
                 CompletionPoll::Ready(Ok(buffer)) => {
-                    self.pending_upload
-                        .take()
-                        .ok_or_else(missing)?
+                    let completed = self.pending_upload.take().ok_or_else(missing)?;
+                    completed
                         .target
-                        .stage::<B>(buffer, publication)
+                        .stage::<B>(buffer, completed.dtype, publication)
                         .map_err(upload_error)?;
                     return Ok(());
                 }

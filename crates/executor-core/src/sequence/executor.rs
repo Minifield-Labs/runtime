@@ -99,6 +99,8 @@ impl<B: InferenceOps> std::ops::Deref for ModelContext<B> {
 
 struct SharedModel<B: InferenceOps> {
     kv: crate::KvOptions,
+    composed: bool,
+    routed: bool,
     retired_kv: RefCell<Vec<Rc<kv::Pin<B>>>>,
     trims: kv::Trims<B>,
     work: Cell<super::InferenceWork>,
@@ -244,8 +246,14 @@ struct Tensor<B: InferenceOps> {
     shape: Shape,
 }
 
+struct DeltaCache<B: InferenceOps> {
+    history: Tensor<B>,
+    matrix: Tensor<B>,
+}
+
 enum LayerCache<B: InferenceOps> {
     Conv { history: Rc<Tensor<B>> },
+    Delta(Rc<DeltaCache<B>>),
     Attention { pages: pages::Pages<B>, length: u64 },
     Packed(kv::Layer<B>),
 }
@@ -287,6 +295,7 @@ impl<B: InferenceOps> PrefixStorage<B> {
         for layer in self.layers {
             match layer {
                 LayerCache::Conv { history } => shared.retire_tensor(history, &mut values),
+                LayerCache::Delta(delta) => shared.retire_delta(delta, &mut values),
                 LayerCache::Attention { pages, .. } => pages.retire(shared, &mut values),
                 LayerCache::Packed(layer) => layer.retain(context),
             }
@@ -359,6 +368,7 @@ mod prefix_task;
 mod readback;
 mod scoring;
 pub(super) mod scratch;
+pub(super) mod stage;
 mod storage;
 mod verification;
 pub use verification::{VerifiedBatch, VerifyCommit, VerifyReadout, VerifyTask};
@@ -366,7 +376,9 @@ pub use verification::{VerifiedBatch, VerifyCommit, VerifyReadout, VerifyTask};
 pub use classifier_cache::{CachedClassifyTask, ClassifierCacheStats};
 pub use construction::SequenceClassifier;
 pub(super) use construction::validate_backbone;
+pub(crate) use execution::LAYERS_PER_STEP;
 pub use forward::{ForwardOutput, ForwardTask, SequenceOutput};
+pub(crate) use pages::PAGE_ROWS;
 #[cfg(test)]
 pub(crate) use pages::counts as page_counts;
 pub use prefix_task::PrefixTask;

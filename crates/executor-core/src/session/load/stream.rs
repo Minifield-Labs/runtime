@@ -5,7 +5,7 @@ use std::{cell::RefCell, io::Read, rc::Rc};
 use minifield_engine_api::{ExecutorError, Result};
 
 use super::super::BundleOptions;
-use super::{BundleAssetProvider, BundleLoadTask, Phase, Publication, Reader, prepare_safe};
+use super::{BundleAssetProvider, BundleLoadTask, Publication, Reader, prepare_safe};
 use crate::{
     BitplaneHeadPolicy, KvOptions, LoaderLimits, StorageDType, WeightLoadTask,
     loaders::safetensors::{
@@ -132,41 +132,15 @@ impl<B: minifield_engine_api::EncoderOps> BundleLoadTask<B> {
     where
         R: Read + Send + 'static,
     {
-        options.loader.validate()?;
-        if options.max_tokens == 0 {
-            return Err(ExecutorError::InvalidArgument(
-                "bundle requires a positive token ceiling",
-            ));
-        }
-        let (mut reader, publication) = {
-            let backend = backend
-                .try_borrow()
-                .map_err(|_| ExecutorError::BackendFailure("bundle backend is busy"))?;
-            backend.poll_retired_fences()?;
+        Self::begin(backend, options, kv, policy, |device| {
             Reader::begin_stream(
                 config,
                 declared_bytes,
                 stream,
                 options.loader,
                 policy,
-                &*backend,
-            )?
-        };
-        if let Some(head) = publication.head_request(policy) {
-            match &mut reader {
-                Reader::Safe { task, .. } => task.select_head(Some(head)),
-                Reader::Gguf(_) => {
-                    return Err(ExecutorError::BackendFailure(
-                        "streamed reader kind mismatch",
-                    ));
-                }
-            }
-        }
-        Ok(Self {
-            backend,
-            options,
-            phase: Phase::Reading(reader, publication),
-            kv,
+                device,
+            )
         })
     }
 }

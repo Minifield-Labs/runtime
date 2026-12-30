@@ -54,6 +54,7 @@ impl Bundle {
 fn source(path: PathBuf) -> wire::LoadSource {
     wire::LoadSource {
         path,
+        placement: None,
         companion: None,
         companion_config: None,
         repack_int8: None,
@@ -98,7 +99,7 @@ impl Client {
 
     fn on(device: Device, owner: u64, budget: u64) -> io::Result<Self> {
         let (events, rx) = sync_channel(0);
-        let (tx, worker) = spawn(device, owner, budget, Arc::default(), events)?;
+        let (tx, worker) = spawn(device, owner, budget, None, Arc::default(), events)?;
         Ok(Self {
             device,
             tx,
@@ -292,6 +293,38 @@ fn source_limits_reject_overflow_growth_and_truncation() {
 }
 
 #[test]
+fn streamed_weights_pin_the_admitted_file_and_reject_oversized_replacements() -> io::Result<()> {
+    let bundle = Bundle::new()?;
+    let input = source(bundle.0.clone());
+    let weights = input.path.join("model.safetensors");
+    let budget = 1 << 20;
+    let Ok((
+        assets::AssetInput::SafeStream {
+            stream,
+            declared_bytes,
+            ..
+        },
+        options,
+        _,
+    )) = assets::read(&input, budget, true)
+    else {
+        panic!("expected a streamed weights descriptor");
+    };
+    fs::remove_file(&weights)?;
+    fs::File::create(&weights)?.set_len(options.loader.max_asset_bytes + 1)?;
+    assert!(matches!(
+        assets::read(&input, budget, true),
+        Err(Fault::ResourceLimit)
+    ));
+    assert_eq!(declared_bytes, WEIGHTS.len() as u64);
+    assert_eq!(
+        assets::read_bounded(stream, declared_bytes, declared_bytes).as_deref(),
+        Ok(WEIGHTS)
+    );
+    Ok(())
+}
+
+#[test]
 fn gguf_reads_share_one_exact_budget_and_preserve_explicit_repacking() -> io::Result<()> {
     let bundle = Bundle::new()?;
     let mut input = source(bundle.0.join("primary"));
@@ -354,6 +387,15 @@ fn rejected_sources_release_the_candidate_and_leave_open_sessions_intact() -> io
         directory.repack_int8 = Some(repack);
         reject(&mut client, directory, Fault::InvalidRequest);
     }
+    // A valid directory must not fall back to a single backend when placement
+    // was requested, even if it would fit on this device.
+    let mut placed = source(bundle.0.clone());
+    placed.placement = Some(wire::Placement {
+        continuation_device: Device::Cuda(1),
+        max_tokens: 8,
+    });
+    reject(&mut client, placed, Fault::InvalidRequest);
+
     let mut directory = source(bundle.0.clone());
     directory.companion = Some(bundle.0.join("missing"));
     reject(&mut client, directory, Fault::InvalidRequest);
@@ -449,6 +491,16 @@ fn missing_or_nonregular_assets_do_not_reserve_the_id() -> io::Result<()> {
     let bytes = client.admit(bundle.load("retry"));
     assert_eq!(client.stats.resident_bytes, bytes);
     Ok(())
+}
+
+#[test]
+fn conditioned_pcm_reserves_a_complete_signed_chunk() {
+    let envelope = serde_json::json!({"pcm": [], "sample_rate": u32::MAX});
+    let limit = (wire::MAX_PAYLOAD - envelope.to_string().len()) / "-32768,".len();
+    assert_eq!(check_conditioned_pcm(limit), Ok(()));
+    for samples in [limit + 1, usize::MAX] {
+        assert_eq!(check_conditioned_pcm(samples), Err(Fault::ResourceLimit));
+    }
 }
 
 #[test]

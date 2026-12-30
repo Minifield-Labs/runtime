@@ -39,6 +39,47 @@ pub trait AssetProvider {
     fn read_range(&mut self, range: ByteRange) -> Result<Self::Read>;
 }
 
+/// Bounded, synchronous reads from one host-owned asset, without a filesystem dependency.
+/// The callback must fill the entire destination or return an error, including on short reads.
+pub struct CallbackAssetProvider<F> {
+    asset_bytes: u64,
+    max_read_bytes: u64,
+    read: F,
+}
+
+impl<F: FnMut(ByteRange, &mut [u8]) -> Result<()>> CallbackAssetProvider<F> {
+    #[must_use]
+    pub fn new(asset_bytes: u64, max_read_bytes: u64, read: F) -> Self {
+        Self {
+            asset_bytes,
+            max_read_bytes,
+            read,
+        }
+    }
+}
+
+impl<F: FnMut(ByteRange, &mut [u8]) -> Result<()>> AssetProvider for CallbackAssetProvider<F> {
+    type Read = crate::ReadyCompletion<AssetBytes>;
+
+    fn read_range(&mut self, range: ByteRange) -> Result<Self::Read> {
+        range.validate_within(self.asset_bytes)?;
+        if range.len > self.max_read_bytes {
+            return Err(ExecutorError::ResourceLimit(
+                "asset read exceeds configured byte limit",
+            ));
+        }
+        let len = usize::try_from(range.len)
+            .map_err(|_| ExecutorError::Overflow("asset read length exceeds usize"))?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(len)
+            .map_err(|_| ExecutorError::ResourceLimit("asset read allocation failed"))?;
+        bytes.resize(len, 0);
+        (self.read)(range, &mut bytes)?;
+        Ok(crate::ReadyCompletion::new(Ok(AssetBytes::new(bytes))))
+    }
+}
+
 /// Asset limits checked before any loader allocation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AssetLimits {
@@ -309,4 +350,36 @@ impl InferenceCompletion for MemoryAssetRead {
             Err(ExecutorError::CompletionConsumed)
         }
     }
+}
+
+#[test]
+fn ranged_weight_callback_bounds_before_read() -> Result<()> {
+    let offset = u64::from(u32::MAX) + 1;
+    let mut calls = 0;
+    let mut source = CallbackAssetProvider::new(offset + 4, 3, |range, out| {
+        calls += 1;
+        assert_eq!(range, ByteRange { offset, len: 3 });
+        out.copy_from_slice(&[5, 6, 7]);
+        Ok(())
+    });
+    for range in [
+        ByteRange { offset, len: 4 },
+        ByteRange {
+            offset: offset + 2,
+            len: 3,
+        },
+        ByteRange {
+            offset: u64::MAX,
+            len: 1,
+        },
+    ] {
+        assert!(source.read_range(range).is_err());
+    }
+    let mut read = source.read_range(ByteRange { offset, len: 3 })?;
+    assert_eq!(
+        read.poll_step(),
+        CompletionPoll::Ready(Ok(AssetBytes::new(vec![5, 6, 7])))
+    );
+    assert_eq!(calls, 1);
+    Ok(())
 }

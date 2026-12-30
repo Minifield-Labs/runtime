@@ -82,9 +82,13 @@ impl StorageDType {
     /// dense weights. Resolved upload widths use [`Self::byte_width`].
     #[must_use]
     pub const fn uploaded_byte_width(self) -> u64 {
+        self.promoted_upload().byte_width()
+    }
+
+    pub(crate) const fn promoted_upload(self) -> Self {
         match self {
-            Self::U8 => 1,
-            Self::F32 | Self::BF16 | Self::F16 => 4,
+            Self::U8 => Self::U8,
+            Self::F32 | Self::BF16 | Self::F16 => Self::F32,
         }
     }
 
@@ -176,6 +180,25 @@ pub struct WeightRequirement {
 }
 
 impl WeightRequirement {
+    pub(crate) fn resolve_upload_dtype(
+        &self,
+        supports_native: impl FnOnce(StorageDType, Shape) -> bool,
+    ) -> Result<StorageDType> {
+        self.validate_storage()?;
+        if self.layout == WeightLayout::Dense16 {
+            if !matches!(self.storage_dtype, StorageDType::F16 | StorageDType::BF16) {
+                return Err(ExecutorError::InvalidLayout(
+                    "native dense layout requires 16-bit storage",
+                ));
+            }
+            let shape = self.layout.output_shape(self.source_shape)?;
+            if supports_native(self.storage_dtype, shape) {
+                return Ok(self.storage_dtype);
+            }
+        }
+        Ok(self.storage_dtype.promoted_upload())
+    }
+
     fn validate_storage(&self) -> Result<()> {
         if self.layout.code_format().is_some() {
             if self.storage_dtype != StorageDType::U8 {

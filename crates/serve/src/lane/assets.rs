@@ -7,7 +7,6 @@ use minifield_executor_core::{
 use std::{
     fs::{self, File},
     io::{self, Read},
-    os::unix::fs::OpenOptionsExt,
     path::Path,
 };
 
@@ -69,8 +68,10 @@ pub(super) fn read(
         }
         let config = regular(&input.path.join("config.json"), JSON_LIMIT)?;
         if stream_weights {
-            let (stream, declared_bytes) =
-                stream_regular(&input.path.join("model.safetensors"), limit)?;
+            let (stream, declared_bytes) = open_regular(&input.path.join("model.safetensors"))?;
+            if declared_bytes > limit {
+                return Err(Fault::ResourceLimit);
+            }
             AssetInput::SafeStream {
                 config,
                 declared_bytes,
@@ -129,29 +130,13 @@ fn file_fault(kind: io::ErrorKind) -> Fault {
     }
 }
 
-fn regular(path: &Path, limit: u64) -> Result<Vec<u8>, Fault> {
-    // A path can become a FIFO even after a successful regular-file stat.
-    // Never wait for a writer, and trust only the descriptor we will read.
-    let (file, size) = stream_regular(path, limit)?;
-    read_bounded(file, size, limit)
+fn open_regular(path: &Path) -> Result<(File, u64), Fault> {
+    minifield_native_bundle::open_regular(path).map_err(|error| file_fault(error.kind()))
 }
 
-fn stream_regular(path: &Path, limit: u64) -> Result<(File, u64), Fault> {
-    // A path can become a FIFO even after a successful regular-file stat.
-    // Never wait for a writer, and trust only the descriptor we will read.
-    let file = File::options()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(path)
-        .map_err(|error| file_fault(error.kind()))?;
-    let metadata = file.metadata().map_err(|error| file_fault(error.kind()))?;
-    if !metadata.is_file() {
-        return Err(Fault::InvalidRequest);
-    }
-    if metadata.len() > limit {
-        return Err(Fault::ResourceLimit);
-    }
-    Ok((file, metadata.len()))
+fn regular(path: &Path, limit: u64) -> Result<Vec<u8>, Fault> {
+    let (file, size) = open_regular(path)?;
+    read_bounded(file, size, limit)
 }
 
 pub(super) fn read_bounded(mut reader: impl Read, size: u64, limit: u64) -> Result<Vec<u8>, Fault> {

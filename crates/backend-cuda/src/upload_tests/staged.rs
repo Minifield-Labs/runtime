@@ -21,6 +21,49 @@ fn wait(mut fence: CudaFence) -> Result<()> {
 
 #[test]
 #[ignore = "requires real native CUDA device"]
+fn stage_placement_reclaims_device_scratch_without_uncharging_upload_pins() -> Result<()> {
+    let mut gpu = CudaBackend::new(
+        1,
+        ResourceLimits {
+            max_allocation_bytes: STAGING_SLOT_CAPACITY,
+            max_total_bytes: 128 << 20,
+            max_pending_operations: 2,
+        },
+    )?;
+    let baseline = gpu.resource_report();
+    let shape = Shape::new(&[1])?;
+    let mut upload = gpu
+        .begin_weight_upload(shape, DType::F32)?
+        .ok_or(ExecutorError::ResourceLimit("expected staged upload"))?;
+    assert_eq!(
+        upload.stage(WeightPiece::F32(&[7.0])),
+        CompletionPoll::Ready(Ok(()))
+    );
+    wait(gpu.fence()?)?;
+    let CompletionPoll::Ready(result) = upload.finish() else {
+        panic!("the fence retired the staged upload");
+    };
+    let weight = result?;
+    let pins = ResourceReport {
+        resident_weight_bytes: DType::F32.byte_width(),
+        scratch_bytes: 2 * STAGING_SLOT_CAPACITY,
+        ..baseline
+    };
+    assert_eq!(gpu.resource_report(), pins);
+
+    drop(gpu.allocate_f32_uninit(shape, AllocationClass::Scratch)?);
+    assert!(gpu.resource_report().scratch_bytes > pins.scratch_bytes);
+    assert!(gpu.release_idle_device_scratch()?);
+    assert_eq!(gpu.resource_report(), pins);
+    assert!(!gpu.release_idle_device_scratch()?);
+
+    drop(weight);
+    assert_eq!(gpu.resource_report(), baseline);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires real native CUDA device"]
 fn mixed_upload_fence_retires_owned_but_not_unconfirmed_borrowed() -> Result<()> {
     let bytes = [29; 256];
     let borrowed_bytes = bytes.len() as u64;

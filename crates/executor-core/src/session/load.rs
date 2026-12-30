@@ -14,14 +14,18 @@ use crate::{
     },
 };
 use minifield_engine_api::{
-    AssetBytes, AssetProvider, ByteRange, CompletionPoll, EncoderOps, ExecutorError,
+    AssetBytes, AssetProvider, BackendLease, ByteRange, CompletionPoll, EncoderOps, ExecutorError,
     InferenceCompletion, MemoryAssetProvider, MemoryAssetRead, Result,
 };
 use std::{cell::RefCell, rc::Rc};
 
+mod placed;
 mod stream;
+mod synthesis;
 #[cfg(test)]
 mod tests;
+
+pub use placed::{PlacedLoadTask, PlacedSource};
 
 impl BundleInventory {
     fn collect(bundle: &BundlePlan, merged: &WeightPlan) -> Result<Self> {
@@ -83,6 +87,7 @@ impl BundleInventory {
 struct Publication<Buffer> {
     bundle: BundlePlan,
     inventory: BundleInventory,
+    preflight: Option<BackendLease>,
     predictor_scale: Option<Buffer>,
 }
 
@@ -107,6 +112,7 @@ impl<Buffer> Publication<Buffer> {
             Box::new(Self {
                 bundle,
                 inventory,
+                preflight: None,
                 predictor_scale: None,
             }),
             merged,
@@ -182,8 +188,9 @@ fn prepare_safe<Buffer>(
 
 enum Reader<B: EncoderOps> {
     Safe {
-        provider: BundleAssetProvider,
+        // Release or retire uploads before dropping the provider can join its producer.
         task: Box<WeightLoadTask<BundleAssetRead, B::Fence, B::Buffer>>,
+        provider: BundleAssetProvider,
     },
     Gguf(Box<GgufLoadTask<B>>),
 }
@@ -252,6 +259,16 @@ impl<B: EncoderOps> Reader<B> {
         let mut backend = lane
             .try_borrow_mut()
             .map_err(|_| ExecutorError::BackendFailure("bundle backend is busy"))?;
+        // Both readers bind this same backend below and check it on later polls.
+        if let Some(checked) = publication.preflight.take() {
+            let observed = backend.lease();
+            if !checked.same_actual_instance(&observed) {
+                return Err(ExecutorError::WrongBackend);
+            }
+            if checked.identity() != observed.identity() {
+                return Err(ExecutorError::StaleBuffer);
+            }
+        }
         // Stage the constant under the same borrow that binds the reader's lease.
         // Its upload then shares the final weight fence, without a per-frame transfer.
         if publication.predictor_scale.is_none()
@@ -277,11 +294,13 @@ impl<B: EncoderOps> Reader<B> {
 
 enum Phase<B: EncoderOps> {
     Reading(Reader<B>, Box<Publication<B::Buffer>>),
+    Preparing(Box<synthesis::Preparing<B>>),
     Cancelled,
     Finished,
 }
 
-/// An unpublished graph. Each poll advances the selected reader by at most one step.
+/// An unpublished graph. Each poll advances the reader or prompt preparation
+/// by at most one step.
 pub struct BundleLoadTask<B: EncoderOps> {
     // Drop the reader (including any unresolved submission) before the lane handle.
     phase: Phase<B>,
@@ -340,21 +359,46 @@ impl<B: EncoderOps> BundleLoadTask<B> {
         kv: crate::KvOptions,
         policy: BitplaneHeadPolicy,
     ) -> Result<Self> {
+        Self::begin(backend, options, kv, policy, |device| {
+            Reader::begin(source, options.loader, device)
+        })
+    }
+
+    fn begin(
+        backend: Rc<RefCell<B>>,
+        options: BundleOptions,
+        kv: crate::KvOptions,
+        policy: BitplaneHeadPolicy,
+        open: impl FnOnce(&B) -> Result<(Reader<B>, Box<Publication<B::Buffer>>)>,
+    ) -> Result<Self> {
         options.loader.validate()?;
         if options.max_tokens == 0 {
             return Err(ExecutorError::InvalidArgument(
                 "bundle requires a positive token ceiling",
             ));
         }
-        backend
-            .try_borrow()
-            .map_err(|_| ExecutorError::BackendFailure("bundle backend is busy"))?
-            .poll_retired_fences()?;
         let (mut reader, publication) = {
-            let backend = backend
+            let device = backend
                 .try_borrow()
                 .map_err(|_| ExecutorError::BackendFailure("bundle backend is busy"))?;
-            Reader::begin(source, options.loader, &*backend)?
+            device.poll_retired_fences()?;
+            let (reader, mut publication) = open(&*device)?;
+            if let Some(audio) = &publication.bundle.audio
+                && audio.streamed.is_some()
+            {
+                audio.preflight_streamed(&*device)?;
+            }
+            if let Some(plan) = &publication.bundle.synthesis {
+                if kv.precision != crate::KvPrecision::F32 {
+                    return Err(ExecutorError::Unsupported("synthesis requires F32 caches"));
+                }
+                publication
+                    .bundle
+                    .preflight_synthesis(plan, &*device, options.max_tokens)?;
+            }
+            // Keep the backend used for dtype resolution and preflight through the first poll.
+            publication.preflight = Some(device.lease());
+            (reader, publication)
         };
         if let Some(head) = publication.head_request(policy) {
             match &mut reader {
@@ -378,6 +422,13 @@ impl<B: EncoderOps> InferenceCompletion for BundleLoadTask<B> {
         let (mut reader, mut publication) =
             match std::mem::replace(&mut self.phase, Phase::Finished) {
                 Phase::Reading(reader, publication) => (reader, publication),
+                Phase::Preparing(mut task) => {
+                    let result = task.poll_step();
+                    if matches!(result, CompletionPoll::Pending) {
+                        self.phase = Phase::Preparing(task);
+                    }
+                    return result;
+                }
                 Phase::Cancelled => return CompletionPoll::Ready(Err(ExecutorError::Cancelled)),
                 Phase::Finished => {
                     return CompletionPoll::Ready(Err(ExecutorError::CompletionConsumed));
@@ -398,8 +449,9 @@ impl<B: EncoderOps> InferenceCompletion for BundleLoadTask<B> {
             bundle,
             inventory,
             predictor_scale,
+            ..
         } = *publication;
-        CompletionPoll::Ready(ResidentModel::bind(
+        let model = match ResidentModel::bind(
             Rc::clone(&self.backend),
             bundle,
             weights,
@@ -407,15 +459,29 @@ impl<B: EncoderOps> InferenceCompletion for BundleLoadTask<B> {
             inventory,
             self.options,
             self.kv,
-        ))
+        ) {
+            Ok(model) => model,
+            Err(error) => return CompletionPoll::Ready(Err(error)),
+        };
+        let Some(component) = &model.graph.synthesis else {
+            return CompletionPoll::Ready(Ok(model));
+        };
+        match component.prepare() {
+            Ok(task) => {
+                self.phase = Phase::Preparing(synthesis::Preparing::new(task, model));
+                CompletionPoll::Pending
+            }
+            Err(error) => CompletionPoll::Ready(Err(error)),
+        }
     }
 
     fn cancel(&mut self) -> Result<()> {
-        let Phase::Reading(reader, _) = &mut self.phase else {
-            return Err(ExecutorError::CompletionConsumed);
+        let result = match &mut self.phase {
+            Phase::Reading(reader, _) => reader.cancel().map_err(|error| error.cause),
+            Phase::Preparing(task) => task.cancel(),
+            Phase::Cancelled | Phase::Finished => return Err(ExecutorError::CompletionConsumed),
         };
-        let result = reader.cancel().map_err(|error| error.cause);
-        // The reader's drop path retires any fence whose cancellation wasn't confirmed.
+        // Drop retires any fence whose cancellation wasn't confirmed.
         self.phase = Phase::Cancelled;
         result
     }

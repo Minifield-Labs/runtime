@@ -25,11 +25,13 @@ Hosts choose a backend, bound reads, supply bytes and settings, tokenize when ne
 
 `BundleLoadTask` accepts `config.json` plus `model.safetensors`, one little-endian GGUF v3 container, or a primary GGUF and an explicit media companion (`BundleSource::GgufPair`). Both loaders produce `SequenceModelConfig` and checked role bindings. They bound metadata, offsets, extents, staging and uploads, check shapes rather than element counts alone, and reject missing, duplicate, unexpected or ambiguous roles. Each physical weight is consumed once, including declared ties and slices. Hashes bind the exact input bytes. No graph is published before its uploads and final fence complete.
 
-`minifield-serve` and `minifield-infer` stream directory `model.safetensors` only when the selected backend reports staged-upload support; CPU, WASM and other backends keep the existing in-memory path. On Unix, capable hosts open the weights as a regular descriptor with `O_NONBLOCK` and `O_NOCTTY`; other platforms use their regular-file checks. They verify descriptor type and size limit before allocation and pass the exact declared byte extent to `BundleLoadTask::new_safetensors_stream`. The loader reads the bounded header synchronously and reuses the checked header, plan and publication path. A requested bitplane head uses direct checked ranges because its first retained tensor must coexist with the second.
+For single-device loads, `minifield-serve` and `minifield-infer` stream directory `model.safetensors` only when the backend reports staged-upload support, as CUDA does. CPU, WASM and backends without that capability keep the existing in-memory path. On Unix, capable hosts open the weights as a regular descriptor with `O_NONBLOCK` and `O_NOCTTY`; other platforms use their regular-file checks. They verify descriptor type and size limit before allocation and pass the exact declared byte extent to `BundleLoadTask::new_safetensors_stream`. The loader reads the bounded header synchronously and reuses the checked header, plan and publication path. A requested bitplane head uses direct checked ranges because its first retained tensor must coexist with the second.
 
 Otherwise a bounded producer starts only when the retained host budget, after reserving the largest single-tensor source plus staging, also holds the constant two-window read-ahead of up to two 8 MiB chunks. That reservation is accounted once across config, header, transient source, staging and any retained head pair. The provider serves exact increasing ranges; empty ranges neither read nor advance. The producer verifies EOF before sending its last chunk, and zero-payload streams check synchronously. A tight budget that fits the original reads but not the extra windows starts no producer and serves checked direct ranges from the same descriptor without reopening or retrying a full buffer. Cancellation is cooperative and may wait for an in-progress finite read to return.
 
-The same single ordered traversal hashes prefix, header and payload exactly once and processes tensors in payload order; truncation or any trailing byte rejects. Large tensors use tensor-aligned pieces of at most 8 MiB output through opaque staged uploads. When the plan selects native `F16` or `BF16` storage, raw little-endian words are staged without promotion, with finite words checked before a pin write, including a failing final tail. Plan-selected promotion and `F32` or `U8` payloads keep their existing scalar and packed validation. Backends that decline staging or lack pressure headroom fall back to the ordinary pageable upload.
+The single-device stream hashes prefix, header and payload exactly once in one ordered traversal and processes tensors in payload order; truncation or any trailing byte rejects. Large tensors use tensor-aligned pieces of at most 8 MiB output through opaque staged uploads. When the plan selects native `F16` or `BF16` storage, raw little-endian words are staged without promotion, with finite words checked before a pin write, including a failing final tail. Plan-selected promotion and `F32` or `U8` payloads keep their existing scalar and packed validation. Backends that decline staging or lack pressure headroom fall back to the ordinary pageable upload.
+
+For [paired CUDA execution](#paired-causal-execution), both hosts instead prehash `model.safetensors` and then reread it from the same open descriptor for ranged uploads. Both passes use windows of at most 4 MiB. The upload digest must match the prehash before publication.
 
 GGUF loads retain the full primary file and any companion in memory and advance their file-order digest alongside queued uploads, including pair framing and exact source lengths. Both formats' in-memory constructors also use staged uploads for eligible large tensors when the backend admits them. CPU and WASM keep their direct uploads, and WASM has no live producer.
 
@@ -58,12 +60,22 @@ Identity is optional and opaque. JSON checks `architecture`, then `model_type`, 
 }
 ```
 
-- `hidden_size` is residual width `H`. The number of ordered `layer_types` must equal `num_hidden_layers`. Each entry is `conv` or `short_conv`, `full_attention` or `sliding_attention`. Only short convolution needs `conv_width` or `conv_L_cache`; only sliding attention needs a positive `sliding_window`. Short convolution is bias-free. A convolution-only tower doesn't require attention or rotary geometry.
+- `hidden_size` is residual width `H`. The number of ordered `layer_types` must equal `num_hidden_layers`. Each entry is `conv` or `short_conv`, `full_attention`, `sliding_attention` or `gated_delta`. Only short convolution needs `conv_width` or `conv_L_cache`; only sliding attention needs a positive `sliding_window`. Short convolution is bias-free. A sequence without attention doesn't require attention or rotary geometry.
 - Each block has a SwiGLU FFN. Its width `F` is `intermediate_size` unless `block_auto_adjust_ff_dim` is true. Then truncate `2 * intermediate_size / 3`, multiply by `block_ffn_dim_multiplier`, truncate again and round up to `block_multiple_of`. Matching aliases such as `block_dim`, `conv_dim` and `block_ff_dim` must agree with the corresponding original dimensions.
 - For attention, `num_attention_heads` (or `num_heads`) must be a positive multiple of `num_key_value_heads`. `head_dim` (`D`) defaults to `H / heads` only for exact division. Explicit `heads * D` can differ from `H`: the example has query width 8 and KV width 4.
 - `norm_style` is `pre_norm` (default) or `sandwich_norm`. Both use input RMS normalization. Sandwich mode also normalizes each branch before residual addition. `norm_eps` and `block_norm_eps` (defaults to `norm_eps`) must be finite and positive. `attention_gate` defaults to false; if set, apply one sigmoid per head before the output projection. `qk_norm` defaults to true. Boolean aliases `use_sandwich_norm` and `use_attn_gate` must agree with explicit settings.
-- Full attention uses `rope_theta` and `rope_dim` (default `D`). `sliding_rope_theta` and `sliding_rope_dim` inherit the full settings unless specified. Matching `full_attn_theta`, `full_attn_rotary_dim`, `sliding_attn_theta`, `sliding_attn_rotary_dim` and default `rope_parameters.rope_theta` are accepted. Use positive finite bases and positive even rotary widths at most `D`. Rotate the first `rope_dim / 2` split-half pairs across the full head, retaining denominator `D`; scaled RoPE isn't supported.
+- Full attention uses `rope_theta` and `rope_dim` (default `D`). `sliding_rope_theta` and `sliding_rope_dim` inherit the full settings unless specified. Matching `full_attn_theta`, `full_attn_rotary_dim`, `sliding_attn_theta`, `sliding_attn_rotary_dim` and default `rope_parameters.rope_theta` are accepted. Use positive finite bases and positive even rotary widths at most `D`. By default, rotate the first `rope_dim / 2` split-half pairs across the full head, retaining denominator `D`; scaled RoPE isn't supported.
 - `max_position_embeddings`, when present, bounds logical context. Optional `bos_token_id` and `eos_token_id` must lie in the vocabulary. Token models declare a positive `vocab_size` and an explicit boolean `tie_word_embeddings` (alias `tie_embedding`). Continuous-only sequences omit the vocabulary or set it to zero, with no tie, token IDs, embedding or LM head. A root without a prediction head needs a consumer for its hidden rows, such as a predictor or shared decoder.
+
+### Composed causal blocks
+
+Declare these objects alongside `layer_types` in JSON. Each applies to all matching layers. Supply all listed fields and no extra ones. Omit the objects to keep the original attention and FFN behavior.
+
+- `gated_delta` is required exactly when `layer_types` includes `gated_delta`. Set `key_heads` (`A`), `key_dim` (`K`), `value_heads` (`B`), `value_dim` (`V`) and `kernel_size` (`W`) to positive integers, with `B` a multiple of `A`. Set `l2_epsilon` to a finite positive number. The [filter and update](#causal-filtering-and-gated-delta-updates) consume `C = 2*A*K + B*V` projected channels without rotary positions. RMS-normalize each output head over `V` with the shared gain and block epsilon, multiply by SiLU of the gate projection, then project from `P = B*V` back to `H`.
+- `attention_output` requires attention and replaces both `attention_gate` and `use_attn_gate`. Set `gate` to `none`, `head` or `element` for no gate, one sigmoid per query head or one per attended coordinate before output projection. `rotary_basis` selects [pairing and frequencies](#rotary-operations): `head` retains the full-head basis and `prefix` rotates only the contiguous active prefix. Q/K normalization still spans `D`.
+- `feed_forward` sets `kind` to `routed_shared` for every block. Set `experts` (`E`), `selected` (`L`) and `expert_width` (`J`) to positive integers with `L <= E <= 2^24`. The usual width `F` applies only to the shared SwiGLU. From the same normalized input, compute the [weighted sum](#routed-rows) of selected width-`J` SwiGLUs and add the shared output multiplied by a scalar sigmoid gate. Apply the FFN residual once.
+
+Use causal execution on a backend with the required operations. Complete sequences, expanded blocks and cross attention can't use this composition. Appends run eagerly without graph replay, dependent suffix verification or independent decode grouping. Rust callers matching `LayerKind` exhaustively must handle `LayerKind::Composed(BlockSpec)`; `SequenceModelConfig::block(index)` returns the mixer and FFN for either spelling.
 
 ### Roles and heads
 
@@ -78,17 +90,23 @@ Shapes below are logical row-major `[out,in]` for matrices, before packing. `mod
 | `self_attn.q_proj.weight`, `self_attn.out_proj.weight` | `[heads*D,H]`, `[H,heads*D]` | Attention |
 | `self_attn.k_proj.weight`, `self_attn.v_proj.weight` | `[kv_heads*D,H]` each | Attention |
 | `self_attn.q_layernorm.weight`, `self_attn.k_layernorm.weight` | `[D]` each | Attention with `qk_norm` |
-| `self_attn.gate_proj.weight` | `[heads,H]` | Attention with `attention_gate` |
+| `self_attn.gate_proj.weight` | `[heads,H]` or `[heads*D,H]` | Head gate (including `attention_gate`) or element gate, respectively |
+| `delta.qkv.weight`, `delta.gate.weight`, `delta.out.weight` | `[C,H]`, `[P,H]`, `[H,P]` | Gated delta |
+| `delta.step.weight`, `delta.mix.weight` | `[B,H]` each | Gated delta, dense |
+| `delta.conv.weight`, `delta.norm.weight` | `[C,1,W]`, `[V]` | Gated delta, dense, oldest tap first |
+| `delta.log_rate.weight`, `delta.step_bias.weight` | `[B]` each | Gated delta, dense |
+| `feed_forward.router.weight`, `feed_forward.shared_gate.weight` | `[E,H]`, `[1,H]` | Routed and shared FFN, dense |
+| `feed_forward.experts.w1.weight`, `feed_forward.experts.w3.weight`, `feed_forward.experts.w2.weight` | `[E*J,H]`, `[E*J,H]`, `[E*H,J]` | Expert-major banks, dense or NF4 |
 
 Where accepted, `model.norm`, `o_proj`, `q_norm`, `k_norm`, `post_attention_norm` and `post_ffw_norm` are alternative spellings, not extra weights. Never supply both names for one role.
 
 - **Language model:** with `tie_word_embeddings: true`, the input embedding also projects to vocabulary logits. With `false`, supply a separate `lm_head.weight` of shape `[vocab_size,H]`; mixed storage can encode the two matrices independently. Raw logits have `vocab_size` entries, not necessarily the number of mapped tokenizer IDs. Classifier and pointer heads replace this projection and don't admit a separate LM weight.
 - **Classifier:** a dense `classification_head.weight` of shape `[C,H]` replaces the vocabulary projection even with tied input embeddings. Its class count must agree with any explicit class count and `num_labels` (`1..=65536`). Predictions are raw last-position class scores, not probabilities.
-- **Joint pointer:** declare `"use_cache": false` and `"pointer_head": {"format":"minifield.joint-pointer/1","projection_dim":64}` with width `1..=4096`. Supply four dense `pointer.{start_query,start_key,end_query,end_key}.weight` matrices `[projection_dim,H]`. GGUF can mix F32, F16 and BF16 across the backbone and pointer projections; pointer activations and scores stay F32. This is a complete-sequence, pointer-only graph. Questions and selectable positions stay within active segments; segment zero is padding. The [evaluation host](../crates/evaluation-host/README.md) supports up to 8192 tokens and 64 questions; the [browser](../web/README.md) defaults to 2048 tokens (configurable up to 8192) and allows 32 questions. Caller and model limits can be tighter.
+- **Joint pointer:** declare `"use_cache": false` and `"pointer_head": {"format":"minifield.joint-pointer/1","projection_dim":64}` with width `1..=4096`. Supply four dense `pointer.{start_query,start_key,end_query,end_key}.weight` matrices `[projection_dim,H]`. GGUF and mixed SafeTensors can combine F32, F16 and BF16 across the backbone and pointer projections; pointer activations and scores stay F32. This is a complete-sequence, pointer-only graph. Questions and selectable positions stay within active segments; segment zero is padding. The [evaluation host](../crates/evaluation-host/README.md) supports up to 8192 tokens and 64 questions; the [browser](../web/README.md) defaults to 2048 tokens (configurable up to 8192) and allows 32 questions. Caller and model limits can be tighter.
 
 ### SafeTensors storage
 
-Absent `__metadata__.format` or `pt` selects dense storage. `dtype` supports `float32`, `bfloat16`, `float16` and their short names `f32`, `bf16`, `f16`. Every dense tensor is checked for finite little-endian values. Binary16 and bfloat16 subnormals are valid; all-ones exponents reject. CUDA keeps eligible rank-two projection and table weights in their source dtype. Other backends promote them to F32. The loader resolves each physical tensor once, shares that width among tied roles and charges the actual uploaded bytes once. Norms, biases, convolution parameters, mask rows, head norms and packed scales stay F32. Storage metadata records both source and upload dtype. Unknown format markers reject. For packed matrix `X` of shape `[N,K]`, `K` must be divisible by 128. Store `X.codes` as U8 and `X.scales` as F16 `[N,K/128]`, one scale per contiguous row-local group.
+Absent `__metadata__.format` or `pt` selects dense storage. `dtype` supports `float32`, `bfloat16`, `float16` and their short names `f32`, `bf16`, `f16`. Every dense tensor is checked for finite little-endian values. Binary16 and bfloat16 subnormals are valid; all-ones exponents reject. Ordinary CUDA uploads keep eligible rank-two projection and table weights in their source dtype. Other backends promote them to F32. Tied roles share one physical upload and its byte charge. Norms, biases, convolution parameters, mask rows, head norms, dense expert banks, recurrent and routing controls, synthesis weights and packed scales stay F32 on the device. Storage metadata records both source and upload dtype. Unknown format markers reject. For packed matrix `X` of shape `[N,K]`, `K` must be divisible by 128. Store `X.codes` as U8 and `X.scales` as F16 `[N,K/128]`, one scale per contiguous row-local group.
 
 | `format` | Code shape | Byte interpretation |
 | --- | --- | --- |
@@ -97,6 +115,57 @@ Absent `__metadata__.format` or `pt` selects dense storage. `dtype` supports `fl
 | `minifield.int8.v1` | `[N,K]` | Two's-complement signed byte, -128 reserved |
 
 `minifield.mixed.v1` uses the JSON-encoded string `__metadata__.tensor_quantization` mapping logical tensor names to `ternary-v1`, `nf4-v1`, `int8-v1` or dense storage (`dense`, `f32`, `bf16`, `f16`). Unlisted mixed matrices stay dense. Norms, biases, convolution kernels and classifier and pointer heads stay dense. A split pair is one logical matrix; ties share both streams. A layout tag distinguishes canonical bytes from backend-private repacks.
+
+### Ranged SafeTensors uploads
+
+Rust callers with a checked `WeightPlan` can use `loaders::safetensors::RangedWeightLoadTask::begin(request, window_bytes)` on CPU or native CUDA. Supply the expected length and SHA-256 in `LoadRequest`. Keep the same `AssetProvider` and backend instance across polls. A host can wrap an open descriptor in `CallbackAssetProvider`: fill each requested range exactly or return an error. The callback runs synchronously, so a slow read can delay a poll.
+
+The window limits each source read, not the total asset, header or destination size. Budget separately for metadata, decoded F32 values and upload staging. Ranged writers promote F16 and BF16 to F32 even on CUDA, and keep packed codes byte-exact. The loader hashes the original bytes in file order and waits for each chunk before advancing. `RangedWeightOps` writes consecutive ranges into a private weight allocation. A failed digest or cancelled load publishes no weights. On CUDA, dropping a writer doesn't free a pending copy's destination or pinned source before completion is confirmed.
+
+### Paired causal execution
+
+`PlacedLoadTask` admits one SafeTensors inventory on two independent backend
+instances. The entry stage owns the token table, the continuation owns the
+independent score head, and each contiguous layer range keeps its own cache.
+A tied head can't cross the cut. The planner checks per-device allocations,
+peak demand and free-memory headroom separately. Both stages use ranged
+writers: admission, byte reports and actual residency count four bytes
+per element for dense weights, including F16 and BF16 sources. Both uploads
+and the whole-asset digest must succeed before a resident model becomes visible.
+
+The optional streamed encoder and projector live on the entry device.
+The continuation device owns the optional conditioned synthesis sequence,
+prompt, flow and waveform decoder. Each may be present independently.
+Both endpoints belong to the same authenticated inventory as the root.
+The planner includes their weights, histories and workspace on the device
+that uses them. It distinguishes driver capacity from host staging. Under
+driver-memory pressure, CUDA reclaims only idle device scratch, not pinned
+host storage, and checks driver free memory again. Only confirmed frees
+recover accounted bytes. An unconfirmed reclaim fails the paired admission,
+keeps the unreleased storage charged and prevents further admissions on
+that CUDA context until teardown. An impossible placement fails before any
+payload upload. With synthesis, the model stays private until prompt
+preparation finishes under the same two-device reservation.
+
+A paired mel block must fit the encoder's position table **before** trimming
+the stem output. Its retained rows must also fit alongside the active cache.
+Placement budgets for a full encoder history. During an append, the entry
+stage charges new storage only for the pages it writes, including a private
+copy of the shared tail. Untouched pages, snapshots and work awaiting a
+fence remain charged as long as they're live. A checkpoint can share the
+existing pages without reserving space for a hypothetical encoder run.
+
+Selected token rows stay on the continuation device. Endpoint tasks reserve
+the pair for the duration of their device work, releasing it before the
+next root operation. A waiting session yields instead of polling a busy
+device in a loop.
+
+A prefill or decode step transfers all live F32 residual rows at the cut,
+before the next layer's input normalization. Neither prefix publishes until
+both stages finish and pass their numerical checks. Cancellation leaves the
+previous pair intact. Fork and restore carry both histories together.
+Paired sessions use eager execution and F32 KV, without explicit local views,
+cross-session prefix lookup or independent decode batching.
 
 ### GGUF v3 bindings
 
@@ -147,6 +216,80 @@ For example, `{"audio":{"sequence":{"use_cache":false}}}` supplies only a missin
 
 Consecutive mel chunks continue one segment. A downsampler may revise its last incomplete stride; a complete encoder can revisit its segment. Changing modality or advancing generation seals that segment.
 
+### Streamed feature blocks
+
+For a stepped session on one backend, declare `streamed_encoder` in JSON
+instead of `audio`. Use dense SafeTensors and a causal root without cross
+attention. This input is `mel_block`, not `mel`. The configuration has five
+required fields; physical names still start with `audio.`.
+
+1. `input_size` is the number of channels in each finite, time-major F32 row.
+2. `temporal_stem` is a nonempty array of stages. Each declares `output_size`
+   (`O`), `kernel_size` (`K`), `stride` (`S`), nonnegative `padding` (`D`)
+   and `activation: "gelu"`. For incoming width `C`, supply
+   `audio.temporal_stem.I.weight` `[O,K*C]` in tap-then-channel order and
+   `.bias` `[O]`, starting at `I = 0`. Each stage zero-pads both ends by
+   `D` and produces `1 + floor((T + 2*D - K)/S)` rows from `T` rows.
+   Apply the bias and GELU at every stage.
+3. `sequence` is the [append encoder](#full-visibility-within-an-append)
+   of width `A` matching the final stage. Supply `audio.sequence.` weights
+   and `audio.position.weight` `[max_position_embeddings,A]`.
+4. `projector` requires `hidden_size` (`J`), `normalization: "none"` and
+   `activation: "relu"`. Apply `audio.projector.linear1` `[J,A]`, ReLU and
+   `audio.projector.linear2` `[H,J]` with both output-width biases. Omit
+   normalization weights and epsilon.
+5. `mean_pool` is a positive integer window and stride. Average complete
+   groups of projected rows separately in each block.
+
+Pass `InputChunk::MelBlock { frames, trim_left, trim_right, position, reset }`
+to `prefill`. The trims remove rows from the **final stem output**, not from
+the input. Add the stored position rows starting at `position` to the `R`
+remaining rows and encode them as one block. `position` must equal the
+committed encoder length, or zero when `reset` starts a fresh encoder.
+All `R` rows count against the encoder position table, even if the last pool
+group is incomplete. Only `floor(R/mean_pool)` rows count against the root
+session limit. Both counts must be positive.
+
+`Prefilled` publishes both histories together. A failed or cancelled reset
+replaces neither. Reset never clears the root, and intervening tokens or
+generation never advance the encoder. Fork and restore preserve both cursors.
+Use the stepped interface, not an explicit root view.
+
+### Full visibility within an append
+
+The continuous encoder can process a block of `R` already positioned rows
+against `P` cached rows. Each query sees all `P + R` keys at its own layer,
+including later rows of the current block. Earlier rows are not recomputed.
+Splitting one block into two changes visibility. Only the current keys and
+values join the F32 history, even when a separate causal stack uses packed KV.
+Forks retain the original prefix and copy a shared partial page before writing.
+
+This internal sequence mode requires dense F32 weights and the declarations
+`attention_visibility: "append"`, `position_embedding: "absolute"`,
+`normalization: "layer_norm"`,
+`feed_forward_activation: "gelu"`, `attention_bias: ["q","v","out"]`,
+`feed_forward_bias: true`, `qk_norm: false` and `use_cache: true`. It is not a
+standalone sequence or a replacement for ordinary mel input. Use only full
+attention with pre-normalization, no rotary fields, no gate and unadjusted `F`.
+
+For input `x`, normalize with `operator_norm` to obtain `n`. Project `n` to
+`Q`, `K`, `V`, adding biases of widths `heads*D` and `kv_heads*D` to `Q`
+and `V` only. Concatenate past and current keys and values in time order.
+Apply softmax to the query-key scores scaled once by `1/sqrt(D)`. With `a`
+the resulting weighted values, compute:
+
+```text
+y = x + out_proj(a)
+x = y + w2(GELU(w1(ffn_norm(y))))
+```
+
+`out_proj`, `w1` and `w2` include biases of widths `H`, `F` and `H`.
+GELU uses the exact error function; there is no `w3`. Each LayerNorm subtracts
+the row mean, divides by the square root of population variance plus epsilon,
+then applies its own `[H]` gain and bias (`.weight` and `.bias`). Both block
+norms use `block_norm_eps`. Apply `model.embedding_norm` with `norm_eps` once
+after the last residual, returning all `R` rows.
+
 ### Conditioned generation
 
 A dense SafeTensors bundle can use a complete audio sequence as immutable source memory
@@ -194,6 +337,90 @@ conventions.
 
 Under `predictor.`, `proj_in` `[K*U,H]` with `[K*U]` bias projects the last root hidden row. `mask_embd` `[1,U]` marks unknown codes. Each pass scores all books with `head_norm` `[K,U]` and tied `codebook_embds.I` `[V,U]` tables, revealing the scheduled count before the next pass. `I` is the decimal book index. EOS in any book ends the frame without decoding or feedback. Otherwise sum `out_embds.I` `[V,H]` rows for feedback. A compatible decoder needs the same book count and must admit every possible non-EOS code. Code prediction can coexist with a tied or independent LM head.
 
+### Conditioned synthesis inventory
+
+For a causal vocabulary root, the JSON bundle schema checks four objects
+together: `causal_synthesis`, `condition`, `flow` and `harmonic`. None can
+be supplied alone. Use SafeTensors with dense F32 storage for all four
+components and F32 caches. The root can have mixed storage and a tied or
+independent head. A `streamed_encoder` can supply input. Don't combine these
+objects with a classifier, pointer head, cross attention, `predictor` or
+`codec`. The loader checks the whole bundle, runs the fixed prompt through
+the flow stages and validates the result before publishing the model. All
+sessions on that resident model share the immutable prompt state.
+
+`causal_synthesis` contains four required objects:
+
+- `sequence` uses the [sequence roles](#roles-and-heads) under
+  `causal_synthesis.sequence.`. Declare a bounded context, full attention,
+  pre-normalization, both norm epsilons, unadjusted FFN width, full-head
+  rotary width, `qk_norm: false` and `tie_word_embeddings: false`. Omit
+  `use_cache`. Its input table and output head have `V` rows and width `U`.
+- `conditioning` maps a root hidden row of `input_width` through biased
+  `input` and `output` projections with `activation: "relu"` between them.
+  Supply weights `[intermediate_size,input_width]` and `[U,intermediate_size]`
+  and output-width biases under `causal_synthesis.conditioning.`. L2
+  normalization uses positive `l2_epsilon` before addition of a row from
+  `text.weight` `[text_vocab_size,U]`. The text table needn't cover the
+  root vocabulary. Both `text_eos_token_id` and `audio_bos_token_id` index
+  this table, not the code sequence.
+- `sampling` declares positive `temperature` and `repetition_penalty`,
+  `repetition_window`, `max_draws` of at least two, `eos_token_id: V-1`,
+  `eos_allowed: "first_or_final"` and `discard_last_draw: true`. Only the
+  preceding draws can enter the cache. EOS isn't a feature code.
+- `stream` starts with `prefix_codes` copies of `silence_code`. A nonfinal
+  call consumes `chunk_codes` and retains `flow.lookahead` additional codes.
+  The largest final call contains `chunk_codes + lookahead - 1` codes. Set
+  `floor_frames` within the prefix, `pad_first_nonfinal` as a boolean,
+  `notch_center_frames` in feature frames and positive `notch_half_samples`
+  in waveform samples.
+
+`flow.vocab_size` is `V-1`. At `R = flow.frames_per_code`, the old-first
+relative encoder's `history_codes` correspond to `estimator.history_frames`
+at the new-first estimator. The guided Euler solver uses a separate history
+for every step and guidance lane. `flow.feature_size`, `condition.bands`
+and `harmonic.input_size` must agree. The product of the harmonic stage
+repeats times `spectral.hop` gives `frame_hop`; `sample_rate` must be
+divisible by `R * frame_hop`.
+
+The `condition` object declares the following physical tables, **without**
+a `.weight` suffix. All dimensions are explicit.
+
+| Role | Shape | Constraint |
+| --- | --- | --- |
+| `condition.speaker` | `[speaker_width]` | Width equals `flow.speaker_size` |
+| `condition.prompt_codes` | `[prompt_codes]` | At least `flow.lookahead` entries, integral code IDs stored as F32 |
+| `condition.prompt_mel` | `[prompt_frames,bands]` | `prompt_frames = prompt_codes * R` |
+| `condition.flow_noise` | `[flow_noise_frames,bands]` | Covers the prompt, retained estimator history and largest final call together |
+| `condition.source_noise` | `[source_noise_samples,harmonics]` | Nonempty cyclic sample table with one column per oscillator partial |
+
+### Generating from selected token rows
+
+For a model advertising `conditioned_tokens` and `conditioned_pcm`:
+
+1. Prefill `InputChunk::ConditionedTokens { tokens, indices }`. Every token
+   advances the root. `indices` selects strictly increasing, zero-based rows
+   within this append. Each selection pairs the token with its own normalized
+   hidden row after the token was fed. Selected IDs must fit the conditioning
+   table. Pending selections accumulate across successful prefills.
+2. Generate `OutputKind::ConditionedPcm { min_steps }` with `advance: true`,
+   `max_steps: Some(n)` and a seed in otherwise default `Sampling`. Reuse the
+   same seed throughout a turn. A unit draws at most `n` codes, including the
+   discarded last draw. Use `min_steps: 0` for a first or final unit and `n`
+   for an intermediate unit. The code sequence has its own context limit.
+3. Poll through `Pending`. One successful terminal result consumes the queued
+   selections and advances the independent code, flow and waveform state.
+   It carries either a mono PCM chunk at the declared sample rate or no
+   samples yet if the decoder needs more input. The root position and
+   scores don't change.
+4. Set `finish: true` for the last unit. To drain an active turn without
+   another draw, use zero steps and no pending selections. Finishing resets
+   only the synthesis turn. A new turn may use a new seed.
+
+A snapshot or fork includes pending selections and the active turn. Cancel
+discards the current unpublished operation, leaving committed rows, history,
+random state and sample clocks available for a new request.
+
 ### Waveform decoding
 
 For a standalone codes-to-waveform path, add this block to the sequence config and supply the two projections:
@@ -223,13 +450,24 @@ Under `a.gen.code.`, `embd.weight` and `out_embd.weight` split into contiguous b
 
 The server returns to the scheduler after every load, prefill or generation quantum. Once the lane has polled retired fences, it uses the pending operation count in its regular resource report to decide whether to delay the next poll. A zero count permits an immediate retry. Publication and memory release still require the original completion checks.
 
-Poll `BundleLoadTask` with `InferenceCompletion::poll_step` and yield on `Pending`. A `ResidentModel` shares immutable weights across opens on its creating backend lane. Check `capabilities()` for admitted inputs, outputs, sample rate and maximum context. `open(SessionLimits { max_tokens })` starts fresh state within that maximum. The session limit bounds both logical appends and the size of each attention cache, including branches. The root and causal audio encoder use at most `max_tokens` rows after any downsampling. The waveform decoder uses at most `max_tokens * frame_stack` spectral rows. Each sequence's own position limit and sliding windows can reduce these bounds further. No backend borrow spans a yield.
+Media stages on the same backend can hand off immutable device buffers without
+a host readback. A handoff publishes all its results together only after the
+submission fence succeeds and the backend instance and generation still match.
+Cancellation, abandonment or a recording error discards provisional results.
+The backend keeps queued operands alive and retires outstanding scratch with
+the fence. If it can't create a fence, the media context retains its scratch
+and refuses further submissions. A long temporal projection can yield between
+groups of tiles without exposing a partly written output.
+
+Poll `BundleLoadTask` with `InferenceCompletion::poll_step` and yield on `Pending`. A `ResidentModel` shares immutable weights across opens on its creating backend lane. Check `capabilities()` for admitted inputs, outputs, sample rate and maximum context. `open(SessionLimits { max_tokens })` starts fresh state within that maximum. The root and causal `audio` encoder each use at most `max_tokens` rows after any downsampling, including on branches. The [streamed encoder](#streamed-feature-blocks) has its own position limit independent of `max_tokens`. The waveform decoder uses at most `max_tokens * frame_stack` spectral rows. Each sequence's own position limit and sliding windows can reduce these bounds further. No backend borrow spans a yield.
 
 Ordinary opens use `session::PrefixSharing::Isolated`. With `open_with_prefix_sharing(limits, PrefixSharing::Resident)`, compatible sessions on the same resident model and lane can reuse a completed token prefill. Both opens must opt in, with equal limits, matching starting state and the same tokens and prefill boundaries. This doesn't share mutable cursors, sampling state or snapshot IDs. Use it only within one trust boundary: timing and memory use can reveal a match. The [Unix host](serve-protocol.md) selects the policy for all opens at startup.
 
 Under either policy, call `Session::fork()` on an idle stepped session to branch its committed state, or `fork_from_snapshot(id)` to branch a checkpoint it owns. Neither replays input or changes the parent. The child uses the same resident graph, backend lease, limits and sharing policy. It starts idle with an independent cursor and no snapshot IDs. Even an empty fork uses the stepped interface. An active operation, an explicit-view session or a stale lease prevents forking. A snapshot is an in-memory checkpoint, not a serialized model or durable session.
 
 Closing a branch doesn't invalidate the others. Every live cursor and checkpoint can keep immutable cache pages and saved outputs alive. F32 attention detaches shared pages on write.
+
+A gated delta layer keeps `4*((W-1)*C + B*K*V)` bytes of F32 history and matrix state per generation before padding. Forks and snapshots share both. Budget for the committed state and a separate destination, plus an intermediate generation during multi-chunk prefill. Snapshots, branches and unfinished work can retain additional generations.
 
 For F32 full attention, a single token prefill can group newly written pages into aligned blocks of 512 rows, even when the session processes just 32 tokens per step. Completing a block costs an extra copy and can temporarily keep both layouts live. Later steps gather each block with fewer device commands, but still read all active KV rows into contiguous working storage. This bounds the size of each consolidation, not decode latency. Previously published prefixes aren't repacked. Partial tails and sliding windows keep small pages so a branch writing one row doesn't copy an entire block. Budget for working storage and private branch pages in addition to the shared cache.
 
@@ -263,6 +501,84 @@ The opt-in [schema-constrained path](../crates/text-generation/README.md#schema-
 
 ## Execution policy and limits
 
+### Rotary operations
+
+For head width `D` and even active width `R`, `split_half_rotary` and fused `qk_norm_rope` rotate pairs `(i, i + D/2)` for `i < R/2` with frequency denominator `D`. The separate `prefix_rotary` operation on CPU and native CUDA pairs `(i, i + R/2)` and copies `[R,D)` bit for bit. Each row supplies one absolute position for all its heads. Convert the position to F32 and multiply by the F32 reciprocal of `theta^(2*i/R)` before taking sine and cosine. A partial width alone doesn't select this operation.
+
+### Relative attention
+
+On CPU and native CUDA, `InferenceOps::relative_attention` takes `R` queries and `L >= R` keys and values, with old rows first and the current block last. All rows pack `H` heads of width `D`. Supply contiguous F32 queries and a separate output `[R,H*D]`, keys and values `[L,H*D]`, projected positions `[2*L-1,H*D]` and two biases `[H,D]`. All dimensions must be positive.
+
+For each head and zero-based query `i`, compute one score per key `j`:
+
+```text
+score[j] = (dot(query[i] + content_bias, key[j])
+          + dot(query[i] + position_bias, positions[R-1-i+j])) / sqrt(D)
+```
+
+Apply stable softmax over all `L` scores and return the weighted sum of the values. The shift uses the query count, so a single query reads position rows `0` through `L-1` even with history. The operation doesn't generate positions, mask later rows or update a cache. Backends without this capability return `Unsupported` without writing the output.
+
+### Temporal rows
+
+CPU and native CUDA support three contiguous F32 operations on `InferenceOps`. Check each capability separately. The default methods return `Unsupported` without writing the destination.
+
+`temporal_windows` reads time-major `[T,C]`. Repeat each input row `repeat` times, then pad with zeros on the left and right. The padded length is `P = T*repeat + pad_left + pad_right`. For `K` taps the effective width is `E = 1 + (K-1)*dilation`. Require positive dimensions, repeat, dilation and stride, checked arithmetic and `P >= E`. This gives `U = 1 + floor((P-E)/stride)` windows.
+
+Request only the tile `[M,K*C]` needed for the next projection, with `M > 0` and `first_row + M <= U`. Column `k*C+c` of tile row `m` reads channel `c` at padded position `(first_row+m)*stride + k*dilation`. Only the sequence ends get padding, never the tile edges. Applying `linear` with taps in increasing time order and then optional `add_bias` gives dense cross-correlation without storing all windows at once.
+
+`relu` replaces negative values with zero, preserving NaNs and positive infinity. `mean_pool_rows` maps `[R,H]` to `[floor(R/w),H]` for `1 <= w <= R`. For each column, sum each nonoverlapping group in row order in F32, then divide once by `w`. Discard an incomplete final group.
+
+### Precise temporal projections and harmonic source
+
+CPU and native CUDA offer `precise_temporal` and `harmonic_source` as separate capabilities. Other backends return `Unsupported`. Use nonempty contiguous tensors and distinct writable destinations. `allocate_u8_classified` reserves opaque storage, not an initial value. Each double occupies eight little-endian bytes. This representation applies only to these operations, not to ordinary feature or weight types.
+
+- `NormalizedElu` reads F32 `[R,C]` or opaque U8 `[R,8*C]`. Use the [temporal window](#temporal-rows) geometry above. For each F32 `[O,K*C]` weight row, multiply each coefficient by the corresponding gain divided by the row's L2 norm. Zero norms are invalid. Cross-correlate, add bias and apply `x` for nonnegative values or `expm1(x)` otherwise. Gain and bias are F32 `[O]`. Compute in double precision and keep all `U` rows as U8 `[U,8*O]`.
+- `Absolute` reads U8 `[R,8*C]`, applies F32 `[O,C]` weights and `[O]` bias in double precision and takes the absolute value before rounding once to F32 `[R,O]`.
+
+For `harmonic_source`, supply nonnegative F32 pitch `[F,1]`, F32 noise `[N,H]`, an absolute frame offset and an optional U8 `[1,8*H]` vector of phases in cycles. Omit the prior to start at zero. For partial `h` from 1 through `H`, compute `(pitch*h/sample_rate) % 1` in F32. Sum those increments in double precision over fresh frames in order. At each frame take `(prior + hop*sum) % 1` and round `sin(2*pi*phase)` to F32. Repeat this value for `hop` samples, without interpolation.
+
+Use positive `sample_rate` and `hop`, finite nonnegative threshold and amplitudes, and a finite positive `unvoiced_divisor` giving a finite noise scale. Require `H <= 2^24`, `F*hop <= 2^53` and a `u64` sample clock including the exclusive end.
+
+Above `voiced_threshold`, multiply the sine by `amplitude` and add noise scaled by `voiced_noise`. At or below the threshold, emit only noise scaled by `amplitude/unvoiced_divisor`. For output sample `t`, use noise row `(frame_offset*hop + t) % N`. Neither unvoiced frames nor noise wrap reset the phase. Commit the final phases and advanced frame offset together only after successful completion of the F32 `[F*hop,H]` result. Restore both for replay.
+
+### Centered spectrum and waveform
+
+CPU and native CUDA provide two independent `InferenceOps` capabilities on contiguous F32 tensors. Other backends return `Unsupported`. These are complete transforms, not the [streaming codec](#waveform-decoding).
+
+Use `CenteredSpectrumSpec` with even `fft_size` (`N`) from 2 through 1024 and `0 < hop < N`. The bound limits each direct transform to `N*(N/2+1)` sample-bin pairs per frame and the shared plan to 12 KiB. Upload `coefficients()` once as a read-only `[N,3]` tensor. For row `n`, let `a = 2*pi*n/N`; store `[0.5-0.5*cos(a), cos(a), sin(a)]`, rounding each coefficient once from double precision. The first column is the periodic Hann window. Both operations require a separate writable output.
+
+- `centered_spectrum` accepts `[S,1]` with `S > N/2`. Reflect `N/2` samples at both ends without repeating the endpoints. Center a window at every multiple of `hop` from zero through `S` inclusive. Write the unnormalized one-sided DFT with negative sine for the imaginary part. Each of the `1+floor(S/hop)` rows contains `B = N/2+1` real values followed by `B` imaginary values.
+- `centered_waveform` takes `[J,2*B]` with `J >= 2`. The halves are **not** Cartesian: use `min(exp(x), magnitude_limit)` from the first half and `sin(y)` radians from the second. Require finite inputs and a finite positive limit. In the real inverse, count DC and Nyquist once using only their real parts, count interior bins twice and divide by `N`. Multiply each frame by the window, overlap-add at the given hop and divide each sample by the sum of squared contributing windows. Trim `N/2` samples from each end to return `[(J-1)*hop,1]` without clipping or a later drain. A zero denominator in the retained region is invalid.
+
+### Signal rows
+
+CPU and native CUDA expose three separate `InferenceOps` capabilities. Each takes nonempty contiguous F32 `[T,C]` input and writes a distinct output of the same shape. Channel vectors are contiguous F32 `[C]`, shared across rows. All epsilons must be finite and positive. Unsupported backends return `Unsupported` without writing the output.
+
+- `signal_rows` applies one `SignalActivation` elementwise. `Tanh` computes `tanh(x)`. `LeakyRelu` multiplies negative values by a finite nonnegative slope. `Mish` computes `x*tanh(softplus(x))`. `GeluTanh` computes `0.5*x*(1+tanh(sqrt(2/pi)*(x+0.044715*x³)))` without changing the exact-erf `gelu` operation. `Snake` uses the signed channel coefficient `a = alpha[c]` directly in `x + sin(a*x)²/(a + epsilon)`.
+- `normalize_rows` divides each row by `max(sqrt(sum(x²)), epsilon)`. This is an L2 norm, not an RMS average. Zero rows stay zero.
+- `modulate_rows` accepts two `RowModulation` modes. `Normalize` subtracts the row mean and divides by `sqrt(population_variance + epsilon)`, then multiplies by `1 + scale[c]` and adds `shift[c]`. `Residual` uses a full `[T,C]` skip input and returns `skip[t,c] + gate[c]*input[t,c]` without transforming the gate.
+
+### F32 spans and prefix minima
+
+CPU and native CUDA support two independent `InferenceOps` operations on nonempty contiguous F32 tensors. Both fill a separate writable output. Backends without the requested capability return `Unsupported` without writing it.
+
+- `copy_f32_span` copies `elements` consecutive values from `source_offset`, both measured in elements, not bytes. The range must fit the input and fill the entire output. Input and output can each have rank one through four. The copy preserves every bit, including signed zeros and nonfinite values, in storage order.
+- `prefix_min_rows` takes matching `[T,C]` tensors and `1 <= rows <= T`. Find each column's minimum over **all** `T` input rows, keeping the first on ties. Write those minima into each of the first `rows` output rows and copy the remaining rows unchanged. A nonfinite value anywhere in a column causes failure or a nonfinite minimum for that column.
+
+### Causal filtering and gated delta updates
+
+CPU and native CUDA expose two F32 operations with separate prior and next state. Start both states at zero. `causal_depthwise_silu` applies each channel's `W` taps oldest first, then SiLU. Keep the last `W-1` **raw** rows, including an empty `[0,C]` history for one tap.
+
+`gated_delta` consumes rows packed as query `[A,K]`, key `[A,K]` and value `[B,V]`. Each query/key pair serves `B/A` consecutive value heads. Divide each query and key by `sqrt(sum(x²) + epsilon)` and divide the query again by `sqrt(K)`. Each value head carries a `[K,V]` matrix. Multiply it by `exp(-exp(log_rate) * softplus(step + step_bias))`, predict the value with the key, then add the outer product of the key and `sigmoid(mix) * (value - prediction)`. Read with the query **after** this correction. Pass only the final matrix and raw history to the next chunk.
+
+### Routed rows
+
+On CPU and native CUDA, `softmax_topk` computes F32 probabilities over all experts for each input row, selects the largest `L` (lower ID wins ties), then renormalizes the selected probabilities. It returns pairs in increasing expert ID order. `indexed_linear` reads only the chosen matrices from an expert-major dense or group-128 NF4 bank. It broadcasts an input row to its routes for expansion or takes one row per route for contraction. `weighted_rows` sums those results in the supplied order.
+
+One zero-initialized F32 `[1]` fault flag covers all routing calls in a submission. Nonfinite routing data or results and invalid expert IDs set it to one. Later successful calls never clear it. The executor checks it asynchronously once before publishing any output or prefix, even when scores are deferred. A failed check leaves the committed prefix unchanged.
+
+### Attention and cache storage
+
 Dense CUDA attention uses online softmax for head widths of one through five warp strides and up to eight query heads per key/value head. The warp keeps the running sum and output in registers without a score matrix. Long causal rows can use split-K with bounded partials. Eager dispatch and graph topology share the same shape check.
 
 `KvOptions` selects causal attention storage independently of weight formats. `SequenceExecutor`, `SequenceClassifier` and `BundleLoadTask` accept it through `new_with_kv_options`. Existing constructors default to `KvPrecision::F32`. A resident graph shares the policy across opens, not the mutable state. Complete encoders and short convolution are unchanged.
@@ -293,7 +609,7 @@ CUDA borrowed uploads consume the host bytes before returning, even if the calle
 
 The loader tries an opaque `WeightUpload` transaction for a Weight buffer of at least 8 MiB. Unlike the borrowed path, this transaction copies each piece into owned pins. CUDA admits the destination, both 8 MiB pins and pending headroom before starting. `begin_weight_upload` returns `Ok(None)` on unsupported backends or under pressure, and the loader uses the ordinary borrowed upload instead. Each tensor-aligned piece is exactly 8 MiB except a nonempty final short tail; `Pending` retries the same piece and only `Ready(Ok(()))` advances. The destination never escapes until `finish` returns it after every byte was staged and every copy retired without error.
 
-Pins alternate by submitted offset. Each queued copy keeps its pin and destination charged on the existing stream until retirement. A successfully retired pin can be reused by the transaction; `finish` returns both idle pins to evictable scratch, and the last resident weight drop releases them. Ordinary operations never see an incomplete staged buffer.
+Pins alternate by submitted offset. Each queued copy keeps its pin and destination charged on the existing stream until retirement. A successfully retired pin can be reused by the transaction; `finish` returns both idle pins to evictable scratch, and the last live weight drop releases them. Ordinary operations never see an incomplete staged buffer.
 
 A nonfinite dense weight in either format fails with `InvalidLayout` at `TensorDecode` on both staged and borrowed paths, whether checked as a native 16-bit word or decoded to F32. The server reports it as `invalid_request`. CUDA checks each native piece before writing the pin. Transfer failures remain backend errors at `Upload`.
 

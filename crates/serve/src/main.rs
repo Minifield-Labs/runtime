@@ -3,6 +3,8 @@
 #[cfg(unix)]
 mod api;
 #[cfg(unix)]
+mod config;
+#[cfg(unix)]
 mod coordinator;
 #[cfg(unix)]
 mod lane;

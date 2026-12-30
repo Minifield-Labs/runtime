@@ -1,6 +1,6 @@
 //! Backend identity, capability declarations, and finite operation descriptors.
 
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
 use crate::{DType, DTypeSet, ExecutorError, Result, Shape};
 
@@ -30,7 +30,7 @@ pub struct BackendIdentity {
 #[derive(Clone, Debug)]
 pub struct BackendLease {
     identity: BackendIdentity,
-    actual: Rc<()>,
+    actual: Rc<Cell<bool>>,
 }
 
 impl BackendLease {
@@ -38,7 +38,7 @@ impl BackendLease {
     pub fn new(identity: BackendIdentity) -> Self {
         Self {
             identity,
-            actual: Rc::new(()),
+            actual: Rc::new(Cell::new(false)),
         }
     }
 
@@ -58,6 +58,43 @@ impl BackendLease {
     #[must_use]
     pub fn same_actual_instance(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.actual, &other.actual)
+    }
+
+    /// Whether any cooperative task holds this instance's admission guard.
+    /// This scheduling hint neither acquires the guard nor indicates device completion.
+    #[must_use]
+    pub fn is_reserved(&self) -> bool {
+        self.actual.get()
+    }
+
+    /// Reserve the right to budget future allocations on this instance. Returns
+    /// `None` while another cooperative task holds the reservation. This does
+    /// not charge storage or replace lease validation and allocator checks.
+    #[must_use]
+    pub fn try_reserve(&self) -> Option<BackendReservation> {
+        if self.actual.replace(true) {
+            return None;
+        }
+        Some(BackendReservation(Rc::clone(&self.actual)))
+    }
+}
+
+/// Exclusive admission guard shared by all leases of one actual backend.
+/// Dropping it releases the reservation, not any already allocated storage.
+#[derive(Debug)]
+pub struct BackendReservation(Rc<Cell<bool>>);
+
+impl BackendReservation {
+    /// Check the underlying instance, independently of generation.
+    #[must_use]
+    pub fn covers(&self, lease: &BackendLease) -> bool {
+        Rc::ptr_eq(&self.0, &lease.actual)
+    }
+}
+
+impl Drop for BackendReservation {
+    fn drop(&mut self) {
+        self.0.set(false);
     }
 }
 
@@ -106,6 +143,25 @@ pub enum OperationKind {
     ScaledAdd,
     CrossAttention,
     CenteredGluConvolution,
+    PrefixRotary,
+    CausalDepthwiseSilu,
+    GatedDelta,
+    SoftmaxTopk,
+    IndexedLinear,
+    WeightedRows,
+    TemporalWindows,
+    Relu,
+    MeanPoolRows,
+    SignalRows,
+    NormalizeRows,
+    ModulateRows,
+    RelativeAttention,
+    PreciseTemporal,
+    HarmonicSource,
+    CenteredSpectrum,
+    CenteredWaveform,
+    CopyF32Span,
+    PrefixMinRows,
 }
 
 impl OperationKind {
@@ -239,6 +295,44 @@ impl RectCopy2d {
     }
 }
 
+/// Expert count, routes per input row and intermediate width of each expert.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RouterSpec {
+    experts: u32,
+    selected: u32,
+    width: u32,
+}
+
+impl RouterSpec {
+    pub fn new(experts: u32, selected: u32, width: u32) -> Result<Self> {
+        if selected == 0 || selected > experts || experts > 1 << 24 || width == 0 {
+            return Err(ExecutorError::InvalidArgument(
+                "routing requires 1 <= selected <= experts <= 2^24 and positive width",
+            ));
+        }
+        Ok(Self {
+            experts,
+            selected,
+            width,
+        })
+    }
+
+    #[must_use]
+    pub const fn experts(self) -> u32 {
+        self.experts
+    }
+
+    #[must_use]
+    pub const fn selected(self) -> u32 {
+        self.selected
+    }
+
+    #[must_use]
+    pub const fn width(self) -> u32 {
+        self.width
+    }
+}
+
 /// Packed `[tokens, heads * head_dim]` descriptor for finite attention and rotary kernels.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PackedHeadSpec {
@@ -286,12 +380,87 @@ impl PackedHeadSpec {
     }
 }
 
-/// Explicit split-half `RoPE` descriptor. The first and second contiguous halves rotate together.
+/// Packed query/key and value geometry for a causal filter and delta update.
+/// Each key serves a contiguous group of value heads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DeltaSpec {
+    key: PackedHeadSpec,
+    value: PackedHeadSpec,
+    taps: u32,
+    epsilon_bits: u32,
+    channels: u64,
+}
+
+impl DeltaSpec {
+    pub fn new(
+        key: PackedHeadSpec,
+        value: PackedHeadSpec,
+        taps: u32,
+        l2_epsilon: f32,
+    ) -> Result<Self> {
+        if !value.heads().is_multiple_of(key.heads()) {
+            return Err(ExecutorError::InvalidShape(
+                "value heads must be a multiple of key heads",
+            ));
+        }
+        if taps == 0 || !l2_epsilon.is_finite() || l2_epsilon <= 0.0 {
+            return Err(ExecutorError::InvalidArgument(
+                "delta taps and L2 epsilon must be finite and positive",
+            ));
+        }
+        let values = value.packed_width()?;
+        let channels = key
+            .packed_width()?
+            .checked_mul(2)
+            .and_then(|width| width.checked_add(values))
+            .ok_or(ExecutorError::Overflow("delta channel count"))?;
+        for (width, rows) in [(channels, taps), (values, key.head_dim())] {
+            width
+                .checked_mul(u64::from(rows))
+                .and_then(|n| n.checked_mul(DType::F32.byte_width()))
+                .ok_or(ExecutorError::Overflow("delta filter or matrix extent"))?;
+        }
+        Ok(Self {
+            key,
+            value,
+            taps,
+            epsilon_bits: l2_epsilon.to_bits(),
+            channels,
+        })
+    }
+
+    #[must_use]
+    pub const fn key(self) -> PackedHeadSpec {
+        self.key
+    }
+
+    #[must_use]
+    pub const fn value(self) -> PackedHeadSpec {
+        self.value
+    }
+
+    #[must_use]
+    pub const fn taps(self) -> u32 {
+        self.taps
+    }
+
+    #[must_use]
+    pub const fn l2_epsilon(self) -> f32 {
+        f32::from_bits(self.epsilon_bits)
+    }
+
+    #[must_use]
+    pub const fn channels(self) -> u64 {
+        self.channels
+    }
+}
+
+/// Checked `RoPE` geometry. The operation determines the pairing and frequency basis.
 ///
-/// When `rotary_dim < heads.head_dim()`, partial rotary applies:
-/// pairs `(col, col + head_dim / 2)` for `col < rotary_dim / 2` rotate with
-/// `inv_freq = 1 / theta^(2 * col / head_dim)`, while pairs with `col >= rotary_dim / 2`
-/// pass through unchanged (`cos = 1.0, sin = 0.0`).
+/// `split_half_rotary` and `qk_norm_rope` rotate pairs `(i, i + head_dim / 2)`
+/// for `i < rotary_dim / 2` with `inv_freq = 1 / theta^(2 * i / head_dim)`.
+/// `prefix_rotary` uses `rotary_dim` instead of `head_dim` in both formulas.
+/// All coordinates outside the selected pairs pass through unchanged.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RotarySpec {
     heads: PackedHeadSpec,
@@ -399,6 +568,63 @@ impl GqaSpec {
     #[must_use]
     pub const fn window_size(self) -> Option<u32> {
         self.window_size
+    }
+}
+
+/// Time-major cross-correlation windows. Repeat each input row `repeat` times
+/// before zero padding. Stride, dilation and both pads count repeated rows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TemporalWindowSpec {
+    pub kernel: u64,
+    pub stride: u64,
+    pub dilation: u64,
+    pub repeat: u64,
+    pub pad_left: u64,
+    pub pad_right: u64,
+}
+
+impl TemporalWindowSpec {
+    /// Number of complete windows in the padded sequence, before tiling.
+    pub fn output_rows(self, input_rows: u64) -> Result<u64> {
+        if input_rows == 0
+            || self.kernel == 0
+            || self.stride == 0
+            || self.dilation == 0
+            || self.repeat == 0
+        {
+            return Err(ExecutorError::InvalidShape(
+                "temporal windows require positive rows, kernel, stride, dilation and repeat",
+            ));
+        }
+        let padded = input_rows
+            .checked_mul(self.repeat)
+            .and_then(|n| n.checked_add(self.pad_left))
+            .and_then(|n| n.checked_add(self.pad_right))
+            .ok_or(ExecutorError::Overflow("padded temporal length"))?;
+        let effective = (self.kernel - 1)
+            .checked_mul(self.dilation)
+            .and_then(|n| n.checked_add(1))
+            .ok_or(ExecutorError::Overflow("effective temporal kernel"))?;
+        let last_start = padded
+            .checked_sub(effective)
+            .ok_or(ExecutorError::InvalidShape(
+                "temporal kernel exceeds padded input",
+            ))?;
+        // Effective width is at least one, so the count fits and the last
+        // tap of every window lies at or before padded - 1.
+        Ok(last_start / self.stride + 1)
+    }
+
+    /// Width of each flattened window, with channels contiguous within a tap.
+    pub fn output_columns(self, channels: u64) -> Result<u64> {
+        if self.kernel == 0 || channels == 0 {
+            return Err(ExecutorError::InvalidShape(
+                "temporal windows require positive kernel and channels",
+            ));
+        }
+        self.kernel
+            .checked_mul(channels)
+            .ok_or(ExecutorError::Overflow("temporal window columns"))
     }
 }
 

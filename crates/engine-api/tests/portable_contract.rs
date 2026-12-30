@@ -9,6 +9,86 @@ use minifield_engine_api::{
 };
 
 #[test]
+fn relative_chunk_checks_full_position_table_and_packed_heads() {
+    use minifield_engine_api::{RelativeAttention, RelativeAttentionSpec};
+
+    let matrix = |n, width| Shape::new(&[n, width]).expect("matrix");
+    let validate = |rows, memory, positions, bias| {
+        let query = matrix(rows, 6);
+        let key = matrix(memory, 6);
+        RelativeAttention {
+            query: &query,
+            key: &key,
+            value: &key,
+            positions: &positions,
+            content_bias: &matrix(2, 3),
+            position_bias: &bias,
+        }
+        .validate_shapes(&query, |shape| *shape)
+    };
+    let bias = matrix(2, 3);
+    assert_eq!(
+        validate(1, 4, matrix(7, 6), bias),
+        Ok(RelativeAttentionSpec {
+            rows: 1,
+            memory: 4,
+            heads: 2,
+            head_dim: 3,
+        })
+    );
+    assert!(validate(1, 4, matrix(4, 6), bias).is_err());
+    assert!(validate(2, 4, matrix(7, 6), matrix(3, 2)).is_err());
+    assert!(validate(3, 2, matrix(3, 6), bias).is_err());
+    assert!(validate(0, 0, matrix(0, 6), bias).is_err());
+    for memory in [u64::MAX, 1 << 59] {
+        assert!(matches!(
+            validate(1, memory, matrix(1, 6), bias),
+            Err(ExecutorError::Overflow(_))
+        ));
+    }
+}
+
+#[test]
+fn temporal_rows_bound_repeated_and_dilated_windows() {
+    use minifield_engine_api::TemporalWindowSpec;
+
+    let spec = TemporalWindowSpec {
+        kernel: 4,
+        stride: 3,
+        dilation: 2,
+        repeat: 2,
+        pad_left: 1,
+        pad_right: 2,
+    };
+    assert_eq!(spec.output_rows(7), Ok(4));
+    assert_eq!(spec.output_rows(2), Ok(1));
+    assert_eq!(spec.output_columns(3), Ok(12));
+    assert!(spec.output_rows(1).is_err());
+    assert!(spec.output_columns(0).is_err());
+    assert!(spec.output_columns(u64::MAX).is_err());
+    for (rows, kernel, stride, dilation, repeat) in [
+        (0, 1, 1, 1, 1),
+        (2, 0, 1, 1, 1),
+        (2, 1, 0, 1, 1),
+        (2, 1, 1, 0, 1),
+        (2, 1, 1, 1, 0),
+        (2, 2, 1, u64::MAX, 1),
+        (2, u64::MAX, 1, 2, 1),
+        (u64::MAX, 1, 1, 1, 2),
+        (u64::MAX - 2, 1, 1, 1, 1),
+    ] {
+        let invalid = TemporalWindowSpec {
+            kernel,
+            stride,
+            dilation,
+            repeat,
+            ..spec
+        };
+        assert!(invalid.output_rows(rows).is_err(), "{invalid:?}, {rows}");
+    }
+}
+
+#[test]
 fn kernel_cache_is_explicit_and_inert_by_default() {
     use minifield_engine_api::KernelCacheConfig;
 
@@ -126,12 +206,22 @@ fn capability_identity_and_resource_contracts_reject_wrong_combinations() {
             "dtype is unsupported by backend"
         ))
     );
-    assert_eq!(
-        capabilities.validate(DType::F32, OperationKind::Linear, 1, 2, 8),
-        Err(ExecutorError::Unsupported(
-            "operation is unsupported by backend"
-        ))
-    );
+    for operation in [
+        OperationKind::Linear,
+        OperationKind::PreciseTemporal,
+        OperationKind::HarmonicSource,
+        OperationKind::CenteredSpectrum,
+        OperationKind::CenteredWaveform,
+        OperationKind::CopyF32Span,
+        OperationKind::PrefixMinRows,
+    ] {
+        assert_eq!(
+            capabilities.validate(DType::F32, operation, 1, 2, 8),
+            Err(ExecutorError::Unsupported(
+                "operation is unsupported by backend"
+            ))
+        );
+    }
 
     let report = ResourceReport {
         scratch_bytes: 8,

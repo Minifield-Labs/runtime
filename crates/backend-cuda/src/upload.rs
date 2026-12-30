@@ -145,6 +145,7 @@ impl CudaBackend {
             Bucket::Classified(AllocationClass::Weight).allocation_bytes(total_bytes)?;
         self.device.reject_trace()?;
         self.device.reap();
+        self.device.raw.require_allocation_context()?;
         let limits = self.device.limits;
         let (idle, pin_count) = {
             let pool = self.device.pool.borrow();
@@ -188,14 +189,15 @@ impl CudaBackend {
                 return Err(error);
             }
         };
-        let buffer = match self.allocate_uninit(shape, dtype, AllocationClass::Weight) {
-            Ok(buffer) => buffer,
-            Err(error) => {
-                first_pin.discard();
-                second_pin.discard();
-                return Err(error);
-            }
-        };
+        let buffer =
+            match self.allocate_after_reap(shape, dtype, AllocationClass::Weight, None, false) {
+                Ok(buffer) => buffer,
+                Err(error) => {
+                    first_pin.discard();
+                    second_pin.discard();
+                    return Err(error);
+                }
+            };
         Ok(Some(Box::new(CudaWeightUpload {
             device: Rc::clone(&self.device),
             active: Some(ActiveUpload {

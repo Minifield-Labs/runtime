@@ -1,13 +1,15 @@
-//! A lane owns one backend, including every loaded graph, cursor and outstanding
-//! completion on that device. Only owned commands and replies cross the thread.
+//! A lane owns one backend or an exclusive pair, including every loaded graph,
+//! cursor and outstanding completion. Only owned commands and replies cross threads.
 
 mod assets;
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+mod paired;
 #[cfg(test)]
 mod tests;
 
 use crate::{
-    api::{Action, DecodeReply, DecodeTurn, Event, Key, Outcome, Reply, Stats, Work},
-    wire::{self, Device, Fault},
+    api::{Action, DecodeReply, DecodeTurn, Event, Key, Outcome, PairStats, Reply, Stats, Work},
+    wire::{self, Device, Fault, LoadSource},
 };
 use minifield_backend_cpu::CpuBackend;
 use minifield_engine_api::{
@@ -15,8 +17,8 @@ use minifield_engine_api::{
     KernelCacheConfig, ResourceLimits,
 };
 use minifield_executor_core::session::{
-    BundleLoadTask, GenerateParams, MAX_DECODE_BATCH, ResidentModel, Session, SessionLimits,
-    SessionStep,
+    BundleLoadTask, GenerateParams, MAX_DECODE_BATCH, OutputKind, ResidentModel, Session,
+    SessionLimits, SessionStep,
 };
 use std::{
     cell::RefCell,
@@ -87,6 +89,7 @@ pub(crate) fn spawn(
     device: Device,
     owner: u64,
     bytes: u64,
+    continuation: Option<(Device, u64, u64)>,
     kernel_cache: Arc<KernelCacheConfig>,
     events: SyncSender<Event>,
 ) -> io::Result<(SyncSender<Work>, thread::JoinHandle<()>)> {
@@ -96,7 +99,8 @@ pub(crate) fn spawn(
         commands,
         events,
     };
-    let handle = thread::Builder::new().spawn(move || worker.run(owner, bytes, &kernel_cache))?;
+    let handle = thread::Builder::new()
+        .spawn(move || worker.run(owner, bytes, continuation, &kernel_cache))?;
     Ok((tx, handle))
 }
 
@@ -115,15 +119,35 @@ impl Drop for Worker {
     }
 }
 
+fn limits(bytes: u64) -> ResourceLimits {
+    ResourceLimits {
+        max_total_bytes: bytes,
+        max_allocation_bytes: bytes,
+        max_pending_operations: 4096,
+    }
+}
+
 impl Worker {
-    fn run(&self, owner: u64, bytes: u64, kernel_cache: &KernelCacheConfig) {
+    fn run(
+        &self,
+        owner: u64,
+        bytes: u64,
+        continuation: Option<(Device, u64, u64)>,
+        kernel_cache: &KernelCacheConfig,
+    ) {
         #[cfg(not(all(feature = "cuda", target_os = "linux")))]
         let _ = kernel_cache;
-        let limits = ResourceLimits {
-            max_total_bytes: bytes,
-            max_allocation_bytes: bytes,
-            max_pending_operations: 4096,
-        };
+        if let Some(member) = continuation {
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            return self
+                .serve(|| paired::initialize(self.device, owner, bytes, member, kernel_cache));
+            #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+            {
+                let _ = member;
+                return self.unsupported();
+            }
+        }
+        let limits = limits(bytes);
         if self.device == Device::Cpu {
             return self.serve(|| Ok(Lane::new(CpuBackend::new(owner, limits), bytes, None)));
         }
@@ -154,6 +178,10 @@ impl Worker {
                 Ok(Lane::new(backend, bytes, Some(adapter)))
             });
         }
+        self.unsupported();
+    }
+
+    fn unsupported(&self) {
         for work in &self.commands {
             if !self.reply(work.key, Err(Fault::Unsupported), Stats::default()) {
                 break;
@@ -168,13 +196,14 @@ impl Worker {
                 key,
                 result,
                 stats,
+                pair: None,
             }))
             .is_ok()
     }
 
-    fn serve<B: EncoderOps + DecodeBatchOps + 'static>(
+    fn serve<B: EncoderOps + DecodeBatchOps + 'static, D: Devices<B>>(
         &self,
-        initialize: impl Fn() -> Result<Lane<B>, ExecutorError>,
+        initialize: impl Fn() -> Result<Lane<B, D>, ExecutorError>,
     ) {
         let mut lane = None;
         for work in &self.commands {
@@ -207,34 +236,125 @@ struct Cursor<B: EncoderOps> {
     state: Session<B>,
 }
 
-struct Loading<B: EncoderOps> {
+struct Loading<T> {
     id: String,
-    task: BundleLoadTask<B>,
+    task: T,
 }
 
-struct Lane<B: EncoderOps> {
-    loading: HashMap<Key, Loading<B>>,
-    sessions: HashMap<u64, Cursor<B>>,
-    models: HashMap<String, Rc<ResidentModel<B>>>,
+// Keep the concrete loader and backend set together. A paired lane never
+// constructs a single-device loader, or vice versa.
+trait Devices<B: EncoderOps> {
+    type Load: InferenceCompletion<Output = ResidentModel<B>>;
+    const PAIRED: bool;
+
+    fn load(&self, source: &LoadSource) -> Result<Self::Load, Fault>;
+    fn pending_load(task: &Self::Load) -> Outcome;
+    fn poll_retired(&self) -> Result<(), ExecutorError>;
+    fn stats(&self) -> Result<(Stats, Option<Box<PairStats>>), ExecutorError>;
+    fn placement(
+        &self,
+        model: &ResidentModel<B>,
+    ) -> Result<Option<Box<wire::ModelPlacement>>, Fault>;
+}
+
+fn backend_stats(
+    backend: &impl InferenceOps,
+    adapter: Option<wire::Adapter>,
+    dispatches: Option<u64>,
+) -> Result<Stats, ExecutorError> {
+    let report = backend.resource_report();
+    Ok(Stats {
+        resident_bytes: report.total_owned_bytes()?,
+        peak_bytes: backend.peak_accounted_bytes()?,
+        adapter,
+        report,
+        dispatches,
+    })
+}
+
+struct Single<B> {
     backend: Rc<RefCell<B>>,
     bytes: u64,
     adapter: Option<wire::Adapter>,
 }
 
+impl<B: EncoderOps> Devices<B> for Single<B> {
+    type Load = BundleLoadTask<B>;
+    const PAIRED: bool = false;
+
+    fn load(&self, source: &LoadSource) -> Result<Self::Load, Fault> {
+        if source.placement.is_some() {
+            return Err(Fault::InvalidRequest);
+        }
+        let stream_weights = self.backend.borrow().supports_staged_upload();
+        let (input, options, kv) = assets::read(source, self.bytes, stream_weights)?;
+        let backend = Rc::clone(&self.backend);
+        Ok(match input {
+            assets::AssetInput::Bundle(source) => {
+                BundleLoadTask::new_with_kv_options(backend, source, options, kv)?
+            }
+            assets::AssetInput::SafeStream {
+                config,
+                declared_bytes,
+                stream,
+            } => BundleLoadTask::new_safetensors_stream(
+                backend,
+                config,
+                declared_bytes,
+                stream,
+                options,
+                kv,
+            )?,
+        })
+    }
+
+    fn pending_load(_: &Self::Load) -> Outcome {
+        Outcome::Pending
+    }
+
+    fn poll_retired(&self) -> Result<(), ExecutorError> {
+        self.backend.borrow().poll_retired_fences()
+    }
+
+    fn stats(&self) -> Result<(Stats, Option<Box<PairStats>>), ExecutorError> {
+        let stats = backend_stats(&*self.backend.borrow(), self.adapter, None)?;
+        Ok((stats, None))
+    }
+
+    fn placement(&self, _: &ResidentModel<B>) -> Result<Option<Box<wire::ModelPlacement>>, Fault> {
+        Ok(None)
+    }
+}
+
+struct Lane<B: EncoderOps, D: Devices<B> = Single<B>> {
+    loading: HashMap<Key, Loading<D::Load>>,
+    sessions: HashMap<u64, Cursor<B>>,
+    models: HashMap<String, Rc<ResidentModel<B>>>,
+    devices: D,
+}
+
 impl<B: EncoderOps + 'static> Lane<B> {
     fn new(backend: B, bytes: u64, adapter: Option<wire::Adapter>) -> Self {
+        Self::with_devices(Single {
+            backend: Rc::new(RefCell::new(backend)),
+            bytes,
+            adapter,
+        })
+    }
+}
+
+impl<B: EncoderOps, D: Devices<B>> Lane<B, D> {
+    fn with_devices(devices: D) -> Self {
         Self {
             loading: HashMap::new(),
             sessions: HashMap::new(),
             models: HashMap::new(),
-            backend: Rc::new(RefCell::new(backend)),
-            bytes,
-            adapter,
+            devices,
         }
     }
 
     fn poll_retired(&self) -> Result<(), ExecutorError> {
-        self.backend.borrow().poll_retired_fences()?;
+        self.devices.poll_retired()?;
         // Fences are lane-wide, but abandoned prefixes belong to the
         // originating graph, which may no longer have an open cursor.
         for model in self.models.values() {
@@ -242,29 +362,22 @@ impl<B: EncoderOps + 'static> Lane<B> {
         }
         Ok(())
     }
-
-    fn stats(&self) -> Result<(Stats, u32), ExecutorError> {
-        self.poll_retired()?;
-        let backend = self.backend.borrow();
-        let report = InferenceOps::resource_report(&*backend);
-        let stats = Stats {
-            resident_bytes: report.total_owned_bytes()?,
-            peak_bytes: InferenceOps::peak_accounted_bytes(&*backend)?,
-            adapter: self.adapter,
-        };
-        Ok((stats, report.pending_operations))
-    }
 }
 
-impl<B: EncoderOps + DecodeBatchOps + 'static> Lane<B> {
+impl<B: EncoderOps + DecodeBatchOps + 'static, D: Devices<B>> Lane<B, D> {
     fn execute_reply(&mut self, device: Device, work: Work) -> Result<Reply, ExecutorError> {
         // Retirement and accounting errors invalidate the lane, not just one row.
         self.poll_retired()?;
         let key = work.key;
         let mut result = self.execute(work);
-        let (stats, pending_operations) = self.stats()?;
+        self.poll_retired()?;
+        let (stats, pair) = self.devices.stats()?;
+        let pending = stats.report.pending_operations != 0
+            || pair
+                .as_ref()
+                .is_some_and(|p| p.continuation.report.pending_operations != 0);
         // Host-only quanta and CPU completions need no device retry deadline.
-        if pending_operations == 0 || device == Device::Cpu {
+        if !pending || device == Device::Cpu {
             match &mut result {
                 Ok(Outcome::Decode(rows)) => {
                     for row in rows {
@@ -282,6 +395,7 @@ impl<B: EncoderOps + DecodeBatchOps + 'static> Lane<B> {
             key,
             result,
             stats,
+            pair,
         })
     }
 
@@ -301,11 +415,14 @@ impl<B: EncoderOps + DecodeBatchOps + 'static> Lane<B> {
                 self.loading
                     .try_reserve(1)
                     .map_err(|_| Fault::ResourceLimit)?;
-                let task = self.load_task(&source)?;
+                let task = self.devices.load(&source)?;
                 self.loading.insert(key, Loading { id: model_id, task });
                 return self.poll_load(key);
             }
             Action::Poll if session == 0 => return self.poll_load(key),
+            // execute_reply polls both retirement queues and every resident
+            // before reporting the next idle ticket, without polling a cursor.
+            Action::Retire => return Ok(Outcome::Ack),
             Action::Unload(id) => {
                 let Entry::Occupied(entry) = self.models.entry(id) else {
                     return Err(Fault::NotFound);
@@ -353,15 +470,16 @@ impl<B: EncoderOps + DecodeBatchOps + 'static> Lane<B> {
             Action::Prefill(input) => {
                 let cursor = self.cursor(session)?;
                 cursor.state.prefill(input)?;
-                return cursor.poll();
+                return cursor.poll(D::PAIRED);
             }
             Action::Generate(params) => {
                 let cursor = self.cursor(session)?;
                 cursor.begin_generate(params)?;
-                return cursor.poll();
+                return cursor.poll(D::PAIRED);
             }
             Action::Decode(turns) => {
-                if !(2..=MAX_DECODE_BATCH).contains(&turns.len())
+                if D::PAIRED
+                    || !(2..=MAX_DECODE_BATCH).contains(&turns.len())
                     || (turns[0].key, turns[0].session) != (key, session)
                 {
                     return Err(Fault::InvalidRequest);
@@ -373,7 +491,7 @@ impl<B: EncoderOps + DecodeBatchOps + 'static> Lane<B> {
                     _ => Err(Fault::InvalidRequest),
                 };
             }
-            Action::Poll => return self.cursor(session)?.poll(),
+            Action::Poll => return self.cursor(session)?.poll(D::PAIRED),
         }
         Ok(Outcome::Ack)
     }
@@ -425,7 +543,7 @@ impl<B: EncoderOps + DecodeBatchOps + 'static> Lane<B> {
         let ready = |r: &DecodeReply| r.joined || matches!(r.result, Ok(Outcome::Backbone));
         if !ready(&replies[0]) || !replies[1..].iter().any(ready) {
             if replies[0].result.is_ok() {
-                replies[0].result = cursors[0].as_mut().ok_or(Fault::NotFound)?.poll();
+                replies[0].result = cursors[0].as_mut().ok_or(Fault::NotFound)?.poll(false);
             }
             return Ok(Outcome::Decode(replies));
         }
@@ -488,35 +606,13 @@ impl<B: EncoderOps + DecodeBatchOps + 'static> Lane<B> {
         self.sessions.get_mut(&id).ok_or(Fault::NotFound)
     }
 
-    fn load_task(&self, source: &wire::LoadSource) -> Result<BundleLoadTask<B>, Fault> {
-        let stream_weights = self.backend.borrow().supports_staged_upload();
-        let (input, options, kv) = assets::read(source, self.bytes, stream_weights)?;
-        let backend = Rc::clone(&self.backend);
-        Ok(match input {
-            assets::AssetInput::Bundle(source) => {
-                BundleLoadTask::new_with_kv_options(backend, source, options, kv)?
-            }
-            assets::AssetInput::SafeStream {
-                config,
-                declared_bytes,
-                stream,
-            } => BundleLoadTask::new_safetensors_stream(
-                backend,
-                config,
-                declared_bytes,
-                stream,
-                options,
-                kv,
-            )?,
-        })
-    }
-
     fn poll_load(&mut self, key: Key) -> Result<Outcome, Fault> {
         let Entry::Occupied(mut entry) = self.loading.entry(key) else {
             return Err(Fault::NotFound);
         };
-        let CompletionPoll::Ready(result) = entry.get_mut().task.poll_step() else {
-            return Ok(Outcome::Pending);
+        let task = &mut entry.get_mut().task;
+        let CompletionPoll::Ready(result) = task.poll_step() else {
+            return Ok(D::pending_load(task));
         };
         let id = entry.remove().id;
         let model = result?;
@@ -530,6 +626,7 @@ impl<B: EncoderOps + DecodeBatchOps + 'static> Lane<B> {
             max_tokens: caps.max_tokens,
             sample_rate: caps.sample_rate,
             resident_bytes: model.resident_bytes(),
+            placement: self.devices.placement(&model)?,
         };
         // Private until the coordinator has admitted the complete Inspect entry.
         // A rejected candidate is removed with an ordinary idle Unload.
@@ -538,15 +635,38 @@ impl<B: EncoderOps + DecodeBatchOps + 'static> Lane<B> {
     }
 }
 
+// One unit commits atomically, so its entire worst-case chunk must fit before
+// generation starts. Allow a comma and "-32768" for every signed sample.
+fn check_conditioned_pcm(samples: usize) -> Result<(), Fault> {
+    const ENVELOPE: usize = br#"{"pcm":[],"sample_rate":4294967295}"#.len();
+    samples
+        .checked_mul(7)
+        .and_then(|bytes| bytes.checked_add(ENVELOPE))
+        .filter(|&bytes| bytes <= wire::MAX_PAYLOAD)
+        .map(|_| ())
+        .ok_or(Fault::ResourceLimit)
+}
+
 impl<B: EncoderOps> Cursor<B> {
     fn begin_generate(&mut self, params: GenerateParams) -> Result<(), Fault> {
-        wire::check_scores(params.output, self.model.config())?;
+        if matches!(params.output, OutputKind::ConditionedPcm { .. }) {
+            let steps = u32::try_from(params.max_steps.ok_or(Fault::InvalidRequest)?)
+                .map_err(|_| Fault::InvalidRequest)?;
+            check_conditioned_pcm(self.state.conditioned_pcm_limit(steps)?)?;
+        } else {
+            wire::check_scores(params.output, self.model.config())?;
+        }
         self.state.generate(params)?;
         Ok(())
     }
 
-    fn poll(&mut self) -> Result<Outcome, Fault> {
+    fn poll(&mut self, paired: bool) -> Result<Outcome, Fault> {
         let poll = self.state.poll();
+        // An owner may hold the pair across a host-only handoff. Keep an
+        // actual waiter out of the zero-device-work immediate retry path.
+        if paired && matches!(poll, CompletionPoll::Pending) && self.state.waiting_for_stage() {
+            return Ok(Outcome::WaitingForStage);
+        }
         step_outcome(&self.state, poll)
     }
 }

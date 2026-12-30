@@ -5,9 +5,13 @@ use minifield_engine_api::{
     AllocationClass, CompletionPoll, Conv2dStride2Spec, DecodeAttentionOps, DecodeBatchOps,
     DecodeConvOps, DecodeDenseOps, DecodePackedOps, EncoderOps, EncoderSegments, ExecutorError,
     FenceRetirement, GatedShortConvSpec, GqaSpec, InferenceCompletion, InferenceOps,
-    PackedHeadSpec, ResourceLimits, RotarySpec, Shape, TokenIds, VerificationStatus,
+    PackedHeadSpec, RangedWeightOps, RelativeAttention, ResourceLimits, RotarySpec, Shape,
+    TemporalWindowSpec, TokenIds, VerificationStatus, WeightChunk,
 };
 use std::rc::Rc;
+
+mod centered_spectrum;
+mod continuous_source;
 
 fn limits() -> ResourceLimits {
     ResourceLimits {
@@ -15,6 +19,96 @@ fn limits() -> ResourceLimits {
         max_total_bytes: 4096,
         max_pending_operations: 2,
     }
+}
+
+#[test]
+fn ranged_weight_publishes_immutable_storage() -> minifield_engine_api::Result<()> {
+    use minifield_engine_api::{BufferAccess, DType};
+
+    let mut cpu = CpuBackend::new(1, limits());
+    let shape = Shape::new(&[1, 128])?;
+    let mut dense = cpu.begin_weight(shape, DType::F32)?;
+    let mut codes = cpu.begin_weight(Shape::new(&[1, 32])?, DType::U8)?;
+    let append = |writer: &mut _, offset, chunk: WeightChunk<'_>| {
+        let mut fence = cpu.append_weight(writer, offset, chunk)?;
+        assert_eq!(fence.poll_step(), CompletionPoll::Ready(Ok(())));
+        Ok::<_, ExecutorError>(())
+    };
+    append(&mut dense, 0, WeightChunk::F32(&[2.0; 127]))?;
+    append(&mut dense, 508, WeightChunk::F32(&[-1.0]))?;
+    append(&mut codes, 0, WeightChunk::U8(&[0; 31]))?;
+    append(&mut codes, 31, WeightChunk::U8(&[0xaa]))?;
+    let mut weight = cpu.finish_weight(dense)?;
+    let codes = cpu.finish_weight(codes)?;
+    assert_eq!(cpu.peak_accounted_bytes(), 544);
+    assert_eq!(weight.descriptor().access, BufferAccess::ReadOnly);
+    assert_eq!(codes.descriptor().access, BufferAccess::ReadOnly);
+    let scales = cpu.upload_f32(Shape::new(&[1, 1])?, &[0.5])?;
+    let mut out = cpu.allocate_f32(shape)?;
+    let gather = |dst: &mut _| cpu.packed_gather_rows(dst, &codes, &scales, TokenIds::Host(&[0]));
+    assert!(gather(&mut weight).is_err());
+    cpu.copy(&mut out, &weight)?;
+    assert_close(&out.as_slice()[126..], &[2.0, -1.0], 0.0);
+    gather(&mut out)?;
+    assert_close(&out.as_slice()[123..], &[-0.5, 0.5, 0.5, 0.5, 0.5], 0.0);
+    Ok(())
+}
+
+#[test]
+fn ranged_weight_rejects_failed_or_unconfirmed_writes() -> minifield_engine_api::Result<()> {
+    use minifield_engine_api::DType;
+
+    let mut cpu = CpuBackend::new(1, limits());
+    let other = CpuBackend::new(1, limits());
+    let shape = Shape::new(&[2])?;
+    let valid = WeightChunk::F32(&[1.0]);
+    assert!(cpu.begin_weight(Shape::new(&[0])?, DType::F32).is_err());
+    assert!(cpu.begin_weight(shape, DType::F16).is_err());
+    let mut partial = cpu.begin_weight(shape, DType::F32)?;
+    let mut first = cpu.append_weight(&mut partial, 0, valid)?;
+    assert_eq!(first.poll_step(), CompletionPoll::Ready(Ok(())));
+    assert!(cpu.finish_weight(partial).is_err());
+    for (offset, chunk) in [
+        (0, valid),
+        (5, valid),
+        (8, valid),
+        (4, WeightChunk::U8(&[1])),
+        (4, WeightChunk::F32(&[])),
+        (4, WeightChunk::F32(&[f32::INFINITY])),
+        (4, WeightChunk::F32(&[1.0, 2.0])),
+    ] {
+        let mut writer = cpu.begin_weight(shape, DType::F32)?;
+        let mut first = cpu.append_weight(&mut writer, 0, valid)?;
+        assert_eq!(first.poll_step(), CompletionPoll::Ready(Ok(())));
+        assert!(cpu.append_weight(&mut writer, offset, chunk).is_err());
+        assert!(cpu.append_weight(&mut writer, 4, valid).is_err());
+        assert!(cpu.finish_weight(writer).is_err());
+    }
+    let mut writer = cpu.begin_weight(shape, DType::U8)?;
+    let bytes = WeightChunk::U8(&[1, 2]);
+    assert!(matches!(
+        other.append_weight(&mut writer, 0, bytes),
+        Err(ExecutorError::WrongBackend)
+    ));
+    drop(writer);
+    let mut writer = cpu.begin_weight(shape, DType::U8)?;
+    let mut fence = cpu.append_weight(&mut writer, 0, bytes)?;
+    fence.cancel()?;
+    assert_eq!(
+        fence.poll_step(),
+        CompletionPoll::Ready(Err(ExecutorError::Cancelled))
+    );
+    assert!(cpu.finish_weight(writer).is_err());
+    let mut writer = cpu.begin_weight(shape, DType::U8)?;
+    let mut fence = cpu.append_weight(&mut writer, 0, bytes)?;
+    assert_eq!(fence.poll_step(), CompletionPoll::Ready(Ok(())));
+    cpu.advance_generation()?;
+    assert!(matches!(
+        cpu.finish_weight(writer),
+        Err(ExecutorError::StaleBuffer)
+    ));
+    assert_eq!(cpu.resource_report().total_owned_bytes()?, 0);
+    Ok(())
 }
 
 #[test]
@@ -392,6 +486,795 @@ fn assert_close(got: &[f32], want: &[f32], tol: f32) {
             "index {index}: got {a}, want {b}, tol {tol}"
         );
     }
+}
+
+fn shifted_reference(input: &RelativeAttention<'_, super::CpuBuffer>, offset: usize) -> Vec<f32> {
+    let rows = input.query.len() / 6;
+    let memory = input.key.len() / 6;
+    let mut result = vec![0.; input.query.len()];
+    for base in [0, 3] {
+        let dot = |i: usize, bias: &[f32], row: &[f32]| {
+            (base..base + 3)
+                .map(|c| (input.query.as_slice()[6 * i + c] + bias[c]) * row[c])
+                .sum::<f32>()
+        };
+        let mut padded = Vec::new();
+        for i in 0..rows {
+            padded.push(0.);
+            for pos in input.positions.as_slice().chunks_exact(6) {
+                padded.push(dot(i, input.position_bias.as_slice(), pos));
+            }
+        }
+        // Reshape to [2*memory, rows], discard the first row, then reshape back.
+        let shifted = padded[rows..].chunks_exact(2 * memory - 1);
+        for (i, relative) in shifted.enumerate() {
+            let mut scores: Vec<_> = input
+                .key
+                .as_slice()
+                .chunks_exact(6)
+                .zip(&relative[offset..])
+                .map(|(key, p)| (dot(i, input.content_bias.as_slice(), key) + p) / 3_f32.sqrt())
+                .collect();
+            let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            for score in &mut scores {
+                *score = (*score - max).exp();
+            }
+            let total = scores.iter().sum::<f32>();
+            for (score, value) in scores.iter().zip(input.value.as_slice().chunks_exact(6)) {
+                for c in base..base + 3 {
+                    result[i * 6 + c] += score / total * value[c];
+                }
+            }
+        }
+    }
+    result
+}
+
+#[test]
+fn relative_chunk_shift_and_full_visibility() -> minifield_engine_api::Result<()> {
+    use minifield_engine_api::OperationKind;
+
+    let mut cpu = CpuBackend::new(
+        7,
+        ResourceLimits {
+            max_total_bytes: 8192,
+            ..limits()
+        },
+    );
+    assert!(
+        cpu.capabilities()
+            .operations
+            .contains(OperationKind::RelativeAttention)
+    );
+    for (rows, memory) in [(1_u16, 5_u16), (3, 3), (3, 73)] {
+        let mut matrix = |count: u16, step: f32| {
+            let values: Vec<_> = (1..=count * 6)
+                .map(|n| (f32::from(n) * step).sin())
+                .collect();
+            cpu.upload_f32(Shape::new(&[u64::from(count), 6])?, &values)
+        };
+        let query = matrix(rows, 0.3)?;
+        let key = matrix(memory, 0.7)?;
+        let value = matrix(memory, 0.17)?;
+        let positions = matrix(2 * memory - 1, 0.17)?;
+        let bias = Shape::new(&[2, 3])?;
+        let content_bias = cpu.upload_f32(bias, &[1., -1., 2., 0.1, 0.5, -0.2])?;
+        let position_bias = cpu.upload_f32(bias, &[0.5, 2., -1., -1., 1., 0.5])?;
+        let input = RelativeAttention {
+            query: &query,
+            key: &key,
+            value: &value,
+            positions: &positions,
+            content_bias: &content_bias,
+            position_bias: &position_bias,
+        };
+        let expected = shifted_reference(&input, 0);
+        if memory > rows {
+            // Centering at memory - 1 instead of rows - 1 must be observable.
+            let wrong = shifted_reference(&input, usize::from(memory - rows));
+            assert!(
+                wrong
+                    .iter()
+                    .zip(&expected)
+                    .any(|(a, b)| (a - b).abs() > 0.01)
+            );
+        }
+        let mut out = cpu.allocate_f32(query.descriptor().layout.shape())?;
+        cpu.relative_attention(&mut out, input)?;
+        assert_close(out.as_slice(), &expected, 2e-6);
+    }
+    Ok(())
+}
+
+#[test]
+fn relative_chunk_rejects_before_publication() -> minifield_engine_api::Result<()> {
+    use minifield_engine_api::DType;
+
+    let mut cpu = CpuBackend::new(7, limits());
+    let shape = Shape::new(&[2, 1])?;
+    let table = Shape::new(&[3, 1])?;
+    let stale = cpu.allocate_f32(table)?;
+    cpu.advance_generation()?;
+    let foreign = CpuBackend::new(7, limits()).allocate_f32(table)?;
+    let oversized = cpu.allocate_f32(Shape::new(&[4, 1])?)?;
+    let transposed = cpu.allocate_f32(Shape::new(&[1, 3])?)?;
+    let empty = cpu.allocate_f32(Shape::new(&[0, 1])?)?;
+    let positions = cpu.allocate_f32(table)?;
+    let bias = cpu.allocate_f32(Shape::new(&[1, 1])?)?;
+    let query = cpu.upload_f32(shape, &[0., f32::MAX])?;
+    let key = cpu.upload_f32(shape, &[0., -2.])?;
+    let mut out = cpu.upload_f32(shape, &[9., 8.])?;
+    let mut writer = cpu.begin_weight(shape, DType::F32)?;
+    let mut fence = cpu.append_weight(&mut writer, 0, WeightChunk::F32(&[5., 6.]))?;
+    assert_eq!(fence.poll_step(), CompletionPoll::Ready(Ok(())));
+    let mut weight = cpu.finish_weight(writer)?;
+    let run = |dst: &mut _, positions: &_| {
+        cpu.relative_attention(
+            dst,
+            RelativeAttention {
+                query: &query,
+                key: &key,
+                value: &key,
+                positions,
+                content_bias: &bias,
+                position_bias: &bias,
+            },
+        )
+    };
+    assert_eq!(run(&mut out, &foreign), Err(ExecutorError::WrongBackend));
+    assert_eq!(run(&mut out, &stale), Err(ExecutorError::StaleBuffer));
+    for bad in [&oversized, &transposed, &empty] {
+        assert!(matches!(
+            run(&mut out, bad),
+            Err(ExecutorError::InvalidShape(_))
+        ));
+    }
+    assert!(matches!(
+        run(&mut weight, &positions),
+        Err(ExecutorError::InvalidArgument(_))
+    ));
+    // The first row is finite. A later negative overflow must not be masked by softmax.
+    assert_eq!(
+        run(&mut out, &positions),
+        Err(ExecutorError::BackendFailure(
+            "relative attention score is non-finite"
+        ))
+    );
+    assert_close(out.as_slice(), &[9., 8.], 0.);
+    assert_close(weight.as_slice(), &[5., 6.], 0.);
+    Ok(())
+}
+
+const WINDOWS: TemporalWindowSpec = TemporalWindowSpec {
+    kernel: 3,
+    stride: 1,
+    dilation: 1,
+    repeat: 1,
+    pad_left: 1,
+    pad_right: 1,
+};
+
+#[test]
+fn temporal_rows_project_activate_and_pool() -> minifield_engine_api::Result<()> {
+    use minifield_engine_api::OperationKind;
+
+    let mut cpu = CpuBackend::new(7, limits());
+    for op in [
+        OperationKind::TemporalWindows,
+        OperationKind::Relu,
+        OperationKind::MeanPoolRows,
+    ] {
+        assert!(cpu.capabilities().operations.contains(op));
+    }
+    let input = cpu.upload_f32(Shape::new(&[3, 2])?, &[1., -2., -3., 4., 5., 6.])?;
+    let filter = cpu.upload_f32(Shape::new(&[1, 6])?, &[1., 2., 3., 4., 5., -1.])?;
+    let mut windows = cpu.allocate_f32(Shape::new(&[3, 6])?)?;
+    let mut scores = cpu.allocate_f32(Shape::new(&[3, 1])?)?;
+    let mut active = cpu.allocate_f32(Shape::new(&[3, 1])?)?;
+    let mut pooled = cpu.allocate_f32(Shape::new(&[1, 1])?)?;
+    let peak = cpu.peak_accounted_bytes();
+    cpu.temporal_windows(&mut windows, &input, WINDOWS, 0)?;
+    cpu.linear(&mut scores, &windows, &filter)?;
+    assert_close(scores.as_slice(), &[-24., 23., 44.], 0.);
+    cpu.relu(&mut active, &scores)?;
+    assert_close(active.as_slice(), &[0., 23., 44.], 0.);
+    cpu.mean_pool_rows(&mut pooled, &active, 2)?;
+    assert_close(pooled.as_slice(), &[11.5], 0.);
+    assert_eq!(cpu.peak_accounted_bytes(), peak);
+    assert_eq!(cpu.resource_report().pending_operations, 0);
+
+    let mut even = cpu.upload_f32(Shape::new(&[4, 2])?, &[1., 2., 3., 4., -5., -6., 7., 8.])?;
+    let rate = TemporalWindowSpec {
+        repeat: 3,
+        dilation: 2,
+        stride: 2,
+        pad_right: 2,
+        ..WINDOWS
+    };
+    cpu.temporal_windows(&mut windows, &even, rate, 3)?;
+    assert_close(
+        windows.as_slice(),
+        &[
+            3., 4., -5., -6., 7., 8., -5., -6., 7., 8., 7., 8., 7., 8., 7., 8., 0., 0.,
+        ],
+        0.,
+    );
+    even.values
+        .copy_from_slice(&[1e20, 1., 1., 2., -1e20, 4., f32::NAN, f32::INFINITY]);
+    let mut pair = cpu.allocate_f32(Shape::new(&[1, 2])?)?;
+    cpu.mean_pool_rows(&mut pair, &even, 3)?;
+    assert_close(pair.as_slice(), &[0., 7. / 3.], 0.);
+    let mut rectified = cpu.allocate_f32(Shape::new(&[4, 2])?)?;
+    cpu.relu(&mut rectified, &even)?;
+    assert!(rectified.as_slice()[6].is_nan());
+    assert_eq!(rectified.as_slice()[7].to_bits(), f32::INFINITY.to_bits());
+    Ok(())
+}
+
+#[test]
+fn temporal_rows_preflight_preserves_destination() -> minifield_engine_api::Result<()> {
+    let mut cpu = CpuBackend::new(7, limits());
+    let shape = Shape::new(&[2, 2])?;
+    let stale = cpu.allocate_f32(shape)?;
+    cpu.advance_generation()?;
+    let mut input = cpu.upload_f32(shape, &[-1., 2., 3., -4.])?;
+    let mut out = cpu.upload_f32(shape, &[9.; 4])?;
+    let foreign = CpuBackend::new(7, limits()).allocate_f32(shape)?;
+    let bytes = cpu.allocate_u8_classified(shape, AllocationClass::Scratch)?;
+    let mut empty = cpu.allocate_f32(Shape::new(&[0, 2])?)?;
+    let unit = TemporalWindowSpec {
+        kernel: 1,
+        pad_left: 0,
+        pad_right: 0,
+        ..WINDOWS
+    };
+    let peak = cpu.peak_accounted_bytes();
+    for spec in [
+        WINDOWS,
+        TemporalWindowSpec { stride: 0, ..unit },
+        TemporalWindowSpec { kernel: 3, ..unit },
+        TemporalWindowSpec {
+            repeat: u64::MAX,
+            ..unit
+        },
+    ] {
+        assert!(cpu.temporal_windows(&mut out, &input, spec, 0).is_err());
+    }
+    for offset in [1, u64::MAX] {
+        assert!(
+            cpu.temporal_windows(&mut out, &input, unit, offset)
+                .is_err()
+        );
+    }
+    for width in [0, 2, 3] {
+        assert!(cpu.mean_pool_rows(&mut out, &input, width).is_err());
+    }
+    assert!(cpu.temporal_windows(&mut empty, &input, unit, 0).is_err());
+    assert!(cpu.mean_pool_rows(&mut out, &foreign, 1).is_err());
+    assert!(cpu.relu(&mut out, &stale).is_err());
+    assert!(cpu.relu(&mut out, &bytes).is_err());
+    out.descriptor.access = minifield_engine_api::BufferAccess::ReadOnly;
+    assert!(cpu.relu(&mut out, &input).is_err());
+    out.descriptor.access = minifield_engine_api::BufferAccess::ReadWrite;
+    let allocation = input.descriptor.allocation;
+    input.descriptor.allocation = out.descriptor.allocation;
+    assert!(cpu.temporal_windows(&mut out, &input, unit, 0).is_err());
+    assert!(cpu.mean_pool_rows(&mut out, &input, 1).is_err());
+    assert!(cpu.relu(&mut out, &input).is_err());
+    input.descriptor.allocation = allocation;
+    cpu.request_cancel();
+    assert_eq!(cpu.relu(&mut out, &input), Err(ExecutorError::Cancelled));
+    cpu.clear_cancel();
+    assert_close(out.as_slice(), &[9.; 4], 0.);
+    assert_eq!(cpu.peak_accounted_bytes(), peak);
+    cpu.relu(&mut out, &input)?;
+    assert_close(out.as_slice(), &[0., 2., 3., 0.], 0.);
+    Ok(())
+}
+
+#[test]
+fn signal_spans_extract_and_reshape() -> minifield_engine_api::Result<()> {
+    use minifield_engine_api::{OperationKind, RowModulation};
+
+    let mut cpu = CpuBackend::new(7, limits());
+    let ops = cpu.capabilities().operations;
+    assert!(ops.contains(OperationKind::CopyF32Span));
+    let mut packed = cpu.upload_f32(Shape::new(&[1, 6])?, &[9., 8., 4., -2., 3., 1.])?;
+    let mut shift = cpu.allocate_f32(Shape::new(&[2])?)?;
+    let mut scale = cpu.allocate_f32(Shape::new(&[2])?)?;
+    let shape = Shape::new(&[2, 2])?;
+    let input = cpu.upload_f32(shape, &[-3., 3., 3., -3.])?;
+    let mut out = cpu.allocate_f32(shape)?;
+    let mut heads = cpu.allocate_f32(Shape::new(&[2, 1, 2])?)?;
+    let mut lanes = cpu.allocate_f32(Shape::new(&[1, 2, 1, 2])?)?;
+    let peak = cpu.peak_accounted_bytes();
+    cpu.copy_f32_span(&mut shift, &packed, 2, 2)?;
+    cpu.copy_f32_span(&mut scale, &packed, 4, 2)?;
+    cpu.modulate_rows(
+        &mut out,
+        &input,
+        RowModulation::Normalize {
+            shift: &shift,
+            scale: &scale,
+            epsilon: 7.,
+        },
+    )?;
+    assert_close(out.as_slice(), &[1., -0.5, 7., -3.5], 0.);
+    let bits = [
+        -0.,
+        f32::from_bits(0x7fc0_0012),
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    packed.values[1..5].copy_from_slice(&bits);
+    cpu.copy_f32_span(&mut heads, &packed, 1, 4)?;
+    cpu.copy_f32_span(&mut lanes, &heads, 0, 4)?;
+    cpu.copy_f32_span(&mut out, &lanes, 0, 4)?;
+    for (&got, expected) in out.as_slice().iter().zip(bits) {
+        assert_eq!(got.to_bits(), expected.to_bits());
+    }
+    assert_eq!(cpu.peak_accounted_bytes(), peak);
+    Ok(())
+}
+
+#[test]
+fn signal_spans_column_minima() -> minifield_engine_api::Result<()> {
+    use minifield_engine_api::OperationKind;
+
+    let mut cpu = CpuBackend::new(7, limits());
+    let ops = cpu.capabilities().operations;
+    assert!(ops.contains(OperationKind::PrefixMinRows));
+    let shape = Shape::new(&[4, 3])?;
+    let data = [4., 3., 0., -2., 2., 5., 7., 8., -0., 1., -6., 2.];
+    let input = cpu.upload_f32(shape, &data)?;
+    let mut out = cpu.allocate_f32(shape)?;
+    let peak = cpu.peak_accounted_bytes();
+    for rows in [1_u8, 2, 4] {
+        cpu.prefix_min_rows(&mut out, &input, u64::from(rows))?;
+        let mut expected = data;
+        for row in expected.chunks_exact_mut(3).take(usize::from(rows)) {
+            row.copy_from_slice(&[-2., -6., 0.]);
+        }
+        for (&got, want) in out.as_slice().iter().zip(expected) {
+            assert_eq!(got.to_bits(), want.to_bits());
+        }
+    }
+    assert_close(input.as_slice(), &data, 0.);
+    assert_eq!(cpu.peak_accounted_bytes(), peak);
+    Ok(())
+}
+
+#[test]
+fn signal_spans_reject_before_writing() -> minifield_engine_api::Result<()> {
+    use minifield_engine_api::BufferAccess;
+
+    let mut cpu = CpuBackend::new(7, limits());
+    let shape = Shape::new(&[2, 2])?;
+    let stale = cpu.allocate_f32(shape)?;
+    cpu.advance_generation()?;
+    let mut input = cpu.upload_f32(shape, &[1., 2., 3., 4.])?;
+    let mut out = cpu.upload_f32(shape, &[9.; 4])?;
+    let foreign = CpuBackend::new(7, limits()).allocate_f32(shape)?;
+    let bytes = cpu.allocate_u8_classified(shape, AllocationClass::Scratch)?;
+    for src in [&foreign, &stale, &bytes] {
+        assert!(cpu.copy_f32_span(&mut out, src, 0, 4).is_err());
+        assert!(cpu.prefix_min_rows(&mut out, src, 1).is_err());
+    }
+    for (offset, len) in [(0, 0), (0, 3), (1, 4), (u64::MAX, 4), (1, u64::MAX)] {
+        assert!(cpu.copy_f32_span(&mut out, &input, offset, len).is_err());
+    }
+    let mut scalar = cpu.allocate_f32(Shape::new(&[])?)?;
+    assert!(cpu.copy_f32_span(&mut scalar, &input, 0, 1).is_err());
+    let flat = cpu.allocate_f32(Shape::new(&[4])?)?;
+    assert!(cpu.prefix_min_rows(&mut out, &flat, 1).is_err());
+    for rows in [0, 3, u64::MAX] {
+        assert!(cpu.prefix_min_rows(&mut out, &input, rows).is_err());
+    }
+    for (i, fault) in [(0, f32::NAN), (3, f32::INFINITY), (1, f32::NEG_INFINITY)] {
+        let saved = input.values[i];
+        input.values[i] = fault;
+        assert!(cpu.prefix_min_rows(&mut out, &input, 1).is_err());
+        input.values[i] = saved;
+    }
+    out.descriptor.access = BufferAccess::ReadOnly;
+    assert!(cpu.copy_f32_span(&mut out, &input, 0, 4).is_err());
+    assert!(cpu.prefix_min_rows(&mut out, &input, 1).is_err());
+    out.descriptor.access = BufferAccess::ReadWrite;
+    let allocation = input.descriptor.allocation;
+    input.descriptor.allocation = out.descriptor.allocation;
+    assert!(cpu.copy_f32_span(&mut out, &input, 0, 4).is_err());
+    assert!(cpu.prefix_min_rows(&mut out, &input, 1).is_err());
+    input.descriptor.allocation = allocation;
+    cpu.request_cancel();
+    assert!(cpu.copy_f32_span(&mut out, &input, 0, 4).is_err());
+    assert!(cpu.prefix_min_rows(&mut out, &input, 1).is_err());
+    assert_close(out.as_slice(), &[9.; 4], 0.);
+    Ok(())
+}
+
+#[test]
+fn signal_rows_activations_and_reductions() -> minifield_engine_api::Result<()> {
+    use minifield_engine_api::{OperationKind, RowModulation, SignalActivation};
+
+    let mut cpu = CpuBackend::new(7, limits());
+    for op in [
+        OperationKind::SignalRows,
+        OperationKind::NormalizeRows,
+        OperationKind::ModulateRows,
+    ] {
+        assert!(cpu.capabilities().operations.contains(op));
+    }
+    let shape = Shape::new(&[2, 3])?;
+    let channels = Shape::new(&[3])?;
+    let input = cpu.upload_f32(shape, &[-100., -1., 0., 100., 1., 2.])?;
+    let alpha = cpu.upload_f32(channels, &[0., -1., 1.])?;
+    let mut out = cpu.allocate_f32(shape)?;
+    for (activation, expected) in [
+        (
+            SignalActivation::LeakyRelu {
+                negative_slope: 0.25,
+            },
+            [-25., -0.25, 0., 100., 1., 2.],
+        ),
+        (
+            SignalActivation::Mish,
+            [0., -0.303_401_5, 0., 100., 0.865_098_4, 1.943_959],
+        ),
+        (
+            SignalActivation::GeluTanh,
+            [0., -0.158_808, 0., 100., 0.841_192, 1.954_598],
+        ),
+        (
+            SignalActivation::Snake {
+                alpha: &alpha,
+                epsilon: 0.5,
+            },
+            [-100., -2.416_147, 0., 100., -0.416_146_8, 2.551_215],
+        ),
+    ] {
+        cpu.signal_rows(&mut out, &input, activation)?;
+        assert_close(out.as_slice(), &expected, 1e-6);
+    }
+
+    let large = f32::MAX;
+    let rows = Shape::new(&[4, 2])?;
+    let vectors = cpu.upload_f32(rows, &[0., 0., 0., -0.25, 3., 4., large, -large])?;
+    let mut unit = cpu.allocate_f32(rows)?;
+    cpu.normalize_rows(&mut unit, &vectors, 0.5)?;
+    let h = std::f32::consts::FRAC_1_SQRT_2;
+    assert_close(unit.as_slice(), &[0., 0., 0., -0.5, 0.6, 0.8, h, -h], 1e-6);
+
+    let features = cpu.upload_f32(shape, &[1., 2., 3., large, large, large])?;
+    let scale = cpu.upload_f32(channels, &[-2., 1., 2.])?;
+    let shift = cpu.upload_f32(channels, &[2., 3., -4.])?;
+    let skip = cpu.upload_f32(shape, &[1., 2., 3., 4., 5., 6.])?;
+    let mut result = cpu.allocate_f32(shape)?;
+    let peak = cpu.peak_accounted_bytes();
+    cpu.modulate_rows(
+        &mut out,
+        &features,
+        RowModulation::Normalize {
+            shift: &shift,
+            scale: &scale,
+            epsilon: 1. / 3.,
+        },
+    )?;
+    assert_close(out.as_slice(), &[3., 3., -1., 2., 3., -4.], 1e-6);
+    cpu.modulate_rows(
+        &mut result,
+        &out,
+        RowModulation::Residual {
+            skip: &skip,
+            gate: &scale,
+        },
+    )?;
+    assert_close(result.as_slice(), &[-5., 5., 1., 0., 8., -2.], 1e-6);
+    assert_eq!(cpu.peak_accounted_bytes(), peak);
+    Ok(())
+}
+
+#[test]
+fn signal_rows_reject_before_writing() -> minifield_engine_api::Result<()> {
+    use minifield_engine_api::{DType, RowModulation, SignalActivation};
+
+    let mut cpu = CpuBackend::new(7, limits());
+    let shape = Shape::new(&[1, 3])?;
+    let channels = Shape::new(&[3])?;
+    let stale = cpu.allocate_f32(channels)?;
+    cpu.advance_generation()?;
+    let mut writer = cpu.begin_weight(shape, DType::F32)?;
+    let mut fence = cpu.append_weight(&mut writer, 0, WeightChunk::F32(&[1., -2., 3.]))?;
+    assert_eq!(fence.poll_step(), CompletionPoll::Ready(Ok(())));
+    let mut weight = cpu.finish_weight(writer)?;
+    let mut out = cpu.upload_f32(shape, &[9.; 3])?;
+    let empty = Shape::new(&[0, 3])?;
+    let mut dst = cpu.allocate_f32(empty)?;
+    let src = cpu.allocate_f32(empty)?;
+    assert!(cpu.normalize_rows(&mut dst, &src, 1.).is_err());
+    assert!(cpu.normalize_rows(&mut weight, &out, 1.).is_err());
+    assert!(
+        cpu.normalize_rows(&mut out, &weight, f32::INFINITY)
+            .is_err()
+    );
+    let wrong = cpu.allocate_f32(Shape::new(&[2])?)?;
+    let foreign = CpuBackend::new(7, limits()).allocate_f32(channels)?;
+    for alpha in [&stale, &wrong, &foreign, &weight] {
+        let activation = SignalActivation::Snake {
+            alpha,
+            epsilon: 0.5,
+        };
+        assert!(cpu.signal_rows(&mut out, &weight, activation).is_err());
+    }
+    let slope = SignalActivation::LeakyRelu {
+        negative_slope: f32::NAN,
+    };
+    assert!(cpu.signal_rows(&mut out, &weight, slope).is_err());
+    let mode = RowModulation::Residual {
+        skip: &weight,
+        gate: &stale,
+    };
+    assert!(cpu.modulate_rows(&mut out, &weight, mode).is_err());
+    assert_close(out.as_slice(), &[9.; 3], 0.);
+    cpu.signal_rows(&mut out, &weight, SignalActivation::Mish)?;
+    assert_close(weight.as_slice(), &[1., -2., 3.], 0.);
+    Ok(())
+}
+
+#[test]
+fn routed_rows() -> minifield_engine_api::Result<()> {
+    use minifield_engine_api::{BankRef, IndexedRows, RouterSpec, Routes, RoutesMut};
+
+    let mut cpu = CpuBackend::new(7, limits());
+    let spec = RouterSpec::new(3, 2, 1)?;
+    let mut logits = cpu.upload_f32(
+        Shape::new(&[2, 3])?,
+        &[-0., 0., 2_f32.ln(), -f32::MAX, f32::MAX, f32::MAX],
+    )?;
+    let pair = Shape::new(&[2, 2])?;
+    let mut ids = cpu.allocate_f32(pair)?;
+    let mut probs = cpu.allocate_f32(pair)?;
+    let mut fault = cpu.allocate_f32(Shape::new(&[1])?)?;
+    let x = cpu.upload_f32(pair, &[1., 2., 3., 4.])?;
+    let up = cpu.upload_f32(Shape::new(&[3, 2])?, &[1., 0., 0., 1., 1., 1.])?;
+    let down = cpu.upload_f32(Shape::new(&[6, 1])?, &[1., 2., 3., 4., 5., 6.])?;
+    let mut hidden = cpu.allocate_f32(Shape::new(&[4, 1])?)?;
+    let mut values = cpu.allocate_f32(Shape::new(&[4, 2])?)?;
+    let mut out = cpu.allocate_f32(pair)?;
+    let select = |ids: &mut _, probs: &mut _, fault: &mut _, logits: &_| {
+        cpu.softmax_topk(RoutesMut { ids, probs, fault }, logits, spec)
+    };
+    let expand = |hidden: &mut _, ids: &_, fault: &mut _| {
+        cpu.indexed_linear(
+            hidden,
+            &x,
+            Routes { ids, fault },
+            BankRef::Dense(&up),
+            IndexedRows::Broadcast,
+            spec,
+        )
+    };
+    select(&mut ids, &mut probs, &mut fault, &logits)?;
+    assert_close(ids.as_slice(), &[0., 2., 1., 2.], 0.);
+    assert_close(probs.as_slice(), &[1. / 3., 2. / 3., 0.5, 0.5], 1e-6);
+    expand(&mut hidden, &ids, &mut fault)?;
+    assert_close(hidden.as_slice(), &[1., 3., 4., 7.], 0.);
+    cpu.indexed_linear(
+        &mut values,
+        &hidden,
+        Routes {
+            ids: &ids,
+            fault: &mut fault,
+        },
+        BankRef::Dense(&down),
+        IndexedRows::PerRoute,
+        spec,
+    )?;
+    cpu.weighted_rows(&mut out, &values, &probs, &mut fault)?;
+    assert_close(out.as_slice(), &[31. / 3., 38. / 3., 23.5, 29.], 2e-6);
+    assert_close(fault.as_slice(), &[0.], 0.);
+
+    ids.values[0] = 1.5;
+    expand(&mut hidden, &ids, &mut fault)?;
+    assert!(hidden.as_slice()[0].is_nan());
+    assert_close(fault.as_slice(), &[1.], 0.);
+    logits.values[0] = f32::INFINITY;
+    select(&mut ids, &mut probs, &mut fault, &logits)?;
+    assert!(ids.as_slice()[0].is_nan());
+    logits.values[0] = 0.;
+    select(&mut ids, &mut probs, &mut fault, &logits)?;
+    assert_close(ids.as_slice(), &[0., 2., 1., 2.], 0.);
+    assert_close(fault.as_slice(), &[1.], 0.);
+
+    // The small terms change the denominator enough to tie the first
+    // three probabilities. Serial summation would instead choose ID 1.
+    let mut cutoff = [-16.; 15];
+    cutoff[..3].copy_from_slice(&[-f32::EPSILON / 2., 0., 0.]);
+    let logits = cpu.upload_f32(Shape::new(&[1, 15])?, &cutoff)?;
+    let single = Shape::new(&[1, 1])?;
+    let mut ids = cpu.allocate_f32(single)?;
+    let mut probs = cpu.allocate_f32(single)?;
+    let mut fault = cpu.allocate_f32(Shape::new(&[1])?)?;
+    cpu.softmax_topk(
+        RoutesMut {
+            ids: &mut ids,
+            probs: &mut probs,
+            fault: &mut fault,
+        },
+        &logits,
+        RouterSpec::new(15, 1, 1)?,
+    )?;
+    assert_close(ids.as_slice(), &[0.], 0.);
+    assert_close(probs.as_slice(), &[1.], 0.);
+    assert_close(fault.as_slice(), &[0.], 0.);
+    Ok(())
+}
+
+fn check_causal_filter() -> minifield_engine_api::Result<()> {
+    use minifield_engine_api::FilterStep;
+
+    let mut cpu = CpuBackend::new(7, limits());
+    let taps = cpu.upload_f32(Shape::new(&[2, 3])?, &[1., 2., -1., -1., 1., 2.])?;
+    let history = Shape::new(&[2, 2])?;
+    let initial = cpu.upload_f32(history, &[1., 0., 2., 1.])?;
+    let mut filter = |raw: &[f32], prior: &super::CpuBuffer| {
+        let shape = Shape::new(&[raw.len() as u64 / 2, 2])?;
+        let raw = cpu.upload_f32(shape, raw)?;
+        let mut out = cpu.allocate_f32(shape)?;
+        let mut next = cpu.allocate_f32(history)?;
+        cpu.causal_depthwise_silu(
+            &mut out,
+            FilterStep {
+                raw: &raw,
+                taps: &taps,
+                prior,
+                next: &mut next,
+            },
+        )?;
+        Ok::<_, ExecutorError>((out, next))
+    };
+    let raw = [3., 1., 4., 2., 5., 3.];
+    let (all, tail) = filter(&raw, &initial)?;
+    let (first, middle) = filter(&raw[..4], &initial)?;
+    let (last, suffix) = filter(&raw[4..], &middle)?;
+    let sums = [2_f32, 3., 4., 4., 6., 7.];
+    assert_close(all.as_slice(), &sums.map(|x| x / (1. + (-x).exp())), 1e-6);
+    assert_eq!(first.as_slice(), &all.as_slice()[..4]);
+    assert_eq!(last.as_slice(), &all.as_slice()[4..]);
+    assert_eq!(tail.as_slice(), &raw[2..]);
+    assert_eq!(suffix.as_slice(), tail.as_slice());
+
+    let empty = Shape::new(&[0, 2])?;
+    let single = cpu.upload_f32(Shape::new(&[2, 1])?, &[1., -90.])?;
+    let mut out = cpu.allocate_f32(history)?;
+    let mut next = cpu.allocate_f32(empty)?;
+    let prior = cpu.allocate_f32(empty)?;
+    let mut one_tap = |out: &mut super::CpuBuffer, prior: &super::CpuBuffer| {
+        cpu.causal_depthwise_silu(
+            out,
+            FilterStep {
+                raw: &initial,
+                taps: &single,
+                prior,
+                next: &mut next,
+            },
+        )
+    };
+    let mut other = CpuBackend::new(7, limits());
+    assert_eq!(
+        one_tap(&mut out, &other.allocate_f32(empty)?),
+        Err(ExecutorError::WrongBackend)
+    );
+    assert_eq!(out.as_slice(), &[0.; 4]);
+    one_tap(&mut out, &prior)?;
+    assert_close(&out.as_slice()[..3], &[0.731_058_6, 0., 1.761_594], 1e-6);
+    assert!((out.as_slice()[3] * 1e38 + 7.374_611).abs() < 1e-5);
+    Ok(())
+}
+
+#[test]
+fn causal_delta_matches_scalar_steps_and_continuation() -> minifield_engine_api::Result<()> {
+    use minifield_engine_api::{DeltaSpec, DeltaStep};
+
+    check_causal_filter()?;
+    let mut cpu = CpuBackend::new(7, limits());
+    let spec = DeltaSpec::new(
+        PackedHeadSpec::new(1, 2)?,
+        PackedHeadSpec::new(2, 1)?,
+        3,
+        1.,
+    )?;
+    let matrix = Shape::new(&[4, 1])?;
+    let start = cpu.upload_f32(matrix, &[4., 2., 8., -4.])?;
+    let zero = cpu.allocate_f32(matrix)?;
+    let rates = cpu.upload_f32(Shape::new(&[2])?, &[0., std::f32::consts::LN_2])?;
+    let bias = cpu.upload_f32(Shape::new(&[2])?, &[1., -1.])?;
+    let root = std::f32::consts::SQRT_2;
+    let rows = [
+        [1., 0., 1., 0., root, 0.],
+        [0., 0., 0., 0., 2., 3.],
+        [0., 1., 0., 1., -root, root],
+        [1., 0., 1., 0., 1e38, 0.],
+    ];
+    let gates = [[0., 0.], [0., 0.], [0., 3_f32.ln()], [-90., 0.]];
+    let mut advance = |range: std::ops::Range<usize>, prior: &super::CpuBuffer| {
+        let n = range.len() as u64;
+        let shape = Shape::new(&[n, 2])?;
+        let filtered = cpu.upload_f32(Shape::new(&[n, 6])?, rows[range.clone()].as_flattened())?;
+        let step = cpu.upload_f32(shape, [[-1., 1.]; 4][range.clone()].as_flattened())?;
+        let mix = cpu.upload_f32(shape, gates[range].as_flattened())?;
+        let mut out = cpu.allocate_f32(shape)?;
+        let mut next = cpu.allocate_f32(matrix)?;
+        cpu.gated_delta(
+            &mut out,
+            DeltaStep {
+                filtered: &filtered,
+                step: &step,
+                mix: &mix,
+                log_rate: &rates,
+                step_bias: &bias,
+                prior,
+                next: &mut next,
+            },
+            spec,
+        )?;
+        Ok::<_, ExecutorError>((out, next))
+    };
+    // Decay is 1/2 and 1/4. On the selected axis q = 1/2 and k² = 1/2.
+    let (all, end) = advance(0..3, &start)?;
+    let (first, middle) = advance(0..2, &start)?;
+    let (last, suffix) = advance(2..3, &middle)?;
+    assert_close(middle.as_slice(), &[1., 0.5, 0.375, -0.25], 1e-6);
+    assert_close(end.as_slice(), &[0.5, -0.3125, 0.09375, 0.710_937_5], 1e-6);
+    assert_close(
+        all.as_slice(),
+        &[1., 0.75, 0., 0., -0.15625, 0.355_468_75],
+        1e-6,
+    );
+    assert_eq!(first.as_slice(), &all.as_slice()[..4]);
+    assert_eq!(last.as_slice(), &all.as_slice()[4..]);
+    assert_eq!(suffix.as_slice(), end.as_slice());
+    // The tiny but representable gate still contributes to a large value.
+    let (extreme, _) = advance(3..4, &zero)?;
+    assert_close(extreme.as_slice(), &[0.081_940_13 / (2. * root), 0.], 1e-6);
+    Ok(())
+}
+
+#[test]
+fn prefix_rotary_uses_only_the_active_width() {
+    let mut backend = CpuBackend::new(13, limits());
+    let heads = PackedHeadSpec::new(2, 10).expect("heads");
+    let spec = RotarySpec::new_partial(heads, 8.0, 6).expect("prefix");
+    let shape = Shape::new(&[2, 20]).expect("shape");
+    let mut values: Vec<_> = (-19_i16..21).map(f32::from).collect();
+    values[6] = -0.0;
+    let input = backend.upload_f32(shape, &values).expect("input");
+    let mut output = backend.allocate_f32(shape).expect("output");
+    let positions = [3, 113];
+    InferenceOps::prefix_rotary(&backend, &mut output, &input, &positions, spec).expect("prefix");
+
+    // With theta 8 the three inverse frequencies are exactly 1, 1/2 and 1/4.
+    for (row, position) in [3.0_f32, 113.0].into_iter().enumerate() {
+        for base in [row * 20, row * 20 + 10] {
+            let source = &values[base..base + 10];
+            let result = &output.as_slice()[base..base + 10];
+            for (i, divisor) in [1.0, 2.0, 4.0].into_iter().enumerate() {
+                let (sine, cosine) = (position / divisor).sin_cos();
+                let x = source[i] * cosine - source[i + 3] * sine;
+                let y = source[i] * sine + source[i + 3] * cosine;
+                assert!((result[i] - x).abs() < 1e-5);
+                assert!((result[i + 3] - y).abs() < 1e-5);
+            }
+            for i in 6..10 {
+                assert_eq!(result[i].to_bits(), source[i].to_bits());
+            }
+        }
+    }
+    backend
+        .split_half_rotary(&mut output, &input, &positions, spec)
+        .expect("head basis");
+    let (sine, cosine) = 3.0_f32.sin_cos();
+    let expected = values[0] * cosine - values[5] * sine;
+    assert!((output.as_slice()[0] - expected).abs() < 1e-5);
 }
 
 #[test]

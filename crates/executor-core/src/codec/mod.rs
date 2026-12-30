@@ -5,6 +5,7 @@ mod istft;
 pub(crate) mod pipeline;
 mod predictor;
 mod sampling;
+pub(crate) mod synthesis;
 mod wav;
 
 pub(crate) use decoder::{DecodeTask, DecoderState, FsqWaveformDecoder};

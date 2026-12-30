@@ -288,7 +288,7 @@ mod tests {
                 tensor_index,
             })
             .collect();
-        publication.prepare(&merged, bindings, merged.requirements.len())?;
+        publication.prepare_promoted(&merged, bindings, merged.requirements.len())?;
         for (index, r) in merged.requirements.iter().enumerate() {
             let operator = r.layout.output_shape(r.source_shape)?;
             if r.storage_dtype == StorageDType::U8 {
@@ -324,6 +324,7 @@ mod tests {
                         r.storage_dtype,
                         r.source_shape,
                         operator,
+                        StorageDType::F32,
                         buffer,
                     ),
                 )?;

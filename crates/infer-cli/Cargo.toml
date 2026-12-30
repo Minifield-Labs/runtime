@@ -9,7 +9,7 @@ description = "Bounded native text, score and audio prediction over local model 
 
 [features]
 default = []
-cuda = ["dep:minifield-backend-cuda"]
+cuda = ["dep:minifield-backend-cuda", "minifield-native-bundle/cuda"]
 
 [dependencies]
 minifield-text-generation = { path = "../text-generation" }
@@ -20,14 +20,15 @@ minifield-executor-core = { path = "../executor-core" }
 minifield-backend-cpu = { path = "../backend-cpu" }
 minifield-backend-cuda = { path = "../backend-cuda", optional = true }
 sha2 = "=0.10.9"
+serde = { version = "=1.0.219", features = ["derive"] }
 serde_json = "=1.0.140"
 minifield-runtime-telemetry = { path = "../runtime-telemetry" }
 
+[target.'cfg(unix)'.dependencies]
+minifield-native-bundle = { path = "../native-bundle" }
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ureq = { version = "=3.3.0", default-features = false, features = ["rustls"] }
-
-[target.'cfg(unix)'.dependencies]
-libc = "=0.2.189"
 
 [lints]
 workspace = true

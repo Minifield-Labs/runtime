@@ -2,10 +2,11 @@
 //! Owned pinned staging stays live across an asynchronous copy.
 
 use super::{Buffer, CUDA_SUCCESS, CuDevicePtr, CuEvent, CuStream, Device, DynLib, PinnedHost};
-use minifield_engine_api::{ExecutorError, Result};
+use minifield_engine_api::{ExecutorError, Result, WeightChunk};
 use std::{
     ffi::{c_int, c_void},
     ptr,
+    rc::Rc,
 };
 
 const COPY_FAILED: ExecutorError = ExecutorError::BackendFailure("CUDA HtoD copy failed");
@@ -83,9 +84,17 @@ impl PinnedHost {
         if bytes == 0 {
             return Ok(());
         }
-        // SAFETY: `self.ptr` is a live pinned allocation of `self.len` bytes.
+        // SAFETY: the exclusive pinned allocation has room for every word.
         unsafe {
+            #[cfg(target_endian = "little")]
             ptr::copy_nonoverlapping(values.as_ptr().cast::<u8>(), self.ptr.cast::<u8>(), bytes);
+            #[cfg(target_endian = "big")]
+            for (index, value) in values.iter().enumerate() {
+                self.ptr
+                    .cast::<[u8; 4]>()
+                    .add(index)
+                    .write(value.to_le_bytes());
+            }
         }
         Ok(())
     }
@@ -247,20 +256,61 @@ impl Device {
             "CUDA pinned HtoD pointer overflows",
         ))?;
         self.ctx.make_current()?;
-        // SAFETY: `dst` has `len` writable bytes at `offset`; `src` is live pinned
-        // host memory of at least `len` bytes; both belong to this live context.
-        if unsafe {
-            (self.ctx.fns.cu_memcpy_htod_async)(
-                dst_ptr,
-                src.ptr.cast::<c_void>().cast_const(),
-                len,
-                self.ctx.stream,
-            )
-        } != CUDA_SUCCESS
+        // SAFETY: both extents were checked, and the caller's submission keeps
+        // the destination and its exclusive staging pin alive through retirement.
+        unsafe { self.enqueue_pinned_upload(dst_ptr, src, len, "CUDA pinned HtoD copy failed") }
+    }
+
+    pub(crate) fn upload_range(
+        &self,
+        dst: &Buffer,
+        offset: u64,
+        pin: &mut PinnedHost,
+        chunk: WeightChunk<'_>,
+    ) -> Result<()> {
+        if !Rc::ptr_eq(&self.ctx, &dst.ctx) || !Rc::ptr_eq(&self.ctx, &pin.ctx) {
+            return Err(ExecutorError::WrongBackend);
+        }
+        let len = match chunk {
+            WeightChunk::U8(bytes) => bytes.len(),
+            WeightChunk::F32(values) => std::mem::size_of_val(values),
+        };
+        if len == 0
+            || len > pin.len
+            || offset
+                .checked_add(len as u64)
+                .is_none_or(|end| end > dst.len as u64)
         {
-            return Err(ExecutorError::BackendFailure(
-                "CUDA pinned HtoD copy failed",
-            ));
+            return Err(ExecutorError::OutOfBounds("CUDA upload exceeds storage"));
+        }
+        let address = dst
+            .ptr
+            .checked_add(offset)
+            .ok_or(ExecutorError::Overflow("CUDA upload address overflows"))?;
+        self.ctx.make_current()?;
+        match chunk {
+            WeightChunk::U8(bytes) => pin.write_bytes(bytes)?,
+            WeightChunk::F32(values) => pin.write_f32(values)?,
+        }
+        // SAFETY: both allocations belong to the current context, and the
+        // checked extents and initialized pin are retained through retirement.
+        unsafe { self.enqueue_pinned_upload(address, pin, len, "CUDA weight copy failed") }
+    }
+
+    // The context must be current and the checked destination range and
+    // initialized pin must remain live and exclusive until the copy retires.
+    unsafe fn enqueue_pinned_upload(
+        &self,
+        dst: CuDevicePtr,
+        src: &PinnedHost,
+        len: usize,
+        copy_failure: &'static str,
+    ) -> Result<()> {
+        // SAFETY: caller guarantees the stream context and the storage for this copy.
+        if unsafe { (self.ctx.fns.cu_memcpy_htod_async)(dst, src.ptr, len, self.ctx.stream) }
+            != CUDA_SUCCESS
+        {
+            return Err(ExecutorError::BackendFailure(copy_failure));
         }
         Ok(())
     }

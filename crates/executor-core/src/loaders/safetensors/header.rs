@@ -14,7 +14,6 @@ use super::{LoaderLimits, ParsedAsset, ParsedTensor, StorageDType};
 ///
 /// `header_bytes` excludes the prefix. `declared_asset_bytes` is caller-bound and must describe
 /// the whole original asset, including the prefix, JSON header, whitespace padding, and payload.
-#[allow(clippy::too_many_lines)] // Header validation is intentionally co-located for auditability.
 pub fn parse_safetensors_header(
     header: &[u8],
     header_bytes: u64,
@@ -30,30 +29,44 @@ pub fn parse_safetensors_header(
             "header completion length differs from declared header length",
         ));
     }
+    super::check_asset_bytes(declared_asset_bytes, limits)?;
+    let payload_start = payload_start(header_bytes, declared_asset_bytes, limits)?;
+    parse_inventory(header, payload_start, declared_asset_bytes, limits)
+}
+
+pub(super) fn payload_start(
+    header_bytes: u64,
+    asset_bytes: u64,
+    limits: LoaderLimits,
+) -> Result<u64> {
     if header_bytes == 0 || header_bytes > limits.max_header_bytes {
         return Err(ExecutorError::ResourceLimit(
             "header exceeds configured byte limit",
         ));
     }
+    let start = 8_u64
+        .checked_add(header_bytes)
+        .ok_or(ExecutorError::Overflow("payload start overflows u64"))?;
+    if start > asset_bytes {
+        return Err(ExecutorError::OutOfBounds(
+            "header extends beyond declared asset bytes",
+        ));
+    }
+    Ok(start)
+}
+
+/// `payload_start` and the exact header length have already been admitted.
+pub(super) fn parse_inventory(
+    header: &[u8],
+    payload_start: u64,
+    declared_asset_bytes: u64,
+    limits: LoaderLimits,
+) -> Result<ParsedAsset> {
     if header.first().copied() != Some(b'{') {
         return Err(ExecutorError::InvalidArgument(
             "safetensors header must begin with an object brace",
         ));
     }
-    let payload_start = 8_u64
-        .checked_add(header_bytes)
-        .ok_or(ExecutorError::Overflow("payload start overflows u64"))?;
-    if declared_asset_bytes > limits.max_asset_bytes {
-        return Err(ExecutorError::ResourceLimit(
-            "asset exceeds configured byte limit",
-        ));
-    }
-    if payload_start > declared_asset_bytes {
-        return Err(ExecutorError::OutOfBounds(
-            "header extends beyond declared asset bytes",
-        ));
-    }
-
     let document = parse_header_document(header, limits.max_tensors)?;
     let payload_bytes = declared_asset_bytes - payload_start;
     let mut tensors = Vec::new();
@@ -114,7 +127,7 @@ pub fn parse_safetensors_header(
     }
     validate_payload_coverage(&tensors, payload_start, payload_bytes)?;
     Ok(ParsedAsset {
-        header_bytes,
+        header_bytes: payload_start - 8,
         payload_start,
         asset_bytes: declared_asset_bytes,
         metadata: document.metadata,

@@ -21,6 +21,10 @@ use minifield_engine_api::{
 };
 use std::time::{Duration, Instant};
 
+#[path = "parity/continuous_source.rs"]
+mod continuous_source;
+#[path = "parity/delta.rs"]
+mod delta;
 #[path = "../examples/ampere/fixture.rs"]
 mod fixture;
 #[path = "parity/greedy.rs"]
@@ -29,6 +33,16 @@ mod greedy;
 mod int8;
 #[path = "parity/kv.rs"]
 mod kv;
+#[path = "parity/relative.rs"]
+mod relative;
+#[path = "parity/routing.rs"]
+mod routing;
+#[path = "parity/signal.rs"]
+mod signal;
+#[path = "parity/spectrum.rs"]
+mod spectrum;
+#[path = "parity/temporal.rs"]
+mod temporal;
 
 const KV_BACKING: minifield_engine_api::KvBacking = minifield_engine_api::KvBacking::CudaVmm;
 
@@ -725,6 +739,57 @@ fn sandwich_norm_gate_and_media_ops_match_cpu() {
 
 #[test]
 #[ignore = "requires real native CUDA device"]
+fn prefix_rotary_non_flash_attention_matches_cpu() {
+    fn run<B: InferenceOps>(backend: &mut B, values: &[f32]) -> (Vec<f32>, Vec<f32>) {
+        let spec = GqaSpec::new(2, 1, 10).expect("heads");
+        let rope = RotarySpec::new_partial(spec.query_heads(), 97.0, 6).expect("prefix");
+        let shape = Shape::new(&[2, 20]).expect("query");
+        let kv = Shape::new(&[2, 10]).expect("kv");
+        let input = backend.upload_f32(shape, values).expect("input");
+        let mut query = backend.allocate_f32(shape).expect("query");
+        backend
+            .prefix_rotary(&mut query, &input, &[7, 8193], rope)
+            .expect("prefix rotary");
+        let key = backend.upload_f32(kv, &synth(20, 23)).expect("key");
+        let value = backend.upload_f32(kv, &synth(20, 37)).expect("value");
+        let mut keys = backend.allocate_f32(kv).expect("keys");
+        let mut cached = backend.allocate_f32(kv).expect("values");
+        let mut out = backend.allocate_f32(shape).expect("out");
+        let mut len = 0;
+        backend
+            .causal_gqa(
+                &mut out,
+                &query,
+                &key,
+                &value,
+                &mut keys,
+                &mut cached,
+                &mut len,
+                spec,
+            )
+            .expect("attention");
+        (read(backend, &query), read(backend, &out))
+    }
+
+    let mut input = synth(40, 13);
+    input[6] = -0.0;
+    let mut gpu = cuda();
+    let (expected, attention) = run(&mut CpuBackend::new(3, limits()), &input);
+    let (actual, output) = run(&mut gpu, &input);
+    close(&expected, &actual);
+    close(&attention, &output);
+    for (i, value) in actual.iter().enumerate() {
+        if i % 10 >= 6 {
+            assert_eq!(value.to_bits(), input[i].to_bits());
+        }
+    }
+    let counts = gpu.dispatch_counts();
+    assert_eq!(counts.get("prefix_rotary"), Some(&1));
+    assert_eq!(counts.get("attention"), Some(&1));
+}
+
+#[test]
+#[ignore = "requires real native CUDA device"]
 fn partial_rope_and_sliding_window_gqa_across_head_dimensions() {
     let mut cpu = CpuBackend::new(3, limits());
     let mut gpu = cuda();
@@ -969,6 +1034,11 @@ fn short_conv_and_encoder_ops_match_cpu() {
         }};
     }
 
+    assert_eq!(cpu.cross_gqa_workspace(2, 6, gqa).expect("staging"), 262);
+    assert_eq!(gpu.cross_gqa_workspace(2, 6, gqa).expect("online"), 0);
+    let scalar = GqaSpec::new(4, 2, 4).expect("scalar GQA");
+    assert_eq!(gpu.cross_gqa_workspace(2, 6, scalar).expect("scores"), 48);
+    assert!(gpu.cross_gqa_workspace(65_536, 6, gqa).is_err());
     let expected = run_enc!(&mut cpu);
     let actual = run_enc!(&mut gpu);
     assert_eq!(&expected[2][192..256], &[0.0; 64]);

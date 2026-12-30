@@ -6,8 +6,8 @@ use minifield_engine_api::{
     Conv2dStride2Spec, DecodeAttentionOps, DecodeBatchOps, DecodeConvOps, DecodeDenseOps,
     DecodePackedOps, DeltaSpec, DeltaStep, ExecutorError, FenceRetirement, FilterStep,
     GatedShortConvSpec, GqaSpec, IndexedRows, InferenceOps, PackedHeadSpec, RectCopy2d,
-    ResourceReport, Result, RotarySpec, RouterSpec, Routes, RoutesMut, Shape, TokenId, TokenIds,
-    VerificationStatus,
+    ResourceReport, Result, RotarySpec, RouterSpec, Routes, RoutesMut, Shape, TemporalWindowSpec,
+    TokenId, TokenIds, VerificationStatus,
 };
 use std::rc::Rc;
 
@@ -468,6 +468,29 @@ impl InferenceOps for CpuBackend {
         bias: &Self::Buffer,
     ) -> Result<()> {
         CpuBackend::add_bias(self, output, input, bias)
+    }
+
+    fn temporal_windows(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        spec: TemporalWindowSpec,
+        first_row: u64,
+    ) -> Result<()> {
+        super::attention_convolution::temporal_windows(self, output, input, spec, first_row)
+    }
+
+    fn relu(&self, output: &mut Self::Buffer, input: &Self::Buffer) -> Result<()> {
+        super::dense::relu(self, output, input)
+    }
+
+    fn mean_pool_rows(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        width: u64,
+    ) -> Result<()> {
+        super::dense::mean_pool_rows(self, output, input, width)
     }
 
     fn gelu(&self, output: &mut Self::Buffer, input: &Self::Buffer) -> Result<()> {

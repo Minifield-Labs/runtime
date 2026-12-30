@@ -297,6 +297,16 @@ Specialized plaintext, browser and evaluation hosts can instead use idle executo
 
 For head width `D` and even active width `R`, `split_half_rotary` and fused `qk_norm_rope` rotate pairs `(i, i + D/2)` for `i < R/2` with frequency denominator `D`. The separate `prefix_rotary` operation on CPU and native CUDA pairs `(i, i + R/2)` and copies `[R,D)` bit for bit. Each row supplies one absolute position for all its heads. Convert the position to F32 and multiply by the F32 reciprocal of `theta^(2*i/R)` before taking sine and cosine. A partial width alone doesn't select this operation.
 
+### Temporal rows
+
+CPU and native CUDA support three contiguous F32 operations on `InferenceOps`. Check each capability separately. The default methods return `Unsupported` without writing the destination.
+
+`temporal_windows` reads time-major `[T,C]`. Repeat each input row `repeat` times, then pad with zeros on the left and right. The padded length is `P = T*repeat + pad_left + pad_right`. For `K` taps the effective width is `E = 1 + (K-1)*dilation`. Require positive dimensions, repeat, dilation and stride, checked arithmetic and `P >= E`. This gives `U = 1 + floor((P-E)/stride)` windows.
+
+Request only the tile `[M,K*C]` needed for the next projection, with `M > 0` and `first_row + M <= U`. Column `k*C+c` of tile row `m` reads channel `c` at padded position `(first_row+m)*stride + k*dilation`. Only the sequence ends get padding, never the tile edges. Applying `linear` with taps in increasing time order and then optional `add_bias` gives dense cross-correlation without storing all windows at once.
+
+`relu` replaces negative values with zero, preserving NaNs and positive infinity. `mean_pool_rows` maps `[R,H]` to `[floor(R/w),H]` for `1 <= w <= R`. For each column, sum each nonoverlapping group in row order in F32, then divide once by `w`. Discard an incomplete final group.
+
 ### Causal filtering and gated delta updates
 
 CPU and native CUDA expose two F32 operations with separate prior and next state. Start both states at zero. `causal_depthwise_silu` applies each channel's `W` taps oldest first, then SiLU. Keep the last `W-1` **raw** rows, including an empty `[0,C]` history for one tap.

@@ -15,7 +15,8 @@ use minifield_engine_api::{
     DecodeDenseOps, DecodePackedOps, DeltaSpec, DeltaStep, ExecutorError, FenceRetirement,
     FilterStep, GatedShortConvSpec, GqaSpec, GreedyDecision, GreedyStep, IndexedRows, InferenceOps,
     PackedHeadSpec, RangedWeightOps, RectCopy2d, ResourceReport, Result, RotarySpec, RouterSpec,
-    Routes, RoutesMut, Shape, TokenId, TokenIds, VerificationStatus, WeightChunk,
+    Routes, RoutesMut, Shape, TemporalWindowSpec, TokenId, TokenIds, VerificationStatus,
+    WeightChunk,
 };
 use std::rc::Rc;
 
@@ -198,6 +199,54 @@ impl CudaIds<'_> {
 impl CudaBackend {
     pub(super) fn shape(b: &CudaBuffer) -> Shape {
         b.descriptor.layout.shape()
+    }
+
+    fn temporal_input(&self, input: &CudaBuffer) -> Result<(u64, u64)> {
+        self.check(input, DType::F32)?;
+        let shape = Self::shape(input);
+        if shape.rank() != 2 || shape.dim(0)? == 0 || shape.dim(1)? == 0 {
+            return Err(ExecutorError::InvalidShape(
+                "CUDA temporal input must be a nonempty matrix",
+            ));
+        }
+        Ok((shape.dim(0)?, shape.dim(1)?))
+    }
+
+    fn dispatch_temporal<const N: usize>(
+        &self,
+        kernel: Kernel,
+        output: &CudaBuffer,
+        input: &CudaBuffer,
+        expected: Shape,
+        params: [u64; N],
+    ) -> Result<()> {
+        self.output(output, expected)?;
+        Self::distinct(output, &[input])?;
+        let elements = expected.element_count()?;
+        if elements == 0 {
+            return Err(ExecutorError::InvalidShape("CUDA empty temporal output"));
+        }
+        let blocks = elements.div_ceil(256);
+        if blocks > i32::MAX as u64 {
+            return Err(ExecutorError::ResourceLimit("CUDA temporal grid"));
+        }
+        // Low word first, including the output extent used by the last block.
+        let mut words = [0; 16];
+        for (pair, value) in words[..2 * (N + 1)]
+            .chunks_exact_mut(2)
+            .zip(std::iter::once(elements).chain(params))
+        {
+            pair[0] = p(value & 0xffff_ffff)?;
+            pair[1] = p(value >> 32)?;
+        }
+        self.device.launch(
+            kernel,
+            &[output, input],
+            &words,
+            [p(blocks)?, 1, 1],
+            [256, 1, 1],
+            0,
+        )
     }
 
     fn equal(&self, output: &CudaBuffer, a: &CudaBuffer, b: &CudaBuffer) -> Result<u64> {
@@ -2500,6 +2549,68 @@ impl InferenceOps for CudaBackend {
         }
         self.device
             .dispatch(Kernel::Silu, &[output, input], &[p(n)?], n)
+    }
+
+    fn temporal_windows(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        spec: TemporalWindowSpec,
+        first_row: u64,
+    ) -> Result<()> {
+        let (rows, channels) = self.temporal_input(input)?;
+        let available = spec.output_rows(rows)?;
+        let columns = spec.output_columns(channels)?;
+        let count = Self::shape(output).dim(0)?;
+        let end = first_row
+            .checked_add(count)
+            .ok_or(ExecutorError::Overflow("CUDA temporal tile end"))?;
+        if end > available {
+            return Err(ExecutorError::OutOfBounds(
+                "CUDA temporal tile exceeds rows",
+            ));
+        }
+        // Only the physical channel and tap counts share a parameter slot.
+        let dimensions = u64::from(p(channels)?) | (u64::from(p(spec.kernel)?) << 32);
+        self.dispatch_temporal(
+            Kernel::TemporalWindows,
+            output,
+            input,
+            Shape::new(&[count, columns])?,
+            [
+                dimensions,
+                rows,
+                first_row,
+                spec.stride,
+                spec.dilation,
+                spec.repeat,
+                spec.pad_left,
+            ],
+        )
+    }
+
+    fn relu(&self, output: &mut CudaBuffer, input: &CudaBuffer) -> Result<()> {
+        self.check(input, DType::F32)?;
+        self.dispatch_temporal(Kernel::Relu, output, input, Self::shape(input), [])
+    }
+
+    fn mean_pool_rows(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        width: u64,
+    ) -> Result<()> {
+        let (rows, channels) = self.temporal_input(input)?;
+        let groups = rows
+            .checked_div(width)
+            .ok_or(ExecutorError::InvalidArgument("CUDA zero pooling width"))?;
+        self.dispatch_temporal(
+            Kernel::MeanPoolRows,
+            output,
+            input,
+            Shape::new(&[groups, channels])?,
+            [channels, width],
+        )
     }
 
     fn conv2d_3x3_stride2(

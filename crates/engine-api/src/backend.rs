@@ -149,6 +149,9 @@ pub enum OperationKind {
     SoftmaxTopk,
     IndexedLinear,
     WeightedRows,
+    TemporalWindows,
+    Relu,
+    MeanPoolRows,
 }
 
 impl OperationKind {
@@ -555,6 +558,63 @@ impl GqaSpec {
     #[must_use]
     pub const fn window_size(self) -> Option<u32> {
         self.window_size
+    }
+}
+
+/// Time-major cross-correlation windows. Repeat each input row `repeat` times
+/// before zero padding. Stride, dilation and both pads count repeated rows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TemporalWindowSpec {
+    pub kernel: u64,
+    pub stride: u64,
+    pub dilation: u64,
+    pub repeat: u64,
+    pub pad_left: u64,
+    pub pad_right: u64,
+}
+
+impl TemporalWindowSpec {
+    /// Number of complete windows in the padded sequence, before tiling.
+    pub fn output_rows(self, input_rows: u64) -> Result<u64> {
+        if input_rows == 0
+            || self.kernel == 0
+            || self.stride == 0
+            || self.dilation == 0
+            || self.repeat == 0
+        {
+            return Err(ExecutorError::InvalidShape(
+                "temporal windows require positive rows, kernel, stride, dilation and repeat",
+            ));
+        }
+        let padded = input_rows
+            .checked_mul(self.repeat)
+            .and_then(|n| n.checked_add(self.pad_left))
+            .and_then(|n| n.checked_add(self.pad_right))
+            .ok_or(ExecutorError::Overflow("padded temporal length"))?;
+        let effective = (self.kernel - 1)
+            .checked_mul(self.dilation)
+            .and_then(|n| n.checked_add(1))
+            .ok_or(ExecutorError::Overflow("effective temporal kernel"))?;
+        let last_start = padded
+            .checked_sub(effective)
+            .ok_or(ExecutorError::InvalidShape(
+                "temporal kernel exceeds padded input",
+            ))?;
+        // Effective width is at least one, so the count fits and the last
+        // tap of every window lies at or before padded - 1.
+        Ok(last_start / self.stride + 1)
+    }
+
+    /// Width of each flattened window, with channels contiguous within a tap.
+    pub fn output_columns(self, channels: u64) -> Result<u64> {
+        if self.kernel == 0 || channels == 0 {
+            return Err(ExecutorError::InvalidShape(
+                "temporal windows require positive kernel and channels",
+            ));
+        }
+        self.kernel
+            .checked_mul(channels)
+            .ok_or(ExecutorError::Overflow("temporal window columns"))
     }
 }
 

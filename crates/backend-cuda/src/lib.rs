@@ -819,7 +819,10 @@ impl CudaBackend {
             .with(OperationKind::AddBias)
             .with(OperationKind::Gelu)
             .with(OperationKind::Silu)
-            .with(OperationKind::Conv2dStride2);
+            .with(OperationKind::Conv2dStride2)
+            .with(OperationKind::TemporalWindows)
+            .with(OperationKind::Relu)
+            .with(OperationKind::MeanPoolRows);
         let capabilities = BackendCapabilities {
             dtypes: DTypeSet::only(DType::F32).with(DType::U8),
             operations,

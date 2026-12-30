@@ -204,7 +204,10 @@ impl CpuBackend {
             .with(OperationKind::AddBias)
             .with(OperationKind::Gelu)
             .with(OperationKind::Silu)
-            .with(OperationKind::Conv2dStride2);
+            .with(OperationKind::Conv2dStride2)
+            .with(OperationKind::TemporalWindows)
+            .with(OperationKind::Relu)
+            .with(OperationKind::MeanPoolRows);
         let capabilities = BackendCapabilities {
             dtypes: DTypeSet::only(DType::F32).with(DType::U8),
             operations,
@@ -418,6 +421,22 @@ impl CpuBackend {
             ));
         }
         output.check_writable()
+    }
+
+    pub(super) fn check_unary_output(
+        &self,
+        output: &CpuBuffer,
+        input: &CpuBuffer,
+        shape: Shape,
+    ) -> Result<()> {
+        self.check_f32_layout(input)?;
+        self.check_output_layout(output, shape)?;
+        if output.is_empty() || input.descriptor.allocation == output.descriptor.allocation {
+            return Err(ExecutorError::InvalidArgument(
+                "expected a nonempty, distinct output allocation",
+            ));
+        }
+        Ok(())
     }
 
     /// Allocate a zeroed, writable f32 buffer. Empty layouts are valid and allocate no bytes.

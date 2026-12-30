@@ -32,6 +32,8 @@ mod int8;
 mod kv;
 #[path = "parity/routing.rs"]
 mod routing;
+#[path = "parity/temporal.rs"]
+mod temporal;
 
 const KV_BACKING: minifield_engine_api::KvBacking = minifield_engine_api::KvBacking::CudaVmm;
 

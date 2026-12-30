@@ -778,6 +778,48 @@ extern "C" __global__ void silu(
     out[index] = silu_fn(in[index]);
 }
 
+// Temporal kernels receive low/high word pairs, starting with the output extent.
+__device__ __forceinline__ unsigned long long temporal_param(const Params& p, unsigned int slot) {
+    return (static_cast<unsigned long long>(p.v[2 * slot + 1]) << 32) | p.v[2 * slot];
+}
+
+extern "C" __global__ void temporal_windows(float* out, const float* in, Params p) {
+    const auto index = row_offset(blockIdx.x, blockDim.x) + threadIdx.x;
+    if (index >= temporal_param(p, 0)) return;
+    const unsigned int channels = p.v[2], kernel = p.v[3];
+    const auto rows = temporal_param(p, 2), first = temporal_param(p, 3);
+    const auto stride = temporal_param(p, 4), dilation = temporal_param(p, 5);
+    const auto repeat = temporal_param(p, 6), left = temporal_param(p, 7);
+    const auto tap = index / channels;
+    // The validated tile ends within the padded extent, including the last tap.
+    const auto padded = (first + tap / kernel) * stride + (tap % kernel) * dilation;
+    float value = 0.0f;
+    if (padded >= left) {
+        const auto row = (padded - left) / repeat;
+        if (row < rows) value = in[row * channels + index % channels];
+    }
+    out[index] = value;
+}
+
+extern "C" __global__ void relu(float* out, const float* in, Params p) {
+    const auto index = row_offset(blockIdx.x, blockDim.x) + threadIdx.x;
+    if (index >= temporal_param(p, 0)) return;
+    const float x = in[index];
+    out[index] = x < 0.0f ? 0.0f : x;
+}
+
+extern "C" __global__ void mean_pool_rows(float* out, const float* in, Params p) {
+    const auto index = row_offset(blockIdx.x, blockDim.x) + threadIdx.x;
+    if (index >= temporal_param(p, 0)) return;
+    const auto channels = temporal_param(p, 1), width = temporal_param(p, 2);
+    const auto start = (index / channels) * width * channels + index % channels;
+    float sum = 0.0f;
+    for (unsigned long long i = 0; i < width; ++i) {
+        sum = __fadd_rn(sum, in[start + i * channels]);
+    }
+    out[index] = __fdiv_rn(sum, static_cast<float>(width));
+}
+
 // Params: [in_channels,out_channels,height,width,out_height,out_width,depthwise,silu].
 extern "C" __global__ void conv2d_3x3_stride2(
     float* out,

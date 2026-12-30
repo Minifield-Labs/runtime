@@ -6,7 +6,8 @@ use crate::{
     AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, BitplaneHeadRef,
     BitplaneLayout, ByteRange, Conv2dStride2Spec, DType, DeltaSpec, ExecutorError, FenceRetirement,
     GatedShortConvSpec, GqaSpec, GreedyDecision, GreedyStep, InferenceCompletion, PackedHeadSpec,
-    RectCopy2d, ResourceReport, Result, RotarySpec, RouterSpec, Shape, TensorLayout, TokenId,
+    RectCopy2d, ResourceReport, Result, RotarySpec, RouterSpec, Shape, TemporalWindowSpec,
+    TensorLayout, TokenId,
 };
 
 /// A borrowed window already in the operator's final contiguous storage format.
@@ -857,6 +858,43 @@ pub trait InferenceOps {
     fn silu(&self, output: &mut Self::Buffer, input: &Self::Buffer) -> Result<()> {
         let _ = (output, input);
         Err(ExecutorError::Unsupported("silu is unsupported by backend"))
+    }
+
+    /// Extract a contiguous F32 tile `[M,K*C]` from time-major `[T,C]`.
+    /// Require `M > 0` and `first_row + M <= spec.output_rows(T)`.
+    /// For `u = first_row + m`, column `k*C + c` of row `m` samples channel
+    /// `c` at `u*stride + k*dilation` in the repeated, zero-padded sequence.
+    /// Tile boundaries never introduce padding. Defaults to `Unsupported`.
+    fn temporal_windows(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        spec: TemporalWindowSpec,
+        first_row: u64,
+    ) -> Result<()> {
+        let _ = (output, input, spec, first_row);
+        Err(ExecutorError::Unsupported("temporal windows unavailable"))
+    }
+
+    /// Replace negative elements with zero over equal nonempty contiguous F32
+    /// layouts. Preserve `NaN` and positive infinity. Defaults to `Unsupported`.
+    fn relu(&self, output: &mut Self::Buffer, input: &Self::Buffer) -> Result<()> {
+        let _ = (output, input);
+        Err(ExecutorError::Unsupported("relu is unsupported"))
+    }
+
+    /// Reduce contiguous F32 `[R,H]` to nonempty `[floor(R/width),H]`.
+    /// Sum each column in row order over disjoint groups of `width > 0` rows,
+    /// then divide once by `width` in F32. Ignore an incomplete final group.
+    /// Defaults to `Unsupported`.
+    fn mean_pool_rows(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        width: u64,
+    ) -> Result<()> {
+        let _ = (output, input, width);
+        Err(ExecutorError::Unsupported("row mean pooling unavailable"))
     }
 
     /// 3x3 stride-2 padding-1 2D convolution in NCHW layout:

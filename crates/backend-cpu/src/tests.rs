@@ -5,8 +5,8 @@ use minifield_engine_api::{
     AllocationClass, CompletionPoll, Conv2dStride2Spec, DecodeAttentionOps, DecodeBatchOps,
     DecodeConvOps, DecodeDenseOps, DecodePackedOps, EncoderOps, EncoderSegments, ExecutorError,
     FenceRetirement, GatedShortConvSpec, GqaSpec, InferenceCompletion, InferenceOps,
-    PackedHeadSpec, RangedWeightOps, ResourceLimits, RotarySpec, Shape, TokenIds,
-    VerificationStatus, WeightChunk,
+    PackedHeadSpec, RangedWeightOps, ResourceLimits, RotarySpec, Shape, TemporalWindowSpec,
+    TokenIds, VerificationStatus, WeightChunk,
 };
 use std::rc::Rc;
 
@@ -483,6 +483,133 @@ fn assert_close(got: &[f32], want: &[f32], tol: f32) {
             "index {index}: got {a}, want {b}, tol {tol}"
         );
     }
+}
+
+const WINDOWS: TemporalWindowSpec = TemporalWindowSpec {
+    kernel: 3,
+    stride: 1,
+    dilation: 1,
+    repeat: 1,
+    pad_left: 1,
+    pad_right: 1,
+};
+
+#[test]
+fn temporal_rows_project_activate_and_pool() -> minifield_engine_api::Result<()> {
+    use minifield_engine_api::OperationKind;
+
+    let mut cpu = CpuBackend::new(7, limits());
+    for op in [
+        OperationKind::TemporalWindows,
+        OperationKind::Relu,
+        OperationKind::MeanPoolRows,
+    ] {
+        assert!(cpu.capabilities().operations.contains(op));
+    }
+    let input = cpu.upload_f32(Shape::new(&[3, 2])?, &[1., -2., -3., 4., 5., 6.])?;
+    let filter = cpu.upload_f32(Shape::new(&[1, 6])?, &[1., 2., 3., 4., 5., -1.])?;
+    let mut windows = cpu.allocate_f32(Shape::new(&[3, 6])?)?;
+    let mut scores = cpu.allocate_f32(Shape::new(&[3, 1])?)?;
+    let mut active = cpu.allocate_f32(Shape::new(&[3, 1])?)?;
+    let mut pooled = cpu.allocate_f32(Shape::new(&[1, 1])?)?;
+    let peak = cpu.peak_accounted_bytes();
+    cpu.temporal_windows(&mut windows, &input, WINDOWS, 0)?;
+    cpu.linear(&mut scores, &windows, &filter)?;
+    assert_close(scores.as_slice(), &[-24., 23., 44.], 0.);
+    cpu.relu(&mut active, &scores)?;
+    assert_close(active.as_slice(), &[0., 23., 44.], 0.);
+    cpu.mean_pool_rows(&mut pooled, &active, 2)?;
+    assert_close(pooled.as_slice(), &[11.5], 0.);
+    assert_eq!(cpu.peak_accounted_bytes(), peak);
+    assert_eq!(cpu.resource_report().pending_operations, 0);
+
+    let mut even = cpu.upload_f32(Shape::new(&[4, 2])?, &[1., 2., 3., 4., -5., -6., 7., 8.])?;
+    let rate = TemporalWindowSpec {
+        repeat: 3,
+        dilation: 2,
+        stride: 2,
+        pad_right: 2,
+        ..WINDOWS
+    };
+    cpu.temporal_windows(&mut windows, &even, rate, 3)?;
+    assert_close(
+        windows.as_slice(),
+        &[
+            3., 4., -5., -6., 7., 8., -5., -6., 7., 8., 7., 8., 7., 8., 7., 8., 0., 0.,
+        ],
+        0.,
+    );
+    even.values
+        .copy_from_slice(&[1e20, 1., 1., 2., -1e20, 4., f32::NAN, f32::INFINITY]);
+    let mut pair = cpu.allocate_f32(Shape::new(&[1, 2])?)?;
+    cpu.mean_pool_rows(&mut pair, &even, 3)?;
+    assert_close(pair.as_slice(), &[0., 7. / 3.], 0.);
+    let mut rectified = cpu.allocate_f32(Shape::new(&[4, 2])?)?;
+    cpu.relu(&mut rectified, &even)?;
+    assert!(rectified.as_slice()[6].is_nan());
+    assert_eq!(rectified.as_slice()[7].to_bits(), f32::INFINITY.to_bits());
+    Ok(())
+}
+
+#[test]
+fn temporal_rows_preflight_preserves_destination() -> minifield_engine_api::Result<()> {
+    let mut cpu = CpuBackend::new(7, limits());
+    let shape = Shape::new(&[2, 2])?;
+    let stale = cpu.allocate_f32(shape)?;
+    cpu.advance_generation()?;
+    let mut input = cpu.upload_f32(shape, &[-1., 2., 3., -4.])?;
+    let mut out = cpu.upload_f32(shape, &[9.; 4])?;
+    let foreign = CpuBackend::new(7, limits()).allocate_f32(shape)?;
+    let bytes = cpu.allocate_u8_classified(shape, AllocationClass::Scratch)?;
+    let mut empty = cpu.allocate_f32(Shape::new(&[0, 2])?)?;
+    let unit = TemporalWindowSpec {
+        kernel: 1,
+        pad_left: 0,
+        pad_right: 0,
+        ..WINDOWS
+    };
+    let peak = cpu.peak_accounted_bytes();
+    for spec in [
+        WINDOWS,
+        TemporalWindowSpec { stride: 0, ..unit },
+        TemporalWindowSpec { kernel: 3, ..unit },
+        TemporalWindowSpec {
+            repeat: u64::MAX,
+            ..unit
+        },
+    ] {
+        assert!(cpu.temporal_windows(&mut out, &input, spec, 0).is_err());
+    }
+    for offset in [1, u64::MAX] {
+        assert!(
+            cpu.temporal_windows(&mut out, &input, unit, offset)
+                .is_err()
+        );
+    }
+    for width in [0, 2, 3] {
+        assert!(cpu.mean_pool_rows(&mut out, &input, width).is_err());
+    }
+    assert!(cpu.temporal_windows(&mut empty, &input, unit, 0).is_err());
+    assert!(cpu.mean_pool_rows(&mut out, &foreign, 1).is_err());
+    assert!(cpu.relu(&mut out, &stale).is_err());
+    assert!(cpu.relu(&mut out, &bytes).is_err());
+    out.descriptor.access = minifield_engine_api::BufferAccess::ReadOnly;
+    assert!(cpu.relu(&mut out, &input).is_err());
+    out.descriptor.access = minifield_engine_api::BufferAccess::ReadWrite;
+    let allocation = input.descriptor.allocation;
+    input.descriptor.allocation = out.descriptor.allocation;
+    assert!(cpu.temporal_windows(&mut out, &input, unit, 0).is_err());
+    assert!(cpu.mean_pool_rows(&mut out, &input, 1).is_err());
+    assert!(cpu.relu(&mut out, &input).is_err());
+    input.descriptor.allocation = allocation;
+    cpu.request_cancel();
+    assert_eq!(cpu.relu(&mut out, &input), Err(ExecutorError::Cancelled));
+    cpu.clear_cancel();
+    assert_close(out.as_slice(), &[9.; 4], 0.);
+    assert_eq!(cpu.peak_accounted_bytes(), peak);
+    cpu.relu(&mut out, &input)?;
+    assert_close(out.as_slice(), &[0., 2., 3., 0.], 0.);
+    Ok(())
 }
 
 #[test]

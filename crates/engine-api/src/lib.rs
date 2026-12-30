@@ -31,7 +31,7 @@ pub use assets::{
 pub use backend::{
     BackendCapabilities, BackendIdentity, BackendKind, BackendLease, BackendReservation,
     Conv2dStride2Spec, DeltaSpec, GatedShortConvSpec, GqaSpec, OperationKind, OperationSet,
-    PackedHeadSpec, PrecisionPolicy, RectCopy2d, RotarySpec, RouterSpec,
+    PackedHeadSpec, PrecisionPolicy, RectCopy2d, RotarySpec, RouterSpec, TemporalWindowSpec,
 };
 pub use bitplane::{BitplaneHeadRef, BitplaneLayout, BitplaneScale, BitplaneSpec};
 pub use encoder::{EncoderOps, EncoderSegments};

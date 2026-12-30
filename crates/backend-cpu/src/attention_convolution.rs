@@ -3,7 +3,54 @@
 use super::{CpuBackend, CpuBuffer, dispatch::RowErrors};
 use minifield_engine_api::{
     Conv2dStride2Spec, ExecutorError, GatedShortConvSpec, GqaSpec, OperationKind, Result, Shape,
+    TemporalWindowSpec,
 };
+
+pub(super) fn temporal_windows(
+    cpu: &CpuBackend,
+    output: &mut CpuBuffer,
+    input: &CpuBuffer,
+    spec: TemporalWindowSpec,
+    first_row: u64,
+) -> Result<()> {
+    cpu.check_operation(OperationKind::TemporalWindows)?;
+    let shape = input.descriptor.layout.shape();
+    let rows = shape.dim(0)?;
+    let channels = shape.dim(1)?;
+    let available = spec.output_rows(rows)?;
+    let columns = spec.output_columns(channels)?;
+    let count = output.descriptor.layout.shape().dim(0)?;
+    let end = first_row
+        .checked_add(count)
+        .ok_or(ExecutorError::Overflow("temporal row range overflows"))?;
+    if shape.rank() != 2 || end > available {
+        return Err(ExecutorError::InvalidShape("invalid temporal window range"));
+    }
+    cpu.check_unary_output(output, input, Shape::new(&[count, columns])?)?;
+    let channels = usize::try_from(channels)
+        .map_err(|_| ExecutorError::Overflow("temporal channels exceed usize"))?;
+    let columns = usize::try_from(columns)
+        .map_err(|_| ExecutorError::Overflow("temporal columns exceed usize"))?;
+
+    // The checked final window bounds every tap within the padded extent.
+    for (index, row) in (first_row..end).zip(output.values.chunks_exact_mut(columns)) {
+        let start = index * spec.stride;
+        for (tap, dst) in (0..spec.kernel).zip(row.chunks_exact_mut(channels)) {
+            let position = start + tap * spec.dilation;
+            if let Some(offset) = position.checked_sub(spec.pad_left)
+                && offset / spec.repeat < rows
+            {
+                let source = usize::try_from(offset / spec.repeat)
+                    .map_err(|_| ExecutorError::Overflow("temporal row exceeds usize"))?
+                    * channels;
+                dst.copy_from_slice(&input.values[source..source + channels]);
+            } else {
+                dst.fill(0.0);
+            }
+        }
+    }
+    super::storage::check_finite(&output.values)
+}
 
 impl CpuBackend {
     /// Causal grouped-query attention over packed rows and explicit non-repeated KV caches.

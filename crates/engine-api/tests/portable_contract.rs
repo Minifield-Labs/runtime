@@ -9,6 +9,46 @@ use minifield_engine_api::{
 };
 
 #[test]
+fn temporal_rows_bound_repeated_and_dilated_windows() {
+    use minifield_engine_api::TemporalWindowSpec;
+
+    let spec = TemporalWindowSpec {
+        kernel: 4,
+        stride: 3,
+        dilation: 2,
+        repeat: 2,
+        pad_left: 1,
+        pad_right: 2,
+    };
+    assert_eq!(spec.output_rows(7), Ok(4));
+    assert_eq!(spec.output_rows(2), Ok(1));
+    assert_eq!(spec.output_columns(3), Ok(12));
+    assert!(spec.output_rows(1).is_err());
+    assert!(spec.output_columns(0).is_err());
+    assert!(spec.output_columns(u64::MAX).is_err());
+    for (rows, kernel, stride, dilation, repeat) in [
+        (0, 1, 1, 1, 1),
+        (2, 0, 1, 1, 1),
+        (2, 1, 0, 1, 1),
+        (2, 1, 1, 0, 1),
+        (2, 1, 1, 1, 0),
+        (2, 2, 1, u64::MAX, 1),
+        (2, u64::MAX, 1, 2, 1),
+        (u64::MAX, 1, 1, 1, 2),
+        (u64::MAX - 2, 1, 1, 1, 1),
+    ] {
+        let invalid = TemporalWindowSpec {
+            kernel,
+            stride,
+            dilation,
+            repeat,
+            ..spec
+        };
+        assert!(invalid.output_rows(rows).is_err(), "{invalid:?}, {rows}");
+    }
+}
+
+#[test]
 fn kernel_cache_is_explicit_and_inert_by_default() {
     use minifield_engine_api::KernelCacheConfig;
 

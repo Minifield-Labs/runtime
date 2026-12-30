@@ -120,3 +120,74 @@ fn borrowed_upload_failed_ordering_recovers_without_reusing_unconfirmed_storage(
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires real native CUDA device"]
+fn borrowed_weight_failure_preserves_charge_and_last_weight_readback_release() -> Result<()> {
+    let shape = Shape::new(&[4])?;
+    let values = [1.0, -2.0, 3.0, -4.0];
+    for unconfirmed in [false, true] {
+        let mut gpu = CudaBackend::new(1, LIMITS)?;
+        let scratch = gpu.upload_f32(shape, &[5.0; 4])?;
+        gpu.device.raw.fail_next_upload(unconfirmed);
+        assert!(matches!(
+            gpu.upload_f32_classified(shape, &values, AllocationClass::Weight),
+            Err(ExecutorError::BackendFailure(_))
+        ));
+        let baseline = gpu.resource_report();
+        assert_eq!(baseline.resident_weight_bytes, u64::from(unconfirmed) * 16);
+        assert_eq!(baseline.scratch_bytes, 256);
+
+        // No live weight has ever existed; a scratch read can still cache a pin.
+        assert_eq!(read(&gpu, &scratch)?.as_slice(), &[5.0; 4]);
+        let cached = gpu.resource_report();
+        assert_eq!(cached.scratch_bytes, baseline.scratch_bytes + 16);
+
+        // If the readback finishes first, dropping the weight evicts its idle pin.
+        let weight = gpu.upload_f32_classified(shape, &values, AllocationClass::Weight)?;
+        assert_eq!(read(&gpu, &weight)?.as_slice(), &values);
+        let both = gpu.resource_report();
+        assert_eq!(
+            both.resident_weight_bytes,
+            baseline.resident_weight_bytes + 16
+        );
+        assert_eq!(both.scratch_bytes, cached.scratch_bytes);
+        let peak = gpu.peak_accounted_bytes()?;
+        drop(weight);
+        assert_eq!(gpu.resource_report(), baseline);
+        assert_eq!(gpu.peak_accounted_bytes()?, peak);
+
+        // Retire the source before polling its reader. Only the reader owns
+        // the pin now; its result must remain readable without recaching it.
+        let weight = gpu.upload_f32_classified(shape, &values, AllocationClass::Weight)?;
+        let mut reader = gpu.read_f32_async(&weight)?;
+        drop(weight);
+        let start = Instant::now();
+        let retired = loop {
+            let report = gpu.resource_report();
+            if report.pending_operations == 0 {
+                break report;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "CUDA readback retirement deadline"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(
+            retired.resident_weight_bytes,
+            baseline.resident_weight_bytes
+        );
+        assert_eq!(retired.scratch_bytes, baseline.scratch_bytes);
+        assert_eq!(retired.pending_operation_bytes, 32);
+        assert_eq!(
+            reader.poll_step(),
+            CompletionPoll::Ready(Ok(values.to_vec()))
+        );
+        assert_eq!(gpu.resource_report(), baseline);
+
+        assert_eq!(read(&gpu, &scratch)?.as_slice(), &[5.0; 4]);
+        assert_eq!(gpu.resource_report(), cached);
+    }
+    Ok(())
+}

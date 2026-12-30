@@ -377,10 +377,11 @@ impl<'a> Planner<'a> {
                 ));
             }
             self.check_layers(&config.backbone)?;
-            RootPlan::Pointer(EncoderWeightPlan::from_config_with_quantization(
+            RootPlan::Pointer(EncoderWeightPlan::from_config_with_quantization_and_dtype(
                 config,
                 self.format,
                 &self.overrides,
+                Some(&|name| self.source.dense_dtype(name)),
             )?)
         } else {
             RootPlan::Sequence(self.root(object)?)

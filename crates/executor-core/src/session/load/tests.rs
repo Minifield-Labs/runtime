@@ -597,8 +597,16 @@ fn gguf(mut fixture: Fixture, architecture: Option<&str>, repack_int8: bool) -> 
     BundleSource::Gguf { bytes, repack_int8 }
 }
 
-// Independent v3 writer. Wide inputs store exactly representable signed Q8_0 embedding rows.
 fn gguf_file(tensors: Tensors, fields: Vec<(String, u32, Vec<u8>)>) -> (Vec<u8>, usize) {
+    gguf_file_with_bf16(tensors, fields, None)
+}
+
+// Independent v3 writer. Wide inputs store exactly representable signed Q8_0 embedding rows.
+fn gguf_file_with_bf16(
+    tensors: Tensors,
+    fields: Vec<(String, u32, Vec<u8>)>,
+    bf16: Option<&str>,
+) -> (Vec<u8>, usize) {
     let mut header = b"GGUF".to_vec();
     header.extend(3_u32.to_le_bytes());
     header.extend((tensors.len() as u64).to_le_bytes());
@@ -626,7 +634,14 @@ fn gguf_file(tensors: Tensors, fields: Vec<(String, u32, Vec<u8>)>) -> (Vec<u8>,
         for dim in shape.into_iter().rev() {
             header.extend((dim as u64).to_le_bytes());
         }
-        header.extend(if packed { 8_u32 } else { 0 }.to_le_bytes());
+        let dtype = if packed {
+            8_u32
+        } else if bf16 == Some(name.as_str()) {
+            30
+        } else {
+            0
+        };
+        header.extend(dtype.to_le_bytes());
         header.extend((data.len() as u64).to_le_bytes());
         if packed {
             for block in values.chunks_exact(32) {
@@ -641,6 +656,12 @@ fn gguf_file(tensors: Tensors, fields: Vec<(String, u32, Vec<u8>)>) -> (Vec<u8>,
                     }
                 }));
             }
+        } else if dtype == 30 {
+            data.extend(values.into_iter().flat_map(|value| {
+                let [a, b, c, d] = value.to_le_bytes();
+                assert_eq!([a, b], [0, 0], "fixture weight must be exactly BF16");
+                [c, d]
+            }));
         } else {
             data.extend(values.into_iter().flat_map(f32::to_le_bytes));
         }
@@ -649,6 +670,52 @@ fn gguf_file(tensors: Tensors, fields: Vec<(String, u32, Vec<u8>)>) -> (Vec<u8>,
     let data_base = header.len();
     header.extend(data);
     (header, data_base)
+}
+
+#[test]
+fn mixed_gguf_pointer_projects_promoted_weight() -> Result<()> {
+    let bundle = |tensors, bf16| {
+        let mut fields = metadata(4, false, None);
+        let mut format = Vec::new();
+        string(&mut format, "minifield.joint-pointer/1");
+        fields.extend([
+            ("ordinary.use_cache".into(), 7, vec![0]),
+            ("ordinary.pointer_head.format".into(), 8, format),
+            (
+                "ordinary.pointer_head.projection_dim".into(),
+                4,
+                2_u32.to_le_bytes().to_vec(),
+            ),
+        ]);
+        let (bytes, _) = gguf_file_with_bf16(tensors, fields, bf16);
+        BundleSource::Gguf {
+            bytes,
+            repack_int8: false,
+        }
+    };
+    let fixture = Fixture::text().pointer();
+    let reference = load(bundle(fixture.tensors.clone(), None))?;
+    let mixed = load(bundle(fixture.tensors, Some("pointer.start_query.weight")))?;
+    assert!(mixed.inventory().is_some_and(|i| {
+        i.formats.contains(&StorageDType::F32) && i.formats.contains(&StorageDType::BF16)
+    }));
+    assert_eq!(mixed.resident_bytes(), reference.resident_bytes());
+
+    let input = InputChunk::Pointer(EncoderInput {
+        token_ids: vec![0, 1, 2],
+        segments: EncoderSegments::single(3)?,
+        questions: vec![PointerQuestion {
+            query_index: 0,
+            option_indices: vec![1, 2],
+            kind: PointerQuestionKind::Choice,
+        }],
+    });
+    let output = run(&mixed, input.clone(), OutputKind::Pointers)?;
+    assert!(
+        matches!(&output, OutputChunk::Pointers(p) if (p.start[1]-p.start[2]).abs()>f32::EPSILON && p.tokens==3)
+    );
+    assert_eq!(output, run(&reference, input, OutputKind::Pointers)?);
+    Ok(())
 }
 
 fn pair(fixture: Fixture, flat: bool, repack_int8: bool) -> (BundleSource, usize, usize) {

@@ -4,6 +4,7 @@ use crate::{
     ModelTypedWeights, ModelWeightPlan, ModelWeightRole, ResolvedWeight, TypedWeights,
     WeightFormat, WeightLoadTask, WeightPlan,
     loaders::safetensors::{CheckedHeader, inspect},
+    sequence::weights::DenseDtypeResolver,
 };
 use minifield_engine_api::{
     AssetProvider, ExecutorError, InferenceCompletion, InferenceOps, Result,
@@ -49,15 +50,28 @@ impl EncoderWeightPlan {
         format: WeightFormat,
         overrides: &HashMap<String, WeightFormat>,
     ) -> Result<Self> {
+        Self::from_config_with_quantization_and_dtype(config, format, overrides, None)
+    }
+
+    pub(crate) fn from_config_with_quantization_and_dtype(
+        config: EncoderConfig,
+        format: WeightFormat,
+        overrides: &HashMap<String, WeightFormat>,
+        dense_dtype: Option<DenseDtypeResolver<'_>>,
+    ) -> Result<Self> {
         if !(1..=4096).contains(&config.pointer_width) {
             return Err(ExecutorError::InvalidShape(
                 "pointer projection width must be in 1..=4096",
             ));
         }
-        let mut backbone =
-            ModelWeightPlan::pointer_backbone(config.backbone.clone(), format, overrides)?;
+        let mut backbone = ModelWeightPlan::pointer_backbone_with_dtype(
+            config.backbone.clone(),
+            format,
+            overrides,
+            dense_dtype,
+        )?;
         for role in PointerWeightRole::ALL {
-            backbone.add_pointer_projection(role.name(), config.pointer_width)?;
+            backbone.add_pointer_projection(role.name(), config.pointer_width, dense_dtype)?;
         }
         Ok(Self {
             config: Box::new(config),

@@ -253,7 +253,7 @@ pub struct ModelWeightPlan {
     roles: HashMap<ModelWeightRole, PlannedRole>,
 }
 
-type DenseDtypeResolver<'a> = &'a dyn Fn(&str) -> Option<StorageDType>;
+pub(super) type DenseDtypeResolver<'a> = &'a dyn Fn(&str) -> Option<StorageDType>;
 
 struct Inventory<'a> {
     prefix: &'a str,
@@ -588,25 +588,54 @@ impl ModelWeightPlan {
         format: WeightFormat,
         overrides: &HashMap<String, WeightFormat>,
     ) -> Result<Self> {
+        Self::pointer_backbone_with_dtype(config, format, overrides, None)
+    }
+
+    pub(super) fn pointer_backbone_with_dtype(
+        config: SequenceModelConfig,
+        format: WeightFormat,
+        overrides: &HashMap<String, WeightFormat>,
+        dense_dtype: Option<DenseDtypeResolver<'_>>,
+    ) -> Result<Self> {
         if config.num_labels.is_some() || config.vocab_size == 0 {
             return Err(ExecutorError::InvalidArgument(
                 "pointer backbone requires token embeddings and no classifier",
             ));
         }
-        Self::build(config, "", format, overrides, false, Branches::Standard)
+        Self::build_with_dtype(
+            config,
+            "",
+            format,
+            overrides,
+            false,
+            Branches::Standard,
+            dense_dtype,
+        )
     }
 
-    pub(super) fn add_pointer_projection(&mut self, role: &str, width: u32) -> Result<()> {
-        let dtype = StorageDType::from(self.config.weight_storage_dtype);
-        let layout = if matches!(dtype, StorageDType::F16 | StorageDType::BF16) {
-            WeightLayout::Dense16
-        } else {
-            WeightLayout::Identity
+    pub(super) fn add_pointer_projection(
+        &mut self,
+        role: &str,
+        width: u32,
+        dense_dtype: Option<DenseDtypeResolver<'_>>,
+    ) -> Result<()> {
+        let tensor_name = format!("{role}.weight");
+        let dtype = dense_dtype
+            .and_then(|resolve| resolve(&tensor_name))
+            .unwrap_or_else(|| StorageDType::from(self.config.weight_storage_dtype));
+        let layout = match dtype {
+            StorageDType::F16 | StorageDType::BF16 => WeightLayout::Dense16,
+            StorageDType::F32 => WeightLayout::Identity,
+            StorageDType::U8 => {
+                return Err(ExecutorError::InvalidDType(
+                    "pointer projection requires floating storage",
+                ));
+            }
         };
         push(
             &mut self.plan.requirements,
             role,
-            &format!("{role}.weight"),
+            &tensor_name,
             dtype,
             &[u64::from(width), u64::from(self.config.hidden_size)],
             layout,

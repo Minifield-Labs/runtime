@@ -14,6 +14,11 @@ extern "C" __global__ void signal_mish(float* out, const float* in, Params p) {
     out[i] = x * tanhf(softplus);
 }
 
+extern "C" __global__ void signal_tanh(float* out, const float* in, Params p) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < p.v[0]) out[i] = tanhf(in[i]);
+}
+
 extern "C" __global__ void signal_gelu_tanh(float* out, const float* in, Params p) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= p.v[0]) return;

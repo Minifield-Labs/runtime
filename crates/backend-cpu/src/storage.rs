@@ -123,7 +123,7 @@ impl CpuBuffer {
         self.descriptor.layout.byte_extent()
     }
 
-    fn check_writable(&self) -> Result<()> {
+    pub(super) fn check_writable(&self) -> Result<()> {
         if self.descriptor.access != BufferAccess::ReadWrite {
             return Err(ExecutorError::InvalidArgument("output buffer is read-only"));
         }
@@ -211,7 +211,9 @@ impl CpuBackend {
             .with(OperationKind::MeanPoolRows)
             .with(OperationKind::SignalRows)
             .with(OperationKind::NormalizeRows)
-            .with(OperationKind::ModulateRows);
+            .with(OperationKind::ModulateRows)
+            .with(OperationKind::PreciseTemporal)
+            .with(OperationKind::HarmonicSource);
         let capabilities = BackendCapabilities {
             dtypes: DTypeSet::only(DType::F32).with(DType::U8),
             operations,
@@ -339,7 +341,7 @@ impl CpuBackend {
         check_finite(&buffer.values)
     }
 
-    fn check_buffer_layout(&self, buffer: &CpuBuffer) -> Result<()> {
+    pub(super) fn check_buffer_layout(&self, buffer: &CpuBuffer) -> Result<()> {
         if !Rc::ptr_eq(&buffer.tracker, &self.tracker) {
             return Err(ExecutorError::WrongBackend);
         }

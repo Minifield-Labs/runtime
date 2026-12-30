@@ -17,6 +17,7 @@ mod encoder;
 mod kv;
 mod normalization_rotary;
 mod packed;
+mod precise;
 mod routing;
 mod signal;
 mod storage;

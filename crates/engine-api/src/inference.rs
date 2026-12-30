@@ -5,9 +5,9 @@ use std::rc::Rc;
 use crate::{
     AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, BitplaneHeadRef,
     BitplaneLayout, ByteRange, Conv2dStride2Spec, DType, DeltaSpec, ExecutorError, FenceRetirement,
-    GatedShortConvSpec, GqaSpec, GreedyDecision, GreedyStep, InferenceCompletion, PackedHeadSpec,
-    RectCopy2d, ResourceReport, Result, RotarySpec, RouterSpec, Shape, TemporalWindowSpec,
-    TensorLayout, TokenId,
+    GatedShortConvSpec, GqaSpec, GreedyDecision, GreedyStep, HarmonicSource, HarmonicSpec,
+    InferenceCompletion, PackedHeadSpec, PreciseTemporal, RectCopy2d, ResourceReport, Result,
+    RotarySpec, RouterSpec, Shape, TemporalWindowSpec, TensorLayout, TokenId,
 };
 
 /// A borrowed window already in the operator's final contiguous storage format.
@@ -239,6 +239,8 @@ pub enum SignalActivation<'a, T> {
     /// `x + sin(alpha[c]*x)^2 / (alpha[c] + epsilon)` with signed F32 `[C]`
     /// coefficients and finite positive epsilon.
     Snake { alpha: &'a T, epsilon: f32 },
+    /// Hyperbolic tangent.
+    Tanh,
 }
 
 /// F32 operands for [`InferenceOps::modulate_rows`]. Broadcast each `[C]`
@@ -349,6 +351,17 @@ pub trait InferenceOps {
         shape: Shape,
         class: AllocationClass,
     ) -> Result<Self::Buffer>;
+
+    /// Allocate classified writable U8 storage with unspecified initial
+    /// contents. Fully overwrite it before reading any bytes.
+    fn allocate_u8_classified(
+        &mut self,
+        shape: Shape,
+        class: AllocationClass,
+    ) -> Result<Self::Buffer> {
+        let _ = (shape, class);
+        Err(ExecutorError::Unsupported("byte allocation unavailable"))
+    }
 
     /// Upload f32 values into an explicitly classified backend-owned buffer.
     fn upload_f32_classified(
@@ -998,6 +1011,35 @@ pub trait InferenceOps {
     ) -> Result<()> {
         let _ = (output, input, spec, first_row);
         Err(ExecutorError::Unsupported("temporal windows unavailable"))
+    }
+
+    /// Evaluate a [`PreciseTemporal`] projection into a distinct allocation.
+    /// Preserve f64 through normalization, accumulation and activation.
+    /// Zero norms and nonfinite results must fail or poison the result.
+    fn precise_temporal(
+        &self,
+        output: &mut Self::Buffer,
+        step: PreciseTemporal<'_, Self::Buffer>,
+    ) -> Result<()> {
+        let _ = (output, step);
+        Err(ExecutorError::Unsupported("precise projection unavailable"))
+    }
+
+    /// Emit F32 `[F*hop,H]` into a distinct allocation. For one-based partial
+    /// `h`, sum F32 `(pitch*h/sample_rate) % 1` in frame order in f64. Add
+    /// `hop*sum` to the prior phase modulo one, saving the last phase even
+    /// when unvoiced. Round the sine to F32 and repeat it for the whole hop.
+    /// Above the strict voiced threshold mix it at `amplitude` with noise at
+    /// `voiced_noise`; otherwise emit only noise at `amplitude/unvoiced_divisor`.
+    /// Index the noise table by absolute sample modulo `N`.
+    fn harmonic_source(
+        &self,
+        output: &mut Self::Buffer,
+        source: HarmonicSource<'_, Self::Buffer>,
+        spec: HarmonicSpec,
+    ) -> Result<()> {
+        let _ = (output, source, spec);
+        Err(ExecutorError::Unsupported("harmonic source unavailable"))
     }
 
     /// Replace negative elements with zero over equal nonempty contiguous F32

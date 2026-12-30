@@ -394,11 +394,24 @@ Request only the tile `[M,K*C]` needed for the next projection, with `M > 0` and
 
 `relu` replaces negative values with zero, preserving NaNs and positive infinity. `mean_pool_rows` maps `[R,H]` to `[floor(R/w),H]` for `1 <= w <= R`. For each column, sum each nonoverlapping group in row order in F32, then divide once by `w`. Discard an incomplete final group.
 
+### Precise temporal projections and harmonic source
+
+CPU and native CUDA offer `precise_temporal` and `harmonic_source` as separate capabilities. Other backends return `Unsupported`. Use nonempty contiguous tensors and distinct writable destinations. `allocate_u8_classified` reserves opaque storage, not an initial value. Each double occupies eight little-endian bytes. This representation applies only to these operations, not to ordinary feature or weight types.
+
+- `NormalizedElu` reads F32 `[R,C]` or opaque U8 `[R,8*C]`. Use the [temporal window](#temporal-rows) geometry above. For each F32 `[O,K*C]` weight row, multiply each coefficient by the corresponding gain divided by the row's L2 norm. Zero norms are invalid. Cross-correlate, add bias and apply `x` for nonnegative values or `expm1(x)` otherwise. Gain and bias are F32 `[O]`. Compute in double precision and keep all `U` rows as U8 `[U,8*O]`.
+- `Absolute` reads U8 `[R,8*C]`, applies F32 `[O,C]` weights and `[O]` bias in double precision and takes the absolute value before rounding once to F32 `[R,O]`.
+
+For `harmonic_source`, supply nonnegative F32 pitch `[F,1]`, F32 noise `[N,H]`, an absolute frame offset and an optional U8 `[1,8*H]` vector of phases in cycles. Omit the prior to start at zero. For partial `h` from 1 through `H`, compute `(pitch*h/sample_rate) % 1` in F32. Sum those increments in double precision over fresh frames in order. At each frame take `(prior + hop*sum) % 1` and round `sin(2*pi*phase)` to F32. Repeat this value for `hop` samples, without interpolation.
+
+Use positive `sample_rate` and `hop`, finite nonnegative threshold and amplitudes, and a finite positive `unvoiced_divisor` giving a finite noise scale. Require `H <= 2^24`, `F*hop <= 2^53` and a `u64` sample clock including the exclusive end.
+
+Above `voiced_threshold`, multiply the sine by `amplitude` and add noise scaled by `voiced_noise`. At or below the threshold, emit only noise scaled by `amplitude/unvoiced_divisor`. For output sample `t`, use noise row `(frame_offset*hop + t) % N`. Neither unvoiced frames nor noise wrap reset the phase. Commit the final phases and advanced frame offset together only after successful completion of the F32 `[F*hop,H]` result. Restore both for replay.
+
 ### Signal rows
 
 CPU and native CUDA expose three separate `InferenceOps` capabilities. Each takes nonempty contiguous F32 `[T,C]` input and writes a distinct output of the same shape. Channel vectors are contiguous F32 `[C]`, shared across rows. All epsilons must be finite and positive. Unsupported backends return `Unsupported` without writing the output.
 
-- `signal_rows` applies one `SignalActivation` elementwise. `LeakyRelu` multiplies negative values by a finite nonnegative slope. `Mish` computes `x*tanh(softplus(x))`. `GeluTanh` computes `0.5*x*(1+tanh(sqrt(2/pi)*(x+0.044715*x³)))` without changing the exact-erf `gelu` operation. `Snake` uses the signed channel coefficient `a = alpha[c]` directly in `x + sin(a*x)²/(a + epsilon)`.
+- `signal_rows` applies one `SignalActivation` elementwise. `Tanh` computes `tanh(x)`. `LeakyRelu` multiplies negative values by a finite nonnegative slope. `Mish` computes `x*tanh(softplus(x))`. `GeluTanh` computes `0.5*x*(1+tanh(sqrt(2/pi)*(x+0.044715*x³)))` without changing the exact-erf `gelu` operation. `Snake` uses the signed channel coefficient `a = alpha[c]` directly in `x + sin(a*x)²/(a + epsilon)`.
 - `normalize_rows` divides each row by `max(sqrt(sum(x²)), epsilon)`. This is an L2 norm, not an RMS average. Zero rows stay zero.
 - `modulate_rows` accepts two `RowModulation` modes. `Normalize` subtracts the row mean and divides by `sqrt(population_variance + epsilon)`, then multiplies by `1 + scale[c]` and adds `shift[c]`. `Residual` uses a full `[T,C]` skip input and returns `skip[t,c] + gate[c]*input[t,c]` without transforming the gate.
 

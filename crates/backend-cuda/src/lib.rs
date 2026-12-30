@@ -822,6 +822,8 @@ impl CudaBackend {
             .with(OperationKind::Silu)
             .with(OperationKind::Conv2dStride2)
             .with(OperationKind::TemporalWindows)
+            .with(OperationKind::PreciseTemporal)
+            .with(OperationKind::HarmonicSource)
             .with(OperationKind::Relu)
             .with(OperationKind::MeanPoolRows)
             .with(OperationKind::SignalRows)

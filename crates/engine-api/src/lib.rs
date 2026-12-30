@@ -18,6 +18,7 @@ mod greedy;
 mod inference;
 mod kernel_cache;
 mod kv;
+mod precise;
 mod resources;
 mod tensor;
 mod tokens;
@@ -46,6 +47,9 @@ pub use kernel_cache::KernelCacheConfig;
 pub use kv::{
     KV_GROUP_SIZE, KV_PAGE_ROWS, KvBacking, KvLayout, KvOffsets, KvOps, KvOptions, KvPrecision,
     KvRead, KvSharePin, KvSlot, KvStats, KvWrite,
+};
+pub use precise::{
+    HarmonicGeometry, HarmonicSource, HarmonicSpec, PreciseGeometry, PreciseMode, PreciseTemporal,
 };
 pub use resources::{
     AllocationClass, CompletionPoll, FenceRetirement, InferenceCompletion, ReadyCompletion,

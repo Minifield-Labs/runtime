@@ -20,6 +20,8 @@ use minifield_engine_api::{
 };
 use std::time::{Duration, Instant};
 
+#[path = "parity/continuous_source.rs"]
+mod continuous_source;
 #[path = "parity/delta.rs"]
 mod delta;
 #[path = "../examples/ampere/fixture.rs"]

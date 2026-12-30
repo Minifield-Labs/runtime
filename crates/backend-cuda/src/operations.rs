@@ -3,6 +3,7 @@
 mod delta;
 mod greedy;
 mod int8;
+mod precise;
 mod routing;
 
 use crate::{
@@ -13,10 +14,11 @@ use minifield_engine_api::{
     AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, BankRef, BitplaneHeadRef,
     BitplaneLayout, Conv2dStride2Spec, DType, DecodeAttentionOps, DecodeBatchOps, DecodeConvOps,
     DecodeDenseOps, DecodePackedOps, DeltaSpec, DeltaStep, ExecutorError, FenceRetirement,
-    FilterStep, GatedShortConvSpec, GqaSpec, GreedyDecision, GreedyStep, IndexedRows, InferenceOps,
-    PackedHeadSpec, RangedWeightOps, RectCopy2d, RelativeAttention, ResourceReport, Result,
-    RotarySpec, RouterSpec, Routes, RoutesMut, RowModulation, Shape, SignalActivation,
-    TemporalWindowSpec, TokenId, TokenIds, VerificationStatus, WeightChunk,
+    FilterStep, GatedShortConvSpec, GqaSpec, GreedyDecision, GreedyStep, HarmonicSource,
+    HarmonicSpec, IndexedRows, InferenceOps, PackedHeadSpec, PreciseTemporal, RangedWeightOps,
+    RectCopy2d, RelativeAttention, ResourceReport, Result, RotarySpec, RouterSpec, Routes,
+    RoutesMut, RowModulation, Shape, SignalActivation, TemporalWindowSpec, TokenId, TokenIds,
+    VerificationStatus, WeightChunk,
 };
 use std::rc::Rc;
 
@@ -1487,6 +1489,14 @@ impl InferenceOps for CudaBackend {
         self.allocate(shape, DType::F32, class, None)
     }
 
+    fn allocate_u8_classified(
+        &mut self,
+        shape: Shape,
+        class: AllocationClass,
+    ) -> Result<CudaBuffer> {
+        self.allocate_uninit(shape, DType::U8, class)
+    }
+
     fn allocate_f32_uninit(&mut self, shape: Shape, class: AllocationClass) -> Result<CudaBuffer> {
         self.allocate_uninit(shape, DType::F32, class)
     }
@@ -2686,6 +2696,23 @@ impl InferenceOps for CudaBackend {
         )
     }
 
+    fn precise_temporal(
+        &self,
+        output: &mut CudaBuffer,
+        step: PreciseTemporal<'_, CudaBuffer>,
+    ) -> Result<()> {
+        self.dispatch_precise_temporal(output, &step)
+    }
+
+    fn harmonic_source(
+        &self,
+        output: &mut CudaBuffer,
+        source: HarmonicSource<'_, CudaBuffer>,
+        spec: HarmonicSpec,
+    ) -> Result<()> {
+        self.dispatch_harmonic_source(output, &source, spec)
+    }
+
     fn signal_rows(
         &self,
         output: &mut CudaBuffer,
@@ -2703,6 +2730,7 @@ impl InferenceOps for CudaBackend {
                 (Kernel::SignalLeakyRelu, negative_slope.to_bits())
             }
             SignalActivation::Mish => (Kernel::SignalMish, 0),
+            SignalActivation::Tanh => (Kernel::SignalTanh, 0),
             SignalActivation::GeluTanh => (Kernel::SignalGeluTanh, 0),
             SignalActivation::Snake { alpha, epsilon } => {
                 self.signal_operand(output, alpha, Shape::new(&[u64::from(width)])?)?;

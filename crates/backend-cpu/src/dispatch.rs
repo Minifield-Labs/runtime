@@ -5,10 +5,10 @@ use minifield_engine_api::{
     AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, BankRef,
     Conv2dStride2Spec, DecodeAttentionOps, DecodeBatchOps, DecodeConvOps, DecodeDenseOps,
     DecodePackedOps, DeltaSpec, DeltaStep, ExecutorError, FenceRetirement, FilterStep,
-    GatedShortConvSpec, GqaSpec, IndexedRows, InferenceOps, PackedHeadSpec, RectCopy2d,
-    RelativeAttention, ResourceReport, Result, RotarySpec, RouterSpec, Routes, RoutesMut,
-    RowModulation, Shape, SignalActivation, TemporalWindowSpec, TokenId, TokenIds,
-    VerificationStatus,
+    GatedShortConvSpec, GqaSpec, HarmonicSource, HarmonicSpec, IndexedRows, InferenceOps,
+    PackedHeadSpec, PreciseTemporal, RectCopy2d, RelativeAttention, ResourceReport, Result,
+    RotarySpec, RouterSpec, Routes, RoutesMut, RowModulation, Shape, SignalActivation,
+    TemporalWindowSpec, TokenId, TokenIds, VerificationStatus,
 };
 use std::rc::Rc;
 
@@ -61,6 +61,14 @@ impl InferenceOps for CpuBackend {
         class: AllocationClass,
     ) -> Result<Self::Buffer> {
         CpuBackend::allocate_f32_classified(self, shape, class)
+    }
+
+    fn allocate_u8_classified(
+        &mut self,
+        shape: Shape,
+        class: AllocationClass,
+    ) -> Result<Self::Buffer> {
+        CpuBackend::allocate_u8_classified(self, shape, class)
     }
 
     fn upload_f32_classified(
@@ -500,6 +508,23 @@ impl InferenceOps for CpuBackend {
         width: u64,
     ) -> Result<()> {
         super::dense::mean_pool_rows(self, output, input, width)
+    }
+
+    fn precise_temporal(
+        &self,
+        output: &mut Self::Buffer,
+        step: PreciseTemporal<'_, Self::Buffer>,
+    ) -> Result<()> {
+        super::precise::precise_temporal(self, output, &step)
+    }
+
+    fn harmonic_source(
+        &self,
+        output: &mut Self::Buffer,
+        source: HarmonicSource<'_, Self::Buffer>,
+        spec: HarmonicSpec,
+    ) -> Result<()> {
+        super::precise::harmonic_source(self, output, source, spec)
     }
 
     fn signal_rows(

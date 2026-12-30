@@ -10,6 +10,8 @@ use minifield_engine_api::{
 };
 use std::rc::Rc;
 
+mod continuous_source;
+
 fn limits() -> ResourceLimits {
     ResourceLimits {
         max_allocation_bytes: 4096,

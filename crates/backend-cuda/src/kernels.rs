@@ -133,6 +133,10 @@ kernels! {
     ModulateNormalizeRows = 106 => "modulate_normalize_rows",
     ModulateResidualRows = 107 => "modulate_residual_rows",
     RelativeAttention = 108 => "relative_attention",
+    PreciseNormalizedElu = 109 => "precise_normalized_elu",
+    PreciseAbsolute = 110 => "precise_absolute",
+    HarmonicSource = 111 => "harmonic_source",
+    SignalTanh = 112 => "signal_tanh",
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -144,6 +148,7 @@ pub(crate) fn library_source() -> String {
     let fused = include_str!("shaders/fused_ops.cu");
     let delta = include_str!("shaders/delta.cu");
     let signal = include_str!("shaders/signal.cu");
+    let precise = include_str!("shaders/precise.cu");
     let gemv = include_str!("shaders/packed_gemv.cu");
     let routing = include_str!("shaders/routing.cu");
     let mma = include_str!("shaders/mma_gemm.cu");
@@ -165,6 +170,7 @@ pub(crate) fn library_source() -> String {
         fused,
         delta,
         signal,
+        precise,
         gemv,
         routing,
         mma,

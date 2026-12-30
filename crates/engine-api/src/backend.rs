@@ -156,6 +156,8 @@ pub enum OperationKind {
     NormalizeRows,
     ModulateRows,
     RelativeAttention,
+    PreciseTemporal,
+    HarmonicSource,
 }
 
 impl OperationKind {

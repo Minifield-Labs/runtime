@@ -206,12 +206,18 @@ fn capability_identity_and_resource_contracts_reject_wrong_combinations() {
             "dtype is unsupported by backend"
         ))
     );
-    assert_eq!(
-        capabilities.validate(DType::F32, OperationKind::Linear, 1, 2, 8),
-        Err(ExecutorError::Unsupported(
-            "operation is unsupported by backend"
-        ))
-    );
+    for operation in [
+        OperationKind::Linear,
+        OperationKind::PreciseTemporal,
+        OperationKind::HarmonicSource,
+    ] {
+        assert_eq!(
+            capabilities.validate(DType::F32, operation, 1, 2, 8),
+            Err(ExecutorError::Unsupported(
+                "operation is unsupported by backend"
+            ))
+        );
+    }
 
     let report = ResourceReport {
         scratch_bytes: 8,

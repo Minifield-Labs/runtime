@@ -64,6 +64,10 @@ pub(super) fn signal_rows(
                 if x < 0.0 { x * negative_slope } else { x }
             });
         }
+        SignalActivation::Tanh => {
+            check_finite(&input.values)?;
+            apply(&mut output.values, &input.values, f32::tanh);
+        }
         SignalActivation::Mish => apply(&mut output.values, &input.values, |x| {
             let softplus = x.max(0.0) + (-x.abs()).exp().ln_1p();
             x * softplus.tanh()

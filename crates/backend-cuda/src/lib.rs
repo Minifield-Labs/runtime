@@ -46,6 +46,8 @@ mod graph_assets;
 mod kernels;
 mod kv;
 mod operations;
+#[cfg(all(test, target_os = "linux"))]
+mod upload_tests;
 mod vmm;
 
 pub use completion::{CudaFence, CudaFenceRetirement, CudaReadback};
@@ -109,10 +111,23 @@ impl Bucket {
 #[derive(Default)]
 struct Accounting {
     report: ResourceReport,
+    quarantined_weight_bytes: u64,
     peak: u64,
 }
 
 impl Accounting {
+    fn quarantine_upload(&mut self, bucket: Bucket, bytes: u64) {
+        // Keep the original charge for admission and reporting, but the
+        // failed allocation was never published as a live weight.
+        if bucket == Bucket::Classified(AllocationClass::Weight) {
+            self.quarantined_weight_bytes += bytes;
+        }
+    }
+
+    fn has_live_weights(&self) -> bool {
+        self.report.resident_weight_bytes > self.quarantined_weight_bytes
+    }
+
     fn admit_submission(&self, limits: ResourceLimits) -> Result<()> {
         if self.report.pending_operations >= limits.max_pending_operations {
             return Err(ExecutorError::ResourceLimit(
@@ -175,6 +190,7 @@ impl Accounting {
 struct ScratchPool {
     buckets: BTreeMap<u64, Vec<bridge::Buffer>>,
     readback: Option<(u64, bridge::PinnedHost)>,
+    readback_epoch: u64,
     total_bytes: u64,
     max_bytes: u64,
 }
@@ -184,6 +200,7 @@ impl ScratchPool {
         Self {
             buckets: BTreeMap::new(),
             readback: None,
+            readback_epoch: 0,
             total_bytes: 0,
             max_bytes: (max_total_bytes / 4).min(64 << 20),
         }
@@ -212,10 +229,18 @@ impl ScratchPool {
         Some(entry)
     }
 
-    fn put_readback(&mut self, capacity: u64, pinned: bridge::PinnedHost) {
+    fn clear_readback_on_last_weight(&mut self) {
+        // Readers already holding a pin can finish copying, but can't return
+        // that pin to the pool after the last live weight is released.
+        self.readback_epoch = self.readback_epoch.wrapping_add(1);
+        self.take_readback();
+    }
+
+    fn put_readback(&mut self, epoch: u64, capacity: u64, pinned: bridge::PinnedHost) {
         // Keep at most one pinned destination. Leave at least half the pool
         // for device scratch, allowing for a host page even on tiny reads.
-        if capacity.max(4096) > self.max_bytes / 2
+        if epoch != self.readback_epoch
+            || capacity.max(4096) > self.max_bytes / 2
             || self.readback.as_ref().is_some_and(|(n, _)| *n >= capacity)
         {
             return;
@@ -276,9 +301,9 @@ impl Drop for Allocation {
         {
             self.pool.borrow_mut().put(buf, self.bytes);
         } else if self.bucket == Bucket::Classified(AllocationClass::Weight)
-            && self.accounting.borrow().report.resident_weight_bytes == 0
+            && !self.accounting.borrow().has_live_weights()
         {
-            self.pool.borrow_mut().take_readback();
+            self.pool.borrow_mut().clear_readback_on_last_weight();
         }
     }
 }
@@ -289,6 +314,7 @@ struct ReadbackStaging {
     pinned: bridge::PinnedHost,
     bytes: usize,
     charge: PendingCharge,
+    pool_epoch: u64,
 }
 
 struct PendingCharge {
@@ -426,24 +452,11 @@ impl Device {
             self.limits,
         )?;
 
+        let reused = pooled.is_some();
         let raw = if let Some(buf) = pooled {
-            let init_res = if let Some(data) = initial {
-                self.raw.upload(&buf, data)
-            } else if zero_init {
-                self.raw.zero_fill(&buf, length)
-            } else {
-                Ok(())
-            };
-            match init_res {
-                Ok(()) => buf,
-                Err(err) => {
-                    self.accounting.borrow_mut().subtract(bucket, physical);
-                    self.pool.borrow_mut().put(buf, physical);
-                    return Err(err);
-                }
-            }
+            buf
         } else {
-            match self.raw.allocate(alloc_len, initial, zero_init) {
+            match self.raw.allocate(alloc_len) {
                 Ok(buf) => buf,
                 Err(err) => {
                     self.accounting.borrow_mut().subtract(bucket, physical);
@@ -451,6 +464,29 @@ impl Device {
                 }
             }
         };
+        let initialized = if let Some(data) = initial {
+            self.raw.upload(&raw, data)
+        } else if zero_init {
+            self.raw
+                .zero_fill(&raw, if reused { length } else { alloc_len })
+        } else {
+            Ok(())
+        };
+        if let Err(err) = initialized {
+            // An upload without a confirmed drain belongs to the context
+            // until teardown. Do not recycle it or refund its reservation.
+            if raw.upload_unconfirmed() {
+                self.accounting
+                    .borrow_mut()
+                    .quarantine_upload(bucket, physical);
+            } else {
+                self.accounting.borrow_mut().subtract(bucket, physical);
+                if reused {
+                    self.pool.borrow_mut().put(raw, physical);
+                }
+            }
+            return Err(err);
+        }
 
         Ok(Rc::new(Allocation {
             raw: Some(raw),
@@ -506,6 +542,7 @@ impl Device {
             pinned,
             bytes,
             charge,
+            pool_epoch: pool.readback_epoch,
         })
     }
 

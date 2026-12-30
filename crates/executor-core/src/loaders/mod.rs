@@ -60,7 +60,9 @@ impl LoaderLimits {
     }
 }
 
-/// Floating storage expands to F32. Canonical packed bytes upload unchanged.
+/// Source storage dtype. Dense F16/BF16 roles upload native on backends that
+/// advertise support for the role shape, and expand to F32 otherwise. Canonical
+/// packed code streams upload U8 unchanged and scales expand to F32.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StorageDType {
     F32,
@@ -75,6 +77,8 @@ impl StorageDType {
         self.as_dtype().byte_width()
     }
 
+    /// Default promoted width when a backend cannot consume native 16-bit
+    /// dense weights. Resolved upload widths use [`Self::byte_width`].
     #[must_use]
     pub const fn uploaded_byte_width(self) -> u64 {
         match self {
@@ -97,7 +101,12 @@ impl StorageDType {
 /// Conversion from source layout to the canonical operator layout, never a private repack.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WeightLayout {
+    /// Preserve the source shape. Floating values are checked for finiteness
+    /// and uploaded as F32. Generic plans may also upload opaque U8 bytes unchanged.
     Identity,
+    /// Dense matrix or table eligible for native 2-byte storage when the
+    /// backend supports the source dtype. Operator shape stays unchanged.
+    Dense16,
     /// Four two-bit codes per byte. Lane value 3 is reserved.
     TernaryCodes,
     /// Two four-bit indices per byte. Every bit pattern is valid.
@@ -109,12 +118,12 @@ pub enum WeightLayout {
 }
 
 impl WeightLayout {
-    fn code_format(self) -> Option<WeightFormat> {
+    pub(crate) fn code_format(self) -> Option<WeightFormat> {
         match self {
             Self::TernaryCodes => Some(WeightFormat::TernaryV1),
             Self::Nf4Codes => Some(WeightFormat::Nf4V1),
             Self::SignedInt8Codes => Some(WeightFormat::Int8V1),
-            Self::Identity | Self::ConvHiddenSingletonWidth => None,
+            Self::Identity | Self::Dense16 | Self::ConvHiddenSingletonWidth => None,
         }
     }
 
@@ -165,6 +174,23 @@ pub struct WeightRequirement {
     pub tied_to_role: Option<String>,
 }
 
+impl WeightRequirement {
+    fn validate_storage(&self) -> Result<()> {
+        if self.layout.code_format().is_some() {
+            if self.storage_dtype != StorageDType::U8 {
+                return Err(ExecutorError::InvalidDType(
+                    "packed code layout requires U8 storage",
+                ));
+            }
+        } else if self.layout != WeightLayout::Identity && self.storage_dtype == StorageDType::U8 {
+            return Err(ExecutorError::InvalidDType(
+                "dense weight requires floating storage",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Exact model inventory supplied before loading begins.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WeightPlan {
@@ -210,11 +236,15 @@ impl WeightPlan {
                     "weight role name or rank exceeds configured loader limit",
                 ));
             }
-            if requirement.layout.code_format().is_some()
-                && requirement.storage_dtype != StorageDType::U8
+            requirement.validate_storage()?;
+            if requirement.layout == WeightLayout::Dense16
+                && (!matches!(
+                    requirement.storage_dtype,
+                    StorageDType::F16 | StorageDType::BF16
+                ) || requirement.source_shape.rank() != 2)
             {
-                return Err(ExecutorError::InvalidDType(
-                    "packed code layout requires U8 storage",
+                return Err(ExecutorError::InvalidLayout(
+                    "native dense layout requires rank-two 16-bit storage",
                 ));
             }
             requirement.layout.output_shape(requirement.source_shape)?;
@@ -298,6 +328,16 @@ pub enum LoaderStage {
     Identity,
     FinalFence,
     Cancelled,
+}
+
+pub(crate) fn upload_error_stage(error: &ExecutorError) -> LoaderStage {
+    match error {
+        ExecutorError::InvalidArgument(_)
+        | ExecutorError::InvalidShape(_)
+        | ExecutorError::InvalidDType(_)
+        | ExecutorError::InvalidLayout(_) => LoaderStage::TensorDecode,
+        _ => LoaderStage::Upload,
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

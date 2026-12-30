@@ -15,6 +15,7 @@ use super::bitplane::{HeadRequest, Pair, Preparation};
 use super::{
     LoadedTensor, LoaderError, LoaderLimits, LoaderPoll, LoaderResourceReport, LoaderStage,
     StorageDType, TypedWeights, WeightLayout, WeightPlan, publication::Publication,
+    upload_error_stage,
 };
 use crate::WeightFormat;
 
@@ -62,10 +63,10 @@ pub struct ParsedTensor {
 }
 
 impl ParsedTensor {
-    fn uploaded_byte_len(&self) -> Result<u64> {
+    fn uploaded_byte_len(&self, upload: StorageDType) -> Result<u64> {
         self.source_shape
             .element_count()?
-            .checked_mul(self.storage_dtype.uploaded_byte_width())
+            .checked_mul(upload.byte_width())
             .ok_or(ExecutorError::Overflow("decoded bytes overflow u64"))
     }
 }
@@ -85,6 +86,7 @@ pub(crate) struct StoredRepresentation {
     pub(crate) header: CheckedHeader,
     pub(crate) format: WeightFormat,
     pub(crate) quantization: HashMap<String, WeightFormat>,
+    pub(crate) dense_dtypes: HashMap<String, StorageDType>,
 }
 
 pub(crate) fn inspect(
@@ -93,11 +95,12 @@ pub(crate) fn inspect(
     limits: LoaderLimits,
 ) -> Result<StoredRepresentation> {
     let mut header = CheckedHeader::from_asset(asset, config_bytes, limits)?;
-    let (format, quantization) = representation(&mut header.parsed)?;
+    let (format, quantization, dense_dtypes) = representation(&mut header.parsed)?;
     Ok(StoredRepresentation {
         header,
         format,
         quantization,
+        dense_dtypes,
     })
 }
 
@@ -113,16 +116,22 @@ fn format_from_metadata(metadata: &BTreeMap<String, String>) -> Result<WeightFor
 }
 
 type Inventory<'a> = HashMap<&'a str, (&'a ParsedTensor, bool)>;
+type Representation = (
+    WeightFormat,
+    HashMap<String, WeightFormat>,
+    HashMap<String, StorageDType>,
+);
 
-fn quantization(
+fn quantization_parts(
     metadata: &BTreeMap<String, String>,
     inventory: Option<&Inventory<'_>>,
-) -> Result<HashMap<String, WeightFormat>> {
+) -> Result<(HashMap<String, WeightFormat>, HashMap<String, StorageDType>)> {
     let Some(encoded) = metadata.get("tensor_quantization") else {
-        return Ok(HashMap::new());
+        return Ok((HashMap::new(), HashMap::new()));
     };
     let entries = header::parse_string_map(encoded)?;
     let mut overrides = HashMap::with_capacity(entries.len());
+    let mut dense_dtypes = HashMap::new();
     for (mut name, level) in entries {
         if name.is_empty() {
             return Err(ExecutorError::InvalidArgument(
@@ -136,21 +145,22 @@ fn quantization(
             "int8-v1" => WeightFormat::Int8V1,
             "dense" => WeightFormat::Dense,
             "bf16" | "f16" | "f32" => {
+                let expected = match level.as_str() {
+                    "bf16" => StorageDType::BF16,
+                    "f16" => StorageDType::F16,
+                    _ => StorageDType::F32,
+                };
                 if let Some(inventory) = inventory {
                     let (tensor, _) = inventory
                         .get(name.as_str())
                         .ok_or(ExecutorError::MissingRequiredTensor)?;
-                    let expected = match level.as_str() {
-                        "bf16" => StorageDType::BF16,
-                        "f16" => StorageDType::F16,
-                        _ => StorageDType::F32,
-                    };
                     if tensor.storage_dtype != expected {
                         return Err(ExecutorError::InvalidDType(
                             "dense quantization declaration differs from stored dtype",
                         ));
                     }
                 }
+                dense_dtypes.insert(name.clone(), expected);
                 WeightFormat::Dense
             }
             _ => {
@@ -163,7 +173,14 @@ fn quantization(
             return Err(ExecutorError::DuplicateName);
         }
     }
-    Ok(overrides)
+    Ok((overrides, dense_dtypes))
+}
+
+fn quantization(
+    metadata: &BTreeMap<String, String>,
+    inventory: Option<&Inventory<'_>>,
+) -> Result<HashMap<String, WeightFormat>> {
+    Ok(quantization_parts(metadata, inventory)?.0)
 }
 
 /// Normalize only recognized sequence weight spellings. Offsets and the header
@@ -204,9 +221,7 @@ fn stream_base(name: &str) -> &str {
         .unwrap_or(name)
 }
 
-fn representation(
-    parsed: &mut ParsedAsset,
-) -> Result<(WeightFormat, HashMap<String, WeightFormat>)> {
+fn representation(parsed: &mut ParsedAsset) -> Result<Representation> {
     let format = format_from_metadata(&parsed.metadata)?;
     if format != WeightFormat::Dense
         && (parsed
@@ -227,8 +242,8 @@ fn representation(
             "mixed format requires tensor_quantization",
         ));
     }
-    let overrides = validate_inventory(parsed, Some(format))?;
-    Ok((format, overrides))
+    let (overrides, dense_dtypes) = validate_inventory(parsed, Some(format))?;
+    Ok((format, overrides, dense_dtypes))
 }
 
 /// Both streams must use the same physical spelling before binding canonical names.
@@ -236,7 +251,7 @@ fn representation(
 fn validate_inventory(
     parsed: &mut ParsedAsset,
     format: Option<WeightFormat>,
-) -> Result<HashMap<String, WeightFormat>> {
+) -> Result<(HashMap<String, WeightFormat>, HashMap<String, StorageDType>)> {
     let mut inventory = HashMap::with_capacity(parsed.tensors.len());
     for tensor in &mut parsed.tensors {
         let alias = canonicalize(&mut tensor.name);
@@ -247,7 +262,7 @@ fn validate_inventory(
             return Err(ExecutorError::DuplicateName);
         }
     }
-    let overrides = quantization(&parsed.metadata, Some(&inventory))?;
+    let (overrides, dense_dtypes) = quantization_parts(&parsed.metadata, Some(&inventory))?;
     if format == Some(WeightFormat::Dense) && overrides.values().any(|level| level.is_packed()) {
         return Err(ExecutorError::InvalidLayout(
             "packed declarations require a packed or mixed format",
@@ -297,7 +312,7 @@ fn validate_inventory(
     if matched != overrides.len() {
         return Err(ExecutorError::UnexpectedTensor);
     }
-    Ok(overrides)
+    Ok((overrides, dense_dtypes))
 }
 
 /// Diagnostic marker lookup. Production discovery always uses caller-bounded `inspect`.
@@ -498,8 +513,13 @@ fn decode_tensor(
             ));
         }
     }
-    if values.len() != element_count || !values.iter().all(|value| value.is_finite()) {
-        return Err(ExecutorError::BackendFailure(
+    if values.len() != element_count {
+        return Err(ExecutorError::InvalidShape(
+            "decoded tensor length differs from source shape",
+        ));
+    }
+    if !values.iter().all(|value| value.is_finite()) {
+        return Err(ExecutorError::InvalidLayout(
             "decoded model tensor contains non-finite values",
         ));
     }
@@ -778,8 +798,12 @@ where
                     {
                         0
                     } else {
+                        let upload = self
+                            .publication
+                            .upload_dtype(index)
+                            .map_err(at(LoaderStage::TensorDecode))?;
                         tensor
-                            .uploaded_byte_len()
+                            .uploaded_byte_len(upload)
                             .map_err(at(LoaderStage::TensorDecode))?
                     };
                     self.request_read(provider, Part::Tensor(index), tensor.bytes, decoded)?;
@@ -807,7 +831,7 @@ where
                         .accept_prefix(bytes.as_slice())
                         .map_err(at(LoaderStage::HeaderPrefix))?,
                     Part::Header => self
-                        .accept_header(bytes.as_slice())
+                        .accept_header(backend, bytes.as_slice())
                         .map_err(at(LoaderStage::Inventory))?,
                     Part::Tensor(index) => self.upload_tensor(backend, index, bytes)?,
                 }
@@ -880,7 +904,8 @@ where
             .tensors[pair.scales];
         let budget =
             self.request.limits.max_retained_host_bytes - self.report.retained_config_bytes;
-        let decoded = scales.uploaded_byte_len()?;
+        let upload = self.publication.upload_dtype(pair.scales)?;
+        let decoded = scales.uploaded_byte_len(upload)?;
         if (codes.len() as u64)
             .checked_add(raw.len() as u64)
             .and_then(|n| n.checked_add(decoded))
@@ -958,7 +983,11 @@ where
         Ok(())
     }
 
-    fn accept_header(&mut self, bytes: &[u8]) -> Result<()> {
+    fn accept_header<B: InferenceOps<Buffer = Buffer, Fence = Fence>>(
+        &mut self,
+        backend: &B,
+        bytes: &[u8],
+    ) -> Result<()> {
         self.report.retained_header_bytes = bytes.len() as u64;
         let limits = self.request.limits;
         let mut parsed = if let Some(header) = self.checked_header.take() {
@@ -974,7 +1003,7 @@ where
                 if parsed.metadata.contains_key("format")
                     || parsed.metadata.contains_key("tensor_quantization")
                 {
-                    let (_, overrides) = representation(&mut parsed)?;
+                    let (_, overrides, _) = representation(&mut parsed)?;
                     self.request.plan.validate_quantization(&overrides)?;
                 } else {
                     validate_inventory(&mut parsed, None)?;
@@ -992,8 +1021,12 @@ where
                 max_tensors: limits.max_tensors,
             },
         )?;
-        self.publication
-            .prepare(&self.request.plan, bindings, parsed.tensors.len())?;
+        self.publication.prepare_with(
+            &self.request.plan,
+            bindings,
+            parsed.tensors.len(),
+            |dtype, shape| backend.supports_dense_weight(dtype.as_dtype(), shape),
+        )?;
         self.request.plan.requirements = Vec::new();
         parsed.metadata.clear();
         self.sorted_indexes = parsed.sorted_tensor_indexes();
@@ -1003,6 +1036,7 @@ where
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn upload_tensor<B: InferenceOps<Buffer = Buffer>>(
         &mut self,
         backend: &mut B,
@@ -1024,6 +1058,10 @@ where
             .and_then(|parsed| parsed.tensors.get_mut(index))
             .ok_or_else(|| at(LoaderStage::TensorRead)(ExecutorError::MissingRequiredTensor))?;
         let layout = self.publication.layout(index);
+        let upload = self
+            .publication
+            .upload_dtype(index)
+            .map_err(at(LoaderStage::TensorDecode))?;
         self.report.retained_source_bytes += tensor.bytes.len;
         let (operator_shape, buffer) = if tensor.storage_dtype == StorageDType::U8 {
             if layout == WeightLayout::TernaryCodes
@@ -1050,11 +1088,22 @@ where
                 .upload_u8_classified(operator_shape, bytes, AllocationClass::Weight)
                 .map_err(at(LoaderStage::Upload))?;
             (operator_shape, buffer)
+        } else if layout == WeightLayout::Dense16
+            && upload == tensor.storage_dtype
+            && matches!(upload, StorageDType::F16 | StorageDType::BF16)
+        {
+            let operator_shape = layout
+                .output_shape(tensor.source_shape)
+                .map_err(at(LoaderStage::TensorDecode))?;
+            let buffer = backend
+                .upload_dense_weight(operator_shape, upload.as_dtype(), bytes)
+                .map_err(|cause| at(upload_error_stage(&cause))(cause))?;
+            (operator_shape, buffer)
         } else {
             let (operator_shape, values) =
                 decode_tensor(bytes, tensor, layout).map_err(at(LoaderStage::TensorDecode))?;
             self.report.decoded_f32_bytes = tensor
-                .uploaded_byte_len()
+                .uploaded_byte_len(StorageDType::F32)
                 .map_err(at(LoaderStage::TensorDecode))?;
             let buffer = backend
                 .upload_f32_classified(operator_shape, &values, AllocationClass::Weight)

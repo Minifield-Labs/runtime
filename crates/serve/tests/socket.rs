@@ -810,6 +810,44 @@ fn rejected_pairs_and_directory_options_never_publish_or_interrupt_a_session() -
 }
 
 #[test]
+fn nonfinite_embedding_rejects_load_and_releases_cpu_for_retry() -> Result {
+    const TABLE: &str = "model.embed_tokens.weight";
+    let (server, mut client) = cpu()?;
+    let path = server.path("weights");
+    let mut bundle = Bundle::new(false, true);
+    bundle.save(&path)?;
+    let expected = Cpu::read(&path)?.scores(InputChunk::Tokens(PROMPT.to_vec()), 2)?;
+
+    let last = |bundle: &mut Bundle, value| -> Result {
+        let (_, values) = bundle.tensors.get_mut(TABLE).ok_or("embedding")?;
+        *values.last_mut().ok_or("empty embedding")? = value;
+        bundle.save_weights(&path, Some(TABLE))
+    };
+    let original = *bundle.tensors[TABLE].1.last().ok_or("empty embedding")?;
+    last(&mut bundle, f32::from_bits(0x7fc0_0000))?;
+    let load = cpu_load("a", &path);
+    let id = client.send(LOAD, 0, &load)?;
+    let error = client.read()?;
+    error.check(LOAD, id, 0, support::ERROR);
+    assert_eq!(error.body, json!({"code":"invalid_request"}));
+    let rejected = client.inspect()?;
+    assert_eq!(rejected["models"], json!([]));
+    assert_eq!(weights(&rejected)?, 0);
+
+    last(&mut bundle, original)?;
+    client.send_as(id, LOAD, 0, &load)?;
+    client.read()?.ack(LOAD, id, 0);
+    let session = client.start("a")?;
+    same_rows(&client.scores(session, 2)?, &expected);
+    client.close(session)?;
+    client.unload("a")?;
+    let unloaded = client.inspect()?;
+    assert_eq!(unloaded["models"], json!([]));
+    assert_eq!(weights(&unloaded)?, 0);
+    Ok(())
+}
+
+#[test]
 fn malformed_oversized_and_aggregate_load_failures_leave_capacity_reusable() -> Result {
     let dir = Directory::new()?;
     let path = dir.0.join("weights");

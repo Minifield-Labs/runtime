@@ -26,7 +26,8 @@ pub enum NumericalMode {
     F32ReciprocalSqrtMultiply,
 }
 
-/// Source storage for dense weights, expanded to F32 by the loader.
+/// Source storage for dense weights. Backends without native 16-bit dense
+/// weight support expand them to F32 during loading.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SequenceStorageDType {
     F32,

@@ -271,7 +271,10 @@ fn greedy(before: &Counts, exec: &Exec, tied: bool, split: bool, passes: u64) {
         passes * u64::from(split && tied)
     );
     if !tied {
-        assert!(delta(before, &after, "gather") > 0);
+        assert_eq!(
+            delta(before, &after, "gather") + delta(before, &after, "dense_gather_one"),
+            passes
+        );
     }
 }
 

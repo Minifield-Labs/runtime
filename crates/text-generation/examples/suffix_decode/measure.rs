@@ -250,6 +250,8 @@ fn validate_passes<B: Device>(counts: &Counts, passes: u64) -> Result<()> {
     }
     let gathers = [
         "gather",
+        "dense_gather_one",
+        "dense16_gather",
         "packed_gather",
         "packed_gather_nf4",
         "packed_gather_int8",

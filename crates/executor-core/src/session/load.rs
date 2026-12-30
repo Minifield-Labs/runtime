@@ -126,15 +126,17 @@ impl<B: EncoderOps> Reader<B> {
     fn begin(
         source: BundleSource,
         limits: LoaderLimits,
+        backend: &B,
     ) -> Result<(Self, Box<Publication<B::Buffer>>)> {
         let (bytes, companion, config, repack_int8) = match source {
             BundleSource::Safetensors { config, weights } => {
                 let stored = safetensors::inspect(config.len(), &weights, limits)?;
-                let bundle = BundlePlan::safetensors(
+                let bundle = BundlePlan::safetensors_with_dtypes(
                     &config,
                     &stored.header.parsed,
                     stored.format,
                     stored.quantization,
+                    &stored.dense_dtypes,
                     limits,
                 )?;
                 let (publication, plan) = Publication::prepare(bundle)?;
@@ -177,6 +179,7 @@ impl<B: EncoderOps> Reader<B> {
             config.as_ref(),
             limits,
             options,
+            backend,
             |index| {
                 let bundle = BundlePlan::gguf(index, options, limits, config.as_deref())?;
                 Publication::prepare(bundle)
@@ -291,7 +294,12 @@ impl<B: EncoderOps> BundleLoadTask<B> {
             .try_borrow()
             .map_err(|_| ExecutorError::BackendFailure("bundle backend is busy"))?
             .poll_retired_fences()?;
-        let (mut reader, publication) = Reader::begin(source, options.loader)?;
+        let (mut reader, publication) = {
+            let backend = backend
+                .try_borrow()
+                .map_err(|_| ExecutorError::BackendFailure("bundle backend is busy"))?;
+            Reader::begin(source, options.loader, &*backend)?
+        };
         if let Some(head) = publication.head_request(policy) {
             match &mut reader {
                 Reader::Safe { task, .. } => task.select_head(Some(head)),

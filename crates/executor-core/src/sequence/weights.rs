@@ -163,7 +163,44 @@ impl LayerWeightRole {
     }
 }
 
+impl LayerWeightRole {
+    fn allows_native_dense(self) -> bool {
+        matches!(
+            self,
+            Self::ConvInProjection
+                | Self::ConvOutProjection
+                | Self::QueryProjection
+                | Self::KeyProjection
+                | Self::ValueProjection
+                | Self::OutputProjection
+                | Self::AttentionGate
+                | Self::FfnW1
+                | Self::FfnW2
+                | Self::FfnW3
+                | Self::LeadingW1
+                | Self::LeadingW2
+                | Self::LeadingW3
+                | Self::CrossQuery
+                | Self::CrossKey
+                | Self::CrossValue
+                | Self::CrossOutput
+        )
+    }
+}
+
 impl ModelWeightRole {
+    fn allows_native_dense(self) -> bool {
+        match self {
+            Self::TokenEmbedding
+            | Self::TiedLmHead
+            | Self::UntiedLmHead
+            | Self::ClassificationHead
+            | Self::MemoryProjection => true,
+            Self::EmbeddingNorm => false,
+            Self::Layer { role, .. } => role.allows_native_dense(),
+        }
+    }
+
     fn lm_head(tied: bool) -> (Self, &'static str) {
         if tied {
             (Self::TiedLmHead, TOKEN_EMBEDDING)
@@ -216,55 +253,106 @@ pub struct ModelWeightPlan {
     roles: HashMap<ModelWeightRole, PlannedRole>,
 }
 
+pub(super) type DenseDtypeResolver<'a> = &'a dyn Fn(&str) -> Option<StorageDType>;
+
 struct Inventory<'a> {
     prefix: &'a str,
     dtype: StorageDType,
     format: WeightFormat,
     overrides: &'a HashMap<String, WeightFormat>,
+    dense_dtype: Option<DenseDtypeResolver<'a>>,
     requirements: Vec<WeightRequirement>,
     roles: HashMap<ModelWeightRole, PlannedRole>,
 }
 
 impl Inventory<'_> {
+    fn resolved_storage(&self, physical: &str) -> Result<StorageDType> {
+        match self.dense_dtype.and_then(|resolve| resolve(physical)) {
+            Some(StorageDType::U8) => Err(ExecutorError::InvalidDType(
+                "dense weight requires floating storage",
+            )),
+            Some(dtype) => Ok(dtype),
+            None => Ok(self.dtype),
+        }
+    }
+
+    fn add_dense_with(
+        &mut self,
+        role: ModelWeightRole,
+        physical: &str,
+        shape: &[u64],
+        storage: StorageDType,
+    ) -> Result<()> {
+        let logical = role.logical_name(self.prefix);
+        let first = self.requirements.len();
+        let layout = if matches!(
+            role,
+            ModelWeightRole::Layer {
+                role: LayerWeightRole::ConvKernel,
+                ..
+            }
+        ) {
+            WeightLayout::ConvHiddenSingletonWidth
+        } else if role.allows_native_dense()
+            && matches!(storage, StorageDType::F16 | StorageDType::BF16)
+        {
+            WeightLayout::Dense16
+        } else {
+            WeightLayout::Identity
+        };
+        push(
+            &mut self.requirements,
+            &logical,
+            physical,
+            storage,
+            shape,
+            layout,
+            None,
+        )?;
+        self.roles.insert(
+            role,
+            PlannedRole {
+                first,
+                format: WeightFormat::Dense,
+            },
+        );
+        Ok(())
+    }
+
+    fn add_dense(&mut self, role: ModelWeightRole, physical: &str, shape: &[u64]) -> Result<()> {
+        let storage = self.resolved_storage(physical)?;
+        self.add_dense_with(role, physical, shape, storage)
+    }
+
     fn add(&mut self, role: ModelWeightRole, name: &str, shape: &[u64]) -> Result<()> {
         let logical = role.logical_name(self.prefix);
         let physical = format!("{}{name}.weight", self.prefix);
+        let storage = self.resolved_storage(&physical)?;
         let first = self.requirements.len();
         let format = if shape.len() == 2 && role != ModelWeightRole::ClassificationHead {
             let tied = (role == ModelWeightRole::TiedLmHead)
                 .then(|| ModelWeightRole::TokenEmbedding.logical_name(self.prefix));
             let quant = matmul_format(self.format, self.overrides, &physical);
+            let layout = if role.allows_native_dense()
+                && matches!(storage, StorageDType::F16 | StorageDType::BF16)
+            {
+                WeightLayout::Dense16
+            } else {
+                WeightLayout::Identity
+            };
             emit_matmul(
                 &mut self.requirements,
                 quant,
                 &logical,
                 &physical,
-                self.dtype,
+                storage,
                 shape,
                 tied.as_deref(),
+                layout,
             )?;
             quant
         } else {
-            let layout = if matches!(
-                role,
-                ModelWeightRole::Layer {
-                    role: LayerWeightRole::ConvKernel,
-                    ..
-                }
-            ) {
-                WeightLayout::ConvHiddenSingletonWidth
-            } else {
-                WeightLayout::Identity
-            };
-            push(
-                &mut self.requirements,
-                &logical,
-                &physical,
-                self.dtype,
-                shape,
-                layout,
-                None,
-            )?;
+            self.add_dense_with(role, &physical, shape, storage)?;
             WeightFormat::Dense
         };
         self.roles.insert(role, PlannedRole { first, format });
@@ -365,7 +453,24 @@ impl ModelWeightPlan {
         format: WeightFormat,
         overrides: &HashMap<String, WeightFormat>,
     ) -> Result<Self> {
-        let plan = Self::for_component(config, "", format, overrides)?;
+        Self::from_config_with_quantization_and_dtype(config, format, overrides, None)
+    }
+
+    fn from_config_with_quantization_and_dtype(
+        config: SequenceModelConfig,
+        format: WeightFormat,
+        overrides: &HashMap<String, WeightFormat>,
+        dense_dtype: Option<DenseDtypeResolver<'_>>,
+    ) -> Result<Self> {
+        let plan = Self::build_with_dtype(
+            config,
+            "",
+            format,
+            overrides,
+            true,
+            Branches::Standard,
+            dense_dtype,
+        )?;
         plan.plan.validate_quantization(overrides)?;
         Ok(plan)
     }
@@ -389,6 +494,27 @@ impl ModelWeightPlan {
         with_output: bool,
         branches: Branches,
     ) -> Result<Self> {
+        Self::build_with_dtype(
+            config,
+            prefix,
+            format,
+            overrides,
+            with_output,
+            branches,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_with_dtype(
+        config: SequenceModelConfig,
+        prefix: &str,
+        format: WeightFormat,
+        overrides: &HashMap<String, WeightFormat>,
+        with_output: bool,
+        branches: Branches,
+        dense_dtype: Option<DenseDtypeResolver<'_>>,
+    ) -> Result<Self> {
         config.validate()?;
         branches.validate(&config, format)?;
         if !prefix.is_empty() && !prefix.ends_with('.') {
@@ -402,6 +528,7 @@ impl ModelWeightPlan {
             dtype,
             format,
             overrides,
+            dense_dtype,
             requirements: Vec::new(),
             roles: HashMap::new(),
         };
@@ -461,22 +588,57 @@ impl ModelWeightPlan {
         format: WeightFormat,
         overrides: &HashMap<String, WeightFormat>,
     ) -> Result<Self> {
+        Self::pointer_backbone_with_dtype(config, format, overrides, None)
+    }
+
+    pub(super) fn pointer_backbone_with_dtype(
+        config: SequenceModelConfig,
+        format: WeightFormat,
+        overrides: &HashMap<String, WeightFormat>,
+        dense_dtype: Option<DenseDtypeResolver<'_>>,
+    ) -> Result<Self> {
         if config.num_labels.is_some() || config.vocab_size == 0 {
             return Err(ExecutorError::InvalidArgument(
                 "pointer backbone requires token embeddings and no classifier",
             ));
         }
-        Self::build(config, "", format, overrides, false, Branches::Standard)
+        Self::build_with_dtype(
+            config,
+            "",
+            format,
+            overrides,
+            false,
+            Branches::Standard,
+            dense_dtype,
+        )
     }
 
-    pub(super) fn add_pointer_projection(&mut self, role: &str, width: u32) -> Result<()> {
+    pub(super) fn add_pointer_projection(
+        &mut self,
+        role: &str,
+        width: u32,
+        dense_dtype: Option<DenseDtypeResolver<'_>>,
+    ) -> Result<()> {
+        let tensor_name = format!("{role}.weight");
+        let dtype = dense_dtype
+            .and_then(|resolve| resolve(&tensor_name))
+            .unwrap_or_else(|| StorageDType::from(self.config.weight_storage_dtype));
+        let layout = match dtype {
+            StorageDType::F16 | StorageDType::BF16 => WeightLayout::Dense16,
+            StorageDType::F32 => WeightLayout::Identity,
+            StorageDType::U8 => {
+                return Err(ExecutorError::InvalidDType(
+                    "pointer projection requires floating storage",
+                ));
+            }
+        };
         push(
             &mut self.plan.requirements,
             role,
-            &format!("{role}.weight"),
-            self.config.weight_storage_dtype.into(),
+            &tensor_name,
+            dtype,
             &[u64::from(width), u64::from(self.config.hidden_size)],
-            WeightLayout::Identity,
+            layout,
             None,
         )
     }
@@ -494,10 +656,22 @@ impl ModelWeightPlan {
     }
 
     pub fn from_config_classifier_with_quantization(
+        config: SequenceModelConfig,
+        classes: u32,
+        format: WeightFormat,
+        overrides: &HashMap<String, WeightFormat>,
+    ) -> Result<Self> {
+        Self::from_config_classifier_with_quantization_and_dtype(
+            config, classes, format, overrides, None,
+        )
+    }
+
+    fn from_config_classifier_with_quantization_and_dtype(
         mut config: SequenceModelConfig,
         classes: u32,
         format: WeightFormat,
         overrides: &HashMap<String, WeightFormat>,
+        dense_dtype: Option<DenseDtypeResolver<'_>>,
     ) -> Result<Self> {
         if config
             .num_labels
@@ -508,7 +682,7 @@ impl ModelWeightPlan {
             ));
         }
         config.num_labels = Some(classes);
-        Self::from_config_with_quantization(config, format, overrides)
+        Self::from_config_with_quantization_and_dtype(config, format, overrides, dense_dtype)
     }
 
     #[must_use]
@@ -669,6 +843,13 @@ pub(crate) fn push_matmul(
     tied_to_role: Option<&str>,
 ) -> Result<()> {
     let quant = matmul_format(format, overrides, tensor_name);
+    let dense_layout = if quant == WeightFormat::Dense
+        && matches!(storage_dtype, StorageDType::F16 | StorageDType::BF16)
+    {
+        WeightLayout::Dense16
+    } else {
+        WeightLayout::Identity
+    };
     emit_matmul(
         requirements,
         quant,
@@ -677,11 +858,13 @@ pub(crate) fn push_matmul(
         storage_dtype,
         dimensions,
         tied_to_role,
+        dense_layout,
     )?;
     quant_by_role.insert(role.into(), quant);
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_matmul(
     requirements: &mut Vec<WeightRequirement>,
     quant: WeightFormat,
@@ -690,6 +873,7 @@ fn emit_matmul(
     storage_dtype: StorageDType,
     dimensions: &[u64],
     tied_to_role: Option<&str>,
+    dense_layout: WeightLayout,
 ) -> Result<()> {
     if dimensions.len() != 2 || dimensions.contains(&0) {
         return Err(ExecutorError::InvalidShape(
@@ -703,7 +887,7 @@ fn emit_matmul(
             tensor_name,
             storage_dtype,
             dimensions,
-            WeightLayout::Identity,
+            dense_layout,
             tied_to_role,
         );
     }
@@ -777,26 +961,37 @@ impl ModelLoadRequest {
         } else {
             classes
         };
-        let mut request = match classes {
-            Some(classes) => Self::new_classifier_with_quantization(
-                config_bytes,
-                expected_config_sha256,
-                size,
-                expected_asset_sha256,
-                limits,
+        limits.config_size(config_bytes.len())?;
+        let config = parse_sequence_config(&config_bytes)?;
+        let resolve = |name: &str| stored.dense_dtypes.get(name).copied();
+        let plan = match classes {
+            Some(classes) => ModelWeightPlan::from_config_classifier_with_quantization_and_dtype(
+                config,
                 classes,
                 stored.format,
                 &stored.quantization,
+                Some(&resolve),
             )?,
-            None => Self::new_with_quantization(
-                config_bytes,
-                expected_config_sha256,
-                size,
-                expected_asset_sha256,
-                limits,
+            None => ModelWeightPlan::from_config_with_quantization_and_dtype(
+                config,
                 stored.format,
                 &stored.quantization,
+                Some(&resolve),
             )?,
+        };
+        let mut request = Self {
+            request: LoadRequest {
+                config_name: CONFIG_NAME.to_owned(),
+                config_bytes,
+                expected_config_sha256,
+                declared_asset_bytes: size,
+                expected_asset_sha256,
+                plan: plan.plan.clone(),
+                limits,
+            },
+            plan,
+            checked_header: None,
+            quantization: stored.quantization.clone(),
         };
         if let Some(head) = classifier
             && head.source_shape.dim(1)? != u64::from(request.plan.config.hidden_size)

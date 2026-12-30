@@ -1,23 +1,34 @@
 # 0008: Device-resident audio intermediates
 
-Status: planned, conditional (D2). No treatment has run. The measured control predates the proposed completion wakeup (D1). Start implementation only after D1 qualifies and has an open PR, or after a separate decision to change the base. Freeze and profile the actual parent either way.
+**Status: planning only (D2).** The completion wakeup (D1) did not qualify. D2 has no implementation parent. The D1-first gate remains in force: do not start until D1 qualifies and has an open PR, or an explicit decision authorizes evaluating D2 on a different baseline. Freeze and profile the actual parent either way.
 
 ## Question and baseline
 
 Can the predictor and waveform decoder pass hidden rows directly to the next operation without a host round trip? The opportunity is removing dependencies between stages, not just shortening PCIe transfers.
 
-One warmed, instrumented `minifield-serve` request per case on CUDA `sm_86`, revision `586f79551a`, F32 KV. These counts cover **Generate only**, for eight frames. They exclude loading and prefill. Codes and direct playback are independent controls, not timings to add together.
+[Retained Nsight summaries, binary hashes and replay procedure (#81)](https://github.com/Minifield-Labs/runtime/pull/81) cover two controls: **F32 / native weights** (`586f79551a` / `cceb9cf991`), both with F32 KV. Each case had one warmup and one profiled resident `minifield-serve` request per control on an RTX A4000 (`sm_86`). Output digests matched. These are eight-frame **Generate only** ranges, excluding load and prefill, not paired latency measurements.
 
-| Output | Host to device calls | Device to host calls | Copy engine time, both directions | Time with no device activity |
+| Output | Upload calls (F32 / native) | Readback calls (both) | Copy ms, both directions (F32 / native) | Idle ms (F32 / native) |
 | --- | ---: | ---: | ---: | ---: |
-| Streaming PCM | 504 | 120 | 1.37 ms | 128.59 ms |
-| Speech PCM | 504 | 120 | 1.42 ms | 104.50 ms |
-| Predicted codes | 456 | 96 | 1.31 ms | 88.78 ms |
-| Direct playback | 48 | 24 | 0.10 ms | 26.69 ms |
+| Streaming PCM | 504 / 344 | 120 | 1.37 / 1.27 | 128.59 / 132.98 |
+| Speech PCM | 504 / 344 | 120 | 1.42 / 1.27 | 104.50 / 138.36 |
+| Predicted codes | 456 / 296 | 96 | 1.31 / 1.19 | 88.78 / 107.75 |
+| Direct playback | 48 / 48 | 24 | 0.10 / 0.09 | 26.69 / 39.79 |
 
-Idle time includes scheduling, client I/O and other dependencies. It isn't time saved by this proposal. Label each producer, consumer, copy and completion in the next trace. Count calls and bytes separately in each direction and report device copies as well.
+Copy time sums activity durations. Idle is range wall time outside the union of kernels, copies and memsets. It includes scheduling, completion waits and client I/O, not necessarily recoverable time. Codes and playback are independent controls: don't add their timings or infer copy ownership from matching totals. The native control already includes [#79](https://github.com/Minifield-Labs/runtime/pull/79). Its 160 fewer uploads (640 bytes) per PCM request and unchanged readback count are not D2 results.
 
-**Transfer budget.** For `P` reveal passes, two intermediate boundaries per pass and two per decoded frame suggest at most `2P + 2` round trips removed by these handoffs alone. With three passes that is eight uploads and eight readbacks per frame, against 63 and 15 observed. Even eliminating all eight would leave 55 and seven. A 60% reduction in each direction requires averages no greater than 25.2 and six on this control. Do not call a reduction in hidden-row copies a reduction in all transfers.
+## Transfer budget before implementation
+
+Estimate at most `2P + 2` removable upload/readback pairs per PCM frame: two handoffs per reveal pass and two in the decoder. With three passes, even removing all eight pairs misses the 60% target in **both** directions. Each cell gives average **upload / readback calls per frame**.
+
+| Control | Observed | After eight pairs (estimate) | Maximum for 60% reduction |
+| --- | ---: | ---: | ---: |
+| F32 | 63 / 15 | 55 / 7 | 25.2 / 6 |
+| Native | 43 / 15 | 35 / 7 | 17.2 / 6 |
+
+Even on native weights, the plan would need to remove at least another 17.8 uploads and one readback per frame on average.
+
+On the actual parent, label each producer, consumer, copy and completion. Count calls and bytes separately in each direction, including device-to-device copies. Audit the remaining transfers in step 5 before expanding scope. **Stop if the trace cannot identify enough safely removable calls to meet both budgets.** Count all host transfers, not just hidden rows.
 
 ## Proposed execution path
 
@@ -29,10 +40,10 @@ Idle time includes scheduling, client I/O and other dependencies. It isn't time 
 
 ## Ownership and qualification
 
-A queued buffer isn't a published frame. On cancellation, error or drop, retire submitted work through the existing fence queue and quarantine on failed retirement. Preserve the source prefix, prior overlap, RNG and history. Keep the [session](../../architecture.md#sessions-and-completion) and [credit and cancellation](../../serve-protocol.md#flow-control-ordering-and-cancellation) contracts, including a fully trimmed frame with no visible samples. No extra session-wide workspace or spinning.
+A queued buffer isn't a published frame. On cancellation, error or drop, retire submitted work through the existing fence queue and quarantine if completion cannot be confirmed. Preserve the source prefix, prior overlap, RNG and history. Keep the [session](../../architecture.md#sessions-and-completion) and [credit and cancellation](../../serve-protocol.md#flow-control-ordering-and-cancellation) contracts, including a fully trimmed frame with no visible samples. No changes to admission, ordering or independent ready rows. No extra session-wide workspace or spinning.
 
 Add at most two focused checks: compare serial and device paths through a partial reveal, cancellation and resumed output with exact codes and PCM; assert the device path issues one score readback per reveal pass and one spectral readback per decoded frame. Independently exercise both codebook representations, early EOS, nonfinite rows, repeated finish, snapshot/fork isolation, blocked writers and mixed ready rows using the existing suites.
 
-Run the [native gates](../../procedure.md#native-cuda-gate) and [paired comparison](../../../HILL_CLIMB.md#5-alternating-ab-verification-and-keepdiscard-bar) on the actual parent and treatment. Keep cold load, traces and six alternating resident pairs separate. Require at least 60% fewer host transfers per generated frame **in each direction**, lower absolute GPU idle time, at least 10% less end-to-end wall time for both streaming and speech with at least five wins each, exact discrete output, unchanged score tolerances and no peak VRAM increase. Report process CPU, peak charges and unaffected workloads. Reject hidden fallbacks, busy waits and consistent regressions.
+Run the [native gates](../../procedure.md#native-cuda-gate) and [paired comparison](../../../HILL_CLIMB.md#5-alternating-ab-verification-and-keepdiscard-bar) on the actual parent and treatment. Keep cold load, traces and six alternating resident pairs separate. Require at least 60% fewer host transfer calls per generated frame **in each direction**, lower absolute GPU idle time, at least 10% less end-to-end wall time for both streaming and speech with at least five wins each, exact discrete output, unchanged score tolerances and no peak VRAM increase. Report process CPU, peak charges and unaffected workloads. Reject hidden fallbacks, busy waits and any control with a median resident regression over 2% in at least five of six pairs.
 
 Result: control only. No speedup or transfer reduction measured for D2.

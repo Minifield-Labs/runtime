@@ -306,8 +306,9 @@ be supplied alone. Use SafeTensors with dense F32 storage for all four
 components and F32 caches. The root can have mixed storage and a tied or
 independent head. A `streamed_encoder` can supply input. Don't combine these
 objects with a classifier, pointer head, cross attention, `predictor` or
-`codec`. Inventory validation doesn't enable playback: the loader rejects
-these graphs before upload rather than exposing only their root.
+`codec`. The loader checks the whole bundle, runs the fixed prompt through
+the flow stages and validates the result before publishing the model. All
+sessions on that resident model share the immutable prompt state.
 
 `causal_synthesis` contains four required objects:
 
@@ -354,6 +355,33 @@ a `.weight` suffix. All dimensions are explicit.
 | `condition.flow_noise` | `[flow_noise_frames,bands]` | Covers the prompt, retained estimator history and largest final call together |
 | `condition.source_noise` | `[source_noise_samples,harmonics]` | Nonempty cyclic sample table with one column per oscillator partial |
 
+### Generating from selected token rows
+
+For a model advertising `conditioned_tokens` and `conditioned_pcm`:
+
+1. Prefill `InputChunk::ConditionedTokens { tokens, indices }`. Every token
+   advances the root. `indices` selects strictly increasing, zero-based rows
+   within this append. Each selection pairs the token with its own normalized
+   hidden row after the token was fed. Selected IDs must fit the conditioning
+   table. Pending selections accumulate across successful prefills.
+2. Generate `OutputKind::ConditionedPcm { min_steps }` with `advance: true`,
+   `max_steps: Some(n)` and a seed in otherwise default `Sampling`. Reuse the
+   same seed throughout a turn. A unit draws at most `n` codes, including the
+   discarded last draw. Use `min_steps: 0` for a first or final unit and `n`
+   for an intermediate unit. The code sequence has its own context limit.
+3. Poll through `Pending`. One successful terminal result consumes the queued
+   selections and advances the independent code, flow and waveform state.
+   It carries either a mono PCM chunk at the declared sample rate or no
+   samples yet if the decoder needs more input. The root position and
+   scores don't change.
+4. Set `finish: true` for the last unit. To drain an active turn without
+   another draw, use zero steps and no pending selections. Finishing resets
+   only the synthesis turn. A new turn may use a new seed.
+
+A snapshot or fork includes pending selections and the active turn. Cancel
+discards the current unpublished operation, leaving committed rows, history,
+random state and sample clocks available for a new request.
+
 ### Waveform decoding
 
 For a standalone codes-to-waveform path, add this block to the sequence config and supply the two projections:
@@ -382,6 +410,15 @@ Under `a.gen.code.`, `embd.weight` and `out_embd.weight` split into contiguous b
 ## Sessions and completion
 
 The server returns to the scheduler after every load, prefill or generation quantum. Once the lane has polled retired fences, it uses the pending operation count in its regular resource report to decide whether to delay the next poll. A zero count permits an immediate retry. Publication and memory release still require the original completion checks.
+
+Media stages on the same backend can hand off immutable device buffers without
+a host readback. A handoff publishes all its results together only after the
+submission fence succeeds and the backend instance and generation still match.
+Cancellation, abandonment or a recording error discards provisional results.
+The backend keeps queued operands alive and retires outstanding scratch with
+the fence. If it can't create a fence, the media context retains its scratch
+and refuses further submissions. A long temporal projection can yield between
+groups of tiles without exposing a partly written output.
 
 Poll `BundleLoadTask` with `InferenceCompletion::poll_step` and yield on `Pending`. A `ResidentModel` shares immutable weights across opens on its creating backend lane. Check `capabilities()` for admitted inputs, outputs, sample rate and maximum context. `open(SessionLimits { max_tokens })` starts fresh state within that maximum. The root and causal `audio` encoder each use at most `max_tokens` rows after any downsampling, including on branches. The [streamed encoder](#streamed-feature-blocks) has its own position limit independent of `max_tokens`. The waveform decoder uses at most `max_tokens * frame_stack` spectral rows. Each sequence's own position limit and sliding windows can reduce these bounds further. No backend borrow spans a yield.
 

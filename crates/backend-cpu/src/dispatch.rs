@@ -6,8 +6,9 @@ use minifield_engine_api::{
     Conv2dStride2Spec, DecodeAttentionOps, DecodeBatchOps, DecodeConvOps, DecodeDenseOps,
     DecodePackedOps, DeltaSpec, DeltaStep, ExecutorError, FenceRetirement, FilterStep,
     GatedShortConvSpec, GqaSpec, IndexedRows, InferenceOps, PackedHeadSpec, RectCopy2d,
-    ResourceReport, Result, RotarySpec, RouterSpec, Routes, RoutesMut, RowModulation, Shape,
-    SignalActivation, TemporalWindowSpec, TokenId, TokenIds, VerificationStatus,
+    RelativeAttention, ResourceReport, Result, RotarySpec, RouterSpec, Routes, RoutesMut,
+    RowModulation, Shape, SignalActivation, TemporalWindowSpec, TokenId, TokenIds,
+    VerificationStatus,
 };
 use std::rc::Rc;
 
@@ -305,6 +306,14 @@ impl InferenceOps for CpuBackend {
         fault: &mut Self::Buffer,
     ) -> Result<()> {
         super::routing::weighted_rows(self, out, values, probs, fault)
+    }
+
+    fn relative_attention(
+        &self,
+        output: &mut Self::Buffer,
+        input: RelativeAttention<'_, Self::Buffer>,
+    ) -> Result<()> {
+        super::attention_convolution::relative_attention(self, output, &input)
     }
 
     fn causal_gqa(

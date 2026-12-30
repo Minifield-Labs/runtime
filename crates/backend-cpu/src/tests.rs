@@ -5,8 +5,8 @@ use minifield_engine_api::{
     AllocationClass, CompletionPoll, Conv2dStride2Spec, DecodeAttentionOps, DecodeBatchOps,
     DecodeConvOps, DecodeDenseOps, DecodePackedOps, EncoderOps, EncoderSegments, ExecutorError,
     FenceRetirement, GatedShortConvSpec, GqaSpec, InferenceCompletion, InferenceOps,
-    PackedHeadSpec, RangedWeightOps, ResourceLimits, RotarySpec, Shape, TemporalWindowSpec,
-    TokenIds, VerificationStatus, WeightChunk,
+    PackedHeadSpec, RangedWeightOps, RelativeAttention, ResourceLimits, RotarySpec, Shape,
+    TemporalWindowSpec, TokenIds, VerificationStatus, WeightChunk,
 };
 use std::rc::Rc;
 
@@ -483,6 +483,163 @@ fn assert_close(got: &[f32], want: &[f32], tol: f32) {
             "index {index}: got {a}, want {b}, tol {tol}"
         );
     }
+}
+
+fn shifted_reference(input: &RelativeAttention<'_, super::CpuBuffer>, offset: usize) -> Vec<f32> {
+    let rows = input.query.len() / 6;
+    let memory = input.key.len() / 6;
+    let mut result = vec![0.; input.query.len()];
+    for base in [0, 3] {
+        let dot = |i: usize, bias: &[f32], row: &[f32]| {
+            (base..base + 3)
+                .map(|c| (input.query.as_slice()[6 * i + c] + bias[c]) * row[c])
+                .sum::<f32>()
+        };
+        let mut padded = Vec::new();
+        for i in 0..rows {
+            padded.push(0.);
+            for pos in input.positions.as_slice().chunks_exact(6) {
+                padded.push(dot(i, input.position_bias.as_slice(), pos));
+            }
+        }
+        // Reshape to [2*memory, rows], discard the first row, then reshape back.
+        let shifted = padded[rows..].chunks_exact(2 * memory - 1);
+        for (i, relative) in shifted.enumerate() {
+            let mut scores: Vec<_> = input
+                .key
+                .as_slice()
+                .chunks_exact(6)
+                .zip(&relative[offset..])
+                .map(|(key, p)| (dot(i, input.content_bias.as_slice(), key) + p) / 3_f32.sqrt())
+                .collect();
+            let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            for score in &mut scores {
+                *score = (*score - max).exp();
+            }
+            let total = scores.iter().sum::<f32>();
+            for (score, value) in scores.iter().zip(input.value.as_slice().chunks_exact(6)) {
+                for c in base..base + 3 {
+                    result[i * 6 + c] += score / total * value[c];
+                }
+            }
+        }
+    }
+    result
+}
+
+#[test]
+fn relative_chunk_shift_and_full_visibility() -> minifield_engine_api::Result<()> {
+    use minifield_engine_api::OperationKind;
+
+    let mut cpu = CpuBackend::new(
+        7,
+        ResourceLimits {
+            max_total_bytes: 8192,
+            ..limits()
+        },
+    );
+    assert!(
+        cpu.capabilities()
+            .operations
+            .contains(OperationKind::RelativeAttention)
+    );
+    for (rows, memory) in [(1_u16, 5_u16), (3, 3), (3, 73)] {
+        let mut matrix = |count: u16, step: f32| {
+            let values: Vec<_> = (1..=count * 6)
+                .map(|n| (f32::from(n) * step).sin())
+                .collect();
+            cpu.upload_f32(Shape::new(&[u64::from(count), 6])?, &values)
+        };
+        let query = matrix(rows, 0.3)?;
+        let key = matrix(memory, 0.7)?;
+        let value = matrix(memory, 0.17)?;
+        let positions = matrix(2 * memory - 1, 0.17)?;
+        let bias = Shape::new(&[2, 3])?;
+        let content_bias = cpu.upload_f32(bias, &[1., -1., 2., 0.1, 0.5, -0.2])?;
+        let position_bias = cpu.upload_f32(bias, &[0.5, 2., -1., -1., 1., 0.5])?;
+        let input = RelativeAttention {
+            query: &query,
+            key: &key,
+            value: &value,
+            positions: &positions,
+            content_bias: &content_bias,
+            position_bias: &position_bias,
+        };
+        let expected = shifted_reference(&input, 0);
+        if memory > rows {
+            // Centering at memory - 1 instead of rows - 1 must be observable.
+            let wrong = shifted_reference(&input, usize::from(memory - rows));
+            assert!(
+                wrong
+                    .iter()
+                    .zip(&expected)
+                    .any(|(a, b)| (a - b).abs() > 0.01)
+            );
+        }
+        let mut out = cpu.allocate_f32(query.descriptor().layout.shape())?;
+        cpu.relative_attention(&mut out, input)?;
+        assert_close(out.as_slice(), &expected, 2e-6);
+    }
+    Ok(())
+}
+
+#[test]
+fn relative_chunk_rejects_before_publication() -> minifield_engine_api::Result<()> {
+    use minifield_engine_api::DType;
+
+    let mut cpu = CpuBackend::new(7, limits());
+    let shape = Shape::new(&[2, 1])?;
+    let table = Shape::new(&[3, 1])?;
+    let stale = cpu.allocate_f32(table)?;
+    cpu.advance_generation()?;
+    let foreign = CpuBackend::new(7, limits()).allocate_f32(table)?;
+    let oversized = cpu.allocate_f32(Shape::new(&[4, 1])?)?;
+    let transposed = cpu.allocate_f32(Shape::new(&[1, 3])?)?;
+    let empty = cpu.allocate_f32(Shape::new(&[0, 1])?)?;
+    let positions = cpu.allocate_f32(table)?;
+    let bias = cpu.allocate_f32(Shape::new(&[1, 1])?)?;
+    let query = cpu.upload_f32(shape, &[0., f32::MAX])?;
+    let key = cpu.upload_f32(shape, &[0., -2.])?;
+    let mut out = cpu.upload_f32(shape, &[9., 8.])?;
+    let mut writer = cpu.begin_weight(shape, DType::F32)?;
+    let mut fence = cpu.append_weight(&mut writer, 0, WeightChunk::F32(&[5., 6.]))?;
+    assert_eq!(fence.poll_step(), CompletionPoll::Ready(Ok(())));
+    let mut weight = cpu.finish_weight(writer)?;
+    let run = |dst: &mut _, positions: &_| {
+        cpu.relative_attention(
+            dst,
+            RelativeAttention {
+                query: &query,
+                key: &key,
+                value: &key,
+                positions,
+                content_bias: &bias,
+                position_bias: &bias,
+            },
+        )
+    };
+    assert_eq!(run(&mut out, &foreign), Err(ExecutorError::WrongBackend));
+    assert_eq!(run(&mut out, &stale), Err(ExecutorError::StaleBuffer));
+    for bad in [&oversized, &transposed, &empty] {
+        assert!(matches!(
+            run(&mut out, bad),
+            Err(ExecutorError::InvalidShape(_))
+        ));
+    }
+    assert!(matches!(
+        run(&mut weight, &positions),
+        Err(ExecutorError::InvalidArgument(_))
+    ));
+    // The first row is finite. A later negative overflow must not be masked by softmax.
+    assert_eq!(
+        run(&mut out, &positions),
+        Err(ExecutorError::BackendFailure(
+            "relative attention score is non-finite"
+        ))
+    );
+    assert_close(out.as_slice(), &[9., 8.], 0.);
+    assert_close(weight.as_slice(), &[5., 6.], 0.);
+    Ok(())
 }
 
 const WINDOWS: TemporalWindowSpec = TemporalWindowSpec {

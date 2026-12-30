@@ -2,8 +2,8 @@
 
 use super::{CpuBackend, CpuBuffer, dispatch::RowErrors};
 use minifield_engine_api::{
-    Conv2dStride2Spec, ExecutorError, GatedShortConvSpec, GqaSpec, OperationKind, Result, Shape,
-    TemporalWindowSpec,
+    Conv2dStride2Spec, ExecutorError, GatedShortConvSpec, GqaSpec, OperationKind,
+    RelativeAttention, Result, Shape, TemporalWindowSpec,
 };
 
 pub(super) fn temporal_windows(
@@ -50,6 +50,95 @@ pub(super) fn temporal_windows(
         }
     }
     super::storage::check_finite(&output.values)
+}
+
+fn attention_scale(head_dim: usize) -> f32 {
+    #[expect(clippy::cast_precision_loss, reason = "attention uses an F32 scale")]
+    let dim = head_dim as f32;
+    1.0 / dim.sqrt()
+}
+
+pub(super) fn relative_attention(
+    cpu: &CpuBackend,
+    output: &mut CpuBuffer,
+    input: &RelativeAttention<'_, CpuBuffer>,
+) -> Result<()> {
+    cpu.check_operation(OperationKind::RelativeAttention)?;
+    cpu.check_output_layout(output, input.query.descriptor.layout.shape())?;
+    for operand in [
+        input.query,
+        input.key,
+        input.value,
+        input.positions,
+        input.content_bias,
+        input.position_bias,
+    ] {
+        cpu.check_f32_layout(operand)?;
+        if operand.descriptor.allocation == output.descriptor.allocation {
+            return Err(ExecutorError::InvalidArgument(
+                "relative attention input aliases output",
+            ));
+        }
+    }
+    let spec = input.validate_shapes(output, |b| b.descriptor.layout.shape())?;
+    let dim = usize::try_from(spec.head_dim)
+        .map_err(|_| ExecutorError::Overflow("attention head dimension exceeds usize"))?;
+    let width = input.content_bias.len();
+    let rows = output.len() / width;
+    let scale = attention_scale(dim);
+
+    // Stage only the result for atomic publication. Each head streams all keys
+    // with a running softmax maximum and rescales its partial sum as needed.
+    let mut staged = cpu.stage_f32(output.len())?;
+    staged.resize(output.len(), 0.0);
+    for (i, row) in staged.chunks_exact_mut(width).enumerate() {
+        // The left-padded shift is relative to the query count, not memory length.
+        let start = (rows - 1 - i) * width;
+        for (head, dst) in row.chunks_exact_mut(dim).enumerate() {
+            let bias = head * dim;
+            let query = i * width + bias;
+            let mut maximum = f32::NEG_INFINITY;
+            let mut denominator = 0.0;
+            for key in (bias..input.key.len()).step_by(width) {
+                let mut content = 0.0;
+                let mut position = 0.0;
+                for c in 0..dim {
+                    let q = input.query.values[query + c];
+                    content +=
+                        (q + input.content_bias.values[bias + c]) * input.key.values[key + c];
+                    position += (q + input.position_bias.values[bias + c])
+                        * input.positions.values[start + key + c];
+                }
+                let score = (content + position) * scale;
+                if !score.is_finite() {
+                    return Err(ExecutorError::BackendFailure(
+                        "relative attention score is non-finite",
+                    ));
+                }
+                let weight = if score > maximum {
+                    let factor = (maximum - score).exp();
+                    denominator *= factor;
+                    for x in &mut *dst {
+                        *x *= factor;
+                    }
+                    maximum = score;
+                    1.0
+                } else {
+                    (score - maximum).exp()
+                };
+                denominator += weight;
+                for (x, v) in dst.iter_mut().zip(&input.value.values[key..key + dim]) {
+                    *x += weight * v;
+                }
+            }
+            for x in dst {
+                *x /= denominator;
+            }
+        }
+    }
+    super::storage::check_finite(&staged)?;
+    output.values = staged;
+    Ok(())
 }
 
 impl CpuBackend {
@@ -155,8 +244,7 @@ impl CpuBackend {
                 ))?;
         let mut staged = self.stage_f32(staged_elements)?;
         staged.resize(staged_elements, 0.0);
-        #[allow(clippy::cast_precision_loss)]
-        let scale = 1.0_f32 / (head_dim as f32).sqrt();
+        let scale = attention_scale(head_dim);
         if !scale.is_finite() {
             return Err(ExecutorError::BackendFailure("GQA scale is non-finite"));
         }

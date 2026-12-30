@@ -371,6 +371,19 @@ Specialized plaintext, browser and evaluation hosts can instead use idle executo
 
 For head width `D` and even active width `R`, `split_half_rotary` and fused `qk_norm_rope` rotate pairs `(i, i + D/2)` for `i < R/2` with frequency denominator `D`. The separate `prefix_rotary` operation on CPU and native CUDA pairs `(i, i + R/2)` and copies `[R,D)` bit for bit. Each row supplies one absolute position for all its heads. Convert the position to F32 and multiply by the F32 reciprocal of `theta^(2*i/R)` before taking sine and cosine. A partial width alone doesn't select this operation.
 
+### Relative attention
+
+On CPU and native CUDA, `InferenceOps::relative_attention` takes `R` queries and `L >= R` keys and values, with old rows first and the current block last. All rows pack `H` heads of width `D`. Supply contiguous F32 queries and a separate output `[R,H*D]`, keys and values `[L,H*D]`, projected positions `[2*L-1,H*D]` and two biases `[H,D]`. All dimensions must be positive.
+
+For each head and zero-based query `i`, compute one score per key `j`:
+
+```text
+score[j] = (dot(query[i] + content_bias, key[j])
+          + dot(query[i] + position_bias, positions[R-1-i+j])) / sqrt(D)
+```
+
+Apply stable softmax over all `L` scores and return the weighted sum of the values. The shift uses the query count, so a single query reads position rows `0` through `L-1` even with history. The operation doesn't generate positions, mask later rows or update a cache. Backends without this capability return `Unsupported` without writing the output.
+
 ### Temporal rows
 
 CPU and native CUDA support three contiguous F32 operations on `InferenceOps`. Check each capability separately. The default methods return `Unsupported` without writing the destination.

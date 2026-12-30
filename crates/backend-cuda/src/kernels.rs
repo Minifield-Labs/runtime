@@ -132,12 +132,14 @@ kernels! {
     NormalizeRows = 105 => "normalize_rows",
     ModulateNormalizeRows = 106 => "modulate_normalize_rows",
     ModulateResidualRows = 107 => "modulate_residual_rows",
+    RelativeAttention = 108 => "relative_attention",
 }
 
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn library_source() -> String {
     let baseline = include_str!("kernels.cu");
     let flash = include_str!("shaders/attention_flash.cu");
+    let relative = include_str!("shaders/relative_attention.cu");
     let argmax = include_str!("shaders/argmax_warp.cu");
     let fused = include_str!("shaders/fused_ops.cu");
     let delta = include_str!("shaders/delta.cu");
@@ -158,6 +160,7 @@ pub(crate) fn library_source() -> String {
     [
         baseline,
         flash,
+        relative,
         argmax,
         fused,
         delta,

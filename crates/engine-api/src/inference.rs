@@ -89,6 +89,85 @@ pub enum TokenIds<'a, B: InferenceOps + ?Sized> {
     Device(&'a B::Buffer),
 }
 
+/// Contiguous F32 operands for [`InferenceOps::relative_attention`]. Query rows
+/// are `[R,H*D]`. Keys and values are `[L,H*D]`, old rows first, followed by
+/// the current `R` rows. Positions are already projected to `[2*L-1,H*D]`.
+/// Both biases are `[H,D]`, shared across rows.
+pub struct RelativeAttention<'a, T> {
+    pub query: &'a T,
+    pub key: &'a T,
+    pub value: &'a T,
+    pub positions: &'a T,
+    pub content_bias: &'a T,
+    pub position_bias: &'a T,
+}
+
+/// Dimensions inferred from the operands of [`RelativeAttention`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RelativeAttentionSpec {
+    /// Current query count `R`.
+    pub rows: u64,
+    /// Total visible key and value count `L`, including the current rows.
+    pub memory: u64,
+    pub heads: u64,
+    pub head_dim: u64,
+}
+
+impl<T> RelativeAttention<'_, T> {
+    /// Check exact matrix shapes and F32 byte extents. Backends still check
+    /// buffer access, ownership, layout, dtype and device limits.
+    pub fn validate_shapes(
+        &self,
+        output: &T,
+        shape: impl Fn(&T) -> Shape,
+    ) -> Result<RelativeAttentionSpec> {
+        let query = shape(self.query);
+        let key = shape(self.key);
+        let bias = shape(self.content_bias);
+        if query.rank() != 2 || key.rank() != 2 || bias.rank() != 2 {
+            return Err(ExecutorError::InvalidShape(
+                "relative attention requires matrices",
+            ));
+        }
+        let rows = query.dim(0)?;
+        let memory = key.dim(0)?;
+        let heads = bias.dim(0)?;
+        let head_dim = bias.dim(1)?;
+        if rows == 0 || memory < rows || heads == 0 || head_dim == 0 {
+            return Err(ExecutorError::InvalidShape(
+                "invalid relative attention dimensions",
+            ));
+        }
+        let width = bias.element_count()?;
+        let position_rows = memory
+            .checked_add(memory - 1)
+            .ok_or(ExecutorError::Overflow("relative position count"))?;
+        let positions = Shape::new(&[position_rows, width])?;
+        // The projected position table is at least as large as every other operand.
+        positions
+            .element_count()?
+            .checked_mul(DType::F32.byte_width())
+            .ok_or(ExecutorError::Overflow("relative position bytes"))?;
+        if query.dim(1)? != width
+            || key.dim(1)? != width
+            || shape(output) != query
+            || shape(self.value) != key
+            || shape(self.positions) != positions
+            || shape(self.position_bias) != bias
+        {
+            return Err(ExecutorError::InvalidShape(
+                "relative attention operand shape mismatch",
+            ));
+        }
+        Ok(RelativeAttentionSpec {
+            rows,
+            memory,
+            heads,
+            head_dim,
+        })
+    }
+}
+
 /// F32 operands for [`InferenceOps::causal_depthwise_silu`]. Raw rows are `[N,C]`
 /// and oldest-to-current taps are `[C,W]`. Both histories are `[W-1,C]`, including
 /// empty `[0,C]` buffers for a single tap. Initialize the first history to zero.
@@ -780,6 +859,21 @@ pub trait InferenceOps {
     ) -> Result<()> {
         let _ = (out, op, spec);
         Err(ExecutorError::Unsupported("gated delta is unsupported"))
+    }
+
+    /// Attend over all `L >= R > 0` memory rows independently per head.
+    /// For query `i` and key `j`, score the sum of the content-biased query
+    /// dotted with key `j` and the position-biased query dotted with position
+    /// `R-1-i+j`, divided by `sqrt(D)`. Apply stable softmax over `j` and
+    /// write the weighted values to a separate contiguous F32 `[R,H*D]`
+    /// output. No mask or cache update. Defaults to `Unsupported`.
+    fn relative_attention(
+        &self,
+        output: &mut Self::Buffer,
+        input: RelativeAttention<'_, Self::Buffer>,
+    ) -> Result<()> {
+        let _ = (output, input);
+        Err(ExecutorError::Unsupported("relative attention unavailable"))
     }
 
     /// Append packed K/V rows to the supplied caches and calculate causal GQA output.

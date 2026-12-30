@@ -182,6 +182,7 @@ impl CpuBackend {
             .with(OperationKind::GroupedQueryAttention)
             .with(OperationKind::ScaledAdd)
             .with(OperationKind::CrossAttention)
+            .with(OperationKind::RelativeAttention)
             .with(OperationKind::CenteredGluConvolution)
             .with(OperationKind::GatedShortConvolution)
             .with(OperationKind::CausalDepthwiseSilu)

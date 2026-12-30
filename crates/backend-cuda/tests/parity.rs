@@ -30,6 +30,8 @@ mod greedy;
 mod int8;
 #[path = "parity/kv.rs"]
 mod kv;
+#[path = "parity/relative.rs"]
+mod relative;
 #[path = "parity/routing.rs"]
 mod routing;
 #[path = "parity/signal.rs"]

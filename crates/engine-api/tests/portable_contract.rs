@@ -9,6 +9,46 @@ use minifield_engine_api::{
 };
 
 #[test]
+fn relative_chunk_checks_full_position_table_and_packed_heads() {
+    use minifield_engine_api::{RelativeAttention, RelativeAttentionSpec};
+
+    let matrix = |n, width| Shape::new(&[n, width]).expect("matrix");
+    let validate = |rows, memory, positions, bias| {
+        let query = matrix(rows, 6);
+        let key = matrix(memory, 6);
+        RelativeAttention {
+            query: &query,
+            key: &key,
+            value: &key,
+            positions: &positions,
+            content_bias: &matrix(2, 3),
+            position_bias: &bias,
+        }
+        .validate_shapes(&query, |shape| *shape)
+    };
+    let bias = matrix(2, 3);
+    assert_eq!(
+        validate(1, 4, matrix(7, 6), bias),
+        Ok(RelativeAttentionSpec {
+            rows: 1,
+            memory: 4,
+            heads: 2,
+            head_dim: 3,
+        })
+    );
+    assert!(validate(1, 4, matrix(4, 6), bias).is_err());
+    assert!(validate(2, 4, matrix(7, 6), matrix(3, 2)).is_err());
+    assert!(validate(3, 2, matrix(3, 6), bias).is_err());
+    assert!(validate(0, 0, matrix(0, 6), bias).is_err());
+    for memory in [u64::MAX, 1 << 59] {
+        assert!(matches!(
+            validate(1, memory, matrix(1, 6), bias),
+            Err(ExecutorError::Overflow(_))
+        ));
+    }
+}
+
+#[test]
 fn temporal_rows_bound_repeated_and_dilated_windows() {
     use minifield_engine_api::TemporalWindowSpec;
 

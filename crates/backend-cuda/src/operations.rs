@@ -14,9 +14,9 @@ use minifield_engine_api::{
     BitplaneLayout, Conv2dStride2Spec, DType, DecodeAttentionOps, DecodeBatchOps, DecodeConvOps,
     DecodeDenseOps, DecodePackedOps, DeltaSpec, DeltaStep, ExecutorError, FenceRetirement,
     FilterStep, GatedShortConvSpec, GqaSpec, GreedyDecision, GreedyStep, IndexedRows, InferenceOps,
-    PackedHeadSpec, RangedWeightOps, RectCopy2d, ResourceReport, Result, RotarySpec, RouterSpec,
-    Routes, RoutesMut, RowModulation, Shape, SignalActivation, TemporalWindowSpec, TokenId,
-    TokenIds, VerificationStatus, WeightChunk,
+    PackedHeadSpec, RangedWeightOps, RectCopy2d, RelativeAttention, ResourceReport, Result,
+    RotarySpec, RouterSpec, Routes, RoutesMut, RowModulation, Shape, SignalActivation,
+    TemporalWindowSpec, TokenId, TokenIds, VerificationStatus, WeightChunk,
 };
 use std::rc::Rc;
 
@@ -2245,6 +2245,47 @@ impl InferenceOps for CudaBackend {
             cache_len,
             spec,
             RowPolicy::Ordinary,
+        )
+    }
+
+    fn relative_attention(
+        &self,
+        output: &mut CudaBuffer,
+        input: RelativeAttention<'_, CudaBuffer>,
+    ) -> Result<()> {
+        let buffers = [
+            &*output,
+            input.query,
+            input.key,
+            input.value,
+            input.positions,
+            input.content_bias,
+            input.position_bias,
+        ];
+        self.writable(output, DType::F32)?;
+        for buffer in &buffers[1..] {
+            self.check(buffer, DType::F32)?;
+        }
+        Self::distinct(output, &buffers[1..])?;
+        let spec = input.validate_shapes(output, Self::shape)?;
+        let blocks = product(spec.rows, spec.heads)?;
+        if blocks > i32::MAX as u64 {
+            return Err(ExecutorError::ResourceLimit("CUDA relative attention grid"));
+        }
+        // Row offsets are wide, but the kernel uses a u32 packed row stride.
+        p(product(spec.heads, spec.head_dim)?)?;
+        self.device.launch(
+            Kernel::RelativeAttention,
+            &buffers,
+            &[
+                p(spec.rows)?,
+                p(spec.memory)?,
+                p(spec.heads)?,
+                p(spec.head_dim)?,
+            ],
+            [p(blocks)?, 1, 1],
+            [128, 1, 1],
+            0,
         )
     }
 

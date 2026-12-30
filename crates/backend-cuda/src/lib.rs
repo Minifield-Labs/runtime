@@ -795,6 +795,7 @@ impl CudaBackend {
             .with(OperationKind::Rotary)
             .with(OperationKind::PrefixRotary)
             .with(OperationKind::GroupedQueryAttention)
+            .with(OperationKind::RelativeAttention)
             .with(OperationKind::ScaledAdd)
             .with(OperationKind::CrossAttention)
             .with(OperationKind::CenteredGluConvolution)

@@ -253,6 +253,12 @@ Specialized plaintext, browser and evaluation hosts can instead use idle executo
 
 ## Execution policy and limits
 
+### Rotary operations
+
+For head width `D` and even active width `R`, `split_half_rotary` and fused `qk_norm_rope` rotate pairs `(i, i + D/2)` for `i < R/2` with frequency denominator `D`. The separate `prefix_rotary` operation on CPU and native CUDA pairs `(i, i + R/2)` and copies `[R,D)` bit for bit. Each row supplies one absolute position for all its heads. Convert the position to F32 and multiply by the F32 reciprocal of `theta^(2*i/R)` before taking sine and cosine. A partial width alone doesn't select this operation.
+
+### Attention and cache storage
+
 Dense CUDA attention uses online softmax for head widths of one through five warp strides and up to eight query heads per key/value head. The warp keeps the running sum and output in registers without a score matrix. Long causal rows can use split-K with bounded partials. Eager dispatch and graph topology share the same shape check.
 
 `KvOptions` selects causal attention storage independently of weight formats. `SequenceExecutor`, `SequenceClassifier` and `BundleLoadTask` accept it through `new_with_kv_options`. Existing constructors default to `KvPrecision::F32`. A resident graph shares the policy across opens, not the mutable state. Complete encoders and short convolution are unchanged.

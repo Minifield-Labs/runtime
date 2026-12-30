@@ -395,6 +395,44 @@ fn assert_close(got: &[f32], want: &[f32], tol: f32) {
 }
 
 #[test]
+fn prefix_rotary_uses_only_the_active_width() {
+    let mut backend = CpuBackend::new(13, limits());
+    let heads = PackedHeadSpec::new(2, 10).expect("heads");
+    let spec = RotarySpec::new_partial(heads, 8.0, 6).expect("prefix");
+    let shape = Shape::new(&[2, 20]).expect("shape");
+    let mut values: Vec<_> = (-19_i16..21).map(f32::from).collect();
+    values[6] = -0.0;
+    let input = backend.upload_f32(shape, &values).expect("input");
+    let mut output = backend.allocate_f32(shape).expect("output");
+    let positions = [3, 113];
+    InferenceOps::prefix_rotary(&backend, &mut output, &input, &positions, spec).expect("prefix");
+
+    // With theta 8 the three inverse frequencies are exactly 1, 1/2 and 1/4.
+    for (row, position) in [3.0_f32, 113.0].into_iter().enumerate() {
+        for base in [row * 20, row * 20 + 10] {
+            let source = &values[base..base + 10];
+            let result = &output.as_slice()[base..base + 10];
+            for (i, divisor) in [1.0, 2.0, 4.0].into_iter().enumerate() {
+                let (sine, cosine) = (position / divisor).sin_cos();
+                let x = source[i] * cosine - source[i + 3] * sine;
+                let y = source[i] * sine + source[i + 3] * cosine;
+                assert!((result[i] - x).abs() < 1e-5);
+                assert!((result[i + 3] - y).abs() < 1e-5);
+            }
+            for i in 6..10 {
+                assert_eq!(result[i].to_bits(), source[i].to_bits());
+            }
+        }
+    }
+    backend
+        .split_half_rotary(&mut output, &input, &positions, spec)
+        .expect("head basis");
+    let (sine, cosine) = 3.0_f32.sin_cos();
+    let expected = values[0] * cosine - values[5] * sine;
+    assert!((output.as_slice()[0] - expected).abs() < 1e-5);
+}
+
+#[test]
 #[allow(clippy::similar_names, clippy::too_many_lines)]
 fn partial_rope_rotates_prefix_and_preserves_zero_tail() {
     let heads = PackedHeadSpec::new(2, 8).expect("heads");

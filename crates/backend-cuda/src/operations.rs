@@ -597,6 +597,12 @@ impl CudaBackend {
         )
     }
 
+    // Rotary phases use F32 even when absolute positions exceed its exact integer range.
+    #[allow(clippy::cast_precision_loss)]
+    fn rotary_coordinate(value: u64) -> f32 {
+        value as f32
+    }
+
     fn stage_rotary_table(
         &self,
         tokens: u64,
@@ -618,8 +624,7 @@ impl CudaBackend {
         let half_usize = usize::try_from(half)
             .map_err(|_| ExecutorError::ResourceLimit("CUDA rotary half exceeds address space"))?;
         for (token, position) in positions.enumerate() {
-            #[allow(clippy::cast_precision_loss)]
-            let position_f32 = position as f32;
+            let position_f32 = Self::rotary_coordinate(position);
             if !position_f32.is_finite() {
                 return Err(ExecutorError::InvalidArgument(
                     "CUDA rotary position is non-finite",
@@ -1974,6 +1979,63 @@ impl InferenceOps for CudaBackend {
                 product(tokens, u64::from(spec.heads().heads()))?,
                 u64::from(spec.heads().head_dim() / 2),
             )?,
+        )
+    }
+
+    fn prefix_rotary(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        positions: &[u64],
+        spec: RotarySpec,
+    ) -> Result<()> {
+        self.device.reject_trace()?;
+        self.check(input, DType::F32)?;
+        let shape = Self::shape(input);
+        let heads = spec.heads();
+        let tokens = heads.validate_packed(shape)?;
+        self.output(output, shape)?;
+        Self::distinct(output, &[input])?;
+        if usize::try_from(tokens) != Ok(positions.len()) {
+            return Err(ExecutorError::InvalidShape(
+                "CUDA rotary positions count differs",
+            ));
+        }
+        if tokens == 0 {
+            return Ok(());
+        }
+        let pairs = p(shape.element_count()?)? / 2;
+        let width = u64::from(spec.rotary_dim());
+        let table_shape = Shape::new(&[tokens, width])?;
+        self.preflight_allocation(table_shape, DType::F32, AllocationClass::Scratch)?;
+        let bytes = usize::try_from(product(table_shape.element_count()?, 4)?)
+            .map_err(|_| ExecutorError::ResourceLimit("CUDA rotary table exceeds address space"))?;
+        let mut table = Vec::new();
+        table
+            .try_reserve_exact(bytes)
+            .map_err(|_| ExecutorError::ResourceLimit("CUDA rotary table allocation failed"))?;
+        let denominator = Self::rotary_coordinate(width);
+        for &position in positions {
+            let position = Self::rotary_coordinate(position);
+            for pair in 0..width / 2 {
+                let exponent = Self::rotary_coordinate(2 * pair) / denominator;
+                let phase = position * spec.theta().powf(exponent).recip();
+                let (sine, cosine) = phase.sin_cos();
+                table.extend_from_slice(&cosine.to_le_bytes());
+                table.extend_from_slice(&sine.to_le_bytes());
+            }
+        }
+        let staged = self.allocate(
+            table_shape,
+            DType::F32,
+            AllocationClass::Scratch,
+            Some(&table),
+        )?;
+        self.device.dispatch(
+            Kernel::PrefixRotary,
+            &[output, input, &staged],
+            &[pairs, heads.heads(), heads.head_dim(), spec.rotary_dim()],
+            u64::from(pairs),
         )
     }
 

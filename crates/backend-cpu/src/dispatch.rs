@@ -247,6 +247,16 @@ impl InferenceOps for CpuBackend {
         CpuBackend::split_half_rotary(self, output, input, positions, spec)
     }
 
+    fn prefix_rotary(
+        &self,
+        out: &mut Self::Buffer,
+        input: &Self::Buffer,
+        positions: &[u64],
+        spec: RotarySpec,
+    ) -> Result<()> {
+        CpuBackend::prefix_rotary(self, out, input, positions, spec)
+    }
+
     fn causal_gqa(
         &self,
         output: &mut Self::Buffer,
@@ -749,7 +759,7 @@ impl DecodeBatchOps for CpuBackend {
         spec: RotarySpec,
         status: &mut VerificationStatus,
     ) -> Result<()> {
-        self.split_half_rotary_with_errors(
+        self.rotary_with_errors::<false>(
             output,
             input,
             positions,

@@ -402,6 +402,34 @@ extern "C" __global__ void rotary(
     rotary_impl(out, in, table, p.v[0], p);
 }
 
+// Params: [pair_count, heads, head_dim, rotary_dim]. One thread owns two outputs.
+extern "C" __global__ void prefix_rotary(
+    float* out,
+    const float* in,
+    const float* table,
+    Params p
+) {
+    unsigned int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= p.v[0]) return;
+    unsigned int row = index / (p.v[2] / 2u);
+    unsigned int column = index % (p.v[2] / 2u);
+    unsigned int base = row * p.v[2];
+    unsigned int half_prefix = p.v[3] / 2u;
+    if (column >= half_prefix) {
+        unsigned int tail = base + 2u * column;
+        out[tail] = in[tail];
+        out[tail + 1u] = in[tail + 1u];
+        return;
+    }
+    unsigned int offset = (row / p.v[1]) * p.v[3] + 2u * column;
+    float cosine = table[offset];
+    float sine = table[offset + 1u];
+    unsigned int first = base + column;
+    unsigned int second = first + half_prefix;
+    out[first] = in[first] * cosine - in[second] * sine;
+    out[second] = in[second] * cosine + in[first] * sine;
+}
+
 // Params: [tokens,q_heads,kv_heads,head_dim,epsilon_bits].
 __device__ __forceinline__ void qk_norm_rope_impl(
     float* query_out,

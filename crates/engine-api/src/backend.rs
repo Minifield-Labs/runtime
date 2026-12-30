@@ -106,6 +106,7 @@ pub enum OperationKind {
     ScaledAdd,
     CrossAttention,
     CenteredGluConvolution,
+    PrefixRotary,
 }
 
 impl OperationKind {
@@ -286,12 +287,12 @@ impl PackedHeadSpec {
     }
 }
 
-/// Explicit split-half `RoPE` descriptor. The first and second contiguous halves rotate together.
+/// Checked `RoPE` geometry. The operation determines the pairing and frequency basis.
 ///
-/// When `rotary_dim < heads.head_dim()`, partial rotary applies:
-/// pairs `(col, col + head_dim / 2)` for `col < rotary_dim / 2` rotate with
-/// `inv_freq = 1 / theta^(2 * col / head_dim)`, while pairs with `col >= rotary_dim / 2`
-/// pass through unchanged (`cos = 1.0, sin = 0.0`).
+/// `split_half_rotary` and `qk_norm_rope` rotate pairs `(i, i + head_dim / 2)`
+/// for `i < rotary_dim / 2` with `inv_freq = 1 / theta^(2 * i / head_dim)`.
+/// `prefix_rotary` uses `rotary_dim` instead of `head_dim` in both formulas.
+/// All coordinates outside the selected pairs pass through unchanged.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RotarySpec {
     heads: PackedHeadSpec,

@@ -526,6 +526,21 @@ pub trait InferenceOps {
         spec: RotarySpec,
     ) -> Result<()>;
 
+    /// Rotate a contiguous prefix of each packed head at one scalar position per token.
+    /// For `R = spec.rotary_dim()`, rotate `(i, i + R/2)` for `i < R/2`, preserving
+    /// `[R, head_dim)` bit for bit. Convert positions and indices to F32 and compute
+    /// `position * (1 / theta^(2*i/R))` in F32 before taking sine and cosine.
+    fn prefix_rotary(
+        &self,
+        out: &mut Self::Buffer,
+        input: &Self::Buffer,
+        positions: &[u64],
+        spec: RotarySpec,
+    ) -> Result<()> {
+        let _ = (out, input, positions, spec);
+        Err(ExecutorError::Unsupported("prefix rotary is unsupported"))
+    }
+
     /// Append packed K/V rows to the supplied caches and calculate causal GQA output.
     /// The cache length changes only after all shapes and input bounds have been accepted.
     #[allow(clippy::too_many_arguments)]

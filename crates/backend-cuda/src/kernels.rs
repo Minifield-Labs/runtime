@@ -94,11 +94,12 @@ pub(crate) enum Kernel {
     PackedPairGemvK4B2 = 87,
     PackedPairGemvK4B3 = 88,
     PackedPairGemvK4B4 = 89,
+    PrefixRotary = 90,
 }
 
 impl Kernel {
     #[cfg(any(target_os = "linux", test))]
-    pub(crate) const ALL: [Self; 90] = [
+    pub(crate) const ALL: [Self; 91] = [
         Self::Elementwise,
         Self::RectCopy,
         Self::Gather,
@@ -189,6 +190,7 @@ impl Kernel {
         Self::PackedPairGemvK4B2,
         Self::PackedPairGemvK4B3,
         Self::PackedPairGemvK4B4,
+        Self::PrefixRotary,
     ];
 
     pub(crate) const fn name(self) -> &'static str {
@@ -283,6 +285,7 @@ impl Kernel {
             Self::PackedPairGemvK4B2 => "packed_pair_gemv_k4_b2",
             Self::PackedPairGemvK4B3 => "packed_pair_gemv_k4_b3",
             Self::PackedPairGemvK4B4 => "packed_pair_gemv_k4_b4",
+            Self::PrefixRotary => "prefix_rotary",
         }
     }
 }

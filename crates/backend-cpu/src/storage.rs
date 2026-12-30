@@ -168,6 +168,7 @@ impl CpuBackend {
             .with(OperationKind::Linear)
             .with(OperationKind::RowRmsNorm)
             .with(OperationKind::Rotary)
+            .with(OperationKind::PrefixRotary)
             .with(OperationKind::GroupedQueryAttention)
             .with(OperationKind::ScaledAdd)
             .with(OperationKind::CrossAttention)

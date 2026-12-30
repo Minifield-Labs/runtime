@@ -12,13 +12,13 @@ use crate::{
 };
 use minifield_engine_api::{
     AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, BankRef, BitplaneHeadRef,
-    BitplaneLayout, Conv2dStride2Spec, DType, DecodeAttentionOps, DecodeBatchOps, DecodeConvOps,
-    DecodeDenseOps, DecodePackedOps, DeltaSpec, DeltaStep, ExecutorError, FenceRetirement,
-    FilterStep, GatedShortConvSpec, GqaSpec, GreedyDecision, GreedyStep, HarmonicSource,
-    HarmonicSpec, IndexedRows, InferenceOps, PackedHeadSpec, PreciseTemporal, RangedWeightOps,
-    RectCopy2d, RelativeAttention, ResourceReport, Result, RotarySpec, RouterSpec, Routes,
-    RoutesMut, RowModulation, Shape, SignalActivation, TemporalWindowSpec, TokenId, TokenIds,
-    VerificationStatus, WeightChunk,
+    BitplaneLayout, CenteredSpectrumSpec, Conv2dStride2Spec, DType, DecodeAttentionOps,
+    DecodeBatchOps, DecodeConvOps, DecodeDenseOps, DecodePackedOps, DeltaSpec, DeltaStep,
+    ExecutorError, FenceRetirement, FilterStep, GatedShortConvSpec, GqaSpec, GreedyDecision,
+    GreedyStep, HarmonicSource, HarmonicSpec, IndexedRows, InferenceOps, PackedHeadSpec,
+    PreciseTemporal, RangedWeightOps, RectCopy2d, RelativeAttention, ResourceReport, Result,
+    RotarySpec, RouterSpec, Routes, RoutesMut, RowModulation, Shape, SignalActivation,
+    TemporalWindowSpec, TokenId, TokenIds, VerificationStatus, WeightChunk,
 };
 use std::rc::Rc;
 
@@ -244,6 +244,62 @@ impl CudaBackend {
             ));
         }
         Ok(epsilon.to_bits())
+    }
+
+    fn dispatch_centered(
+        &self,
+        output: &CudaBuffer,
+        input: &CudaBuffer,
+        plan: &CudaBuffer,
+        spec: CenteredSpectrumSpec,
+        magnitude_limit: Option<f32>,
+    ) -> Result<()> {
+        let (rows, columns) = self.temporal_input(input)?;
+        self.signal_operand(output, plan, Shape::new(&spec.plan_shape()?)?)?;
+        let size = spec.fft_size;
+        let (kernel, width, shape, lanes) = match magnitude_limit {
+            Some(limit) => (
+                Kernel::CenteredWaveform,
+                u64::from(size) + 2,
+                spec.waveform_shape(rows, limit)?,
+                size,
+            ),
+            None => (
+                Kernel::CenteredSpectrum,
+                1,
+                spec.spectrum_shape(rows)?,
+                size / 2 + 1,
+            ),
+        };
+        if columns != width {
+            return Err(ExecutorError::InvalidShape("CUDA centered input width"));
+        }
+        self.output(output, Shape::new(&shape)?)?;
+        Self::distinct(output, &[input])?;
+        let threads = lanes.next_multiple_of(32).min(256);
+        let blocks = if magnitude_limit.is_some() {
+            shape[0].div_ceil(u64::from(threads))
+        } else {
+            shape[0]
+        };
+        if blocks > i32::MAX as u64 {
+            return Err(ExecutorError::ResourceLimit("CUDA centered grid"));
+        }
+        // The checked size bounds the shared plan plus one window or complex row.
+        let shared_bytes = 4 * (4 * size + 2 * u32::from(magnitude_limit.is_some()));
+        self.device.launch(
+            kernel,
+            &[output, input, plan],
+            &[
+                p(rows)?,
+                size,
+                spec.hop,
+                magnitude_limit.map_or(0, f32::to_bits),
+            ],
+            [p(blocks)?, 1, 1],
+            [threads, 1, 1],
+            shared_bytes,
+        )
     }
 
     fn dispatch_temporal<const N: usize>(
@@ -2711,6 +2767,27 @@ impl InferenceOps for CudaBackend {
         spec: HarmonicSpec,
     ) -> Result<()> {
         self.dispatch_harmonic_source(output, &source, spec)
+    }
+
+    fn centered_spectrum(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        plan: &CudaBuffer,
+        spec: CenteredSpectrumSpec,
+    ) -> Result<()> {
+        self.dispatch_centered(output, input, plan, spec, None)
+    }
+
+    fn centered_waveform(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        plan: &CudaBuffer,
+        spec: CenteredSpectrumSpec,
+        magnitude_limit: f32,
+    ) -> Result<()> {
+        self.dispatch_centered(output, input, plan, spec, Some(magnitude_limit))
     }
 
     fn signal_rows(

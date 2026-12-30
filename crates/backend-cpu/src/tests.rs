@@ -10,6 +10,7 @@ use minifield_engine_api::{
 };
 use std::rc::Rc;
 
+mod centered_spectrum;
 mod continuous_source;
 
 fn limits() -> ResourceLimits {

@@ -37,7 +37,7 @@ fn admit<'a>(
     Ok(())
 }
 
-fn feature(value: f64) -> f32 {
+pub(super) fn feature(value: f64) -> f32 {
     #[expect(
         clippy::cast_possible_truncation,
         reason = "round once to feature precision"

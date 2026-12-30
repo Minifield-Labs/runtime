@@ -407,6 +407,15 @@ Use positive `sample_rate` and `hop`, finite nonnegative threshold and amplitude
 
 Above `voiced_threshold`, multiply the sine by `amplitude` and add noise scaled by `voiced_noise`. At or below the threshold, emit only noise scaled by `amplitude/unvoiced_divisor`. For output sample `t`, use noise row `(frame_offset*hop + t) % N`. Neither unvoiced frames nor noise wrap reset the phase. Commit the final phases and advanced frame offset together only after successful completion of the F32 `[F*hop,H]` result. Restore both for replay.
 
+### Centered spectrum and waveform
+
+CPU and native CUDA provide two independent `InferenceOps` capabilities on contiguous F32 tensors. Other backends return `Unsupported`. These are complete transforms, not the [streaming codec](#waveform-decoding).
+
+Use `CenteredSpectrumSpec` with even `fft_size` (`N`) from 2 through 1024 and `0 < hop < N`. The bound limits each direct transform to `N*(N/2+1)` sample-bin pairs per frame and the shared plan to 12 KiB. Upload `coefficients()` once as a read-only `[N,3]` tensor. For row `n`, let `a = 2*pi*n/N`; store `[0.5-0.5*cos(a), cos(a), sin(a)]`, rounding each coefficient once from double precision. The first column is the periodic Hann window. Both operations require a separate writable output.
+
+- `centered_spectrum` accepts `[S,1]` with `S > N/2`. Reflect `N/2` samples at both ends without repeating the endpoints. Center a window at every multiple of `hop` from zero through `S` inclusive. Write the unnormalized one-sided DFT with negative sine for the imaginary part. Each of the `1+floor(S/hop)` rows contains `B = N/2+1` real values followed by `B` imaginary values.
+- `centered_waveform` takes `[J,2*B]` with `J >= 2`. The halves are **not** Cartesian: use `min(exp(x), magnitude_limit)` from the first half and `sin(y)` radians from the second. Require finite inputs and a finite positive limit. In the real inverse, count DC and Nyquist once using only their real parts, count interior bins twice and divide by `N`. Multiply each frame by the window, overlap-add at the given hop and divide each sample by the sum of squared contributing windows. Trim `N/2` samples from each end to return `[(J-1)*hop,1]` without clipping or a later drain. A zero denominator in the retained region is invalid.
+
 ### Signal rows
 
 CPU and native CUDA expose three separate `InferenceOps` capabilities. Each takes nonempty contiguous F32 `[T,C]` input and writes a distinct output of the same shape. Channel vectors are contiguous F32 `[C]`, shared across rows. All epsilons must be finite and positive. Unsupported backends return `Unsupported` without writing the output.

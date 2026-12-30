@@ -824,6 +824,8 @@ impl CudaBackend {
             .with(OperationKind::TemporalWindows)
             .with(OperationKind::PreciseTemporal)
             .with(OperationKind::HarmonicSource)
+            .with(OperationKind::CenteredSpectrum)
+            .with(OperationKind::CenteredWaveform)
             .with(OperationKind::Relu)
             .with(OperationKind::MeanPoolRows)
             .with(OperationKind::SignalRows)

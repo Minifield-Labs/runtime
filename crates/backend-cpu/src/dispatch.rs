@@ -3,11 +3,11 @@
 use super::{CpuBackend, CpuBuffer, CpuCompletion, CpuFenceRetirement};
 use minifield_engine_api::{
     AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, BankRef,
-    Conv2dStride2Spec, DecodeAttentionOps, DecodeBatchOps, DecodeConvOps, DecodeDenseOps,
-    DecodePackedOps, DeltaSpec, DeltaStep, ExecutorError, FenceRetirement, FilterStep,
-    GatedShortConvSpec, GqaSpec, HarmonicSource, HarmonicSpec, IndexedRows, InferenceOps,
-    PackedHeadSpec, PreciseTemporal, RectCopy2d, RelativeAttention, ResourceReport, Result,
-    RotarySpec, RouterSpec, Routes, RoutesMut, RowModulation, Shape, SignalActivation,
+    CenteredSpectrumSpec, Conv2dStride2Spec, DecodeAttentionOps, DecodeBatchOps, DecodeConvOps,
+    DecodeDenseOps, DecodePackedOps, DeltaSpec, DeltaStep, ExecutorError, FenceRetirement,
+    FilterStep, GatedShortConvSpec, GqaSpec, HarmonicSource, HarmonicSpec, IndexedRows,
+    InferenceOps, PackedHeadSpec, PreciseTemporal, RectCopy2d, RelativeAttention, ResourceReport,
+    Result, RotarySpec, RouterSpec, Routes, RoutesMut, RowModulation, Shape, SignalActivation,
     TemporalWindowSpec, TokenId, TokenIds, VerificationStatus,
 };
 use std::rc::Rc;
@@ -525,6 +525,27 @@ impl InferenceOps for CpuBackend {
         spec: HarmonicSpec,
     ) -> Result<()> {
         super::precise::harmonic_source(self, output, source, spec)
+    }
+
+    fn centered_spectrum(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        plan: &Self::Buffer,
+        spec: CenteredSpectrumSpec,
+    ) -> Result<()> {
+        super::spectrum::centered_spectrum(self, output, input, plan, spec)
+    }
+
+    fn centered_waveform(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        plan: &Self::Buffer,
+        spec: CenteredSpectrumSpec,
+        magnitude_limit: f32,
+    ) -> Result<()> {
+        super::spectrum::centered_waveform(self, output, input, plan, spec, magnitude_limit)
     }
 
     fn signal_rows(

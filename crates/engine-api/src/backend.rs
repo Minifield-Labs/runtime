@@ -158,6 +158,8 @@ pub enum OperationKind {
     RelativeAttention,
     PreciseTemporal,
     HarmonicSource,
+    CenteredSpectrum,
+    CenteredWaveform,
 }
 
 impl OperationKind {

@@ -20,6 +20,7 @@ mod kernel_cache;
 mod kv;
 mod precise;
 mod resources;
+mod spectrum;
 mod tensor;
 mod tokens;
 mod verification;
@@ -55,6 +56,7 @@ pub use resources::{
     AllocationClass, CompletionPoll, FenceRetirement, InferenceCompletion, ReadyCompletion,
     ResourceLimits, ResourceReport, RetirementRejection,
 };
+pub use spectrum::CenteredSpectrumSpec;
 pub use tensor::{
     BufferAccess, BufferDescriptor, ByteRange, DType, DTypeSet, MAX_RANK, Shape, TensorLayout,
 };

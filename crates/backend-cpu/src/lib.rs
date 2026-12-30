@@ -20,6 +20,7 @@ mod packed;
 mod precise;
 mod routing;
 mod signal;
+mod spectrum;
 mod storage;
 
 pub use completion::{CpuCompletion, CpuFenceRetirement};

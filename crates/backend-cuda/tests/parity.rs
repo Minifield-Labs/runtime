@@ -38,6 +38,8 @@ mod relative;
 mod routing;
 #[path = "parity/signal.rs"]
 mod signal;
+#[path = "parity/spectrum.rs"]
+mod spectrum;
 #[path = "parity/temporal.rs"]
 mod temporal;
 

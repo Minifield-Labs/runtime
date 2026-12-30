@@ -213,7 +213,9 @@ impl CpuBackend {
             .with(OperationKind::NormalizeRows)
             .with(OperationKind::ModulateRows)
             .with(OperationKind::PreciseTemporal)
-            .with(OperationKind::HarmonicSource);
+            .with(OperationKind::HarmonicSource)
+            .with(OperationKind::CenteredSpectrum)
+            .with(OperationKind::CenteredWaveform);
         let capabilities = BackendCapabilities {
             dtypes: DTypeSet::only(DType::F32).with(DType::U8),
             operations,

@@ -137,6 +137,8 @@ kernels! {
     PreciseAbsolute = 110 => "precise_absolute",
     HarmonicSource = 111 => "harmonic_source",
     SignalTanh = 112 => "signal_tanh",
+    CenteredSpectrum = 113 => "centered_spectrum",
+    CenteredWaveform = 114 => "centered_waveform",
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -149,6 +151,7 @@ pub(crate) fn library_source() -> String {
     let delta = include_str!("shaders/delta.cu");
     let signal = include_str!("shaders/signal.cu");
     let precise = include_str!("shaders/precise.cu");
+    let spectrum = include_str!("shaders/spectrum.cu");
     let gemv = include_str!("shaders/packed_gemv.cu");
     let routing = include_str!("shaders/routing.cu");
     let mma = include_str!("shaders/mma_gemm.cu");
@@ -171,6 +174,7 @@ pub(crate) fn library_source() -> String {
         delta,
         signal,
         precise,
+        spectrum,
         gemv,
         routing,
         mma,

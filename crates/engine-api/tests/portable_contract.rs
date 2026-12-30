@@ -210,6 +210,8 @@ fn capability_identity_and_resource_contracts_reject_wrong_combinations() {
         OperationKind::Linear,
         OperationKind::PreciseTemporal,
         OperationKind::HarmonicSource,
+        OperationKind::CenteredSpectrum,
+        OperationKind::CenteredWaveform,
     ] {
         assert_eq!(
             capabilities.validate(DType::F32, operation, 1, 2, 8),

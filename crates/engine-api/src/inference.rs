@@ -4,10 +4,11 @@ use std::rc::Rc;
 
 use crate::{
     AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, BitplaneHeadRef,
-    BitplaneLayout, ByteRange, Conv2dStride2Spec, DType, DeltaSpec, ExecutorError, FenceRetirement,
-    GatedShortConvSpec, GqaSpec, GreedyDecision, GreedyStep, HarmonicSource, HarmonicSpec,
-    InferenceCompletion, PackedHeadSpec, PreciseTemporal, RectCopy2d, ResourceReport, Result,
-    RotarySpec, RouterSpec, Shape, TemporalWindowSpec, TensorLayout, TokenId,
+    BitplaneLayout, ByteRange, CenteredSpectrumSpec, Conv2dStride2Spec, DType, DeltaSpec,
+    ExecutorError, FenceRetirement, GatedShortConvSpec, GqaSpec, GreedyDecision, GreedyStep,
+    HarmonicSource, HarmonicSpec, InferenceCompletion, PackedHeadSpec, PreciseTemporal, RectCopy2d,
+    ResourceReport, Result, RotarySpec, RouterSpec, Shape, TemporalWindowSpec, TensorLayout,
+    TokenId,
 };
 
 /// A borrowed window already in the operator's final contiguous storage format.
@@ -1040,6 +1041,41 @@ pub trait InferenceOps {
     ) -> Result<()> {
         let _ = (output, source, spec);
         Err(ExecutorError::Unsupported("harmonic source unavailable"))
+    }
+
+    /// Reflect `[S,1]` by `N/2` samples at each end without repeating the
+    /// boundary samples. Apply a periodic Hann window at each hop and write
+    /// unnormalized one-sided DFT rows, real bins then imaginary (negative
+    /// sine) bins. Use contiguous F32 buffers, a distinct destination and
+    /// the read-only `[N,3]` plan from [`CenteredSpectrumSpec::coefficients`].
+    fn centered_spectrum(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        plan: &Self::Buffer,
+        spec: CenteredSpectrumSpec,
+    ) -> Result<()> {
+        let _ = (output, input, plan, spec);
+        Err(ExecutorError::Unsupported("centered spectrum unavailable"))
+    }
+
+    /// Synthesize contiguous F32 rows of log magnitudes followed by phase
+    /// parameters using the same plan as [`Self::centered_spectrum`]. Cap
+    /// exponentiated magnitudes at `magnitude_limit` and take the sine of
+    /// each phase parameter as radians. Invert with `1/N` scaling, overlap
+    /// Hann-windowed frames, divide by summed squared windows and trim `N/2`
+    /// samples at each end. Write to a distinct allocation. Nonfinite inputs
+    /// or a zero denominator must fail or poison the result.
+    fn centered_waveform(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        plan: &Self::Buffer,
+        spec: CenteredSpectrumSpec,
+        magnitude_limit: f32,
+    ) -> Result<()> {
+        let _ = (output, input, plan, spec, magnitude_limit);
+        Err(ExecutorError::Unsupported("centered waveform unavailable"))
     }
 
     /// Replace negative elements with zero over equal nonempty contiguous F32

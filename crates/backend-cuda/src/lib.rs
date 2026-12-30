@@ -46,6 +46,8 @@ mod graph_assets;
 mod kernels;
 mod kv;
 mod operations;
+#[cfg(all(test, target_os = "linux"))]
+mod upload_tests;
 mod vmm;
 
 pub use completion::{CudaFence, CudaFenceRetirement, CudaReadback};
@@ -426,24 +428,11 @@ impl Device {
             self.limits,
         )?;
 
+        let reused = pooled.is_some();
         let raw = if let Some(buf) = pooled {
-            let init_res = if let Some(data) = initial {
-                self.raw.upload(&buf, data)
-            } else if zero_init {
-                self.raw.zero_fill(&buf, length)
-            } else {
-                Ok(())
-            };
-            match init_res {
-                Ok(()) => buf,
-                Err(err) => {
-                    self.accounting.borrow_mut().subtract(bucket, physical);
-                    self.pool.borrow_mut().put(buf, physical);
-                    return Err(err);
-                }
-            }
+            buf
         } else {
-            match self.raw.allocate(alloc_len, initial, zero_init) {
+            match self.raw.allocate(alloc_len) {
                 Ok(buf) => buf,
                 Err(err) => {
                     self.accounting.borrow_mut().subtract(bucket, physical);
@@ -451,6 +440,25 @@ impl Device {
                 }
             }
         };
+        let initialized = if let Some(data) = initial {
+            self.raw.upload(&raw, data)
+        } else if zero_init {
+            self.raw
+                .zero_fill(&raw, if reused { length } else { alloc_len })
+        } else {
+            Ok(())
+        };
+        if let Err(err) = initialized {
+            // An upload without a confirmed drain belongs to the context
+            // until teardown. Do not recycle it or refund its reservation.
+            if !raw.upload_unconfirmed() {
+                self.accounting.borrow_mut().subtract(bucket, physical);
+                if reused {
+                    self.pool.borrow_mut().put(raw, physical);
+                }
+            }
+            return Err(err);
+        }
 
         Ok(Rc::new(Allocation {
             raw: Some(raw),

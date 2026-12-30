@@ -625,18 +625,9 @@ fn resolve_upload_dtype<F>(
 where
     F: Fn(StorageDType, Shape) -> bool,
 {
-    if requirement.layout.code_format().is_some() {
-        if requirement.storage_dtype != StorageDType::U8 {
-            return Err(ExecutorError::InvalidDType(
-                "packed code layout requires U8 storage",
-            ));
-        }
-        return Ok(StorageDType::U8);
-    }
+    requirement.validate_storage()?;
     if requirement.storage_dtype == StorageDType::U8 {
-        return Err(ExecutorError::InvalidDType(
-            "dense weight requires floating storage",
-        ));
+        return Ok(StorageDType::U8);
     }
     if requirement.layout == WeightLayout::Dense16 {
         if !matches!(
@@ -942,7 +933,8 @@ mod tests {
         assert_eq!(promoted.upload_dtype(1)?, StorageDType::F32);
         for (layout, storage) in [
             (WeightLayout::Dense16, StorageDType::F32),
-            (WeightLayout::Identity, StorageDType::U8),
+            (WeightLayout::Dense16, StorageDType::U8),
+            (WeightLayout::ConvHiddenSingletonWidth, StorageDType::U8),
         ] {
             let bad = WeightPlan {
                 config_name: "sequence".to_owned(),

@@ -101,6 +101,8 @@ impl StorageDType {
 /// Conversion from source layout to the canonical operator layout, never a private repack.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WeightLayout {
+    /// Preserve the source shape. Floating values are checked for finiteness
+    /// and uploaded as F32. Generic plans may also upload opaque U8 bytes unchanged.
     Identity,
     /// Dense matrix or table eligible for native 2-byte storage when the
     /// backend supports the source dtype. Operator shape stays unchanged.
@@ -172,6 +174,23 @@ pub struct WeightRequirement {
     pub tied_to_role: Option<String>,
 }
 
+impl WeightRequirement {
+    fn validate_storage(&self) -> Result<()> {
+        if self.layout.code_format().is_some() {
+            if self.storage_dtype != StorageDType::U8 {
+                return Err(ExecutorError::InvalidDType(
+                    "packed code layout requires U8 storage",
+                ));
+            }
+        } else if self.layout != WeightLayout::Identity && self.storage_dtype == StorageDType::U8 {
+            return Err(ExecutorError::InvalidDType(
+                "dense weight requires floating storage",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Exact model inventory supplied before loading begins.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WeightPlan {
@@ -217,20 +236,7 @@ impl WeightPlan {
                     "weight role name or rank exceeds configured loader limit",
                 ));
             }
-            if requirement.layout.code_format().is_some()
-                && requirement.storage_dtype != StorageDType::U8
-            {
-                return Err(ExecutorError::InvalidDType(
-                    "packed code layout requires U8 storage",
-                ));
-            }
-            if requirement.layout.code_format().is_none()
-                && requirement.storage_dtype == StorageDType::U8
-            {
-                return Err(ExecutorError::InvalidDType(
-                    "dense weight requires floating storage",
-                ));
-            }
+            requirement.validate_storage()?;
             if requirement.layout == WeightLayout::Dense16
                 && (!matches!(
                     requirement.storage_dtype,

@@ -76,7 +76,8 @@ fn drive(
 fn tensor_host_preflight_uses_uploaded_dtype_width_at_exact_boundaries() {
     let config = b"{}";
     for (dtype, shape, layout, uploaded_bytes) in [
-        ("U8", "[16,64]", WeightLayout::Nf4Codes, 1024_u64),
+        ("U8", "[1024]", WeightLayout::Identity, 1024_u64),
+        ("U8", "[16,64]", WeightLayout::Nf4Codes, 1024),
         ("F32", "[256]", WeightLayout::Identity, 1024),
         ("BF16", "[512]", WeightLayout::Identity, 2048),
         ("F16", "[512]", WeightLayout::Identity, 2048),

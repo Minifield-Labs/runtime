@@ -832,6 +832,39 @@ mod native {
             Ok(())
         }
 
+        pub(crate) fn copy_dtod_range(
+            &self,
+            dst: &Buffer,
+            src: &Buffer,
+            offset: u64,
+            len: usize,
+        ) -> Result<()> {
+            if !Rc::ptr_eq(&self.ctx, &dst.ctx) || !Rc::ptr_eq(&self.ctx, &src.ctx) {
+                return Err(ExecutorError::WrongBackend);
+            }
+            if len == 0
+                || len > dst.len
+                || offset
+                    .checked_add(len as u64)
+                    .is_none_or(|end| end > src.len as u64)
+            {
+                return Err(ExecutorError::OutOfBounds("CUDA DtoD copy exceeds buffer"));
+            }
+            let address = src
+                .ptr
+                .checked_add(offset)
+                .ok_or(ExecutorError::Overflow("CUDA DtoD address overflows"))?;
+            self.ctx.make_current()?;
+            // SAFETY: the checked source range and destination both cover `len` bytes.
+            if unsafe {
+                (self.ctx.fns.cu_memcpy_dtod_async)(dst.ptr, address, len, self.ctx.stream)
+            } != CUDA_SUCCESS
+            {
+                return Err(ExecutorError::BackendFailure("CUDA DtoD copy failed"));
+            }
+            Ok(())
+        }
+
         pub(crate) fn alloc_pinned(&self, len: usize) -> Result<PinnedHost> {
             self.ctx.make_current()?;
             let mut ptr: *mut c_void = ptr::null_mut();
@@ -1150,6 +1183,16 @@ mod unsupported {
         }
 
         pub(crate) fn copy_dtod(&self, _dst: &Buffer, _src: &Buffer, _len: usize) -> Result<()> {
+            Err(ExecutorError::Unsupported("native CUDA requires Linux"))
+        }
+
+        pub(crate) fn copy_dtod_range(
+            &self,
+            _dst: &Buffer,
+            _src: &Buffer,
+            _offset: u64,
+            _len: usize,
+        ) -> Result<()> {
             Err(ExecutorError::Unsupported("native CUDA requires Linux"))
         }
 

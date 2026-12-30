@@ -160,6 +160,8 @@ pub enum OperationKind {
     HarmonicSource,
     CenteredSpectrum,
     CenteredWaveform,
+    CopyF32Span,
+    PrefixMinRows,
 }
 
 impl OperationKind {

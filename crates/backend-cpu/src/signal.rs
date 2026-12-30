@@ -20,6 +20,39 @@ fn row_width(
     usize::try_from(shape.dim(1)?).map_err(|_| ExecutorError::Overflow("row width exceeds usize"))
 }
 
+pub(super) fn prefix_min_rows(
+    cpu: &CpuBackend,
+    output: &mut CpuBuffer,
+    input: &CpuBuffer,
+    rows: u64,
+) -> Result<()> {
+    let width = row_width(cpu, OperationKind::PrefixMinRows, output, input)?;
+    if rows == 0 || rows > input.descriptor.layout.shape().dim(0)? {
+        return Err(ExecutorError::InvalidShape("invalid minimum prefix length"));
+    }
+    let rows = usize::try_from(rows)
+        .map_err(|_| ExecutorError::Overflow("minimum prefix exceeds usize"))?;
+    check_finite(&input.values)?;
+
+    // Reduce into the first output row. Strict comparison retains the first signed zero.
+    let (prefix, tail) = output.values.split_at_mut(rows * width);
+    let (minima, repeats) = prefix.split_at_mut(width);
+    let (first, remaining) = input.values.split_at(width);
+    minima.copy_from_slice(first);
+    for row in remaining.chunks_exact(width) {
+        for (minimum, &value) in minima.iter_mut().zip(row) {
+            if value < *minimum {
+                *minimum = value;
+            }
+        }
+    }
+    for row in repeats.chunks_exact_mut(width) {
+        row.copy_from_slice(minima);
+    }
+    tail.copy_from_slice(&input.values[prefix.len()..]);
+    Ok(())
+}
+
 fn operand(cpu: &CpuBackend, output: &CpuBuffer, value: &CpuBuffer, shape: Shape) -> Result<()> {
     cpu.check_f32_layout(value)?;
     if value.descriptor.layout.shape() != shape {

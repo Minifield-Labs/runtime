@@ -212,6 +212,8 @@ fn capability_identity_and_resource_contracts_reject_wrong_combinations() {
         OperationKind::HarmonicSource,
         OperationKind::CenteredSpectrum,
         OperationKind::CenteredWaveform,
+        OperationKind::CopyF32Span,
+        OperationKind::PrefixMinRows,
     ] {
         assert_eq!(
             capabilities.validate(DType::F32, operation, 1, 2, 8),

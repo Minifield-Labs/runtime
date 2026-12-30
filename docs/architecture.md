@@ -480,6 +480,13 @@ CPU and native CUDA expose three separate `InferenceOps` capabilities. Each take
 - `normalize_rows` divides each row by `max(sqrt(sum(x²)), epsilon)`. This is an L2 norm, not an RMS average. Zero rows stay zero.
 - `modulate_rows` accepts two `RowModulation` modes. `Normalize` subtracts the row mean and divides by `sqrt(population_variance + epsilon)`, then multiplies by `1 + scale[c]` and adds `shift[c]`. `Residual` uses a full `[T,C]` skip input and returns `skip[t,c] + gate[c]*input[t,c]` without transforming the gate.
 
+### F32 spans and prefix minima
+
+CPU and native CUDA support two independent `InferenceOps` operations on nonempty contiguous F32 tensors. Both fill a separate writable output. Backends without the requested capability return `Unsupported` without writing it.
+
+- `copy_f32_span` copies `elements` consecutive values from `source_offset`, both measured in elements, not bytes. The range must fit the input and fill the entire output. Input and output can each have rank one through four. The copy preserves every bit, including signed zeros and nonfinite values, in storage order.
+- `prefix_min_rows` takes matching `[T,C]` tensors and `1 <= rows <= T`. Find each column's minimum over **all** `T` input rows, keeping the first on ties. Write those minima into each of the first `rows` output rows and copy the remaining rows unchanged. A nonfinite value anywhere in a column causes failure or a nonfinite minimum for that column.
+
 ### Causal filtering and gated delta updates
 
 CPU and native CUDA expose two F32 operations with separate prior and next state. Start both states at zero. `causal_depthwise_silu` applies each channel's `W` taps oldest first, then SiLU. Keep the last `W-1` **raw** rows, including an empty `[0,C]` history for one tap.

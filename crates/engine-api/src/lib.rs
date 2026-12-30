@@ -59,6 +59,7 @@ pub use resources::{
 pub use spectrum::CenteredSpectrumSpec;
 pub use tensor::{
     BufferAccess, BufferDescriptor, ByteRange, DType, DTypeSet, MAX_RANK, Shape, TensorLayout,
+    validate_f32_span,
 };
 pub use tokens::{
     CandidateScore, DecodeConstraint, TokenChoiceExecutor, TokenChunk, TokenExecutor, TokenId,

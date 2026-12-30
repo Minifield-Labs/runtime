@@ -423,6 +423,21 @@ pub trait InferenceOps {
         rectangle: RectCopy2d,
     ) -> Result<()>;
 
+    /// Copy `elements` consecutive F32 bit patterns starting at `source_offset`
+    /// (in elements) into a distinct output of exactly that size. Both tensors
+    /// must be nonempty and contiguous, with independently chosen positive
+    /// ranks. See [`crate::validate_f32_span`] for shape and range checks.
+    fn copy_f32_span(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        source_offset: u64,
+        elements: u64,
+    ) -> Result<()> {
+        let _ = (output, input, source_offset, elements);
+        Err(ExecutorError::Unsupported("F32 span copy unavailable"))
+    }
+
     /// Row-wise argmax over f32 `[T, V]` logits: `output[t]` is the index of
     /// the first strict maximum in row `t`, written as an exact f32 integer,
     /// or NaN when the row contains any non-finite element. `output` is f32
@@ -1097,6 +1112,20 @@ pub trait InferenceOps {
     ) -> Result<()> {
         let _ = (output, input, width);
         Err(ExecutorError::Unsupported("row mean pooling unavailable"))
+    }
+
+    /// Write a distinct copy of nonempty contiguous F32 `[T,C]`, replacing
+    /// the first `rows` (`1..=T`) with the column minima over all `T` input
+    /// rows. The first minimum wins ties. A nonfinite value anywhere must
+    /// fail the operation or make that column's minimum nonfinite.
+    fn prefix_min_rows(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        rows: u64,
+    ) -> Result<()> {
+        let _ = (output, input, rows);
+        Err(ExecutorError::Unsupported("prefix row minima unavailable"))
     }
 
     /// Apply `activation` to nonempty contiguous F32 `[T,C]` input, writing

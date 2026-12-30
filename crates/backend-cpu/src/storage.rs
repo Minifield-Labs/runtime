@@ -171,6 +171,8 @@ impl CpuBackend {
         let operations = OperationSet::empty()
             .with(OperationKind::Copy)
             .with(OperationKind::RectCopy2d)
+            .with(OperationKind::CopyF32Span)
+            .with(OperationKind::PrefixMinRows)
             .with(OperationKind::GatherRows)
             .with(OperationKind::GatherColumns)
             .with(OperationKind::Add)

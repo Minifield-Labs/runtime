@@ -18,7 +18,7 @@ use minifield_engine_api::{
     GreedyStep, HarmonicSource, HarmonicSpec, IndexedRows, InferenceOps, PackedHeadSpec,
     PreciseTemporal, RangedWeightOps, RectCopy2d, RelativeAttention, ResourceReport, Result,
     RotarySpec, RouterSpec, Routes, RoutesMut, RowModulation, Shape, SignalActivation,
-    TemporalWindowSpec, TokenId, TokenIds, VerificationStatus, WeightChunk,
+    TemporalWindowSpec, TokenId, TokenIds, VerificationStatus, WeightChunk, validate_f32_span,
 };
 use std::rc::Rc;
 
@@ -1635,6 +1635,44 @@ impl InferenceOps for CudaBackend {
         Ok(())
     }
 
+    fn copy_f32_span(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        source_offset: u64,
+        elements: u64,
+    ) -> Result<()> {
+        self.device.reject_trace()?;
+        self.check(input, DType::F32)?;
+        self.writable(output, DType::F32)?;
+        Self::distinct(output, &[input])?;
+        // CUDA allocations always carry zero-offset contiguous layouts.
+        validate_f32_span(
+            Self::shape(output),
+            Self::shape(input),
+            source_offset,
+            elements,
+        )?;
+        let offset = product(source_offset, DType::F32.byte_width())?;
+        let len = usize::try_from(output.descriptor.layout.byte_extent())
+            .map_err(|_| ExecutorError::ResourceLimit("CUDA span exceeds address space"))?;
+        self.device.reap();
+        if output.graph.is_some() || input.graph.is_some() {
+            self.device.invalidate_graph();
+        }
+        self.device.raw.copy_dtod_range(
+            output.allocation.raw()?,
+            input.allocation.raw()?,
+            offset,
+            len,
+        )?;
+        self.device
+            .retain(&[Rc::clone(&output.allocation), Rc::clone(&input.allocation)]);
+        let mut counts = self.device.counts.borrow_mut();
+        *counts.entry("copy_f32_span").or_default() += 1;
+        Ok(())
+    }
+
     fn copy_rect_2d(
         &self,
         output: &mut CudaBuffer,
@@ -2749,6 +2787,24 @@ impl InferenceOps for CudaBackend {
             input,
             Shape::new(&[groups, channels])?,
             [channels, width],
+        )
+    }
+
+    fn prefix_min_rows(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        rows: u64,
+    ) -> Result<()> {
+        let (total, channels, _) = self.signal_shape(output, input)?;
+        if !(1..=u64::from(total)).contains(&rows) {
+            return Err(ExecutorError::InvalidArgument("CUDA invalid row prefix"));
+        }
+        self.device.dispatch(
+            Kernel::PrefixMinRows,
+            &[output, input],
+            &[total, channels, p(rows)?],
+            u64::from(channels),
         )
     }
 

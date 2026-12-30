@@ -783,9 +783,22 @@ impl CudaBackend {
             pending: RefCell::new(Vec::new()),
             counts: RefCell::new(BTreeMap::new()),
         });
+        let retirement = Rc::new(CudaFenceRetirement::new(Rc::clone(&device)));
+        Ok(Self {
+            options,
+            device,
+            retirement,
+            capabilities: Self::capabilities_for(limits),
+            cache_report,
+        })
+    }
+
+    fn capabilities_for(limits: ResourceLimits) -> BackendCapabilities {
         let operations = OperationSet::empty()
             .with(OperationKind::Copy)
             .with(OperationKind::RectCopy2d)
+            .with(OperationKind::CopyF32Span)
+            .with(OperationKind::PrefixMinRows)
             .with(OperationKind::GatherRows)
             .with(OperationKind::GatherColumns)
             .with(OperationKind::Add)
@@ -831,7 +844,7 @@ impl CudaBackend {
             .with(OperationKind::SignalRows)
             .with(OperationKind::NormalizeRows)
             .with(OperationKind::ModulateRows);
-        let capabilities = BackendCapabilities {
+        BackendCapabilities {
             dtypes: DTypeSet::only(DType::F32).with(DType::U8),
             operations,
             precision: PrecisionPolicy {
@@ -844,15 +857,7 @@ impl CudaBackend {
             max_elements: limits.max_total_bytes / DType::F32.byte_width(),
             max_allocation_bytes: limits.max_allocation_bytes,
             supports_nonblocking_completion: true,
-        };
-        let retirement = Rc::new(CudaFenceRetirement::new(Rc::clone(&device)));
-        Ok(Self {
-            options,
-            device,
-            retirement,
-            capabilities,
-            cache_report,
-        })
+        }
     }
 
     #[must_use]
@@ -866,8 +871,9 @@ impl CudaBackend {
     }
 
     /// Total recorded dispatches on this device since the last reset, saturating
-    /// at `u64::MAX`. Counts direct kernel launches, kernels in launched graphs
-    /// and successful library calls, not individual kernels inside library calls.
+    /// at `u64::MAX`. Counts direct kernel launches, kernels in launched graphs,
+    /// checked F32 span copies and successful library calls, not individual
+    /// kernels inside library calls.
     #[must_use]
     pub fn dispatch_total(&self) -> u64 {
         self.device

@@ -773,6 +773,126 @@ fn temporal_rows_preflight_preserves_destination() -> minifield_engine_api::Resu
 }
 
 #[test]
+fn signal_spans_extract_and_reshape() -> minifield_engine_api::Result<()> {
+    use minifield_engine_api::{OperationKind, RowModulation};
+
+    let mut cpu = CpuBackend::new(7, limits());
+    let ops = cpu.capabilities().operations;
+    assert!(ops.contains(OperationKind::CopyF32Span));
+    let mut packed = cpu.upload_f32(Shape::new(&[1, 6])?, &[9., 8., 4., -2., 3., 1.])?;
+    let mut shift = cpu.allocate_f32(Shape::new(&[2])?)?;
+    let mut scale = cpu.allocate_f32(Shape::new(&[2])?)?;
+    let shape = Shape::new(&[2, 2])?;
+    let input = cpu.upload_f32(shape, &[-3., 3., 3., -3.])?;
+    let mut out = cpu.allocate_f32(shape)?;
+    let mut heads = cpu.allocate_f32(Shape::new(&[2, 1, 2])?)?;
+    let mut lanes = cpu.allocate_f32(Shape::new(&[1, 2, 1, 2])?)?;
+    let peak = cpu.peak_accounted_bytes();
+    cpu.copy_f32_span(&mut shift, &packed, 2, 2)?;
+    cpu.copy_f32_span(&mut scale, &packed, 4, 2)?;
+    cpu.modulate_rows(
+        &mut out,
+        &input,
+        RowModulation::Normalize {
+            shift: &shift,
+            scale: &scale,
+            epsilon: 7.,
+        },
+    )?;
+    assert_close(out.as_slice(), &[1., -0.5, 7., -3.5], 0.);
+    let bits = [
+        -0.,
+        f32::from_bits(0x7fc0_0012),
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    packed.values[1..5].copy_from_slice(&bits);
+    cpu.copy_f32_span(&mut heads, &packed, 1, 4)?;
+    cpu.copy_f32_span(&mut lanes, &heads, 0, 4)?;
+    cpu.copy_f32_span(&mut out, &lanes, 0, 4)?;
+    for (&got, expected) in out.as_slice().iter().zip(bits) {
+        assert_eq!(got.to_bits(), expected.to_bits());
+    }
+    assert_eq!(cpu.peak_accounted_bytes(), peak);
+    Ok(())
+}
+
+#[test]
+fn signal_spans_column_minima() -> minifield_engine_api::Result<()> {
+    use minifield_engine_api::OperationKind;
+
+    let mut cpu = CpuBackend::new(7, limits());
+    let ops = cpu.capabilities().operations;
+    assert!(ops.contains(OperationKind::PrefixMinRows));
+    let shape = Shape::new(&[4, 3])?;
+    let data = [4., 3., 0., -2., 2., 5., 7., 8., -0., 1., -6., 2.];
+    let input = cpu.upload_f32(shape, &data)?;
+    let mut out = cpu.allocate_f32(shape)?;
+    let peak = cpu.peak_accounted_bytes();
+    for rows in [1_u8, 2, 4] {
+        cpu.prefix_min_rows(&mut out, &input, u64::from(rows))?;
+        let mut expected = data;
+        for row in expected.chunks_exact_mut(3).take(usize::from(rows)) {
+            row.copy_from_slice(&[-2., -6., 0.]);
+        }
+        for (&got, want) in out.as_slice().iter().zip(expected) {
+            assert_eq!(got.to_bits(), want.to_bits());
+        }
+    }
+    assert_close(input.as_slice(), &data, 0.);
+    assert_eq!(cpu.peak_accounted_bytes(), peak);
+    Ok(())
+}
+
+#[test]
+fn signal_spans_reject_before_writing() -> minifield_engine_api::Result<()> {
+    use minifield_engine_api::BufferAccess;
+
+    let mut cpu = CpuBackend::new(7, limits());
+    let shape = Shape::new(&[2, 2])?;
+    let stale = cpu.allocate_f32(shape)?;
+    cpu.advance_generation()?;
+    let mut input = cpu.upload_f32(shape, &[1., 2., 3., 4.])?;
+    let mut out = cpu.upload_f32(shape, &[9.; 4])?;
+    let foreign = CpuBackend::new(7, limits()).allocate_f32(shape)?;
+    let bytes = cpu.allocate_u8_classified(shape, AllocationClass::Scratch)?;
+    for src in [&foreign, &stale, &bytes] {
+        assert!(cpu.copy_f32_span(&mut out, src, 0, 4).is_err());
+        assert!(cpu.prefix_min_rows(&mut out, src, 1).is_err());
+    }
+    for (offset, len) in [(0, 0), (0, 3), (1, 4), (u64::MAX, 4), (1, u64::MAX)] {
+        assert!(cpu.copy_f32_span(&mut out, &input, offset, len).is_err());
+    }
+    let mut scalar = cpu.allocate_f32(Shape::new(&[])?)?;
+    assert!(cpu.copy_f32_span(&mut scalar, &input, 0, 1).is_err());
+    let flat = cpu.allocate_f32(Shape::new(&[4])?)?;
+    assert!(cpu.prefix_min_rows(&mut out, &flat, 1).is_err());
+    for rows in [0, 3, u64::MAX] {
+        assert!(cpu.prefix_min_rows(&mut out, &input, rows).is_err());
+    }
+    for (i, fault) in [(0, f32::NAN), (3, f32::INFINITY), (1, f32::NEG_INFINITY)] {
+        let saved = input.values[i];
+        input.values[i] = fault;
+        assert!(cpu.prefix_min_rows(&mut out, &input, 1).is_err());
+        input.values[i] = saved;
+    }
+    out.descriptor.access = BufferAccess::ReadOnly;
+    assert!(cpu.copy_f32_span(&mut out, &input, 0, 4).is_err());
+    assert!(cpu.prefix_min_rows(&mut out, &input, 1).is_err());
+    out.descriptor.access = BufferAccess::ReadWrite;
+    let allocation = input.descriptor.allocation;
+    input.descriptor.allocation = out.descriptor.allocation;
+    assert!(cpu.copy_f32_span(&mut out, &input, 0, 4).is_err());
+    assert!(cpu.prefix_min_rows(&mut out, &input, 1).is_err());
+    input.descriptor.allocation = allocation;
+    cpu.request_cancel();
+    assert!(cpu.copy_f32_span(&mut out, &input, 0, 4).is_err());
+    assert!(cpu.prefix_min_rows(&mut out, &input, 1).is_err());
+    assert_close(out.as_slice(), &[9.; 4], 0.);
+    Ok(())
+}
+
+#[test]
 fn signal_rows_activations_and_reductions() -> minifield_engine_api::Result<()> {
     use minifield_engine_api::{OperationKind, RowModulation, SignalActivation};
 

@@ -145,3 +145,74 @@ fn signal_rows_match_cpu_and_preserve_faults() -> Result<()> {
     compare(&[0.6, 0., 0.8], &result[3..]);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires real native CUDA device"]
+fn signal_spans_copy_raw_ranges_across_shapes() -> Result<()> {
+    let mut gpu = cuda();
+    let tail = [-0., f32::from_bits(0x7fc0_1234), f32::INFINITY];
+    let values = [[1., 2., 3.], [4., 5., 6.], [7., 8., 9.], tail];
+    let input = gpu.upload_f32(Shape::new(&[2, 6])?, values.as_flattened())?;
+    let mut vector = gpu.upload_f32(Shape::new(&[3])?, &[42.; 3])?;
+    let mut scalar = gpu.upload_f32(Shape::new(&[])?, &[13.])?;
+    let mut packed = gpu.allocate_f32(Shape::new(&[4, 3])?)?;
+    gpu.reset_dispatch_counts();
+    assert!(gpu.copy_f32_span(&mut scalar, &input, 0, 1).is_err());
+    for (offset, count) in [(10, 3), (u64::MAX, 3), (1, u64::MAX), (0, 2)] {
+        let result = gpu.copy_f32_span(&mut vector, &input, offset, count);
+        assert!(result.is_err());
+    }
+    assert_eq!(gpu.dispatch_total(), 0);
+    assert_eq!(read(&gpu, &scalar), [13.]);
+    assert_eq!(read(&gpu, &vector), [42.; 3]);
+
+    gpu.copy_f32_span(&mut vector, &input, 9, 3)?;
+    gpu.copy_f32_span(&mut packed, &input, 0, 12)?;
+    for (buffer, expected) in [(&vector, tail.as_slice()), (&packed, values.as_flattened())] {
+        assert!(
+            read(&gpu, buffer)
+                .into_iter()
+                .map(f32::to_bits)
+                .eq(expected.iter().copied().map(f32::to_bits))
+        );
+    }
+    assert_eq!(gpu.dispatch_counts().get("copy_f32_span"), Some(&2));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires real native CUDA device"]
+fn signal_spans_prefix_min_uses_all_rows_and_propagates_faults() -> Result<()> {
+    let mut gpu = cuda();
+    let shape = Shape::new(&[4, 3])?;
+    let mut rows = [[3., 1., -4.], [2., 5., 0.], [4., -2., 1.], [-7., 8., 2.]];
+    let input = gpu.upload_f32(shape, rows.as_flattened())?;
+    let flat = gpu.upload_f32(Shape::new(&[12])?, rows.as_flattened())?;
+    let mut output = gpu.upload_f32(shape, &[42.; 12])?;
+    gpu.reset_dispatch_counts();
+    assert!(gpu.prefix_min_rows(&mut output, &flat, 2).is_err());
+    for count in [0, 5] {
+        assert!(gpu.prefix_min_rows(&mut output, &input, count).is_err());
+    }
+    assert_eq!(gpu.dispatch_total(), 0);
+    assert_eq!(read(&gpu, &output), [42.; 12]);
+
+    gpu.prefix_min_rows(&mut output, &input, 2)?;
+    let result = read(&gpu, &output);
+    assert_eq!(&result[..6], &[-7., -2., -4., -7., -2., -4.]);
+    assert_eq!(&result[6..], rows[2..].as_flattened());
+    assert_eq!(read(&gpu, &input), rows.as_flattened());
+
+    rows[0][0] = f32::NAN;
+    rows[3][2] = f32::INFINITY;
+    let faulty = gpu.upload_f32(shape, rows.as_flattened())?;
+    gpu.prefix_min_rows(&mut output, &faulty, 2)?;
+    let result = read(&gpu, &output);
+    for row in result[..6].chunks_exact(3) {
+        assert!(!row[0].is_finite() && !row[2].is_finite());
+        assert_eq!(row[1], -2.);
+    }
+    assert_eq!(&result[6..], rows[2..].as_flattened());
+    assert_eq!(gpu.dispatch_counts().get("prefix_min_rows"), Some(&2));
+    Ok(())
+}

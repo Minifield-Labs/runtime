@@ -44,6 +44,24 @@ extern "C" __global__ void modulate_residual_rows(
     if (i < p.v[0]) out[i] = skip[i] + gate[i % p.v[1]] * in[i];
 }
 
+// Each lane owns a column. Copy its suffix while reducing the entire input.
+extern "C" __global__ void prefix_min_rows(float* out, const float* in, Params p) {
+    unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned rows = p.v[0], width = p.v[1], prefix = p.v[2];
+    if (c >= width) return;
+    float minimum = in[c];
+    bool invalid = !cuda_isfinite(minimum);
+    for (unsigned row = 1; row < rows; ++row) {
+        unsigned i = row * width + c;
+        float x = in[i];
+        invalid |= !cuda_isfinite(x);
+        if (x < minimum) minimum = x;
+        if (row >= prefix) out[i] = x;
+    }
+    if (invalid) minimum = cuda_nan();
+    for (unsigned row = 0; row < prefix; ++row) out[row * width + c] = minimum;
+}
+
 // One warp per row. Use wide induction variables so the last stride can't wrap.
 // NaNs skipped by fmaxf still poison the subsequent sums over the same row.
 __device__ __forceinline__ float signal_peak(const float* x, unsigned width, unsigned lane) {

@@ -139,6 +139,7 @@ kernels! {
     SignalTanh = 112 => "signal_tanh",
     CenteredSpectrum = 113 => "centered_spectrum",
     CenteredWaveform = 114 => "centered_waveform",
+    PrefixMinRows = 115 => "prefix_min_rows",
 }
 
 #[cfg(any(target_os = "linux", test))]

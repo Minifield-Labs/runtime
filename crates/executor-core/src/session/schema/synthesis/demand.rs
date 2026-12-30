@@ -424,6 +424,8 @@ impl SynthesisPlan {
 const OPERATIONS: &[Op] = &[
     Op::Copy,
     Op::RectCopy2d,
+    Op::CopyF32Span,
+    Op::PrefixMinRows,
     Op::GatherRows,
     Op::GatherColumns,
     Op::Argmax,
@@ -475,16 +477,19 @@ mod tests {
             Err(ExecutorError::ResourceLimit(_))
         ));
         caps.max_allocation_bytes += 1;
-        caps.operations = OPERATIONS
-            .iter()
-            .copied()
-            .filter(|&op| op != Op::PreciseTemporal)
-            .fold(OperationSet::empty(), OperationSet::with);
-        assert!(matches!(
-            plan.validate_device(caps),
-            Err(ExecutorError::Unsupported(_))
-        ));
-        caps.operations = caps.operations.with(Op::PreciseTemporal);
+        let supported = caps.operations;
+        for missing in [Op::PreciseTemporal, Op::CopyF32Span, Op::PrefixMinRows] {
+            caps.operations = OPERATIONS
+                .iter()
+                .copied()
+                .filter(|&op| op != missing)
+                .fold(OperationSet::empty(), OperationSet::with);
+            assert!(matches!(
+                plan.validate_device(caps),
+                Err(ExecutorError::Unsupported(_))
+            ));
+        }
+        caps.operations = supported;
         caps.precision.cache = DType::U8;
         assert!(matches!(
             plan.validate_device(caps),

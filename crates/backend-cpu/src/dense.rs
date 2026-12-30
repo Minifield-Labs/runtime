@@ -3,8 +3,32 @@
 use super::{CpuBackend, CpuBuffer, dispatch::RowErrors};
 use minifield_engine_api::{
     BufferAccess, ExecutorError, OperationKind, PackedHeadSpec, RectCopy2d, Result, Shape, TokenId,
-    TokenIds,
+    TokenIds, validate_f32_span,
 };
+
+pub(super) fn copy_f32_span(
+    cpu: &CpuBackend,
+    output: &mut CpuBuffer,
+    input: &CpuBuffer,
+    source_offset: u64,
+    elements: u64,
+) -> Result<()> {
+    cpu.check_operation(OperationKind::CopyF32Span)?;
+    let shape = output.descriptor.layout.shape();
+    cpu.check_unary_output(output, input, shape)?;
+    validate_f32_span(
+        shape,
+        input.descriptor.layout.shape(),
+        source_offset,
+        elements,
+    )?;
+    let start = usize::try_from(source_offset)
+        .map_err(|_| ExecutorError::Overflow("span offset exceeds usize"))?;
+    // The validated span fits the input storage, including on 32-bit hosts.
+    let end = start + output.len();
+    output.values.copy_from_slice(&input.values[start..end]);
+    Ok(())
+}
 
 pub(super) fn relu(cpu: &CpuBackend, output: &mut CpuBuffer, input: &CpuBuffer) -> Result<()> {
     cpu.check_operation(OperationKind::Relu)?;

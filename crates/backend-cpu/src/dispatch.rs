@@ -101,6 +101,16 @@ impl InferenceOps for CpuBackend {
         CpuBackend::copy(self, output, input)
     }
 
+    fn copy_f32_span(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        source_offset: u64,
+        elements: u64,
+    ) -> Result<()> {
+        super::dense::copy_f32_span(self, output, input, source_offset, elements)
+    }
+
     fn copy_rect_2d(
         &self,
         output: &mut Self::Buffer,
@@ -508,6 +518,15 @@ impl InferenceOps for CpuBackend {
         width: u64,
     ) -> Result<()> {
         super::dense::mean_pool_rows(self, output, input, width)
+    }
+
+    fn prefix_min_rows(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        rows: u64,
+    ) -> Result<()> {
+        super::signal::prefix_min_rows(self, output, input, rows)
     }
 
     fn precise_temporal(

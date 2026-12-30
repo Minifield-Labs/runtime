@@ -72,6 +72,7 @@ pub enum ModelWeightRole {
     UntiedLmHead,
     ClassificationHead,
     EmbeddingNorm,
+    EmbeddingNormBias,
     MemoryProjection,
     Layer { index: usize, role: LayerWeightRole },
 }
@@ -119,6 +120,10 @@ pub enum LayerWeightRole {
     FfnBias1,
     FfnBias2,
     FfnBias3,
+    OperatorNormBias,
+    FfnNormBias,
+    QueryBias,
+    ValueBias,
     OutputBias,
     ConvNorm,
     ConvInBias,
@@ -170,6 +175,10 @@ impl LayerWeightRole {
             LayerWeightRole::FfnBias1 => "feed_forward.w1.bias",
             LayerWeightRole::FfnBias2 => "feed_forward.w2.bias",
             LayerWeightRole::FfnBias3 => "feed_forward.w3.bias",
+            LayerWeightRole::OperatorNormBias => "operator_norm.bias",
+            LayerWeightRole::FfnNormBias => "ffn_norm.bias",
+            LayerWeightRole::QueryBias => "self_attn.q_proj.bias",
+            LayerWeightRole::ValueBias => "self_attn.v_proj.bias",
             LayerWeightRole::OutputBias => "self_attn.out_proj.bias",
             LayerWeightRole::ConvNorm => "conv_norm.weight",
             LayerWeightRole::ConvInBias => "conv.in_proj.bias",
@@ -210,6 +219,7 @@ impl ModelWeightRole {
             Self::UntiedLmHead => "untied_lm_head",
             Self::ClassificationHead => "classification_head",
             Self::EmbeddingNorm => "embedding_norm",
+            Self::EmbeddingNormBias => "embedding_norm.bias",
             Self::MemoryProjection => "memory_projection",
             Self::Layer { index, role } => {
                 let suffix = role.suffix();
@@ -292,7 +302,12 @@ impl Inventory<'_> {
 
     fn add(&mut self, role: ModelWeightRole, name: &str, shape: &[u64]) -> Result<()> {
         let logical = role.logical_name(self.prefix);
-        let physical = format!("{}{name}.weight", self.prefix);
+        let suffix = if role == ModelWeightRole::EmbeddingNormBias {
+            "bias"
+        } else {
+            "weight"
+        };
+        let physical = format!("{}{name}.{suffix}", self.prefix);
         let first = self.requirements.len();
         let format = if shape.len() == 2 && role != ModelWeightRole::ClassificationHead {
             let tied = (role == ModelWeightRole::TiedLmHead)
@@ -335,7 +350,12 @@ impl Inventory<'_> {
         Ok(())
     }
 
-    fn layer(&mut self, config: &SequenceModelConfig, index: usize) -> Result<()> {
+    fn layer(
+        &mut self,
+        config: &SequenceModelConfig,
+        index: usize,
+        branches: Branches,
+    ) -> Result<()> {
         use LayerWeightRole as R;
 
         let hidden = u64::from(config.hidden_size);
@@ -393,7 +413,9 @@ impl Inventory<'_> {
         }
         add(R::FfnW1, "feed_forward.w1", &[intermediate, hidden])?;
         add(R::FfnW2, "feed_forward.w2", &[hidden, intermediate])?;
-        add(R::FfnW3, "feed_forward.w3", &[intermediate, hidden])?;
+        if branches != Branches::Append {
+            add(R::FfnW3, "feed_forward.w3", &[intermediate, hidden])?;
+        }
         if let FeedForward::RoutedShared(spec) = block.ffn {
             let experts = u64::from(spec.experts());
             let width = u64::from(spec.width());
@@ -480,7 +502,6 @@ impl ModelWeightPlan {
         with_output: bool,
         branches: Branches,
     ) -> Result<Self> {
-        config.validate()?;
         branches.validate(&config, format)?;
         if !prefix.is_empty() && !prefix.ends_with('.') {
             return Err(ExecutorError::InvalidArgument(
@@ -511,8 +532,15 @@ impl ModelWeightPlan {
             "model.embedding_norm",
             &[hidden],
         )?;
+        if branches == Branches::Append {
+            inventory.add(
+                ModelWeightRole::EmbeddingNormBias,
+                "model.embedding_norm",
+                &[hidden],
+            )?;
+        }
         for index in 0..config.layers.len() {
-            inventory.layer(&config, index)?;
+            inventory.layer(&config, index, branches)?;
             inventory.branches(&config, index, branches)?;
         }
         if let Branches::Cross { source_width, .. } = branches {

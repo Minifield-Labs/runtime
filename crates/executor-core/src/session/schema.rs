@@ -12,7 +12,7 @@ use crate::{
     SequenceModelConfig, StorageDType, WeightFormat, WeightLayout, WeightPlan, WeightRequirement,
     loaders::gguf::{Gguf, GgufOptions},
     sequence::{
-        config::{config_object, parse_sequence_object},
+        config::{config_object, parse_append_object, parse_sequence_object},
         encoder::{parse_encoder_object, parse_pointer_width},
         push, push_matmul,
         weights::Branches,
@@ -482,8 +482,7 @@ impl<'a> Planner<'a> {
     }
 
     fn check_layers(&self, config: &SequenceModelConfig) -> Result<()> {
-        // Every supported layer consumes at least two norms, three FFN
-        // projections and three operator weights, before any split streams.
+        // Each layer consumes at least eight weights before any split streams.
         if config.layers.len() > role_limit(self.limits) / 8 {
             return Err(ExecutorError::ResourceLimit(
                 "layer inventory exceeds loader limit",
@@ -521,6 +520,23 @@ impl<'a> Planner<'a> {
     }
 
     fn nested(&self, object: &Object, prefix: &str) -> Result<ModelWeightPlan> {
+        if object.contains_key("attention_visibility") {
+            if prefix != "audio.sequence." || !matches!(self.source, Source::Safe(_)) {
+                return Err(ExecutorError::Unsupported(
+                    "append attention requires a nested SafeTensors encoder",
+                ));
+            }
+            let config = parse_append_object(object)?;
+            self.check_layers(&config)?;
+            return ModelWeightPlan::build(
+                config,
+                prefix,
+                self.format,
+                &self.overrides,
+                true,
+                Branches::Append,
+            );
+        }
         let config = self.source.sequence(object, prefix)?;
         self.check_layers(&config)?;
         if config.vocab_size != 0
@@ -626,6 +642,11 @@ impl<'a> Planner<'a> {
             .transpose()?;
         let width = downsampler.map_or(mel_bins, |down| down.output_size);
         let nested = optional_object(fields, "sequence")?;
+        if nested.is_some_and(|object| object.contains_key("attention_visibility")) {
+            return Err(ExecutorError::Unsupported(
+                "ordinary audio input does not supply absolute positions",
+            ));
+        }
         let causal = nested
             .map(cache_mode)
             .transpose()?

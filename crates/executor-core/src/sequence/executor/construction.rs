@@ -14,11 +14,12 @@ use minifield_engine_api::{BackendCapabilities, DType, DeltaSpec, OperationKind 
 
 impl<B: minifield_engine_api::DecodeBatchOps> SequenceExecutor<B> {
     /// Whether verification can report numerical errors at the first failing
-    /// row. Packed causal KV and composed blocks lack row-local verification.
+    /// row. Full-block visibility, packed KV and composed blocks lack row-local verification.
     #[must_use]
     pub fn supports_batched_verification(&self) -> bool {
         !self.is_composed()
             && !self.uses_source_memory()
+            && self.context.weights.branches != Branches::Append
             && (self.context.kv.precision == crate::KvPrecision::F32
                 || !self.config().has_attention())
     }
@@ -100,7 +101,9 @@ impl<B: InferenceOps> SequenceExecutor<B> {
         options: SequenceExecutionOptions,
         kv: crate::KvOptions,
     ) -> Result<Self> {
-        weights.config().validate()?;
+        weights
+            .branches
+            .validate(weights.config(), weights.format())?;
         limits.validate(weights.config())?;
         let mut device = backend
             .try_borrow_mut()
@@ -111,6 +114,11 @@ impl<B: InferenceOps> SequenceExecutor<B> {
         }
         let packed = kv.precision == crate::KvPrecision::Int8G64;
         if packed {
+            if weights.branches == Branches::Append {
+                return Err(ExecutorError::Unsupported(
+                    "full-block attention requires F32 caches",
+                ));
+            }
             super::kv::validate(&*device, weights.config(), limits.max_logical_tokens)?;
         }
         let routed = validate_kernels(&*device, &weights, Some(limits.max_logical_tokens), packed)?;
@@ -588,8 +596,11 @@ fn check_kernels(
             "sequence execution needs nonblocking completion",
         ));
     }
-    kernels.require(Op::RowRmsNorm)?;
     match branches {
+        Branches::Append => {
+            kernels.append(causal_capacity)?;
+            return Ok(false);
+        }
         Branches::Standard => {}
         Branches::Cross { kv_heads, .. } => {
             kernels.require(Op::CrossAttention)?;
@@ -613,6 +624,7 @@ fn check_kernels(
             }
         }
     }
+    kernels.require(Op::RowRmsNorm)?;
     if output.is_some() {
         kernels.dense(ModelWeightRole::EmbeddingNorm)?;
     } else if config.norm_style == NormStyle::PreNorm {
@@ -712,6 +724,28 @@ impl<F: Fn(ModelWeightRole) -> Result<WeightFormat>> Requirements<'_, F> {
             self.projection(right)?;
             Ok(false)
         }
+    }
+
+    fn append(&self, capacity: Option<u64>) -> Result<()> {
+        let rows = capacity.ok_or(ExecutorError::Unsupported(
+            "full-block attention requires cached execution",
+        ))?;
+        // The validated inventory binds only dense operands for this branch.
+        for op in [
+            Op::LayerNorm,
+            Op::Linear,
+            Op::AddBias,
+            Op::Add,
+            Op::Gelu,
+            Op::CrossAttention,
+        ] {
+            self.require(op)?;
+        }
+        self.cache(
+            Op::RectCopy2d,
+            rows,
+            u64::from(self.config.key_value_heads) * u64::from(self.config.head_dim),
+        )
     }
 
     fn delta(&self, index: usize, spec: DeltaSpec) -> Result<()> {

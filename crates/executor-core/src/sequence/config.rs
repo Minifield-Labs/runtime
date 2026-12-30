@@ -78,9 +78,45 @@ pub struct SequenceModelConfig {
     pub weight_storage_dtype: SequenceStorageDType,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PositionEmbedding {
+    Rotary,
+    Absolute,
+}
+
 impl SequenceModelConfig {
     /// Check the same geometry for JSON, other format adapters and programmatic callers.
     pub fn validate(&self) -> Result<()> {
+        self.validate_for(PositionEmbedding::Rotary)
+    }
+
+    pub(super) fn validate_append(&self) -> Result<()> {
+        if self
+            .layers
+            .iter()
+            .any(|&kind| kind != LayerKind::FullAttention)
+            || self.norm_style != NormStyle::PreNorm
+            || self.qk_norm
+            || self.attention_gate
+            || self.vocab_size != 0
+            || self.num_labels.is_some()
+            || self.conv_width.is_some()
+            || self.sliding_window.is_some()
+            || self.rope_theta != 0.0
+            || self.rope_dim != 0
+            || self.sliding_rope_theta != 0.0
+            || self.sliding_rope_dim != 0
+            || self.weight_storage_dtype != SequenceStorageDType::F32
+            || self.effective_intermediate_size != self.raw_intermediate_size
+        {
+            return Err(ExecutorError::InvalidArgument(
+                "append attention requires a continuous pre-norm F32 stack without rotary or gates",
+            ));
+        }
+        self.validate_for(PositionEmbedding::Absolute)
+    }
+
+    fn validate_for(&self, position: PositionEmbedding) -> Result<()> {
         if self.hidden_size == 0
             || self.raw_intermediate_size == 0
             || self.effective_intermediate_size == 0
@@ -124,10 +160,10 @@ impl SequenceModelConfig {
                 "token ID outside vocabulary",
             ));
         }
-        self.validate_layers()
+        self.validate_layers(position)
     }
 
-    fn validate_layers(&self) -> Result<()> {
+    fn validate_layers(&self, position: PositionEmbedding) -> Result<()> {
         if self.attention_gate && self.is_composed() && !self.has_attention() {
             return Err(ExecutorError::InvalidArgument("unused attention gate"));
         }
@@ -159,7 +195,7 @@ impl SequenceModelConfig {
                         "attention projection width exceeds u32",
                     ))?;
             }
-            if full {
+            if full && position == PositionEmbedding::Rotary {
                 RotarySpec::new_partial(attention.query_heads(), self.rope_theta, self.rope_dim)?;
             }
             if sliding {
@@ -193,8 +229,88 @@ pub(crate) fn config_object(bytes: &[u8]) -> Result<Map<String, Value>> {
     }
 }
 
+const APPEND_FIELDS: &[&str] = &[
+    "attention_visibility",
+    "position_embedding",
+    "normalization",
+    "feed_forward_activation",
+    "attention_bias",
+    "feed_forward_bias",
+];
+
 /// Normalize an already parsed component, including nested towers and pointer backbones.
 pub(crate) fn parse_sequence_object(object: &Map<String, Value>) -> Result<SequenceModelConfig> {
+    if APPEND_FIELDS.iter().any(|key| object.contains_key(*key)) {
+        return Err(ExecutorError::Unsupported(
+            "append equations require a positioned continuous input",
+        ));
+    }
+    let config = parse_geometry(object, PositionEmbedding::Rotary)?;
+    config.validate()?;
+    Ok(config)
+}
+
+pub(crate) fn parse_append_object(object: &Map<String, Value>) -> Result<SequenceModelConfig> {
+    // Use a closed schema: even an explicit zero rotary width is a conflicting declaration.
+    const GEOMETRY: &[&str] = &[
+        "architecture",
+        "architectures",
+        "model_type",
+        "hidden_size",
+        "intermediate_size",
+        "num_hidden_layers",
+        "layer_types",
+        "num_attention_heads",
+        "num_heads",
+        "num_key_value_heads",
+        "head_dim",
+        "max_position_embeddings",
+        "norm_eps",
+        "block_norm_eps",
+        "norm_style",
+        "block_auto_adjust_ff_dim",
+        "qk_norm",
+        "use_cache",
+        "dtype",
+    ];
+    let valid_keys = object
+        .keys()
+        .all(|key| GEOMETRY.contains(&key.as_str()) || APPEND_FIELDS.contains(&key.as_str()));
+    let equations = [
+        ("attention_visibility", "append"),
+        ("position_embedding", "absolute"),
+        ("normalization", "layer_norm"),
+        ("feed_forward_activation", "gelu"),
+    ];
+    let biases = object.get("attention_bias").and_then(Value::as_array);
+    let valid_biases = biases.is_some_and(|items| {
+        items.len() == 3
+            && ["q", "v", "out"]
+                .into_iter()
+                .all(|key| items.iter().any(|item| item.as_str() == Some(key)))
+    });
+    if !valid_keys
+        || !valid_biases
+        || equations
+            .into_iter()
+            .any(|(key, value)| object.get(key).and_then(Value::as_str) != Some(value))
+        || optional_bool(object, "feed_forward_bias")? != Some(true)
+        || optional_bool(object, "use_cache")? != Some(true)
+        || optional_bool(object, "block_auto_adjust_ff_dim")? == Some(true)
+    {
+        return Err(ExecutorError::InvalidArgument(
+            "invalid append attention declaration",
+        ));
+    }
+    let config = parse_geometry(object, PositionEmbedding::Absolute)?;
+    config.validate_append()?;
+    Ok(config)
+}
+
+fn parse_geometry(
+    object: &Map<String, Value>,
+    position: PositionEmbedding,
+) -> Result<SequenceModelConfig> {
     if optional_bool(object, "block_use_swiglu")? == Some(false) {
         return Err(ExecutorError::Unsupported(
             "only SwiGLU blocks are supported",
@@ -227,8 +343,13 @@ pub(crate) fn parse_sequence_object(object: &Map<String, Value>) -> Result<Seque
         }
         None => 0,
     };
-    let rope_theta = resolve_rope_theta(object)?.unwrap_or(0.0);
-    let rope_dim = u32_alias(object, "rope_dim", "full_attn_rotary_dim")?.unwrap_or(head_dim);
+    let (rope_theta, rope_dim) = match position {
+        PositionEmbedding::Rotary => (
+            resolve_rope_theta(object)?.unwrap_or(0.0),
+            u32_alias(object, "rope_dim", "full_attn_rotary_dim")?.unwrap_or(head_dim),
+        ),
+        PositionEmbedding::Absolute => (0.0, 0),
+    };
     let vocab_size = optional_u32(object, "vocab_size")?.unwrap_or(0);
     let tie_embedding = bool_alias(object, "tie_embedding", "tie_word_embeddings")?;
     if vocab_size != 0 && tie_embedding.is_none() {
@@ -284,7 +405,6 @@ pub(crate) fn parse_sequence_object(object: &Map<String, Value>) -> Result<Seque
             "composed blocks require standard causal execution",
         ));
     }
-    config.validate()?;
     Ok(config)
 }
 

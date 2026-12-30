@@ -221,6 +221,11 @@ impl<B: DecodeBatchOps> DecodeBatch<B> {
                 "decode slots require one loaded model",
             ));
         }
+        if first.context.weights.branches == Branches::Append {
+            return Err(ExecutorError::Unsupported(
+                "full-block attention cannot batch causal decode rows",
+            ));
+        }
         if first.is_composed() {
             return Err(ExecutorError::Unsupported(
                 "composed blocks require independent eager appends",

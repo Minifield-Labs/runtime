@@ -137,6 +137,7 @@ impl InferenceWork {
         let kv = u128::from(config.key_value_heads) * u128::from(config.head_dim);
         let intermediate = u128::from(config.effective_intermediate_size);
         let window = u64::from(config.sliding_window.unwrap_or_default());
+        let append = weights.branches == Branches::Append;
         let ((full, sliding), last_rows, mut flops) = match pass {
             Pass::Verification { base } => (
                 (
@@ -146,6 +147,10 @@ impl InferenceWork {
                 count,
                 2 * hidden * count * u128::from(config.vocab_size),
             ),
+            Pass::Causal { base, .. } if append => {
+                let pairs = count.saturating_mul(u128::from(base) + count);
+                ((pairs, 0), count, 0)
+            }
             Pass::Causal {
                 base,
                 all_rows,
@@ -172,6 +177,8 @@ impl InferenceWork {
             ),
         };
         flops = flops.saturating_add(branch_work(weights, count, pass));
+        // Two dense projections for GELU, three for the gated FFN.
+        let dense_per_row = (if append { 4 } else { 6 }) * hidden * intermediate;
         for (index, block) in config.blocks().enumerate() {
             let mixing = match block.mixer {
                 Mixer::ShortConv => {
@@ -205,7 +212,7 @@ impl InferenceWork {
                     } else {
                         count
                     };
-                    (6 * hidden * intermediate).saturating_mul(rows)
+                    dense_per_row.saturating_mul(rows)
                 }
                 FeedForward::RoutedShared(spec) => {
                     // Even the final block routes every row to detect numerical faults.

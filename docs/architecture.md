@@ -177,6 +177,41 @@ For example, `{"audio":{"sequence":{"use_cache":false}}}` supplies only a missin
 
 Consecutive mel chunks continue one segment. A downsampler may revise its last incomplete stride; a complete encoder can revisit its segment. Changing modality or advancing generation seals that segment.
 
+### Full visibility within an append
+
+The continuous encoder can process a block of `R` already positioned rows
+against `P` cached rows. Each query sees all `P + R` keys at its own layer,
+including later rows of the current block. Earlier rows are not recomputed.
+Splitting one block into two changes visibility. Only the current keys and
+values join the F32 history, even when a separate causal stack uses packed KV.
+Forks retain the original prefix and copy a shared partial page before writing.
+
+This internal sequence mode requires dense F32 weights and the declarations
+`attention_visibility: "append"`, `position_embedding: "absolute"`,
+`normalization: "layer_norm"`,
+`feed_forward_activation: "gelu"`, `attention_bias: ["q","v","out"]`,
+`feed_forward_bias: true`, `qk_norm: false` and `use_cache: true`. It is not a
+standalone sequence or a replacement for ordinary mel input. Use only full
+attention with pre-normalization, no rotary fields, no gate and unadjusted `F`.
+
+For input `x`, normalize with `operator_norm` to obtain `n`. Project `n` to
+`Q`, `K`, `V`, adding biases of widths `heads*D` and `kv_heads*D` to `Q`
+and `V` only. Concatenate past and current keys and values in time order.
+Apply softmax to the query-key scores scaled once by `1/sqrt(D)`. With `a`
+the resulting weighted values, compute:
+
+```text
+y = x + out_proj(a)
+x = y + w2(GELU(w1(ffn_norm(y))))
+```
+
+`out_proj`, `w1` and `w2` include biases of widths `H`, `F` and `H`.
+GELU uses the exact error function; there is no `w3`. Each LayerNorm subtracts
+the row mean, divides by the square root of population variance plus epsilon,
+then applies its own `[H]` gain and bias (`.weight` and `.bias`). Both block
+norms use `block_norm_eps`. Apply `model.embedding_norm` with `norm_eps` once
+after the last residual, returning all `R` rows.
+
 ### Conditioned generation
 
 A dense SafeTensors bundle can use a complete audio sequence as immutable source memory

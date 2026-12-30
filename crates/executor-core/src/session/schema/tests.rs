@@ -23,6 +23,83 @@ const LIMITS: LoaderLimits = LoaderLimits {
 
 type Inventory = BTreeMap<String, (Vec<u64>, StorageDType)>;
 
+#[test]
+fn block_attention_requires_explicit_equations_and_dense_inventory() {
+    let fields = json!({
+        "hidden_size":5, "intermediate_size":7, "num_hidden_layers":1,
+        "layer_types":["full_attention"], "num_attention_heads":2,
+        "num_key_value_heads":1, "head_dim":3, "norm_eps":1e-5,
+        "attention_visibility":"append", "position_embedding":"absolute",
+        "normalization":"layer_norm", "feed_forward_activation":"gelu",
+        "attention_bias":["q","v","out"], "feed_forward_bias":true,
+        "use_cache":true, "qk_norm":false
+    });
+    let object = fields.as_object().expect("sequence");
+    let planner =
+        |format| Planner::new(Source::Safe(HashMap::new()), format, HashMap::new(), LIMITS);
+    let dense = planner(WeightFormat::Dense);
+    let prefix = "audio.sequence.";
+    let plan = dense.nested(object, prefix).expect("absolute positions");
+    for (name, width) in [("q_proj", 6), ("v_proj", 3), ("out_proj", 5)] {
+        let bias = format!("{prefix}model.layers.0.self_attn.{name}.bias");
+        let item = plan
+            .generic_plan()
+            .requirements
+            .iter()
+            .find(|item| item.tensor_name == bias)
+            .expect("projection bias");
+        assert_eq!(item.source_shape, Shape::new(&[width]).expect("vector"));
+    }
+    assert!(plan.config().validate().is_err());
+    let mut rotary = object.clone();
+    rotary.insert("head_dim".into(), json!(2));
+    rotary.insert("rope_theta".into(), json!(10000));
+    assert!(parse_sequence_object(&rotary).is_err());
+    let mut incompatible = plan.config().clone();
+    incompatible.rope_dim = 2;
+    assert!(
+        ModelWeightPlan::build(
+            incompatible,
+            prefix,
+            WeightFormat::Dense,
+            &HashMap::new(),
+            true,
+            Branches::Append,
+        )
+        .is_err()
+    );
+    assert!(
+        planner(WeightFormat::MixedV1)
+            .nested(object, prefix)
+            .is_err()
+    );
+    assert!(dense.nested(object, "codec.sequence.").is_err());
+    for (field, bad) in [
+        ("rope_theta", json!(10000)),
+        ("sliding_rope_dim", json!(0)),
+        ("attention_gate", json!(true)),
+        ("use_cache", json!(false)),
+        ("attention_bias", json!(["q", "q", "out"])),
+        ("feed_forward_bias", json!(false)),
+        ("norm_style", json!("sandwich_norm")),
+        ("dtype", json!("bf16")),
+    ] {
+        let mut invalid = object.clone();
+        invalid.insert(field.into(), bad);
+        assert!(dense.nested(&invalid, prefix).is_err(), "{field}");
+    }
+    for field in [
+        "position_embedding",
+        "normalization",
+        "qk_norm",
+        "use_cache",
+    ] {
+        let mut missing = object.clone();
+        missing.remove(field);
+        assert!(dense.nested(&missing, prefix).is_err(), "{field}");
+    }
+}
+
 // Express both physical layouts independently of the sequence and media planners.
 struct Fixture {
     config: Value,

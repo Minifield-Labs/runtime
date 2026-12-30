@@ -151,6 +151,61 @@ fn working_range(previous: u64, active: u64, rows: u64) -> Result<Range<u64>> {
     Ok(start..end)
 }
 
+// Every query sees the same memory. Unlike causal GQA, cross GQA reads
+// the entire supplied extent, so never round the working pair up to capacity.
+pub(super) fn append_attention<B: InferenceOps>(
+    backend: &mut B,
+    scratch: &mut Scratch<B::Buffer>,
+    layer: &mut LayerCache<B>,
+    [query, key, value]: [usize; 3],
+    extent: Shape,
+    spec: GqaSpec,
+) -> Result<usize> {
+    let LayerCache::Attention { pages, length } = layer else {
+        return Err(ExecutorError::InvalidArgument(
+            "expected F32 attention cache",
+        ));
+    };
+    let rows = extent.dim(0)?;
+    let Range { start, end } = working_range(pages.end, *length, rows)?;
+    if start != 0 || end > pages.capacity {
+        return Err(ExecutorError::OutOfBounds("invalid full attention extent"));
+    }
+    let (k, v) = if pages.end == 0 {
+        (key, value)
+    } else {
+        let memory = shape(end, pages.width)?;
+        compute_pair(backend, scratch, [memory; 2], |b, k, v, s| {
+            gather(b, pages, 0, k, v)?;
+            copy(
+                b,
+                [k, v],
+                [s.buffer(key)?, s.buffer(value)?],
+                RectCopy2d::new(0, 0, pages.end, 0, rows, pages.width),
+            )
+        })?
+    };
+    let output = compute(backend, scratch, extent, |b, out, s| {
+        b.cross_gqa(out, s.buffer(query)?, s.buffer(k)?, s.buffer(v)?, spec)
+    })?;
+    let previous = pages.end;
+    if previous != 0 {
+        scratch.release(k)?;
+        scratch.release(v)?;
+    }
+    scatter(
+        backend,
+        pages,
+        previous,
+        0..end,
+        [scratch.buffer(key)?, scratch.buffer(value)?],
+        Some(previous),
+    )?;
+    pages.end = end;
+    *length = end;
+    Ok(output)
+}
+
 pub(super) fn causal_attention<B: InferenceOps>(
     backend: &mut B,
     scratch: &mut Scratch<B::Buffer>,

@@ -13,7 +13,7 @@ use super::{
     ExecutorError, InferenceOps, LayerCache, LayerWeightRole as Role, ModelContext,
     ModelTypedWeights, ModelWeightRole, NormStyle, PrefixStorage, Rc, RectCopy2d, ResolvedWeight,
     Result, SequenceLut2Mode, Shape, TokenId, TokenIds, layer_role,
-    paged_attention::causal_attention,
+    paged_attention::{append_attention, causal_attention},
     scratch::{Scratch, compute, compute_pair},
     shape,
     storage::overwrite_cache,
@@ -331,6 +331,23 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
         epsilon: f32,
     ) -> Result<usize> {
         let weight = self.weights.buffer_for(role)?;
+        if matches!(self.weights.branches, Branches::Append) {
+            let bias = self.weights.buffer_for(match role {
+                ModelWeightRole::EmbeddingNorm => ModelWeightRole::EmbeddingNormBias,
+                ModelWeightRole::Layer {
+                    index,
+                    role: Role::OperatorNorm,
+                } => layer_role(index, Role::OperatorNormBias),
+                ModelWeightRole::Layer {
+                    index,
+                    role: Role::FfnNorm,
+                } => layer_role(index, Role::FfnNormBias),
+                _ => return Err(ExecutorError::InvalidArgument("invalid layer norm role")),
+            })?;
+            return compute(self.backend, self.scratch, extent, |b, out, s| {
+                b.layer_norm(out, s.buffer(x)?, weight, bias, epsilon)
+            });
+        }
         compute(self.backend, self.scratch, extent, |b, out, s| {
             dispatch!(
                 self.verification,
@@ -404,6 +421,7 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
         };
         let config = self.weights.config();
         let hidden = u64::from(config.hidden_size);
+        let all_rows = all_rows || matches!(self.weights.branches, Branches::Append);
         let end = config
             .layers
             .len()
@@ -426,7 +444,7 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
             let op = self.mix(index, current.normalized, block.mixer)?;
             self.scratch.release(current.normalized)?;
             let next = match self.weights.branches {
-                Branches::Standard => Role::FfnNorm,
+                Branches::Standard | Branches::Append => Role::FfnNorm,
                 Branches::Expanded { .. } => Role::ConvNorm,
                 Branches::Cross { .. } => Role::CrossNorm,
             };
@@ -438,7 +456,7 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
                 config.block_norm_epsilon,
             )?;
             let extra = match self.weights.branches {
-                Branches::Standard => None,
+                Branches::Standard | Branches::Append => None,
                 Branches::Expanded { epsilon, .. } => {
                     Some(self.depthwise(index, operand, epsilon)?)
                 }
@@ -467,9 +485,7 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
             let (residual, down) = self.ffn_branch(index, residual, operand, rows, block.ffn)?;
             let post = layer_role(index, Role::PostFfnNorm);
             if cut {
-                return self
-                    .stage_residual([residual, down], extent, post)
-                    .map(Some);
+                return self.residual_sum([residual, down], extent, post).map(Some);
             }
             let (next, epsilon) = if last {
                 (ModelWeightRole::EmbeddingNorm, config.norm_epsilon)
@@ -495,8 +511,8 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
         Ok(Some(current.normalized))
     }
 
-    // The next stage owns its input norm. Only the raw residual crosses devices.
-    fn stage_residual(
+    // Stage cuts and separate input norms need the unfused residual.
+    fn residual_sum(
         &mut self,
         [residual, down]: [usize; 2],
         extent: Shape,
@@ -610,14 +626,13 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
         next: ModelWeightRole,
         epsilon: f32,
     ) -> Result<(usize, usize)> {
-        let config = self.weights.config();
-        let outputs = match config.norm_style {
-            NormStyle::PreNorm => self.add_normalize([residual, branch], extent, next, epsilon)?,
-            NormStyle::SandwichNorm => {
-                let sum = self.post_norm_add([residual, branch], extent, post)?;
-                (sum, self.normalize(sum, extent, next, epsilon)?)
-            }
-        };
+        if self.weights.config().norm_style == NormStyle::SandwichNorm
+            || matches!(self.weights.branches, Branches::Append)
+        {
+            let sum = self.residual_sum([residual, branch], extent, post)?;
+            return Ok((sum, self.normalize(sum, extent, next, epsilon)?));
+        }
+        let outputs = self.add_normalize([residual, branch], extent, next, epsilon)?;
         self.scratch.release(residual)?;
         self.scratch.release(branch)?;
         Ok(outputs)
@@ -804,10 +819,71 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
                 layer_role(index, Role::ValueProjection),
             ],
         )?;
+        let mut attended = if matches!(self.weights.branches, Branches::Append) {
+            let query = self.bias(query, query_shape, index, Role::QueryBias)?;
+            let value = self.bias(value, kv_shape, index, Role::ValueBias)?;
+            let Mode::Causal { layers, .. } = &mut self.mode else {
+                return Err(ExecutorError::Unsupported(
+                    "append requires cached attention",
+                ));
+            };
+            let output = append_attention(
+                self.backend,
+                self.scratch,
+                &mut layers[index],
+                [query, key, value],
+                query_shape,
+                spec,
+            )?;
+            self.scratch.release(query)?;
+            self.scratch.release(key)?;
+            self.scratch.release(value)?;
+            output
+        } else {
+            self.rotary_attention(
+                index,
+                [query, key, value],
+                query_shape,
+                spec,
+                (theta, dim, basis),
+            )?
+        };
+        let heads = match gate {
+            Gate::None => None,
+            Gate::Head => Some(spec.query_heads()),
+            Gate::Element => Some(PackedHeadSpec::new(
+                u32::try_from(spec.query_heads().packed_width()?)
+                    .map_err(|_| ExecutorError::Overflow("element gate width"))?,
+                1,
+            )?),
+        };
+        if let Some(heads) = heads {
+            attended = self.gate(
+                operand,
+                attended,
+                query_shape,
+                layer_role(index, Role::AttentionGate),
+                heads,
+            )?;
+        }
+        let extent = shape(self.rows, u64::from(config.hidden_size))?;
+        let output = self.project(attended, extent, layer_role(index, Role::OutputProjection))?;
+        self.scratch.release(attended)?;
+        self.bias(output, extent, index, Role::OutputBias)
+    }
+
+    fn rotary_attention(
+        &mut self,
+        index: usize,
+        [query, key, value]: [usize; 3],
+        query_shape: Shape,
+        spec: GqaSpec,
+        (theta, dim, basis): (f32, u32, RotaryBasis),
+    ) -> Result<usize> {
         let (rotated_query, rotated_key) =
             self.rotate(index, [query, key], spec, theta, dim, basis)?;
         let projected = [rotated_query, rotated_key, value];
-        let mut attended = match &mut self.mode {
+        let attended = match &mut self.mode {
             Mode::BatchedCausal { .. } => self.batched_attention(index, projected, spec)?,
             Mode::Causal { layers, .. } => causal_attention(
                 self.backend,
@@ -842,28 +918,7 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
             self.scratch.release(rotated_key)?;
             self.scratch.release(value)?;
         }
-        let heads = match gate {
-            Gate::None => None,
-            Gate::Head => Some(spec.query_heads()),
-            Gate::Element => Some(PackedHeadSpec::new(
-                u32::try_from(spec.query_heads().packed_width()?)
-                    .map_err(|_| ExecutorError::Overflow("element gate width"))?,
-                1,
-            )?),
-        };
-        if let Some(heads) = heads {
-            attended = self.gate(
-                operand,
-                attended,
-                query_shape,
-                layer_role(index, Role::AttentionGate),
-                heads,
-            )?;
-        }
-        let extent = shape(self.rows, u64::from(config.hidden_size))?;
-        let output = self.project(attended, extent, layer_role(index, Role::OutputProjection))?;
-        self.scratch.release(attended)?;
-        self.bias(output, extent, index, Role::OutputBias)
+        Ok(attended)
     }
 
     fn gate(
@@ -1084,6 +1139,17 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
         let config = self.weights.config();
         let extent = shape(rows, u64::from(config.effective_intermediate_size))?;
         let hidden = shape(rows, u64::from(config.hidden_size))?;
+        if matches!(self.weights.branches, Branches::Append) {
+            let up = self.project(operand, extent, layer_role(index, Role::FfnW1))?;
+            let up = self.bias(up, extent, index, Role::FfnBias1)?;
+            let activated = compute(self.backend, self.scratch, extent, |b, out, s| {
+                b.gelu(out, s.buffer(up)?)
+            })?;
+            self.scratch.release(up)?;
+            let down = self.project(activated, hidden, layer_role(index, Role::FfnW2))?;
+            self.scratch.release(activated)?;
+            return self.bias(down, hidden, index, Role::FfnBias2);
+        }
         let [gate, up, down] = if leading {
             [Role::LeadingW1, Role::LeadingW3, Role::LeadingW2]
         } else {

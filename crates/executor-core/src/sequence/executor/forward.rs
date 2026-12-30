@@ -8,7 +8,7 @@ use super::{
     prefix_task::{Boundary, CausalState, CopyState, Submission},
     sample_epilogue,
 };
-use crate::sequence::{FeedForward, Mixer, work::Pass};
+use crate::sequence::{FeedForward, Mixer, weights::Branches, work::Pass};
 use minifield_engine_api::{DType, EncoderOps, EncoderSegments, OperationKind};
 
 /// Requested normalized hidden rows and/or raw last-row head scores.
@@ -141,10 +141,7 @@ impl<B: InferenceOps> ModelContext<B> {
         let attention = config.has_attention();
         let conv = config.layers.iter().any(|kind| kind.is_conv());
         let mut width = if conv { hidden * 3 } else { hidden };
-        if matches!(
-            self.weights.branches,
-            crate::sequence::weights::Branches::Expanded { .. }
-        ) {
+        if matches!(self.weights.branches, Branches::Expanded { .. }) {
             width = width.max(2 * hidden);
         }
         if attention {
@@ -195,7 +192,11 @@ impl<B: InferenceOps> ModelContext<B> {
             .map_err(|_| ExecutorError::Overflow("activation bytes exceed usize"))?;
         self.borrow_backend()?.capabilities().validate(
             DType::F32,
-            OperationKind::RowRmsNorm,
+            if self.weights.branches == Branches::Append {
+                OperationKind::LayerNorm
+            } else {
+                OperationKind::RowRmsNorm
+            },
             2,
             elements,
             bytes,
@@ -229,6 +230,7 @@ impl<B: InferenceOps> SequenceExecutor<B> {
     }
 
     /// Append unpadded, time-major continuous rows without fabricating token IDs.
+    /// With full-block visibility, each call defines one indivisible attention block.
     pub fn forward_embeddings(
         &self,
         source: Option<&SequencePrefix<B>>,
@@ -287,7 +289,11 @@ impl<B: InferenceOps> SequenceExecutor<B> {
             request: Some(Request {
                 source,
                 mixing: Mixing::Causal {
-                    positions: positions(self.config(), base, rows)?,
+                    positions: if self.context.weights.branches == Branches::Append {
+                        Vec::new()
+                    } else {
+                        positions(self.config(), base, rows)?
+                    },
                     source_rows: None,
                 },
             }),
@@ -309,6 +315,11 @@ impl<B: InferenceOps> SequenceExecutor<B> {
         B: EncoderOps,
     {
         self.validate_live()?;
+        if self.context.weights.branches == Branches::Append {
+            return Err(ExecutorError::Unsupported(
+                "full-block attention requires cached execution",
+            ));
+        }
         let count = self.embedding_rows(&rows)?;
         self.context.checked_length(0, count)?;
         self.context.validate_rows(count, None, true)?;

@@ -106,6 +106,12 @@ Absent `__metadata__.format` or `pt` selects dense storage. `dtype` supports `fl
 
 `minifield.mixed.v1` uses the JSON-encoded string `__metadata__.tensor_quantization` mapping logical tensor names to `ternary-v1`, `nf4-v1`, `int8-v1` or dense storage (`dense`, `f32`, `bf16`, `f16`). Unlisted mixed matrices stay dense. Norms, biases, convolution kernels and classifier and pointer heads stay dense. A split pair is one logical matrix; ties share both streams. A layout tag distinguishes canonical bytes from backend-private repacks.
 
+### Ranged SafeTensors uploads
+
+Rust callers with a checked `WeightPlan` can use `loaders::safetensors::RangedWeightLoadTask::begin(request, window_bytes)` on CPU or native CUDA. Supply the expected length and SHA-256 in `LoadRequest`. Keep the same `AssetProvider` and backend instance across polls. A host can wrap an open descriptor in `CallbackAssetProvider`: fill each requested range exactly or return an error. The callback runs synchronously, so a slow read can delay a poll.
+
+The window limits source payload bytes, not the asset, header or destination size. Budget separately for metadata, decoded F32 values and upload staging. The loader hashes the original bytes in file order and waits for each chunk before advancing. `RangedWeightOps` writes consecutive ranges into a private weight allocation. A failed digest or cancelled load publishes no weights. On CUDA, dropping a writer doesn't free a pending copy's destination or pinned source before completion is confirmed.
+
 ### GGUF v3 bindings
 
 GGUF resolves complete, scoped metadata suffixes independently of the namespace spelling. Conflicting matches reject. Root lookup excludes nested `audio.`, `predictor.` and `codec.` keys. Dimensions must agree with the contiguous block inventory and reversed GGML tensor dimensions. Missing dimensions must be unambiguous; the loader never fills gaps from a named preset.

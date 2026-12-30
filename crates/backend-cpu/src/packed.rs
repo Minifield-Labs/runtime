@@ -17,7 +17,7 @@ impl CpuBackend {
     ) -> Result<()> {
         self.check_operation(OperationKind::PackedGatherRows)?;
         let (rows, inner, format) = self.check_packed_operands(codes, scales)?;
-        self.check_f32_buffer(output)?;
+        self.check_writable_f32(output)?;
         let ids = self.resolve_token_ids(&ids)?;
         let output_shape = Shape::new(&[
             u64::try_from(ids.len())

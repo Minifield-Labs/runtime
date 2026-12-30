@@ -6,16 +6,16 @@ mod int8;
 mod routing;
 
 use crate::{
-    CudaBackend, CudaBuffer, CudaFence, CudaFenceRetirement, CudaReadback, encode_words,
-    kernels::Kernel, p, product,
+    CudaBackend, CudaBuffer, CudaFence, CudaFenceRetirement, CudaReadback, CudaWeightWriter,
+    encode_words, kernels::Kernel, p, product,
 };
 use minifield_engine_api::{
     AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, BankRef, BitplaneHeadRef,
     BitplaneLayout, Conv2dStride2Spec, DType, DecodeAttentionOps, DecodeBatchOps, DecodeConvOps,
     DecodeDenseOps, DecodePackedOps, DeltaSpec, DeltaStep, ExecutorError, FenceRetirement,
     FilterStep, GatedShortConvSpec, GqaSpec, GreedyDecision, GreedyStep, IndexedRows, InferenceOps,
-    PackedHeadSpec, RectCopy2d, ResourceReport, Result, RotarySpec, RouterSpec, Routes, RoutesMut,
-    Shape, TokenId, TokenIds, VerificationStatus,
+    PackedHeadSpec, RangedWeightOps, RectCopy2d, ResourceReport, Result, RotarySpec, RouterSpec,
+    Routes, RoutesMut, Shape, TokenId, TokenIds, VerificationStatus, WeightChunk,
 };
 use std::rc::Rc;
 
@@ -957,9 +957,11 @@ impl CudaBackend {
         spec: GqaSpec,
         policy: RowPolicy,
     ) -> Result<()> {
-        for buffer in [query, key, value, &*key_cache, &*value_cache] {
+        for buffer in [query, key, value] {
             self.check(buffer, DType::F32)?;
         }
+        self.writable(key_cache, DType::F32)?;
+        self.writable(value_cache, DType::F32)?;
         let tokens = spec.query_heads().validate_packed(Self::shape(query))?;
         let width = spec.key_value_heads().packed_width()?;
         for buffer in [key, value] {
@@ -1228,6 +1230,77 @@ impl DecodeAttentionOps for CudaBackend {
 impl DecodeConvOps for CudaBackend {}
 impl DecodeBatchOps for CudaBackend {}
 
+impl RangedWeightOps for CudaBackend {
+    type WeightWriter = CudaWeightWriter;
+
+    fn begin_weight(&self, shape: Shape, dtype: DType) -> Result<CudaWeightWriter> {
+        self.device.reject_trace()?;
+        if !matches!(dtype, DType::F32 | DType::U8) {
+            return Err(ExecutorError::InvalidDType("unsupported CUDA weight dtype"));
+        }
+        if shape.element_count()? == 0 {
+            return Err(ExecutorError::InvalidShape("empty CUDA weight"));
+        }
+        Ok(CudaWeightWriter {
+            buffer: self.allocate_uninit(shape, dtype, AllocationClass::Weight)?,
+            written: Some(0),
+            last: None,
+        })
+    }
+
+    fn append_weight(
+        &self,
+        writer: &mut CudaWeightWriter,
+        offset_bytes: u64,
+        chunk: WeightChunk<'_>,
+    ) -> Result<CudaFence> {
+        // Leave the cursor poisoned on any failure, including after enqueue.
+        let written = writer
+            .written
+            .take()
+            .ok_or(ExecutorError::InvalidArgument("failed CUDA weight writer"))?;
+        let layout = writer.buffer.descriptor.layout;
+        self.writable(&writer.buffer, layout.dtype())?;
+        writer.require_completed()?;
+        let end = chunk.checked_end(layout, written, offset_bytes)?;
+        let len = usize::try_from(end - written)
+            .map_err(|_| ExecutorError::ResourceLimit("CUDA upload exceeds address space"))?;
+        let dest = &writer.buffer.allocation;
+        let raw = dest.raw()?;
+        let mut submission = self.device.prepare_submission()?;
+        let mut staging = Rc::new(self.device.pinned_staging(len, 0)?);
+        let pin = Rc::get_mut(&mut staging)
+            .ok_or(ExecutorError::BackendFailure("CUDA upload pin in use"))?;
+        let copied = self
+            .device
+            .raw
+            .upload_range(raw, offset_bytes, &mut pin.pinned, chunk);
+        #[cfg(all(test, target_os = "linux"))]
+        let copied =
+            copied.and_then(|()| self.device.graphs.fail_after(crate::graph::Fault::Upload));
+        // A copy error can report asynchronous work. Record the retirement
+        // boundary even then, and quarantine both owners if recording fails.
+        submission.transfer = Some((Rc::clone(dest), staging));
+        let result = self.device.submit(submission)?;
+        copied?;
+        writer.last = Some(Rc::clone(&result));
+        writer.written = Some(end);
+        Ok(CudaFence::new(Rc::clone(&self.device), result))
+    }
+
+    fn finish_weight(&self, writer: CudaWeightWriter) -> Result<CudaBuffer> {
+        let layout = writer.buffer.descriptor.layout;
+        self.writable(&writer.buffer, layout.dtype())?;
+        writer.require_completed()?;
+        if writer.written != Some(layout.byte_extent()) {
+            return Err(ExecutorError::InvalidArgument("incomplete CUDA weight"));
+        }
+        let mut buffer = writer.buffer;
+        buffer.descriptor.access = minifield_engine_api::BufferAccess::ReadOnly;
+        Ok(buffer)
+    }
+}
+
 impl InferenceOps for CudaBackend {
     type Buffer = CudaBuffer;
     type Fence = CudaFence;
@@ -1357,7 +1430,7 @@ impl InferenceOps for CudaBackend {
         let source = buffer.allocation.raw()?;
         let mut submission = self.device.prepare_submission()?;
         let staging = Rc::new(self.device.pinned_staging(copy_len, bytes)?);
-        submission.readback = Some((Rc::clone(&buffer.allocation), Rc::clone(&staging)));
+        submission.transfer = Some((Rc::clone(&buffer.allocation), Rc::clone(&staging)));
         self.device
             .raw
             .copy_dtoh_async(&staging.pinned, source, copy_len)?;
@@ -1368,7 +1441,7 @@ impl InferenceOps for CudaBackend {
     fn copy(&self, output: &mut CudaBuffer, input: &CudaBuffer) -> Result<()> {
         self.device.reject_trace()?;
         self.check(input, input.descriptor.layout.dtype())?;
-        self.check(output, input.descriptor.layout.dtype())?;
+        self.writable(output, input.descriptor.layout.dtype())?;
         if Self::shape(input) != Self::shape(output) {
             return Err(ExecutorError::InvalidShape("CUDA copy shapes differ"));
         }
@@ -1394,7 +1467,7 @@ impl InferenceOps for CudaBackend {
         r: RectCopy2d,
     ) -> Result<()> {
         self.check(input, DType::F32)?;
-        self.check(output, DType::F32)?;
+        self.writable(output, DType::F32)?;
         Self::distinct(output, &[input])?;
         r.validate(Self::shape(input), Self::shape(output))?;
         self.device.dispatch(
@@ -2124,7 +2197,7 @@ impl InferenceOps for CudaBackend {
     ) -> Result<()> {
         self.check(projection, DType::F32)?;
         self.check(kernel, DType::F32)?;
-        self.check(history, DType::F32)?;
+        self.writable(history, DType::F32)?;
         let hidden = u64::from(spec.hidden());
         let width = u64::from(spec.width());
         let s = Self::shape(projection);

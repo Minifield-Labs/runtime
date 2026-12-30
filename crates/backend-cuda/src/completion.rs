@@ -1,6 +1,6 @@
 //! Nonblocking CUDA submission observation and abandoned-task ownership.
 
-use crate::{CudaBuffer, Device, ReadbackStaging, SubmissionResult};
+use crate::{CudaBuffer, Device, SubmissionResult, TransferStaging};
 use minifield_engine_api::{
     CompletionPoll, ExecutorError, FenceRetirement, InferenceCompletion, Result,
     RetirementRejection,
@@ -55,14 +55,14 @@ impl InferenceCompletion for CudaFence {
 pub struct CudaReadback {
     device: Rc<Device>,
     submission: SubmissionResult,
-    staging: Option<Rc<ReadbackStaging>>,
+    staging: Option<Rc<TransferStaging>>,
 }
 
 impl CudaReadback {
     pub(crate) fn new(
         device: Rc<Device>,
         submission: SubmissionResult,
-        staging: Rc<ReadbackStaging>,
+        staging: Rc<TransferStaging>,
     ) -> Self {
         Self {
             device,

@@ -5,7 +5,8 @@ use minifield_engine_api::{
     AllocationClass, CompletionPoll, Conv2dStride2Spec, DecodeAttentionOps, DecodeBatchOps,
     DecodeConvOps, DecodeDenseOps, DecodePackedOps, EncoderOps, EncoderSegments, ExecutorError,
     FenceRetirement, GatedShortConvSpec, GqaSpec, InferenceCompletion, InferenceOps,
-    PackedHeadSpec, ResourceLimits, RotarySpec, Shape, TokenIds, VerificationStatus,
+    PackedHeadSpec, RangedWeightOps, ResourceLimits, RotarySpec, Shape, TokenIds,
+    VerificationStatus, WeightChunk,
 };
 use std::rc::Rc;
 
@@ -15,6 +16,96 @@ fn limits() -> ResourceLimits {
         max_total_bytes: 4096,
         max_pending_operations: 2,
     }
+}
+
+#[test]
+fn ranged_weight_publishes_immutable_storage() -> minifield_engine_api::Result<()> {
+    use minifield_engine_api::{BufferAccess, DType};
+
+    let mut cpu = CpuBackend::new(1, limits());
+    let shape = Shape::new(&[1, 128])?;
+    let mut dense = cpu.begin_weight(shape, DType::F32)?;
+    let mut codes = cpu.begin_weight(Shape::new(&[1, 32])?, DType::U8)?;
+    let append = |writer: &mut _, offset, chunk: WeightChunk<'_>| {
+        let mut fence = cpu.append_weight(writer, offset, chunk)?;
+        assert_eq!(fence.poll_step(), CompletionPoll::Ready(Ok(())));
+        Ok::<_, ExecutorError>(())
+    };
+    append(&mut dense, 0, WeightChunk::F32(&[2.0; 127]))?;
+    append(&mut dense, 508, WeightChunk::F32(&[-1.0]))?;
+    append(&mut codes, 0, WeightChunk::U8(&[0; 31]))?;
+    append(&mut codes, 31, WeightChunk::U8(&[0xaa]))?;
+    let mut weight = cpu.finish_weight(dense)?;
+    let codes = cpu.finish_weight(codes)?;
+    assert_eq!(cpu.peak_accounted_bytes(), 544);
+    assert_eq!(weight.descriptor().access, BufferAccess::ReadOnly);
+    assert_eq!(codes.descriptor().access, BufferAccess::ReadOnly);
+    let scales = cpu.upload_f32(Shape::new(&[1, 1])?, &[0.5])?;
+    let mut out = cpu.allocate_f32(shape)?;
+    let gather = |dst: &mut _| cpu.packed_gather_rows(dst, &codes, &scales, TokenIds::Host(&[0]));
+    assert!(gather(&mut weight).is_err());
+    cpu.copy(&mut out, &weight)?;
+    assert_close(&out.as_slice()[126..], &[2.0, -1.0], 0.0);
+    gather(&mut out)?;
+    assert_close(&out.as_slice()[123..], &[-0.5, 0.5, 0.5, 0.5, 0.5], 0.0);
+    Ok(())
+}
+
+#[test]
+fn ranged_weight_rejects_failed_or_unconfirmed_writes() -> minifield_engine_api::Result<()> {
+    use minifield_engine_api::DType;
+
+    let mut cpu = CpuBackend::new(1, limits());
+    let other = CpuBackend::new(1, limits());
+    let shape = Shape::new(&[2])?;
+    let valid = WeightChunk::F32(&[1.0]);
+    assert!(cpu.begin_weight(Shape::new(&[0])?, DType::F32).is_err());
+    assert!(cpu.begin_weight(shape, DType::F16).is_err());
+    let mut partial = cpu.begin_weight(shape, DType::F32)?;
+    let mut first = cpu.append_weight(&mut partial, 0, valid)?;
+    assert_eq!(first.poll_step(), CompletionPoll::Ready(Ok(())));
+    assert!(cpu.finish_weight(partial).is_err());
+    for (offset, chunk) in [
+        (0, valid),
+        (5, valid),
+        (8, valid),
+        (4, WeightChunk::U8(&[1])),
+        (4, WeightChunk::F32(&[])),
+        (4, WeightChunk::F32(&[f32::INFINITY])),
+        (4, WeightChunk::F32(&[1.0, 2.0])),
+    ] {
+        let mut writer = cpu.begin_weight(shape, DType::F32)?;
+        let mut first = cpu.append_weight(&mut writer, 0, valid)?;
+        assert_eq!(first.poll_step(), CompletionPoll::Ready(Ok(())));
+        assert!(cpu.append_weight(&mut writer, offset, chunk).is_err());
+        assert!(cpu.append_weight(&mut writer, 4, valid).is_err());
+        assert!(cpu.finish_weight(writer).is_err());
+    }
+    let mut writer = cpu.begin_weight(shape, DType::U8)?;
+    let bytes = WeightChunk::U8(&[1, 2]);
+    assert!(matches!(
+        other.append_weight(&mut writer, 0, bytes),
+        Err(ExecutorError::WrongBackend)
+    ));
+    drop(writer);
+    let mut writer = cpu.begin_weight(shape, DType::U8)?;
+    let mut fence = cpu.append_weight(&mut writer, 0, bytes)?;
+    fence.cancel()?;
+    assert_eq!(
+        fence.poll_step(),
+        CompletionPoll::Ready(Err(ExecutorError::Cancelled))
+    );
+    assert!(cpu.finish_weight(writer).is_err());
+    let mut writer = cpu.begin_weight(shape, DType::U8)?;
+    let mut fence = cpu.append_weight(&mut writer, 0, bytes)?;
+    assert_eq!(fence.poll_step(), CompletionPoll::Ready(Ok(())));
+    cpu.advance_generation()?;
+    assert!(matches!(
+        cpu.finish_weight(writer),
+        Err(ExecutorError::StaleBuffer)
+    ));
+    assert_eq!(cpu.resource_report().total_owned_bytes()?, 0);
+    Ok(())
 }
 
 #[test]

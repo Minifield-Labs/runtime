@@ -37,6 +37,19 @@ Hosted CI covers portable checks and WASM compilation. Hardware release evidence
 
 For signed INT8 vocabulary heads, also run `cargo +1.89.0 test --locked -p minifield-executor-core --test bitplane_head -- --ignored --test-threads=1` on both a supported native Metal device and a Linux CUDA device. Require tied and independent loads, masked selection, exact split scores against serial decoding, partial verified commits and CUDA graph fallback. Use the [head benchmark](architecture.md#opt-in-signed-int8-vocabulary-heads) for matched timings.
 
+## Ranged weight checks
+
+Run the [ranged upload](architecture.md#ranged-safetensors-uploads) cases with nonzero test counts:
+
+```sh
+cargo +1.89.0 test --locked -p minifield-engine-api -p minifield-backend-cpu -p minifield-executor-core --lib ranged_weight
+cargo +1.89.0 test --locked -p minifield-executor-core --test loader_boundaries
+# Linux with CUDA
+MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-backend-cuda --lib ranged_weight -- --ignored --test-threads=1
+```
+
+Use a read cap smaller than a tensor and check exact dense values, packed bytes and scales through a short final window. Exercise offsets above 4 GiB without allocating the entire asset. Cancel mid-tensor, switch backend instances and change a final byte to another valid value. Require no partial publication and recovery of live charges after retirement. On CUDA, drop a writer with a copy pending and check that both the pinned source and destination stay charged until confirmed completion.
+
 ## Rotary operation checks
 
 Run `cargo +1.89.0 test --locked -p minifield-backend-cpu --lib prefix_rotary` and, on Linux with CUDA, `MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-backend-cuda --test parity prefix_rotary -- --ignored --test-threads=1`. Require nonzero case counts, finite rotated pairs at distinct nonzero positions, bit-identical tails in every head and actual CUDA prefix dispatch. Compare the [two pairing rules](architecture.md#rotary-operations) at a partial width, where they differ.

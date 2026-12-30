@@ -48,7 +48,7 @@ mod native {
     mod module;
     use crate::{CudaDeviceInfo, kernels};
     pub(crate) use graph::GraphExec;
-    use minifield_engine_api::{ExecutorError, Result};
+    use minifield_engine_api::{ExecutorError, Result, WeightChunk};
     use std::{
         cell::Cell,
         ffi::{CStr, CString, c_char, c_int, c_void},
@@ -748,6 +748,55 @@ mod native {
             Ok(())
         }
 
+        pub(crate) fn upload_range(
+            &self,
+            dst: &Buffer,
+            offset: u64,
+            pin: &mut PinnedHost,
+            chunk: WeightChunk<'_>,
+        ) -> Result<()> {
+            if !Rc::ptr_eq(&self.ctx, &dst.ctx) || !Rc::ptr_eq(&self.ctx, &pin.ctx) {
+                return Err(ExecutorError::WrongBackend);
+            }
+            let len = match chunk {
+                WeightChunk::U8(bytes) => bytes.len(),
+                WeightChunk::F32(values) => std::mem::size_of_val(values),
+            };
+            if len == 0
+                || len > pin.len
+                || offset
+                    .checked_add(len as u64)
+                    .is_none_or(|end| end > dst.len as u64)
+            {
+                return Err(ExecutorError::OutOfBounds("CUDA upload exceeds storage"));
+            }
+            let address = dst
+                .ptr
+                .checked_add(offset)
+                .ok_or(ExecutorError::Overflow("CUDA upload address overflows"))?;
+            self.ctx.make_current()?;
+            // SAFETY: this fresh, exclusive pin has room for the full slice.
+            // The submission owns both checked allocations through retirement.
+            let rc = unsafe {
+                match chunk {
+                    WeightChunk::U8(bytes) => {
+                        ptr::copy_nonoverlapping(bytes.as_ptr(), pin.ptr.cast::<u8>(), len);
+                    }
+                    WeightChunk::F32(values) => {
+                        let out = pin.ptr.cast::<[u8; 4]>();
+                        for (index, value) in values.iter().enumerate() {
+                            out.add(index).write(value.to_le_bytes());
+                        }
+                    }
+                }
+                (self.ctx.fns.cu_memcpy_htod_async)(address, pin.ptr, len, self.ctx.stream)
+            };
+            if rc != CUDA_SUCCESS {
+                return Err(ExecutorError::BackendFailure("CUDA weight copy failed"));
+            }
+            Ok(())
+        }
+
         pub(crate) fn zero_fill(&self, dst: &Buffer, len: usize) -> Result<()> {
             if len == 0 {
                 return Ok(());
@@ -1083,6 +1132,16 @@ mod unsupported {
         }
 
         pub(crate) fn upload(&self, _dst: &Buffer, _bytes: &[u8]) -> Result<()> {
+            Err(ExecutorError::Unsupported("native CUDA requires Linux"))
+        }
+
+        pub(crate) fn upload_range(
+            &self,
+            _dst: &Buffer,
+            _offset: u64,
+            _pin: &mut PinnedHost,
+            _chunk: minifield_engine_api::WeightChunk<'_>,
+        ) -> Result<()> {
             Err(ExecutorError::Unsupported("native CUDA requires Linux"))
         }
 

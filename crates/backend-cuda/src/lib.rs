@@ -283,9 +283,9 @@ impl Drop for Allocation {
     }
 }
 
-// The submission owns the destination until the stream completes. A live
-// reader independently owns it until it copies out the result or is dropped.
-struct ReadbackStaging {
+// The submission owns the pin until the stream completes. A live reader
+// independently owns it until it copies out the result or is dropped.
+struct TransferStaging {
     pinned: bridge::PinnedHost,
     bytes: usize,
     charge: PendingCharge,
@@ -313,7 +313,7 @@ struct Submission {
     retained: Vec<Rc<Allocation>>,
     kv_pins: Vec<vmm::Pin>,
     graphs: Vec<Rc<graph::Executable>>,
-    readback: Option<(Rc<Allocation>, Rc<ReadbackStaging>)>,
+    transfer: Option<(Rc<Allocation>, Rc<TransferStaging>)>,
 }
 
 struct Device {
@@ -385,7 +385,7 @@ impl Device {
                 return !submission.retained.is_empty()
                     || !submission.kv_pins.is_empty()
                     || !submission.graphs.is_empty()
-                    || submission.readback.is_some();
+                    || submission.transfer.is_some();
             }
             active += 1;
             true
@@ -469,8 +469,8 @@ impl Device {
     }
 
     // A readback reserves both the pinned destination and the returned Vec.
-    // Graph control uploads have no result and always own a private pin.
-    fn pinned_staging(&self, bytes: usize, result_bytes: u64) -> Result<ReadbackStaging> {
+    // Uploads have no result and always own a private pin.
+    fn pinned_staging(&self, bytes: usize, result_bytes: u64) -> Result<TransferStaging> {
         let mut pool = self.pool.borrow_mut();
         let mut accounting = self.accounting.borrow_mut();
         let live = accounting.report.total_owned_bytes()?;
@@ -502,7 +502,7 @@ impl Device {
             Some((_, pinned)) => pinned,
             None => self.raw.alloc_pinned(bytes.max(4))?,
         };
-        Ok(ReadbackStaging {
+        Ok(TransferStaging {
             pinned,
             bytes,
             charge,
@@ -529,7 +529,7 @@ impl Device {
             retained: Vec::new(),
             kv_pins: Vec::new(),
             graphs: Vec::new(),
-            readback: None,
+            transfer: None,
         })
     }
 
@@ -652,6 +652,24 @@ impl CudaBuffer {
     #[must_use]
     pub const fn descriptor(&self) -> BufferDescriptor {
         self.descriptor
+    }
+}
+
+/// Private destination for ordered weight uploads on one CUDA generation.
+pub struct CudaWeightWriter {
+    buffer: CudaBuffer,
+    written: Option<u64>,
+    last: Option<SubmissionResult>,
+}
+
+impl CudaWeightWriter {
+    fn require_completed(&self) -> Result<()> {
+        if let Some(last) = &self.last {
+            last.get()
+                .ok_or(ExecutorError::InvalidArgument("CUDA weight upload pending"))?
+                .clone()?;
+        }
+        Ok(())
     }
 }
 
@@ -935,13 +953,18 @@ impl CudaBackend {
         Ok(())
     }
 
-    fn output(&self, buffer: &CudaBuffer, expected: Shape) -> Result<()> {
-        self.check(buffer, DType::F32)?;
+    fn writable(&self, buffer: &CudaBuffer, dtype: DType) -> Result<()> {
+        self.check(buffer, dtype)?;
         if buffer.descriptor.access != BufferAccess::ReadWrite {
             return Err(ExecutorError::InvalidArgument(
                 "CUDA destination buffer is read-only",
             ));
         }
+        Ok(())
+    }
+
+    fn output(&self, buffer: &CudaBuffer, expected: Shape) -> Result<()> {
+        self.writable(buffer, DType::F32)?;
         if buffer.descriptor.layout.shape() != expected {
             return Err(ExecutorError::InvalidShape(
                 "CUDA destination shape differs",
@@ -1125,8 +1148,8 @@ mod accounting_tests {
 mod readback_tests {
     use super::CudaBackend;
     use minifield_engine_api::{
-        AllocationClass, CompletionPoll, ExecutorError, InferenceCompletion, InferenceOps,
-        ResourceLimits, ResourceReport, Result, Shape,
+        AllocationClass, CompletionPoll, DType, ExecutorError, InferenceCompletion, InferenceOps,
+        RangedWeightOps, ResourceLimits, ResourceReport, Result, Shape, WeightChunk,
     };
 
     fn reap_all(backend: &CudaBackend) -> ResourceReport {
@@ -1139,6 +1162,104 @@ mod readback_tests {
             std::thread::yield_now();
         }
         panic!("CUDA submissions did not retire");
+    }
+
+    #[test]
+    #[ignore = "requires real native CUDA device"]
+    fn ranged_weight_requires_ordered_complete_immutable_storage() -> Result<()> {
+        let limits = ResourceLimits {
+            max_allocation_bytes: 4096,
+            max_total_bytes: 4096,
+            max_pending_operations: 1,
+        };
+        let mut backend = CudaBackend::new(1, limits)?;
+        let foreign = CudaBackend::new(1, limits)?;
+        let shape = Shape::new(&[3])?;
+        let mut writer = backend.begin_weight(shape, DType::F32)?;
+        let mut first = backend.append_weight(&mut writer, 0, WeightChunk::F32(&[1.0, -2.5]))?;
+        reap_all(&backend);
+        assert_eq!(first.poll_step(), CompletionPoll::Ready(Ok(())));
+        let mut last = backend.append_weight(&mut writer, 8, WeightChunk::F32(&[3.5]))?;
+        reap_all(&backend);
+        assert_eq!(last.poll_step(), CompletionPoll::Ready(Ok(())));
+        let mut weight = backend.finish_weight(writer)?;
+        let blank = backend.allocate_f32_classified(shape, AllocationClass::Cache)?;
+        assert!(backend.copy(&mut weight, &blank).is_err());
+        drop(blank);
+        let mut read = backend.read_f32_async(&weight)?;
+        reap_all(&backend);
+        assert_eq!(
+            read.poll_step(),
+            CompletionPoll::Ready(Ok(vec![1.0, -2.5, 3.5]))
+        );
+        drop(weight);
+
+        let bytes = WeightChunk::U8(&[7, 8]);
+        let mut writer = backend.begin_weight(shape, DType::U8)?;
+        assert!(matches!(
+            foreign.append_weight(&mut writer, 0, bytes),
+            Err(ExecutorError::WrongBackend)
+        ));
+        assert!(backend.append_weight(&mut writer, 0, bytes).is_err());
+        drop(writer);
+        let mut writer = backend.begin_weight(shape, DType::U8)?;
+        drop(backend.append_weight(&mut writer, 0, bytes)?);
+        reap_all(&backend);
+        assert!(backend.append_weight(&mut writer, 1, bytes).is_err());
+        assert!(backend.finish_weight(writer).is_err());
+        let mut writer = backend.begin_weight(shape, DType::U8)?;
+        backend.advance_generation()?;
+        assert!(matches!(
+            backend.append_weight(&mut writer, 0, bytes),
+            Err(ExecutorError::StaleBuffer)
+        ));
+        drop(writer);
+        assert_eq!(backend.resource_report(), ResourceReport::default());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires real native CUDA device"]
+    fn ranged_weight_retains_both_sides_until_confirmed_retirement() -> Result<()> {
+        use super::graph::Fault;
+
+        let backend = CudaBackend::new(
+            1,
+            ResourceLimits {
+                max_allocation_bytes: 32,
+                max_total_bytes: 32,
+                max_pending_operations: 1,
+            },
+        )?;
+        let shape = Shape::new(&[16])?;
+        for fault in [Fault::HoldEvent, Fault::Upload, Fault::Query] {
+            let mut writer = backend.begin_weight(shape, DType::U8)?;
+            backend.device.graphs.fault.set(fault);
+            let upload = backend.append_weight(&mut writer, 0, WeightChunk::U8(&[7; 16]));
+            if fault == Fault::Upload {
+                assert!(upload.is_err());
+                backend.device.graphs.fault.set(Fault::HoldEvent);
+                drop(writer);
+            } else {
+                let mut fence = upload?;
+                if fault == Fault::Query {
+                    assert!(matches!(fence.poll_step(), CompletionPoll::Ready(Err(_))));
+                } else {
+                    assert_eq!(fence.poll_step(), CompletionPoll::Pending);
+                }
+                assert!(backend.finish_weight(writer).is_err());
+            }
+            let held = backend.resource_report();
+            assert_eq!(held.resident_weight_bytes, 16);
+            assert_eq!(held.pending_operation_bytes, 16);
+            assert!(backend.begin_weight(shape, DType::U8).is_err());
+            backend.device.graphs.fault.set(Fault::None);
+            if fault == Fault::Query {
+                drop(backend.fence()?);
+            }
+            assert_eq!(reap_all(&backend), ResourceReport::default());
+        }
+        Ok(())
     }
 
     #[test]

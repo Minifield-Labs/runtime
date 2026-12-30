@@ -49,8 +49,8 @@ impl CpuBackend {
         self.check_f32_buffer(query)?;
         self.check_f32_buffer(key)?;
         self.check_f32_buffer(value)?;
-        self.check_f32_buffer(key_cache)?;
-        self.check_f32_buffer(value_cache)?;
+        self.check_writable_f32(key_cache)?;
+        self.check_writable_f32(value_cache)?;
         if key_cache.descriptor.allocation == value_cache.descriptor.allocation {
             return Err(ExecutorError::InvalidArgument(
                 "key and value caches must have distinct storage",
@@ -283,7 +283,7 @@ impl CpuBackend {
         self.check_operation(OperationKind::GatedShortConvolution)?;
         self.check_f32_buffer(projection)?;
         self.check_f32_buffer(kernel)?;
-        self.check_f32_buffer(history)?;
+        self.check_writable_f32(history)?;
         let hidden_u64 = u64::from(spec.hidden());
         let projection_shape = projection.descriptor.layout.shape();
         if projection_shape.rank() != 2

@@ -4,10 +4,75 @@ use std::rc::Rc;
 
 use crate::{
     AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, BitplaneHeadRef,
-    BitplaneLayout, Conv2dStride2Spec, DeltaSpec, ExecutorError, FenceRetirement,
+    BitplaneLayout, ByteRange, Conv2dStride2Spec, DType, DeltaSpec, ExecutorError, FenceRetirement,
     GatedShortConvSpec, GqaSpec, GreedyDecision, GreedyStep, InferenceCompletion, PackedHeadSpec,
-    RectCopy2d, ResourceReport, Result, RotarySpec, RouterSpec, Shape, TokenId,
+    RectCopy2d, ResourceReport, Result, RotarySpec, RouterSpec, Shape, TensorLayout, TokenId,
 };
+
+/// A borrowed window already in the operator's final contiguous storage format.
+#[derive(Clone, Copy)]
+pub enum WeightChunk<'a> {
+    F32(&'a [f32]),
+    U8(&'a [u8]),
+}
+
+impl WeightChunk<'_> {
+    /// Validate an append to a contiguous weight and return the new byte cursor.
+    pub fn checked_end(
+        self,
+        layout: TensorLayout,
+        written_bytes: u64,
+        offset_bytes: u64,
+    ) -> Result<u64> {
+        let (dtype, size) = match self {
+            Self::F32(values) => (DType::F32, std::mem::size_of_val(values)),
+            Self::U8(bytes) => (DType::U8, bytes.len()),
+        };
+        if dtype != layout.dtype() {
+            return Err(ExecutorError::InvalidDType("weight chunk dtype differs"));
+        }
+        if size == 0 || offset_bytes != written_bytes || offset_bytes % dtype.byte_width() != 0 {
+            return Err(ExecutorError::InvalidLayout("invalid weight chunk range"));
+        }
+        let end = ByteRange {
+            offset: offset_bytes,
+            len: u64::try_from(size)
+                .map_err(|_| ExecutorError::Overflow("weight chunk exceeds u64"))?,
+        }
+        .end()?;
+        if end > layout.byte_extent() {
+            return Err(ExecutorError::OutOfBounds("weight chunk exceeds storage"));
+        }
+        if matches!(self, Self::F32(values) if !values.iter().all(|value| value.is_finite())) {
+            return Err(ExecutorError::InvalidArgument("non-finite weight"));
+        }
+        Ok(end)
+    }
+}
+
+/// Optional sequential upload into one private, backend-owned immutable weight.
+/// Dropping the writer discards the weight. Unconfirmed submissions must retain
+/// the destination and any staging storage until safe retirement.
+pub trait RangedWeightOps: InferenceOps {
+    /// Opaque, single-use destination bound to this instance and generation.
+    type WeightWriter;
+
+    /// Reserve a nonempty F32 or U8 weight, charging its full size up front.
+    fn begin_weight(&self, shape: Shape, dtype: DType) -> Result<Self::WeightWriter>;
+
+    /// Append finite values or raw bytes exactly at the next destination byte.
+    /// Poll the returned fence to success before another append or finish.
+    /// An append error invalidates the writer; discard it on failure or cancellation.
+    fn append_weight(
+        &self,
+        writer: &mut Self::WeightWriter,
+        offset_bytes: u64,
+        chunk: WeightChunk<'_>,
+    ) -> Result<Self::Fence>;
+
+    /// Expose read-only storage only after successful, gap-free completion.
+    fn finish_weight(&self, writer: Self::WeightWriter) -> Result<Self::Buffer>;
+}
 
 /// Row selector source for gather operations.
 ///

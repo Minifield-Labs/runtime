@@ -21,7 +21,7 @@ mod routing;
 mod storage;
 
 pub use completion::{CpuCompletion, CpuFenceRetirement};
-pub use storage::{CpuBackend, CpuBuffer};
+pub use storage::{CpuBackend, CpuBuffer, CpuWeightWriter};
 
 #[cfg(test)]
 #[allow(clippy::expect_used)]

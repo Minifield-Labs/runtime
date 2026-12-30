@@ -24,9 +24,9 @@ mod tokens;
 mod verification;
 
 pub use assets::{
-    AssetBytes, AssetLimits, AssetManifest, AssetProvider, MAX_TENSOR_REQUIREMENTS,
-    MemoryAssetProvider, MemoryAssetRead, TensorBinding, TensorRecord, TensorRequirement,
-    validate_asset_manifest,
+    AssetBytes, AssetLimits, AssetManifest, AssetProvider, CallbackAssetProvider,
+    MAX_TENSOR_REQUIREMENTS, MemoryAssetProvider, MemoryAssetRead, TensorBinding, TensorRecord,
+    TensorRequirement, validate_asset_manifest,
 };
 pub use backend::{
     BackendCapabilities, BackendIdentity, BackendKind, BackendLease, Conv2dStride2Spec, DeltaSpec,
@@ -38,7 +38,8 @@ pub use encoder::{EncoderOps, EncoderSegments};
 pub use error::{ExecutorError, Result};
 pub use greedy::{GreedyDecision, GreedyStep};
 pub use inference::{
-    BankRef, DeltaStep, FilterStep, IndexedRows, InferenceOps, Routes, RoutesMut, TokenIds,
+    BankRef, DeltaStep, FilterStep, IndexedRows, InferenceOps, RangedWeightOps, Routes, RoutesMut,
+    TokenIds, WeightChunk,
 };
 pub use kernel_cache::KernelCacheConfig;
 pub use kv::{

@@ -15,8 +15,8 @@ use minifield_engine_api::{
     DecodeDenseOps, DecodePackedOps, DeltaSpec, DeltaStep, ExecutorError, FenceRetirement,
     FilterStep, GatedShortConvSpec, GqaSpec, GreedyDecision, GreedyStep, IndexedRows, InferenceOps,
     PackedHeadSpec, RangedWeightOps, RectCopy2d, ResourceReport, Result, RotarySpec, RouterSpec,
-    Routes, RoutesMut, Shape, TemporalWindowSpec, TokenId, TokenIds, VerificationStatus,
-    WeightChunk,
+    Routes, RoutesMut, RowModulation, Shape, SignalActivation, TemporalWindowSpec, TokenId,
+    TokenIds, VerificationStatus, WeightChunk,
 };
 use std::rc::Rc;
 
@@ -210,6 +210,38 @@ impl CudaBackend {
             ));
         }
         Ok((shape.dim(0)?, shape.dim(1)?))
+    }
+
+    fn signal_shape(&self, output: &CudaBuffer, input: &CudaBuffer) -> Result<(u32, u32, u32)> {
+        let (rows, width) = self.temporal_input(input)?;
+        let shape = Self::shape(input);
+        self.output(output, shape)?;
+        Self::distinct(output, &[input])?;
+        Ok((p(rows)?, p(width)?, p(shape.element_count()?)?))
+    }
+
+    fn signal_operand(
+        &self,
+        output: &CudaBuffer,
+        operand: &CudaBuffer,
+        expected: Shape,
+    ) -> Result<()> {
+        self.check(operand, DType::F32)?;
+        if Self::shape(operand) != expected {
+            return Err(ExecutorError::InvalidShape(
+                "CUDA signal operand shape differs",
+            ));
+        }
+        Self::distinct(output, &[operand])
+    }
+
+    fn signal_epsilon(epsilon: f32) -> Result<u32> {
+        if !epsilon.is_finite() || epsilon <= 0.0 {
+            return Err(ExecutorError::InvalidArgument(
+                "CUDA invalid signal epsilon",
+            ));
+        }
+        Ok(epsilon.to_bits())
     }
 
     fn dispatch_temporal<const N: usize>(
@@ -2611,6 +2643,93 @@ impl InferenceOps for CudaBackend {
             Shape::new(&[groups, channels])?,
             [channels, width],
         )
+    }
+
+    fn signal_rows(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        activation: SignalActivation<'_, CudaBuffer>,
+    ) -> Result<()> {
+        let (_, width, count) = self.signal_shape(output, input)?;
+        let (kernel, scalar) = match activation {
+            SignalActivation::LeakyRelu { negative_slope } => {
+                if !negative_slope.is_finite() || negative_slope < 0.0 {
+                    return Err(ExecutorError::InvalidArgument(
+                        "CUDA invalid negative slope",
+                    ));
+                }
+                (Kernel::SignalLeakyRelu, negative_slope.to_bits())
+            }
+            SignalActivation::Mish => (Kernel::SignalMish, 0),
+            SignalActivation::GeluTanh => (Kernel::SignalGeluTanh, 0),
+            SignalActivation::Snake { alpha, epsilon } => {
+                self.signal_operand(output, alpha, Shape::new(&[u64::from(width)])?)?;
+                return self.device.dispatch(
+                    Kernel::SignalSnake,
+                    &[output, input, alpha],
+                    &[count, width, Self::signal_epsilon(epsilon)?],
+                    u64::from(count),
+                );
+            }
+        };
+        self.device.dispatch(
+            kernel,
+            &[output, input],
+            &[count, width, scalar],
+            u64::from(count),
+        )
+    }
+
+    fn normalize_rows(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        epsilon: f32,
+    ) -> Result<()> {
+        let (rows, width, _) = self.signal_shape(output, input)?;
+        self.device.dispatch(
+            Kernel::NormalizeRows,
+            &[output, input],
+            &[rows, width, Self::signal_epsilon(epsilon)?],
+            u64::from(rows) * 32,
+        )
+    }
+
+    fn modulate_rows(
+        &self,
+        output: &mut CudaBuffer,
+        input: &CudaBuffer,
+        mode: RowModulation<'_, CudaBuffer>,
+    ) -> Result<()> {
+        let (rows, width, count) = self.signal_shape(output, input)?;
+        let vector = Shape::new(&[u64::from(width)])?;
+        match mode {
+            RowModulation::Normalize {
+                shift,
+                scale,
+                epsilon,
+            } => {
+                self.signal_operand(output, shift, vector)?;
+                self.signal_operand(output, scale, vector)?;
+                self.device.dispatch(
+                    Kernel::ModulateNormalizeRows,
+                    &[output, input, shift, scale],
+                    &[rows, width, Self::signal_epsilon(epsilon)?],
+                    u64::from(rows) * 32,
+                )
+            }
+            RowModulation::Residual { skip, gate } => {
+                self.signal_operand(output, skip, Self::shape(input))?;
+                self.signal_operand(output, gate, vector)?;
+                self.device.dispatch(
+                    Kernel::ModulateResidualRows,
+                    &[output, input, skip, gate],
+                    &[count, width],
+                    u64::from(count),
+                )
+            }
+        }
     }
 
     fn conv2d_3x3_stride2(

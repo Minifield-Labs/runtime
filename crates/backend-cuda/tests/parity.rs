@@ -32,6 +32,8 @@ mod int8;
 mod kv;
 #[path = "parity/routing.rs"]
 mod routing;
+#[path = "parity/signal.rs"]
+mod signal;
 #[path = "parity/temporal.rs"]
 mod temporal;
 

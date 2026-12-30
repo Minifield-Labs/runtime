@@ -152,6 +152,9 @@ pub enum OperationKind {
     TemporalWindows,
     Relu,
     MeanPoolRows,
+    SignalRows,
+    NormalizeRows,
+    ModulateRows,
 }
 
 impl OperationKind {

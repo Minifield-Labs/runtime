@@ -613,6 +613,134 @@ fn temporal_rows_preflight_preserves_destination() -> minifield_engine_api::Resu
 }
 
 #[test]
+fn signal_rows_activations_and_reductions() -> minifield_engine_api::Result<()> {
+    use minifield_engine_api::{OperationKind, RowModulation, SignalActivation};
+
+    let mut cpu = CpuBackend::new(7, limits());
+    for op in [
+        OperationKind::SignalRows,
+        OperationKind::NormalizeRows,
+        OperationKind::ModulateRows,
+    ] {
+        assert!(cpu.capabilities().operations.contains(op));
+    }
+    let shape = Shape::new(&[2, 3])?;
+    let channels = Shape::new(&[3])?;
+    let input = cpu.upload_f32(shape, &[-100., -1., 0., 100., 1., 2.])?;
+    let alpha = cpu.upload_f32(channels, &[0., -1., 1.])?;
+    let mut out = cpu.allocate_f32(shape)?;
+    for (activation, expected) in [
+        (
+            SignalActivation::LeakyRelu {
+                negative_slope: 0.25,
+            },
+            [-25., -0.25, 0., 100., 1., 2.],
+        ),
+        (
+            SignalActivation::Mish,
+            [0., -0.303_401_5, 0., 100., 0.865_098_4, 1.943_959],
+        ),
+        (
+            SignalActivation::GeluTanh,
+            [0., -0.158_808, 0., 100., 0.841_192, 1.954_598],
+        ),
+        (
+            SignalActivation::Snake {
+                alpha: &alpha,
+                epsilon: 0.5,
+            },
+            [-100., -2.416_147, 0., 100., -0.416_146_8, 2.551_215],
+        ),
+    ] {
+        cpu.signal_rows(&mut out, &input, activation)?;
+        assert_close(out.as_slice(), &expected, 1e-6);
+    }
+
+    let large = f32::MAX;
+    let rows = Shape::new(&[4, 2])?;
+    let vectors = cpu.upload_f32(rows, &[0., 0., 0., -0.25, 3., 4., large, -large])?;
+    let mut unit = cpu.allocate_f32(rows)?;
+    cpu.normalize_rows(&mut unit, &vectors, 0.5)?;
+    let h = std::f32::consts::FRAC_1_SQRT_2;
+    assert_close(unit.as_slice(), &[0., 0., 0., -0.5, 0.6, 0.8, h, -h], 1e-6);
+
+    let features = cpu.upload_f32(shape, &[1., 2., 3., large, large, large])?;
+    let scale = cpu.upload_f32(channels, &[-2., 1., 2.])?;
+    let shift = cpu.upload_f32(channels, &[2., 3., -4.])?;
+    let skip = cpu.upload_f32(shape, &[1., 2., 3., 4., 5., 6.])?;
+    let mut result = cpu.allocate_f32(shape)?;
+    let peak = cpu.peak_accounted_bytes();
+    cpu.modulate_rows(
+        &mut out,
+        &features,
+        RowModulation::Normalize {
+            shift: &shift,
+            scale: &scale,
+            epsilon: 1. / 3.,
+        },
+    )?;
+    assert_close(out.as_slice(), &[3., 3., -1., 2., 3., -4.], 1e-6);
+    cpu.modulate_rows(
+        &mut result,
+        &out,
+        RowModulation::Residual {
+            skip: &skip,
+            gate: &scale,
+        },
+    )?;
+    assert_close(result.as_slice(), &[-5., 5., 1., 0., 8., -2.], 1e-6);
+    assert_eq!(cpu.peak_accounted_bytes(), peak);
+    Ok(())
+}
+
+#[test]
+fn signal_rows_reject_before_writing() -> minifield_engine_api::Result<()> {
+    use minifield_engine_api::{DType, RowModulation, SignalActivation};
+
+    let mut cpu = CpuBackend::new(7, limits());
+    let shape = Shape::new(&[1, 3])?;
+    let channels = Shape::new(&[3])?;
+    let stale = cpu.allocate_f32(channels)?;
+    cpu.advance_generation()?;
+    let mut writer = cpu.begin_weight(shape, DType::F32)?;
+    let mut fence = cpu.append_weight(&mut writer, 0, WeightChunk::F32(&[1., -2., 3.]))?;
+    assert_eq!(fence.poll_step(), CompletionPoll::Ready(Ok(())));
+    let mut weight = cpu.finish_weight(writer)?;
+    let mut out = cpu.upload_f32(shape, &[9.; 3])?;
+    let empty = Shape::new(&[0, 3])?;
+    let mut dst = cpu.allocate_f32(empty)?;
+    let src = cpu.allocate_f32(empty)?;
+    assert!(cpu.normalize_rows(&mut dst, &src, 1.).is_err());
+    assert!(cpu.normalize_rows(&mut weight, &out, 1.).is_err());
+    assert!(
+        cpu.normalize_rows(&mut out, &weight, f32::INFINITY)
+            .is_err()
+    );
+    let wrong = cpu.allocate_f32(Shape::new(&[2])?)?;
+    let foreign = CpuBackend::new(7, limits()).allocate_f32(channels)?;
+    for alpha in [&stale, &wrong, &foreign, &weight] {
+        let activation = SignalActivation::Snake {
+            alpha,
+            epsilon: 0.5,
+        };
+        assert!(cpu.signal_rows(&mut out, &weight, activation).is_err());
+    }
+    let slope = SignalActivation::LeakyRelu {
+        negative_slope: f32::NAN,
+    };
+    assert!(cpu.signal_rows(&mut out, &weight, slope).is_err());
+    let mode = RowModulation::Residual {
+        skip: &weight,
+        gate: &stale,
+    };
+    assert!(cpu.modulate_rows(&mut out, &weight, mode).is_err());
+    assert_close(out.as_slice(), &[9.; 3], 0.);
+    cpu.signal_rows(&mut out, &weight, SignalActivation::Mish)?;
+    assert_close(weight.as_slice(), &[1., -2., 3.], 0.);
+    Ok(())
+}
+
+#[test]
 fn routed_rows() -> minifield_engine_api::Result<()> {
     use minifield_engine_api::{BankRef, IndexedRows, RouterSpec, Routes, RoutesMut};
 

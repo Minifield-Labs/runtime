@@ -125,6 +125,13 @@ kernels! {
     TemporalWindows = 98 => "temporal_windows",
     Relu = 99 => "relu",
     MeanPoolRows = 100 => "mean_pool_rows",
+    SignalLeakyRelu = 101 => "signal_leaky_relu",
+    SignalMish = 102 => "signal_mish",
+    SignalGeluTanh = 103 => "signal_gelu_tanh",
+    SignalSnake = 104 => "signal_snake",
+    NormalizeRows = 105 => "normalize_rows",
+    ModulateNormalizeRows = 106 => "modulate_normalize_rows",
+    ModulateResidualRows = 107 => "modulate_residual_rows",
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -134,6 +141,7 @@ pub(crate) fn library_source() -> String {
     let argmax = include_str!("shaders/argmax_warp.cu");
     let fused = include_str!("shaders/fused_ops.cu");
     let delta = include_str!("shaders/delta.cu");
+    let signal = include_str!("shaders/signal.cu");
     let gemv = include_str!("shaders/packed_gemv.cu");
     let routing = include_str!("shaders/routing.cu");
     let mma = include_str!("shaders/mma_gemm.cu");
@@ -153,6 +161,7 @@ pub(crate) fn library_source() -> String {
         argmax,
         fused,
         delta,
+        signal,
         gemv,
         routing,
         mma,

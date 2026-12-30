@@ -39,7 +39,7 @@ pub use error::{ExecutorError, Result};
 pub use greedy::{GreedyDecision, GreedyStep};
 pub use inference::{
     BankRef, DeltaStep, FilterStep, IndexedRows, InferenceOps, RangedWeightOps, Routes, RoutesMut,
-    TokenIds, WeightChunk,
+    RowModulation, SignalActivation, TokenIds, WeightChunk,
 };
 pub use kernel_cache::KernelCacheConfig;
 pub use kv::{

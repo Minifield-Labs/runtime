@@ -18,6 +18,7 @@ mod kv;
 mod normalization_rotary;
 mod packed;
 mod routing;
+mod signal;
 mod storage;
 
 pub use completion::{CpuCompletion, CpuFenceRetirement};

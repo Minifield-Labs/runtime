@@ -6,8 +6,8 @@ use minifield_engine_api::{
     Conv2dStride2Spec, DecodeAttentionOps, DecodeBatchOps, DecodeConvOps, DecodeDenseOps,
     DecodePackedOps, DeltaSpec, DeltaStep, ExecutorError, FenceRetirement, FilterStep,
     GatedShortConvSpec, GqaSpec, IndexedRows, InferenceOps, PackedHeadSpec, RectCopy2d,
-    ResourceReport, Result, RotarySpec, RouterSpec, Routes, RoutesMut, Shape, TemporalWindowSpec,
-    TokenId, TokenIds, VerificationStatus,
+    ResourceReport, Result, RotarySpec, RouterSpec, Routes, RoutesMut, RowModulation, Shape,
+    SignalActivation, TemporalWindowSpec, TokenId, TokenIds, VerificationStatus,
 };
 use std::rc::Rc;
 
@@ -491,6 +491,33 @@ impl InferenceOps for CpuBackend {
         width: u64,
     ) -> Result<()> {
         super::dense::mean_pool_rows(self, output, input, width)
+    }
+
+    fn signal_rows(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        activation: SignalActivation<'_, Self::Buffer>,
+    ) -> Result<()> {
+        super::signal::signal_rows(self, output, input, &activation)
+    }
+
+    fn normalize_rows(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        epsilon: f32,
+    ) -> Result<()> {
+        super::signal::normalize_rows(self, output, input, epsilon)
+    }
+
+    fn modulate_rows(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        mode: RowModulation<'_, Self::Buffer>,
+    ) -> Result<()> {
+        super::signal::modulate_rows(self, output, input, &mode)
     }
 
     fn gelu(&self, output: &mut Self::Buffer, input: &Self::Buffer) -> Result<()> {

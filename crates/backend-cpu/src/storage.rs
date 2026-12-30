@@ -207,7 +207,10 @@ impl CpuBackend {
             .with(OperationKind::Conv2dStride2)
             .with(OperationKind::TemporalWindows)
             .with(OperationKind::Relu)
-            .with(OperationKind::MeanPoolRows);
+            .with(OperationKind::MeanPoolRows)
+            .with(OperationKind::SignalRows)
+            .with(OperationKind::NormalizeRows)
+            .with(OperationKind::ModulateRows);
         let capabilities = BackendCapabilities {
             dtypes: DTypeSet::only(DType::F32).with(DType::U8),
             operations,

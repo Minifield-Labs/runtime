@@ -381,6 +381,14 @@ Request only the tile `[M,K*C]` needed for the next projection, with `M > 0` and
 
 `relu` replaces negative values with zero, preserving NaNs and positive infinity. `mean_pool_rows` maps `[R,H]` to `[floor(R/w),H]` for `1 <= w <= R`. For each column, sum each nonoverlapping group in row order in F32, then divide once by `w`. Discard an incomplete final group.
 
+### Signal rows
+
+CPU and native CUDA expose three separate `InferenceOps` capabilities. Each takes nonempty contiguous F32 `[T,C]` input and writes a distinct output of the same shape. Channel vectors are contiguous F32 `[C]`, shared across rows. All epsilons must be finite and positive. Unsupported backends return `Unsupported` without writing the output.
+
+- `signal_rows` applies one `SignalActivation` elementwise. `LeakyRelu` multiplies negative values by a finite nonnegative slope. `Mish` computes `x*tanh(softplus(x))`. `GeluTanh` computes `0.5*x*(1+tanh(sqrt(2/pi)*(x+0.044715*x³)))` without changing the exact-erf `gelu` operation. `Snake` uses the signed channel coefficient `a = alpha[c]` directly in `x + sin(a*x)²/(a + epsilon)`.
+- `normalize_rows` divides each row by `max(sqrt(sum(x²)), epsilon)`. This is an L2 norm, not an RMS average. Zero rows stay zero.
+- `modulate_rows` accepts two `RowModulation` modes. `Normalize` subtracts the row mean and divides by `sqrt(population_variance + epsilon)`, then multiplies by `1 + scale[c]` and adds `shift[c]`. `Residual` uses a full `[T,C]` skip input and returns `skip[t,c] + gate[c]*input[t,c]` without transforming the gate.
+
 ### Causal filtering and gated delta updates
 
 CPU and native CUDA expose two F32 operations with separate prior and next state. Start both states at zero. `causal_depthwise_silu` applies each channel's `W` taps oldest first, then SiLU. Keep the last `W-1` **raw** rows, including an empty `[0,C]` history for one tap.

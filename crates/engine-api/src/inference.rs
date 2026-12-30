@@ -148,6 +148,36 @@ pub struct Routes<'a, T> {
     pub fault: &'a mut T,
 }
 
+/// Elementwise activation for [`InferenceOps::signal_rows`].
+#[derive(Clone, Copy)]
+pub enum SignalActivation<'a, T> {
+    /// Multiply negative values by a finite, nonnegative slope.
+    LeakyRelu { negative_slope: f32 },
+    /// `x * tanh(softplus(x))` with numerically stable softplus.
+    Mish,
+    /// `0.5*x*(1 + tanh(sqrt(2/pi)*(x + 0.044715*x^3)))`, not exact-erf GELU.
+    GeluTanh,
+    /// `x + sin(alpha[c]*x)^2 / (alpha[c] + epsilon)` with signed F32 `[C]`
+    /// coefficients and finite positive epsilon.
+    Snake { alpha: &'a T, epsilon: f32 },
+}
+
+/// F32 operands for [`InferenceOps::modulate_rows`]. Broadcast each `[C]`
+/// vector across all rows of the `[T,C]` input.
+#[derive(Clone, Copy)]
+pub enum RowModulation<'a, T> {
+    /// Center each row and divide by `sqrt(population_variance + epsilon)`,
+    /// then multiply by `1 + scale[c]` and add `shift[c]`. Both vectors are
+    /// `[C]` and epsilon must be finite and positive.
+    Normalize {
+        shift: &'a T,
+        scale: &'a T,
+        epsilon: f32,
+    },
+    /// `skip[t,c] + gate[c] * input[t,c]` with `[T,C]` skip and `[C]` gate.
+    Residual { skip: &'a T, gate: &'a T },
+}
+
 /// Finite, backend-neutral inference operation contract.
 ///
 /// Implementors own buffer storage and expose pollable fence/readback completion types.
@@ -895,6 +925,44 @@ pub trait InferenceOps {
     ) -> Result<()> {
         let _ = (output, input, width);
         Err(ExecutorError::Unsupported("row mean pooling unavailable"))
+    }
+
+    /// Apply `activation` to nonempty contiguous F32 `[T,C]` input, writing
+    /// a separate output of the same shape. Defaults to `Unsupported`.
+    fn signal_rows(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        activation: SignalActivation<'_, Self::Buffer>,
+    ) -> Result<()> {
+        let _ = (output, input, activation);
+        Err(ExecutorError::Unsupported("signal activation unavailable"))
+    }
+
+    /// Divide each nonempty contiguous F32 `[T,C]` row by
+    /// `max(sqrt(sum(x²)), epsilon)` with finite positive epsilon. Write a
+    /// separate output of the same shape. Defaults to `Unsupported`.
+    fn normalize_rows(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        epsilon: f32,
+    ) -> Result<()> {
+        let _ = (output, input, epsilon);
+        Err(ExecutorError::Unsupported("L2 normalization unavailable"))
+    }
+
+    /// Apply channel modulation to nonempty contiguous F32 `[T,C]` input.
+    /// Output must match the input shape and not alias any operand.
+    /// Defaults to `Unsupported`.
+    fn modulate_rows(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        mode: RowModulation<'_, Self::Buffer>,
+    ) -> Result<()> {
+        let _ = (output, input, mode);
+        Err(ExecutorError::Unsupported("row modulation unavailable"))
     }
 
     /// 3x3 stride-2 padding-1 2D convolution in NCHW layout:

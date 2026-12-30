@@ -10,6 +10,7 @@
 
 mod attention_convolution;
 mod completion;
+mod delta;
 mod dense;
 mod dispatch;
 mod encoder;

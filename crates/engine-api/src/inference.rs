@@ -4,9 +4,9 @@ use std::rc::Rc;
 
 use crate::{
     AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, BitplaneHeadRef,
-    BitplaneLayout, Conv2dStride2Spec, ExecutorError, FenceRetirement, GatedShortConvSpec, GqaSpec,
-    GreedyDecision, GreedyStep, InferenceCompletion, PackedHeadSpec, RectCopy2d, ResourceReport,
-    Result, RotarySpec, Shape, TokenId,
+    BitplaneLayout, Conv2dStride2Spec, DeltaSpec, ExecutorError, FenceRetirement,
+    GatedShortConvSpec, GqaSpec, GreedyDecision, GreedyStep, InferenceCompletion, PackedHeadSpec,
+    RectCopy2d, ResourceReport, Result, RotarySpec, Shape, TokenId,
 };
 
 /// Row selector source for gather operations.
@@ -21,6 +21,30 @@ use crate::{
 pub enum TokenIds<'a, B: InferenceOps + ?Sized> {
     Host(&'a [u32]),
     Device(&'a B::Buffer),
+}
+
+/// F32 operands for [`InferenceOps::causal_depthwise_silu`]. Raw rows are `[N,C]`
+/// and oldest-to-current taps are `[C,W]`. Both histories are `[W-1,C]`, including
+/// empty `[0,C]` buffers for a single tap. Initialize the first history to zero.
+pub struct FilterStep<'a, T> {
+    pub raw: &'a T,
+    pub taps: &'a T,
+    pub prior: &'a T,
+    pub next: &'a mut T,
+}
+
+/// F32 operands for [`InferenceOps::gated_delta`]. Each filtered row packs queries
+/// and keys of shape `[A,K]` each followed by values `[B,V]`. Step and mix are
+/// `[N,B]`, log rate and step bias `[B]`, and both matrices `[B*K,V]` in head
+/// order. Initialize the first matrix to zero.
+pub struct DeltaStep<'a, T> {
+    pub filtered: &'a T,
+    pub step: &'a T,
+    pub mix: &'a T,
+    pub log_rate: &'a T,
+    pub step_bias: &'a T,
+    pub prior: &'a T,
+    pub next: &'a mut T,
 }
 
 /// Finite, backend-neutral inference operation contract.
@@ -539,6 +563,31 @@ pub trait InferenceOps {
     ) -> Result<()> {
         let _ = (out, input, positions, spec);
         Err(ExecutorError::Unsupported("prefix rotary is unsupported"))
+    }
+
+    /// Apply a causal per-channel filter then `SiLU` to nonempty rows, producing
+    /// `[N,C]`. Save the final `W-1` raw rows of prior followed by raw in next.
+    fn causal_depthwise_silu(
+        &self,
+        out: &mut Self::Buffer,
+        op: FilterStep<'_, Self::Buffer>,
+    ) -> Result<()> {
+        let _ = (out, op);
+        Err(ExecutorError::Unsupported("causal filter is unsupported"))
+    }
+
+    /// For each row in order, decay the matrix, predict with the L2-normalized
+    /// key, then add the key times the sigmoid-gated prediction error. Read
+    /// `[N,B*V]` with the normalized query scaled by `1/sqrt(K)` after correction.
+    /// Require nonempty input and save the final matrix separately from prior.
+    fn gated_delta(
+        &self,
+        out: &mut Self::Buffer,
+        op: DeltaStep<'_, Self::Buffer>,
+        spec: DeltaSpec,
+    ) -> Result<()> {
+        let _ = (out, op, spec);
+        Err(ExecutorError::Unsupported("gated delta is unsupported"))
     }
 
     /// Append packed K/V rows to the supplied caches and calculate causal GQA output.

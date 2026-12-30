@@ -174,6 +174,8 @@ impl CpuBackend {
             .with(OperationKind::CrossAttention)
             .with(OperationKind::CenteredGluConvolution)
             .with(OperationKind::GatedShortConvolution)
+            .with(OperationKind::CausalDepthwiseSilu)
+            .with(OperationKind::GatedDelta)
             .with(OperationKind::SwiGlu)
             .with(OperationKind::PackedGatherRows)
             .with(OperationKind::PackedLinear)

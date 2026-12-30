@@ -41,6 +41,10 @@ For signed INT8 vocabulary heads, also run `cargo +1.89.0 test --locked -p minif
 
 Run `cargo +1.89.0 test --locked -p minifield-backend-cpu --lib prefix_rotary` and, on Linux with CUDA, `MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-backend-cuda --test parity prefix_rotary -- --ignored --test-threads=1`. Require nonzero case counts, finite rotated pairs at distinct nonzero positions, bit-identical tails in every head and actual CUDA prefix dispatch. Compare the [two pairing rules](architecture.md#rotary-operations) at a partial width, where they differ.
 
+## Causal filter and delta checks
+
+Run `cargo +1.89.0 test --locked -p minifield-backend-cpu --lib causal_delta` and, on Linux with CUDA, `MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-backend-cuda --test parity causal_delta -- --ignored --test-threads=1`. Require nonzero case counts and native dispatch for both [operations](architecture.md#causal-filtering-and-gated-delta-updates). Compare every row, the raw history and the final matrix for an uninterrupted run and a split ending in a one-row append.
+
 ## Complete encoder and decoder check
 
 For a conditioned bundle, freeze the valid mel rows and numeric prompt from an

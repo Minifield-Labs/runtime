@@ -1,5 +1,6 @@
 //! Checked finite CUDA operations.
 
+mod delta;
 mod greedy;
 mod int8;
 
@@ -10,9 +11,10 @@ use crate::{
 use minifield_engine_api::{
     AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, BitplaneHeadRef,
     BitplaneLayout, Conv2dStride2Spec, DType, DecodeAttentionOps, DecodeBatchOps, DecodeConvOps,
-    DecodeDenseOps, DecodePackedOps, ExecutorError, FenceRetirement, GatedShortConvSpec, GqaSpec,
-    GreedyDecision, GreedyStep, InferenceOps, PackedHeadSpec, RectCopy2d, ResourceReport, Result,
-    RotarySpec, Shape, TokenId, TokenIds, VerificationStatus,
+    DecodeDenseOps, DecodePackedOps, DeltaSpec, DeltaStep, ExecutorError, FenceRetirement,
+    FilterStep, GatedShortConvSpec, GqaSpec, GreedyDecision, GreedyStep, InferenceOps,
+    PackedHeadSpec, RectCopy2d, ResourceReport, Result, RotarySpec, Shape, TokenId, TokenIds,
+    VerificationStatus,
 };
 use std::rc::Rc;
 
@@ -2061,6 +2063,23 @@ impl InferenceOps for CudaBackend {
             spec,
             RowPolicy::Ordinary,
         )
+    }
+
+    fn causal_depthwise_silu(
+        &self,
+        output: &mut CudaBuffer,
+        op: FilterStep<'_, CudaBuffer>,
+    ) -> Result<()> {
+        self.dispatch_causal_filter(output, op)
+    }
+
+    fn gated_delta(
+        &self,
+        output: &mut CudaBuffer,
+        op: DeltaStep<'_, CudaBuffer>,
+        spec: DeltaSpec,
+    ) -> Result<()> {
+        self.dispatch_gated_delta(output, op, spec)
     }
 
     fn gated_short_convolution(

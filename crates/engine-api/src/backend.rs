@@ -107,6 +107,8 @@ pub enum OperationKind {
     CrossAttention,
     CenteredGluConvolution,
     PrefixRotary,
+    CausalDepthwiseSilu,
+    GatedDelta,
 }
 
 impl OperationKind {
@@ -284,6 +286,81 @@ impl PackedHeadSpec {
             ));
         }
         shape.dim(0)
+    }
+}
+
+/// Packed query/key and value geometry for a causal filter and delta update.
+/// Each key serves a contiguous group of value heads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DeltaSpec {
+    key: PackedHeadSpec,
+    value: PackedHeadSpec,
+    taps: u32,
+    epsilon_bits: u32,
+    channels: u64,
+}
+
+impl DeltaSpec {
+    pub fn new(
+        key: PackedHeadSpec,
+        value: PackedHeadSpec,
+        taps: u32,
+        l2_epsilon: f32,
+    ) -> Result<Self> {
+        if !value.heads().is_multiple_of(key.heads()) {
+            return Err(ExecutorError::InvalidShape(
+                "value heads must be a multiple of key heads",
+            ));
+        }
+        if taps == 0 || !l2_epsilon.is_finite() || l2_epsilon <= 0.0 {
+            return Err(ExecutorError::InvalidArgument(
+                "delta taps and L2 epsilon must be finite and positive",
+            ));
+        }
+        let values = value.packed_width()?;
+        let channels = key
+            .packed_width()?
+            .checked_mul(2)
+            .and_then(|width| width.checked_add(values))
+            .ok_or(ExecutorError::Overflow("delta channel count"))?;
+        for (width, rows) in [(channels, taps), (values, key.head_dim())] {
+            width
+                .checked_mul(u64::from(rows))
+                .and_then(|n| n.checked_mul(DType::F32.byte_width()))
+                .ok_or(ExecutorError::Overflow("delta filter or matrix extent"))?;
+        }
+        Ok(Self {
+            key,
+            value,
+            taps,
+            epsilon_bits: l2_epsilon.to_bits(),
+            channels,
+        })
+    }
+
+    #[must_use]
+    pub const fn key(self) -> PackedHeadSpec {
+        self.key
+    }
+
+    #[must_use]
+    pub const fn value(self) -> PackedHeadSpec {
+        self.value
+    }
+
+    #[must_use]
+    pub const fn taps(self) -> u32 {
+        self.taps
+    }
+
+    #[must_use]
+    pub const fn l2_epsilon(self) -> f32 {
+        f32::from_bits(self.epsilon_bits)
+    }
+
+    #[must_use]
+    pub const fn channels(self) -> u64 {
+        self.channels
     }
 }
 

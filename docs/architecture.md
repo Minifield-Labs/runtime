@@ -257,6 +257,12 @@ Specialized plaintext, browser and evaluation hosts can instead use idle executo
 
 For head width `D` and even active width `R`, `split_half_rotary` and fused `qk_norm_rope` rotate pairs `(i, i + D/2)` for `i < R/2` with frequency denominator `D`. The separate `prefix_rotary` operation on CPU and native CUDA pairs `(i, i + R/2)` and copies `[R,D)` bit for bit. Each row supplies one absolute position for all its heads. Convert the position to F32 and multiply by the F32 reciprocal of `theta^(2*i/R)` before taking sine and cosine. A partial width alone doesn't select this operation.
 
+### Causal filtering and gated delta updates
+
+CPU and native CUDA expose two F32 operations with separate prior and next state. Start both states at zero. `causal_depthwise_silu` applies each channel's `W` taps oldest first, then SiLU. Keep the last `W-1` **raw** rows, including an empty `[0,C]` history for one tap.
+
+`gated_delta` consumes rows packed as query `[A,K]`, key `[A,K]` and value `[B,V]`. Each query/key pair serves `B/A` consecutive value heads. Divide each query and key by `sqrt(sum(x²) + epsilon)` and divide the query again by `sqrt(K)`. Each value head carries a `[K,V]` matrix. Multiply it by `exp(-exp(log_rate) * softplus(step + step_bias))`, predict the value with the key, then add the outer product of the key and `sigmoid(mix) * (value - prediction)`. Read with the query **after** this correction. Pass only the final matrix and raw history to the next chunk.
+
 ### Attention and cache storage
 
 Dense CUDA attention uses online softmax for head widths of one through five warp strides and up to eight query heads per key/value head. The warp keeps the running sum and output in registers without a score matrix. Long causal rows can use split-K with bounded partials. Eager dispatch and graph topology share the same shape check.

@@ -394,6 +394,136 @@ fn assert_close(got: &[f32], want: &[f32], tol: f32) {
     }
 }
 
+fn check_causal_filter() -> minifield_engine_api::Result<()> {
+    use minifield_engine_api::FilterStep;
+
+    let mut cpu = CpuBackend::new(7, limits());
+    let taps = cpu.upload_f32(Shape::new(&[2, 3])?, &[1., 2., -1., -1., 1., 2.])?;
+    let history = Shape::new(&[2, 2])?;
+    let initial = cpu.upload_f32(history, &[1., 0., 2., 1.])?;
+    let mut filter = |raw: &[f32], prior: &super::CpuBuffer| {
+        let shape = Shape::new(&[raw.len() as u64 / 2, 2])?;
+        let raw = cpu.upload_f32(shape, raw)?;
+        let mut out = cpu.allocate_f32(shape)?;
+        let mut next = cpu.allocate_f32(history)?;
+        cpu.causal_depthwise_silu(
+            &mut out,
+            FilterStep {
+                raw: &raw,
+                taps: &taps,
+                prior,
+                next: &mut next,
+            },
+        )?;
+        Ok::<_, ExecutorError>((out, next))
+    };
+    let raw = [3., 1., 4., 2., 5., 3.];
+    let (all, tail) = filter(&raw, &initial)?;
+    let (first, middle) = filter(&raw[..4], &initial)?;
+    let (last, suffix) = filter(&raw[4..], &middle)?;
+    let sums = [2_f32, 3., 4., 4., 6., 7.];
+    assert_close(all.as_slice(), &sums.map(|x| x / (1. + (-x).exp())), 1e-6);
+    assert_eq!(first.as_slice(), &all.as_slice()[..4]);
+    assert_eq!(last.as_slice(), &all.as_slice()[4..]);
+    assert_eq!(tail.as_slice(), &raw[2..]);
+    assert_eq!(suffix.as_slice(), tail.as_slice());
+
+    let empty = Shape::new(&[0, 2])?;
+    let single = cpu.upload_f32(Shape::new(&[2, 1])?, &[1., -90.])?;
+    let mut out = cpu.allocate_f32(history)?;
+    let mut next = cpu.allocate_f32(empty)?;
+    let prior = cpu.allocate_f32(empty)?;
+    let mut one_tap = |out: &mut super::CpuBuffer, prior: &super::CpuBuffer| {
+        cpu.causal_depthwise_silu(
+            out,
+            FilterStep {
+                raw: &initial,
+                taps: &single,
+                prior,
+                next: &mut next,
+            },
+        )
+    };
+    let mut other = CpuBackend::new(7, limits());
+    assert_eq!(
+        one_tap(&mut out, &other.allocate_f32(empty)?),
+        Err(ExecutorError::WrongBackend)
+    );
+    assert_eq!(out.as_slice(), &[0.; 4]);
+    one_tap(&mut out, &prior)?;
+    assert_close(&out.as_slice()[..3], &[0.731_058_6, 0., 1.761_594], 1e-6);
+    assert!((out.as_slice()[3] * 1e38 + 7.374_611).abs() < 1e-5);
+    Ok(())
+}
+
+#[test]
+fn causal_delta_matches_scalar_steps_and_continuation() -> minifield_engine_api::Result<()> {
+    use minifield_engine_api::{DeltaSpec, DeltaStep};
+
+    check_causal_filter()?;
+    let mut cpu = CpuBackend::new(7, limits());
+    let spec = DeltaSpec::new(
+        PackedHeadSpec::new(1, 2)?,
+        PackedHeadSpec::new(2, 1)?,
+        3,
+        1.,
+    )?;
+    let matrix = Shape::new(&[4, 1])?;
+    let start = cpu.upload_f32(matrix, &[4., 2., 8., -4.])?;
+    let zero = cpu.allocate_f32(matrix)?;
+    let rates = cpu.upload_f32(Shape::new(&[2])?, &[0., std::f32::consts::LN_2])?;
+    let bias = cpu.upload_f32(Shape::new(&[2])?, &[1., -1.])?;
+    let root = std::f32::consts::SQRT_2;
+    let rows = [
+        [1., 0., 1., 0., root, 0.],
+        [0., 0., 0., 0., 2., 3.],
+        [0., 1., 0., 1., -root, root],
+        [1., 0., 1., 0., 1e38, 0.],
+    ];
+    let gates = [[0., 0.], [0., 0.], [0., 3_f32.ln()], [-90., 0.]];
+    let mut advance = |range: std::ops::Range<usize>, prior: &super::CpuBuffer| {
+        let n = range.len() as u64;
+        let shape = Shape::new(&[n, 2])?;
+        let filtered = cpu.upload_f32(Shape::new(&[n, 6])?, rows[range.clone()].as_flattened())?;
+        let step = cpu.upload_f32(shape, [[-1., 1.]; 4][range.clone()].as_flattened())?;
+        let mix = cpu.upload_f32(shape, gates[range].as_flattened())?;
+        let mut out = cpu.allocate_f32(shape)?;
+        let mut next = cpu.allocate_f32(matrix)?;
+        cpu.gated_delta(
+            &mut out,
+            DeltaStep {
+                filtered: &filtered,
+                step: &step,
+                mix: &mix,
+                log_rate: &rates,
+                step_bias: &bias,
+                prior,
+                next: &mut next,
+            },
+            spec,
+        )?;
+        Ok::<_, ExecutorError>((out, next))
+    };
+    // Decay is 1/2 and 1/4. On the selected axis q = 1/2 and k² = 1/2.
+    let (all, end) = advance(0..3, &start)?;
+    let (first, middle) = advance(0..2, &start)?;
+    let (last, suffix) = advance(2..3, &middle)?;
+    assert_close(middle.as_slice(), &[1., 0.5, 0.375, -0.25], 1e-6);
+    assert_close(end.as_slice(), &[0.5, -0.3125, 0.09375, 0.710_937_5], 1e-6);
+    assert_close(
+        all.as_slice(),
+        &[1., 0.75, 0., 0., -0.15625, 0.355_468_75],
+        1e-6,
+    );
+    assert_eq!(first.as_slice(), &all.as_slice()[..4]);
+    assert_eq!(last.as_slice(), &all.as_slice()[4..]);
+    assert_eq!(suffix.as_slice(), end.as_slice());
+    // The tiny but representable gate still contributes to a large value.
+    let (extreme, _) = advance(3..4, &zero)?;
+    assert_close(extreme.as_slice(), &[0.081_940_13 / (2. * root), 0.], 1e-6);
+    Ok(())
+}
+
 #[test]
 fn prefix_rotary_uses_only_the_active_width() {
     let mut backend = CpuBackend::new(13, limits());

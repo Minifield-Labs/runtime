@@ -29,7 +29,7 @@ pub use assets::{
     validate_asset_manifest,
 };
 pub use backend::{
-    BackendCapabilities, BackendIdentity, BackendKind, BackendLease, Conv2dStride2Spec,
+    BackendCapabilities, BackendIdentity, BackendKind, BackendLease, Conv2dStride2Spec, DeltaSpec,
     GatedShortConvSpec, GqaSpec, OperationKind, OperationSet, PackedHeadSpec, PrecisionPolicy,
     RectCopy2d, RotarySpec,
 };
@@ -37,7 +37,7 @@ pub use bitplane::{BitplaneHeadRef, BitplaneLayout, BitplaneScale, BitplaneSpec}
 pub use encoder::{EncoderOps, EncoderSegments};
 pub use error::{ExecutorError, Result};
 pub use greedy::{GreedyDecision, GreedyStep};
-pub use inference::{InferenceOps, TokenIds};
+pub use inference::{DeltaStep, FilterStep, InferenceOps, TokenIds};
 pub use kernel_cache::KernelCacheConfig;
 pub use kv::{
     KV_GROUP_SIZE, KV_PAGE_ROWS, KvBacking, KvLayout, KvOffsets, KvOps, KvOptions, KvPrecision,

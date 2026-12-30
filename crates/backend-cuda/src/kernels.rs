@@ -95,11 +95,14 @@ pub(crate) enum Kernel {
     PackedPairGemvK4B3 = 88,
     PackedPairGemvK4B4 = 89,
     PrefixRotary = 90,
+    CausalDepthwiseSilu = 91,
+    CausalFilterHistory = 92,
+    GatedDelta = 93,
 }
 
 impl Kernel {
     #[cfg(any(target_os = "linux", test))]
-    pub(crate) const ALL: [Self; 91] = [
+    pub(crate) const ALL: [Self; 94] = [
         Self::Elementwise,
         Self::RectCopy,
         Self::Gather,
@@ -191,6 +194,9 @@ impl Kernel {
         Self::PackedPairGemvK4B3,
         Self::PackedPairGemvK4B4,
         Self::PrefixRotary,
+        Self::CausalDepthwiseSilu,
+        Self::CausalFilterHistory,
+        Self::GatedDelta,
     ];
 
     pub(crate) const fn name(self) -> &'static str {
@@ -286,6 +292,9 @@ impl Kernel {
             Self::PackedPairGemvK4B3 => "packed_pair_gemv_k4_b3",
             Self::PackedPairGemvK4B4 => "packed_pair_gemv_k4_b4",
             Self::PrefixRotary => "prefix_rotary",
+            Self::CausalDepthwiseSilu => "causal_depthwise_silu",
+            Self::CausalFilterHistory => "causal_filter_history",
+            Self::GatedDelta => "gated_delta",
         }
     }
 }
@@ -296,6 +305,7 @@ pub(crate) fn library_source() -> String {
     let flash = include_str!("shaders/attention_flash.cu");
     let argmax = include_str!("shaders/argmax_warp.cu");
     let fused = include_str!("shaders/fused_ops.cu");
+    let delta = include_str!("shaders/delta.cu");
     let gemv = include_str!("shaders/packed_gemv.cu");
     let mma = include_str!("shaders/mma_gemm.cu");
     let kv = include_str!("shaders/kv.cu");
@@ -313,6 +323,7 @@ pub(crate) fn library_source() -> String {
         flash,
         argmax,
         fused,
+        delta,
         gemv,
         mma,
         int8,

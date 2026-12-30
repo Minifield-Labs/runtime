@@ -3,9 +3,10 @@
 use super::{CpuBackend, CpuBuffer, CpuCompletion, CpuFenceRetirement};
 use minifield_engine_api::{
     AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, Conv2dStride2Spec,
-    DecodeAttentionOps, DecodeBatchOps, DecodeConvOps, DecodeDenseOps, DecodePackedOps,
-    ExecutorError, FenceRetirement, GatedShortConvSpec, GqaSpec, InferenceOps, PackedHeadSpec,
-    RectCopy2d, ResourceReport, Result, RotarySpec, Shape, TokenId, TokenIds, VerificationStatus,
+    DecodeAttentionOps, DecodeBatchOps, DecodeConvOps, DecodeDenseOps, DecodePackedOps, DeltaSpec,
+    DeltaStep, ExecutorError, FenceRetirement, FilterStep, GatedShortConvSpec, GqaSpec,
+    InferenceOps, PackedHeadSpec, RectCopy2d, ResourceReport, Result, RotarySpec, Shape, TokenId,
+    TokenIds, VerificationStatus,
 };
 use std::rc::Rc;
 
@@ -255,6 +256,23 @@ impl InferenceOps for CpuBackend {
         spec: RotarySpec,
     ) -> Result<()> {
         CpuBackend::prefix_rotary(self, out, input, positions, spec)
+    }
+
+    fn causal_depthwise_silu(
+        &self,
+        out: &mut Self::Buffer,
+        op: FilterStep<'_, Self::Buffer>,
+    ) -> Result<()> {
+        super::delta::filter(self, out, op)
+    }
+
+    fn gated_delta(
+        &self,
+        out: &mut Self::Buffer,
+        op: DeltaStep<'_, Self::Buffer>,
+        spec: DeltaSpec,
+    ) -> Result<()> {
+        super::delta::update(self, out, op, spec)
     }
 
     fn causal_gqa(

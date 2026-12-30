@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use super::bitplane::{HeadRequest, Pair, Preparation};
 use super::{
     LoadedTensor, LoaderError, LoaderLimits, LoaderPoll, LoaderResourceReport, LoaderStage,
-    StorageDType, TypedWeights, WeightLayout, WeightPlan, publication::Publication,
+    StorageDType, TypedWeights, UploadAbort, WeightLayout, WeightPlan, publication::Publication,
     upload_error_stage,
 };
 use crate::WeightFormat;
@@ -640,12 +640,13 @@ impl Part {
     }
 }
 
-enum LoadPhase<Read> {
+enum LoadPhase<Read, Buffer> {
     NeedPrefix,
     NeedHeader(u64),
     NeedTensor,
     Reading { part: Part, read: Read },
     Staging,
+    Aborting(UploadAbort<Buffer>),
     Publishing([u8; 32]),
     Terminal,
 }
@@ -729,7 +730,7 @@ enum SafeHead {
 pub struct WeightLoadTask<Read, Fence, Buffer> {
     request: LoadSpec,
     identity: AssetIdentity,
-    phase: LoadPhase<Read>,
+    phase: LoadPhase<Read, Buffer>,
     parsed: Option<ParsedAsset>,
     checked_header: Option<CheckedHeader>,
     sequence_inventory: bool,
@@ -923,13 +924,17 @@ where
         P: AssetProvider<Read = Read>,
         Backend: InferenceOps<Buffer = Buffer, Fence = Fence>,
     {
-        let result = match self.phase {
+        let result = match &mut self.phase {
+            LoadPhase::Aborting(abort) => match abort.poll() {
+                None => LoaderPoll::Pending,
+                Some(error) => self.publication.fail(error),
+            },
             LoadPhase::Publishing(digest) => match self.publication.poll_step(
                 backend,
                 self.request.expected_config_sha256,
-                digest,
+                *digest,
             ) {
-                LoaderPoll::Ready(Ok(_)) if matches!(self.identity, AssetIdentity::Expected(expected) if digest != expected) => {
+                LoaderPoll::Ready(Ok(_)) if matches!(self.identity, AssetIdentity::Expected(expected) if *digest != expected) => {
                     LoaderPoll::Ready(Err(LoaderError {
                         stage: LoaderStage::Identity,
                         cause: ExecutorError::InvalidArgument("asset content digest mismatch"),
@@ -954,7 +959,20 @@ where
                     .and_then(|()| self.step_inner(provider, backend));
                 match step {
                     Ok(()) => LoaderPoll::Pending,
-                    Err(error) => self.publication.fail(error),
+                    Err(error) => {
+                        if let Some(staged) = self.staged.take() {
+                            // The upload owns any submitted copies. Discard the failed
+                            // read and host pieces, but keep charging the stream provider.
+                            self.phase =
+                                LoadPhase::Aborting(UploadAbort::new(staged.upload, error));
+                            self.head = None;
+                            self.report.retained_source_bytes = self.provider_retained;
+                            self.report.decoded_f32_bytes = 0;
+                            self.report.pending_requested_bytes = 0;
+                            return LoaderPoll::Pending;
+                        }
+                        self.publication.fail(error)
+                    }
                 }
             }
         };
@@ -1063,8 +1081,8 @@ where
                 }
             }
             LoadPhase::Staging => self.stage_pending_piece()?,
-            LoadPhase::Publishing(_) | LoadPhase::Terminal => {
-                unreachable!("publication is polled separately")
+            LoadPhase::Aborting(_) | LoadPhase::Publishing(_) | LoadPhase::Terminal => {
+                unreachable!("upload abort and publication are polled separately")
             }
         }
         Ok(())

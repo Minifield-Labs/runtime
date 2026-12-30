@@ -16,7 +16,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::bitplane::{HeadRequest, Pair, Preparation};
-use super::{LoadedTensor, publication::Publication, safetensors::f16_to_f32, upload_error_stage};
+use super::{
+    LoadedTensor, UploadAbort, publication::Publication, safetensors::f16_to_f32,
+    upload_error_stage,
+};
 use crate::{
     LayerKind, LoaderError, LoaderLimits, LoaderPoll, LoaderStage, ModelWeightPlan, NormStyle,
     NumericalMode, SequenceModelConfig, SequenceStorageDType, StorageDType, TypedWeights,
@@ -736,11 +739,8 @@ impl<B: InferenceOps> Source<B> {
         &mut self,
         publication: &mut Publication<B::Fence, B::Buffer>,
     ) -> std::result::Result<(), LoaderError> {
-        let Some(mut pending) = self.pending_upload.take() else {
-            return Err(upload_error(ExecutorError::BackendFailure(
-                "GGUF pending upload missing",
-            )));
-        };
+        let missing = || upload_error(ExecutorError::BackendFailure("GGUF pending upload missing"));
+        let pending = self.pending_upload.as_mut().ok_or_else(missing)?;
         let map_error: fn(ExecutorError) -> LoaderError =
             if matches!(&pending.values, StagedValues::Dense16(_)) {
                 native_upload_error
@@ -749,13 +749,12 @@ impl<B: InferenceOps> Source<B> {
             };
         if pending.offset == pending.values.len() {
             match pending.upload.finish() {
-                CompletionPoll::Pending => {
-                    self.pending_upload = Some(pending);
-                    return Ok(());
-                }
+                CompletionPoll::Pending => return Ok(()),
                 CompletionPoll::Ready(Err(cause)) => return Err(map_error(cause)),
                 CompletionPoll::Ready(Ok(buffer)) => {
-                    pending
+                    self.pending_upload
+                        .take()
+                        .ok_or_else(missing)?
                         .target
                         .stage::<B>(buffer, publication)
                         .map_err(upload_error)?;
@@ -772,17 +771,13 @@ impl<B: InferenceOps> Source<B> {
                 upload_error(ExecutorError::BackendFailure("GGUF staged piece missing"))
             })?;
         match pending.upload.stage(piece) {
-            CompletionPoll::Pending => {
-                self.pending_upload = Some(pending);
-                Ok(())
-            }
+            CompletionPoll::Pending => Ok(()),
             CompletionPoll::Ready(Ok(())) => {
                 pending.offset = offset.checked_add(take).ok_or_else(|| {
                     upload_error(ExecutorError::Overflow(
                         "GGUF staged offset overflows usize",
                     ))
                 })?;
-                self.pending_upload = Some(pending);
                 Ok(())
             }
             CompletionPoll::Ready(Err(cause)) => Err(map_error(cause)),
@@ -880,6 +875,7 @@ impl<B: InferenceOps> Source<B> {
 pub struct GgufLoadTask<B: InferenceOps> {
     publication: Publication<B::Fence, B::Buffer>,
     source: Option<Source<B>>,
+    abort: Option<UploadAbort<B::Buffer>>,
     config_hash: [u8; 32],
     asset_hash: [u8; 32],
 }
@@ -1032,6 +1028,7 @@ impl<B: InferenceOps> GgufLoadTask<B> {
                 digest,
                 hashed: [hashed, 0],
             }),
+            abort: None,
             config_hash,
             asset_hash: [0; 32],
         })
@@ -1048,6 +1045,7 @@ impl<B: InferenceOps> GgufLoadTask<B> {
 
     pub fn cancel(&mut self) -> std::result::Result<(), LoaderError> {
         self.source = None;
+        self.abort = None;
         self.publication.cancel()
     }
 
@@ -1064,14 +1062,26 @@ impl<B: InferenceOps> GgufLoadTask<B> {
             match step {
                 Ok(false) => return LoaderPoll::Pending,
                 Err(error) => {
+                    let pending = source.pending_upload.take();
                     self.source = None;
-                    return self.publication.fail(error);
+                    let Some(pending) = pending else {
+                        return self.publication.fail(error);
+                    };
+                    self.abort = Some(UploadAbort::new(pending.upload, error));
                 }
                 Ok(true) => {
                     self.asset_hash = std::mem::take(&mut source.digest).finalize().into();
                     self.source = None;
                 }
             }
+        }
+        // Drain the original transaction, not the backend supplied on a later poll.
+        if let Some(abort) = &mut self.abort {
+            let Some(error) = abort.poll() else {
+                return LoaderPoll::Pending;
+            };
+            self.abort = None;
+            return self.publication.fail(error);
         }
         self.publication
             .poll_step(backend, self.config_hash, self.asset_hash)

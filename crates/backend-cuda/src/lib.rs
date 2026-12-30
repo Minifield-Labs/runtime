@@ -394,8 +394,12 @@ impl Device {
             #[cfg(all(test, target_os = "linux"))]
             match self.graphs.fault.get() {
                 graph::Fault::HoldEvent => return None,
-                graph::Fault::Query => {
-                    self.graphs.fault.set(graph::Fault::None);
+                fault @ (graph::Fault::Query | graph::Fault::QueryThenHoldEvent) => {
+                    self.graphs.fault.set(if fault == graph::Fault::Query {
+                        graph::Fault::None
+                    } else {
+                        graph::Fault::HoldEvent
+                    });
                     return Some(Err(ExecutorError::BackendFailure(
                         "injected CUDA query failure",
                     )));

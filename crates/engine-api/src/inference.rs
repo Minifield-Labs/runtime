@@ -88,13 +88,28 @@ impl WeightPiece<'_> {
 /// the destination F16 or BF16 dtype. `Pending` requires retrying the same
 /// piece and forbids supplying new bytes first. A stage advances only on
 /// `Ready(Ok(()))`. `finish` returns the buffer only after every byte was
-/// staged and all staged copies completed without error. After a stage or
-/// finish error the task is terminal and clients drop it. Calling stage or
-/// finish after consumption reports `CompletionConsumed`. Abandonment keeps
-/// charges and storage until submission retirement.
+/// staged and all staged copies completed without error. A stage or finish
+/// error, successful finish, or abort permanently ends staging and publication:
+/// further calls to stage or finish report `CompletionConsumed`. Dropping the
+/// handle abandons work without waiting; the backend retains any storage and
+/// charges still needed by submitted work.
 pub trait WeightUpload<Buffer> {
     fn stage(&mut self, piece: WeightPiece<'_>) -> CompletionPoll<()>;
     fn finish(&mut self) -> CompletionPoll<Buffer>;
+
+    /// Prevent publication and cooperatively observe retirement of this upload's copies.
+    ///
+    /// May be called on an active upload or after a terminal stage or finish
+    /// error. Yields `Pending` until every submission has retired or failed.
+    /// The first terminal result reports the first device error encountered
+    /// while observing retirement, even if a later boundary proved storage was safe
+    /// to release. The backend retains any unconfirmed storage and charges.
+    /// Returns `Ready(Ok(()))` if no such error occurred, including when there
+    /// was no transfer to retire. After the error is reported, subsequent
+    /// polls may return `Ready(Ok(()))` once retirement is confirmed. Aborting
+    /// does not report unrelated stage or finish errors or affect a buffer
+    /// already returned by `finish`.
+    fn poll_abort(&mut self) -> CompletionPoll<()>;
 }
 /// Row selector source for gather operations.
 ///

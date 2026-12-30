@@ -394,6 +394,95 @@ fn assert_close(got: &[f32], want: &[f32], tol: f32) {
     }
 }
 
+#[test]
+fn routed_rows() -> minifield_engine_api::Result<()> {
+    use minifield_engine_api::{BankRef, IndexedRows, RouterSpec, Routes, RoutesMut};
+
+    let mut cpu = CpuBackend::new(7, limits());
+    let spec = RouterSpec::new(3, 2, 1)?;
+    let mut logits = cpu.upload_f32(
+        Shape::new(&[2, 3])?,
+        &[-0., 0., 2_f32.ln(), -f32::MAX, f32::MAX, f32::MAX],
+    )?;
+    let pair = Shape::new(&[2, 2])?;
+    let mut ids = cpu.allocate_f32(pair)?;
+    let mut probs = cpu.allocate_f32(pair)?;
+    let mut fault = cpu.allocate_f32(Shape::new(&[1])?)?;
+    let x = cpu.upload_f32(pair, &[1., 2., 3., 4.])?;
+    let up = cpu.upload_f32(Shape::new(&[3, 2])?, &[1., 0., 0., 1., 1., 1.])?;
+    let down = cpu.upload_f32(Shape::new(&[6, 1])?, &[1., 2., 3., 4., 5., 6.])?;
+    let mut hidden = cpu.allocate_f32(Shape::new(&[4, 1])?)?;
+    let mut values = cpu.allocate_f32(Shape::new(&[4, 2])?)?;
+    let mut out = cpu.allocate_f32(pair)?;
+    let select = |ids: &mut _, probs: &mut _, fault: &mut _, logits: &_| {
+        cpu.softmax_topk(RoutesMut { ids, probs, fault }, logits, spec)
+    };
+    let expand = |hidden: &mut _, ids: &_, fault: &mut _| {
+        cpu.indexed_linear(
+            hidden,
+            &x,
+            Routes { ids, fault },
+            BankRef::Dense(&up),
+            IndexedRows::Broadcast,
+            spec,
+        )
+    };
+    select(&mut ids, &mut probs, &mut fault, &logits)?;
+    assert_close(ids.as_slice(), &[0., 2., 1., 2.], 0.);
+    assert_close(probs.as_slice(), &[1. / 3., 2. / 3., 0.5, 0.5], 1e-6);
+    expand(&mut hidden, &ids, &mut fault)?;
+    assert_close(hidden.as_slice(), &[1., 3., 4., 7.], 0.);
+    cpu.indexed_linear(
+        &mut values,
+        &hidden,
+        Routes {
+            ids: &ids,
+            fault: &mut fault,
+        },
+        BankRef::Dense(&down),
+        IndexedRows::PerRoute,
+        spec,
+    )?;
+    cpu.weighted_rows(&mut out, &values, &probs, &mut fault)?;
+    assert_close(out.as_slice(), &[31. / 3., 38. / 3., 23.5, 29.], 2e-6);
+    assert_close(fault.as_slice(), &[0.], 0.);
+
+    ids.values[0] = 1.5;
+    expand(&mut hidden, &ids, &mut fault)?;
+    assert!(hidden.as_slice()[0].is_nan());
+    assert_close(fault.as_slice(), &[1.], 0.);
+    logits.values[0] = f32::INFINITY;
+    select(&mut ids, &mut probs, &mut fault, &logits)?;
+    assert!(ids.as_slice()[0].is_nan());
+    logits.values[0] = 0.;
+    select(&mut ids, &mut probs, &mut fault, &logits)?;
+    assert_close(ids.as_slice(), &[0., 2., 1., 2.], 0.);
+    assert_close(fault.as_slice(), &[1.], 0.);
+
+    // The small terms change the denominator enough to tie the first
+    // three probabilities. Serial summation would instead choose ID 1.
+    let mut cutoff = [-16.; 15];
+    cutoff[..3].copy_from_slice(&[-f32::EPSILON / 2., 0., 0.]);
+    let logits = cpu.upload_f32(Shape::new(&[1, 15])?, &cutoff)?;
+    let single = Shape::new(&[1, 1])?;
+    let mut ids = cpu.allocate_f32(single)?;
+    let mut probs = cpu.allocate_f32(single)?;
+    let mut fault = cpu.allocate_f32(Shape::new(&[1])?)?;
+    cpu.softmax_topk(
+        RoutesMut {
+            ids: &mut ids,
+            probs: &mut probs,
+            fault: &mut fault,
+        },
+        &logits,
+        RouterSpec::new(15, 1, 1)?,
+    )?;
+    assert_close(ids.as_slice(), &[0.], 0.);
+    assert_close(probs.as_slice(), &[1.], 0.);
+    assert_close(fault.as_slice(), &[0.], 0.);
+    Ok(())
+}
+
 fn check_causal_filter() -> minifield_engine_api::Result<()> {
     use minifield_engine_api::FilterStep;
 

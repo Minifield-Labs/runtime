@@ -109,6 +109,9 @@ pub enum OperationKind {
     PrefixRotary,
     CausalDepthwiseSilu,
     GatedDelta,
+    SoftmaxTopk,
+    IndexedLinear,
+    WeightedRows,
 }
 
 impl OperationKind {
@@ -239,6 +242,44 @@ impl RectCopy2d {
             ));
         }
         Ok(())
+    }
+}
+
+/// Expert count, routes per input row and intermediate width of each expert.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RouterSpec {
+    experts: u32,
+    selected: u32,
+    width: u32,
+}
+
+impl RouterSpec {
+    pub fn new(experts: u32, selected: u32, width: u32) -> Result<Self> {
+        if selected == 0 || selected > experts || experts > 1 << 24 || width == 0 {
+            return Err(ExecutorError::InvalidArgument(
+                "routing requires 1 <= selected <= experts <= 2^24 and positive width",
+            ));
+        }
+        Ok(Self {
+            experts,
+            selected,
+            width,
+        })
+    }
+
+    #[must_use]
+    pub const fn experts(self) -> u32 {
+        self.experts
+    }
+
+    #[must_use]
+    pub const fn selected(self) -> u32 {
+        self.selected
+    }
+
+    #[must_use]
+    pub const fn width(self) -> u32 {
+        self.width
     }
 }
 

@@ -31,13 +31,15 @@ pub use assets::{
 pub use backend::{
     BackendCapabilities, BackendIdentity, BackendKind, BackendLease, Conv2dStride2Spec, DeltaSpec,
     GatedShortConvSpec, GqaSpec, OperationKind, OperationSet, PackedHeadSpec, PrecisionPolicy,
-    RectCopy2d, RotarySpec,
+    RectCopy2d, RotarySpec, RouterSpec,
 };
 pub use bitplane::{BitplaneHeadRef, BitplaneLayout, BitplaneScale, BitplaneSpec};
 pub use encoder::{EncoderOps, EncoderSegments};
 pub use error::{ExecutorError, Result};
 pub use greedy::{GreedyDecision, GreedyStep};
-pub use inference::{DeltaStep, FilterStep, InferenceOps, TokenIds};
+pub use inference::{
+    BankRef, DeltaStep, FilterStep, IndexedRows, InferenceOps, Routes, RoutesMut, TokenIds,
+};
 pub use kernel_cache::KernelCacheConfig;
 pub use kv::{
     KV_GROUP_SIZE, KV_PAGE_ROWS, KvBacking, KvLayout, KvOffsets, KvOps, KvOptions, KvPrecision,

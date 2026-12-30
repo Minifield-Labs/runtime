@@ -6,7 +6,7 @@ use crate::{
     AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, BitplaneHeadRef,
     BitplaneLayout, Conv2dStride2Spec, DeltaSpec, ExecutorError, FenceRetirement,
     GatedShortConvSpec, GqaSpec, GreedyDecision, GreedyStep, InferenceCompletion, PackedHeadSpec,
-    RectCopy2d, ResourceReport, Result, RotarySpec, Shape, TokenId,
+    RectCopy2d, ResourceReport, Result, RotarySpec, RouterSpec, Shape, TokenId,
 };
 
 /// Row selector source for gather operations.
@@ -45,6 +45,41 @@ pub struct DeltaStep<'a, T> {
     pub step_bias: &'a T,
     pub prior: &'a T,
     pub next: &'a mut T,
+}
+
+/// Expert-major `[E*O,J]` matrices, dense F32 or canonical low-nibble-first NF4.
+#[derive(Clone, Copy)]
+pub enum BankRef<'a, T> {
+    Dense(&'a T),
+    /// U8 `[E*O,J/2]` codes with F32 `[E*O,J/128]` group scales.
+    Nf4 {
+        codes: &'a T,
+        scales: &'a T,
+    },
+}
+
+/// Row layout and direction of an indexed projection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IndexedRows {
+    /// Expand `[N,J]` to `[N*L,O]` with `O` equal to the expert width.
+    Broadcast,
+    /// Contract `[N*L,J]` to `[N*L,O]` with `J` equal to the expert width.
+    PerRoute,
+}
+
+/// Paired F32 `[N,L]` outputs and a writable F32 `[1]` fault flag. Initialize
+/// the flag to zero once per submission and share it across all routing calls.
+/// Reject the submission on completion if nonzero. No operation clears it.
+pub struct RoutesMut<'a, T> {
+    pub ids: &'a mut T,
+    pub probs: &'a mut T,
+    pub fault: &'a mut T,
+}
+
+/// F32 `[N,L]` exact integer selectors and the same sticky flag as [`RoutesMut`].
+pub struct Routes<'a, T> {
+    pub ids: &'a T,
+    pub fault: &'a mut T,
 }
 
 /// Finite, backend-neutral inference operation contract.
@@ -240,6 +275,46 @@ pub trait InferenceOps {
         scales: &Self::Buffer,
         ids: TokenIds<'_, Self>,
     ) -> Result<()>;
+
+    /// Stable F32 softmax over each full `[N,E]` logits row. Take the largest
+    /// L probabilities (lower ID first on ties), renormalize by their sum and
+    /// return pairs in increasing ID order. Nonfinite logits poison the row
+    /// with NaNs and set the submission fault to one.
+    fn softmax_topk(
+        &self,
+        _dst: RoutesMut<'_, Self::Buffer>,
+        _logits: &Self::Buffer,
+        _spec: RouterSpec,
+    ) -> Result<()> {
+        Err(ExecutorError::Unsupported("softmax selection unavailable"))
+    }
+
+    /// Project each row through only its selected matrices. Route `(n,l)`
+    /// writes row `n*L+l`. Invalid IDs produce a NaN row without a bank read.
+    /// Invalid IDs and nonfinite results set the submission fault to one.
+    fn indexed_linear(
+        &self,
+        _out: &mut Self::Buffer,
+        _x: &Self::Buffer,
+        _routes: Routes<'_, Self::Buffer>,
+        _bank: BankRef<'_, Self::Buffer>,
+        _rows: IndexedRows,
+        _spec: RouterSpec,
+    ) -> Result<()> {
+        Err(ExecutorError::Unsupported("indexed projection unavailable"))
+    }
+
+    /// Combine `[N*L,H]` rows with `[N,L]` probabilities in supplied order
+    /// into `[N,H]`. Nonfinite weights or results set the same `[1]` fault.
+    fn weighted_rows(
+        &self,
+        _out: &mut Self::Buffer,
+        _values: &Self::Buffer,
+        _probs: &Self::Buffer,
+        _fault: &mut Self::Buffer,
+    ) -> Result<()> {
+        Err(ExecutorError::Unsupported("weighted reduction unavailable"))
+    }
 
     /// Packed ternary linear: `output[t, r] = sum_k input[t, k] * w[r, k]` where
     /// `w` is the `minifield.ternary.v1` dequantization of `codes`/`scales` as

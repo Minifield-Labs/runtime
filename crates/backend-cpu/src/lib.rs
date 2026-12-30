@@ -17,6 +17,7 @@ mod encoder;
 mod kv;
 mod normalization_rotary;
 mod packed;
+mod routing;
 mod storage;
 
 pub use completion::{CpuCompletion, CpuFenceRetirement};

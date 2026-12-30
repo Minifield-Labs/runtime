@@ -2,11 +2,12 @@
 
 use super::{CpuBackend, CpuBuffer, CpuCompletion, CpuFenceRetirement};
 use minifield_engine_api::{
-    AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, Conv2dStride2Spec,
-    DecodeAttentionOps, DecodeBatchOps, DecodeConvOps, DecodeDenseOps, DecodePackedOps, DeltaSpec,
-    DeltaStep, ExecutorError, FenceRetirement, FilterStep, GatedShortConvSpec, GqaSpec,
-    InferenceOps, PackedHeadSpec, RectCopy2d, ResourceReport, Result, RotarySpec, Shape, TokenId,
-    TokenIds, VerificationStatus,
+    AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, BankRef,
+    Conv2dStride2Spec, DecodeAttentionOps, DecodeBatchOps, DecodeConvOps, DecodeDenseOps,
+    DecodePackedOps, DeltaSpec, DeltaStep, ExecutorError, FenceRetirement, FilterStep,
+    GatedShortConvSpec, GqaSpec, IndexedRows, InferenceOps, PackedHeadSpec, RectCopy2d,
+    ResourceReport, Result, RotarySpec, RouterSpec, Routes, RoutesMut, Shape, TokenId, TokenIds,
+    VerificationStatus,
 };
 use std::rc::Rc;
 
@@ -273,6 +274,37 @@ impl InferenceOps for CpuBackend {
         spec: DeltaSpec,
     ) -> Result<()> {
         super::delta::update(self, out, op, spec)
+    }
+
+    fn softmax_topk(
+        &self,
+        dst: RoutesMut<'_, Self::Buffer>,
+        logits: &Self::Buffer,
+        spec: RouterSpec,
+    ) -> Result<()> {
+        super::routing::softmax_topk(self, dst, logits, spec)
+    }
+
+    fn indexed_linear(
+        &self,
+        out: &mut Self::Buffer,
+        x: &Self::Buffer,
+        routes: Routes<'_, Self::Buffer>,
+        bank: BankRef<'_, Self::Buffer>,
+        rows: IndexedRows,
+        spec: RouterSpec,
+    ) -> Result<()> {
+        super::routing::indexed_linear(self, out, x, routes, &bank, rows, spec)
+    }
+
+    fn weighted_rows(
+        &self,
+        out: &mut Self::Buffer,
+        values: &Self::Buffer,
+        probs: &Self::Buffer,
+        fault: &mut Self::Buffer,
+    ) -> Result<()> {
+        super::routing::weighted_rows(self, out, values, probs, fault)
     }
 
     fn causal_gqa(

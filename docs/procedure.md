@@ -45,6 +45,10 @@ Run `cargo +1.89.0 test --locked -p minifield-backend-cpu --lib prefix_rotary` a
 
 Run `cargo +1.89.0 test --locked -p minifield-backend-cpu --lib causal_delta` and, on Linux with CUDA, `MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-backend-cuda --test parity causal_delta -- --ignored --test-threads=1`. Require nonzero case counts and native dispatch for both [operations](architecture.md#causal-filtering-and-gated-delta-updates). Compare every row, the raw history and the final matrix for an uninterrupted run and a split ending in a one-row append.
 
+## Routed row checks
+
+Run `cargo +1.89.0 test --locked -p minifield-backend-cpu --lib routed_rows` and, on Linux with CUDA, `MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-backend-cuda --test parity routed_rows -- --ignored --test-threads=1`. Require nonzero case counts, exact [route IDs](architecture.md#routed-rows) including cutoff ties, finite weighted results against independently decoded weights and sticky failure after a later valid call. Check native indexed dense and NF4 dispatch rather than full-bank projection.
+
 ## Complete encoder and decoder check
 
 For a conditioned bundle, freeze the valid mel rows and numeric prompt from an

@@ -30,6 +30,8 @@ mod greedy;
 mod int8;
 #[path = "parity/kv.rs"]
 mod kv;
+#[path = "parity/routing.rs"]
+mod routing;
 
 const KV_BACKING: minifield_engine_api::KvBacking = minifield_engine_api::KvBacking::CudaVmm;
 

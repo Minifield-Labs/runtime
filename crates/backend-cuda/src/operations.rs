@@ -3,18 +3,19 @@
 mod delta;
 mod greedy;
 mod int8;
+mod routing;
 
 use crate::{
     CudaBackend, CudaBuffer, CudaFence, CudaFenceRetirement, CudaReadback, encode_words,
     kernels::Kernel, p, product,
 };
 use minifield_engine_api::{
-    AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, BitplaneHeadRef,
+    AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, BankRef, BitplaneHeadRef,
     BitplaneLayout, Conv2dStride2Spec, DType, DecodeAttentionOps, DecodeBatchOps, DecodeConvOps,
     DecodeDenseOps, DecodePackedOps, DeltaSpec, DeltaStep, ExecutorError, FenceRetirement,
-    FilterStep, GatedShortConvSpec, GqaSpec, GreedyDecision, GreedyStep, InferenceOps,
-    PackedHeadSpec, RectCopy2d, ResourceReport, Result, RotarySpec, Shape, TokenId, TokenIds,
-    VerificationStatus,
+    FilterStep, GatedShortConvSpec, GqaSpec, GreedyDecision, GreedyStep, IndexedRows, InferenceOps,
+    PackedHeadSpec, RectCopy2d, ResourceReport, Result, RotarySpec, RouterSpec, Routes, RoutesMut,
+    Shape, TokenId, TokenIds, VerificationStatus,
 };
 use std::rc::Rc;
 
@@ -2080,6 +2081,37 @@ impl InferenceOps for CudaBackend {
         spec: DeltaSpec,
     ) -> Result<()> {
         self.dispatch_gated_delta(output, op, spec)
+    }
+
+    fn softmax_topk(
+        &self,
+        dst: RoutesMut<'_, CudaBuffer>,
+        logits: &CudaBuffer,
+        spec: RouterSpec,
+    ) -> Result<()> {
+        self.dispatch_softmax_topk(dst, logits, spec)
+    }
+
+    fn indexed_linear(
+        &self,
+        out: &mut CudaBuffer,
+        x: &CudaBuffer,
+        routes: Routes<'_, CudaBuffer>,
+        bank: BankRef<'_, CudaBuffer>,
+        rows: IndexedRows,
+        spec: RouterSpec,
+    ) -> Result<()> {
+        self.dispatch_indexed_linear(out, x, routes, &bank, rows, spec)
+    }
+
+    fn weighted_rows(
+        &self,
+        out: &mut CudaBuffer,
+        values: &CudaBuffer,
+        probs: &CudaBuffer,
+        fault: &mut CudaBuffer,
+    ) -> Result<()> {
+        self.dispatch_weighted_rows(out, values, probs, fault)
     }
 
     fn gated_short_convolution(

@@ -263,6 +263,12 @@ CPU and native CUDA expose two F32 operations with separate prior and next state
 
 `gated_delta` consumes rows packed as query `[A,K]`, key `[A,K]` and value `[B,V]`. Each query/key pair serves `B/A` consecutive value heads. Divide each query and key by `sqrt(sum(x²) + epsilon)` and divide the query again by `sqrt(K)`. Each value head carries a `[K,V]` matrix. Multiply it by `exp(-exp(log_rate) * softplus(step + step_bias))`, predict the value with the key, then add the outer product of the key and `sigmoid(mix) * (value - prediction)`. Read with the query **after** this correction. Pass only the final matrix and raw history to the next chunk.
 
+### Routed rows
+
+On CPU and native CUDA, `softmax_topk` computes F32 probabilities over all experts for each input row, selects the largest `L` (lower ID wins ties), then renormalizes the selected probabilities. It returns pairs in increasing expert ID order. `indexed_linear` reads only the chosen matrices from an expert-major dense or group-128 NF4 bank. It broadcasts an input row to its routes for expansion or takes one row per route for contraction. `weighted_rows` sums those results in the supplied order.
+
+Use one zero-initialized F32 `[1]` fault flag across all routing calls in a submission. Nonfinite routing data or results and invalid expert IDs set it to one. Later successful calls never clear it. Check the flag at completion before accepting results.
+
 ### Attention and cache storage
 
 Dense CUDA attention uses online softmax for head widths of one through five warp strides and up to eight query heads per key/value head. The warp keeps the running sum and output in registers without a score matrix. Long causal rows can use split-K with bounded partials. Eager dispatch and graph topology share the same shape check.

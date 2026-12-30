@@ -12,6 +12,7 @@ use crate::{
     codec::{
         DecodeTask, DecoderState, FsqWaveformDecoder,
         pipeline::{AudioGenerationPipeline, Frame},
+        synthesis::SynthesisTask,
     },
 };
 use minifield_engine_api::{
@@ -20,8 +21,10 @@ use minifield_engine_api::{
 use std::{rc::Rc, sync::Arc, vec::IntoIter};
 
 mod batch;
+mod conditioned;
 mod root;
 use batch::Joined;
+use conditioned::Selection;
 use root::{Input, RootForward};
 
 const QUANTUM: usize = 32;
@@ -98,6 +101,7 @@ fn poll_once<C: InferenceCompletion>(task: &mut C) -> Result<Option<C::Output>> 
 
 enum Source<B: EncoderOps> {
     Tokens(IntoIter<u32>),
+    Marked(Box<Selection<B>>),
     Shared {
         domain: Rc<Domain<B>>,
         ids: Vec<u32>,
@@ -267,6 +271,10 @@ impl<B: EncoderOps> Prefill<B> {
                 let output = select(ids.len());
                 self.task = Some(start(Input::Tokens(take(ids, bound)), output)?);
             }
+            Source::Marked(selection) => {
+                let output = select(selection.remaining());
+                self.task = Some(selection.issue(graph, self.prefix.as_ref(), bound, output)?);
+            }
             Source::Shared { ids, offset, .. } => {
                 // Keep the admitted allocation for exact matching. The executor
                 // owns only this bounded quantum, as on an isolated prefill.
@@ -324,8 +332,10 @@ impl<B: EncoderOps> Prefill<B> {
                 state.position = self.position;
                 return Ok(Some(SessionStep::Prefilled));
             }
-            if matches!(self.source, Source::Tokens(_) | Source::Shared { .. })
-                && let Some(RootForward::Single(task)) = &mut self.task
+            if matches!(
+                self.source,
+                Source::Tokens(_) | Source::Marked(_) | Source::Shared { .. }
+            ) && let Some(RootForward::Single(task)) = &mut self.task
             {
                 // Queued code frames advance the session but not the root KV cursor.
                 let start = state
@@ -346,14 +356,18 @@ impl<B: EncoderOps> Prefill<B> {
         let Some(result) = task.poll()? else {
             return Ok(None);
         };
-        self.task = None;
-        let remaining = match &self.source {
+        let remaining = match &mut self.source {
             Source::Tokens(ids) => ids.len(),
-            Source::Shared { ids, offset, .. } => ids.len() - offset,
+            Source::Marked(selection) => {
+                selection.capture(task)?;
+                selection.remaining()
+            }
+            Source::Shared { ids, offset, .. } => ids.len() - *offset,
             Source::Rows(rows) => rows.len(),
             Source::Embeddings { values, .. } => values.len(),
             _ => return Err(UNAVAILABLE),
         };
+        self.task = None;
         if self.save_edge
             && let Some(segment) = &mut self.mel
         {
@@ -373,7 +387,11 @@ impl<B: EncoderOps> Prefill<B> {
         {
             domain.publish(state, root, std::mem::take(ids), self.position, result)?;
         } else {
-            state.set_root(result, graph.sequence_config()?.hidden_size as usize);
+            let width = graph.sequence_config()?.hidden_size as usize;
+            if let Source::Marked(selection) = &mut self.source {
+                selection.commit(state)?;
+            }
+            state.set_root(result, width);
             state.position = self.position;
             state.mel = self.mel.take();
             if let Source::Embeddings { block_prefix, .. } = &mut self.source {
@@ -441,7 +459,7 @@ impl<B: EncoderOps> Generate<B> {
         state: &State<B>,
         max: u64,
         request: GenerateParams,
-    ) -> Result<Self> {
+    ) -> Result<Job<B>> {
         let GenerateParams {
             output,
             max_steps,
@@ -451,7 +469,10 @@ impl<B: EncoderOps> Generate<B> {
         } = request;
         let steps = max_steps.unwrap_or(0);
         let outputs = &graph.capabilities().outputs;
-        let remaining = match output {
+        let (remaining, child) = match output {
+            OutputKind::ConditionedPcm { min_steps } => {
+                return conditioned::admit(graph, state, request, min_steps);
+            }
             OutputKind::Classes | OutputKind::Pointers => {
                 if advance || max_steps.is_some() {
                     return Err(PARAMETERS);
@@ -462,7 +483,7 @@ impl<B: EncoderOps> Generate<B> {
                 {
                     return Err(CONDITIONING);
                 }
-                1
+                (1, Child::Immediate)
             }
             OutputKind::Tokens | OutputKind::Logits => {
                 if !outputs.contains(&"logits")
@@ -478,7 +499,12 @@ impl<B: EncoderOps> Generate<B> {
                 if advance && !state.token_eos {
                     checked_end(state.position, steps, max)?;
                 }
-                steps
+                let child = if advance {
+                    Child::Token(Box::default())
+                } else {
+                    Child::Immediate
+                };
+                (steps, child)
             }
             OutputKind::Pcm if max_steps.is_none() => {
                 let decoder = graph.decoder.as_ref().ok_or(UNAVAILABLE)?;
@@ -487,7 +513,7 @@ impl<B: EncoderOps> Generate<B> {
                     return Err(CONDITIONING);
                 }
                 decoder_capacity(decoder, state, queued)?;
-                queued
+                (queued, Child::Decode(Box::default()))
             }
             OutputKind::Codes | OutputKind::Pcm => {
                 let predictor = graph.predictor.as_ref().ok_or(UNAVAILABLE)?;
@@ -514,25 +540,19 @@ impl<B: EncoderOps> Generate<B> {
                         "finish the PCM stream before predicting codes",
                     ));
                 }
-                steps
+                (steps, Child::Frame(Box::default()))
             }
         };
-        Ok(Self {
+        Ok(Job::Generate(Self {
             request,
             remaining,
             rng: sampling.seed.unwrap_or(state.rng),
-            child: match output {
-                OutputKind::Classes | OutputKind::Pointers => Child::Immediate,
-                OutputKind::Logits if !advance => Child::Immediate,
-                OutputKind::Tokens | OutputKind::Logits => Child::Token(Box::default()),
-                OutputKind::Pcm if max_steps.is_none() => Child::Decode(Box::default()),
-                OutputKind::Codes | OutputKind::Pcm => Child::Frame(Box::default()),
-            },
+            child,
             joined: None,
             projection: None,
             projected: None,
             unpublished: None,
-        })
+        }))
     }
 
     fn sample(&mut self, committed: &State<B>) -> Result<u32> {
@@ -859,6 +879,7 @@ enum Job<B: EncoderOps> {
     Pointer(Box<PointerTask<B>>),
     Codes(Vec<Vec<u32>>),
     Generate(Generate<B>),
+    Conditioned(Box<SynthesisTask<B>>),
 }
 
 pub(super) struct Operation<B: EncoderOps>(Job<B>);
@@ -869,6 +890,7 @@ impl<B: EncoderOps> Operation<B> {
             Job::Root(task) => task.cancel(),
             Job::Pointer(task) => task.cancel(),
             Job::Generate(task) => task.cancel(),
+            Job::Conditioned(task) => task.cancel(),
             Job::Codes(_) | Job::Hit { .. } => Ok(()),
         }
     }
@@ -890,6 +912,7 @@ impl<B: EncoderOps> Operation<B> {
             }
             Job::Root(task) => task.step(graph, state),
             Job::Generate(task) => task.step(graph, state),
+            Job::Conditioned(task) => conditioned::step(graph, state, task),
             Job::Pointer(task) => {
                 let Some(output) = poll_once(task.as_mut())? else {
                     return Ok(None);
@@ -916,7 +939,7 @@ impl<B: EncoderOps> Operation<B> {
 }
 
 impl<B: EncoderOps> Session<B> {
-    fn token_prefill(&self, ids: Vec<u32>) -> Result<Job<B>> {
+    fn token_prefill(&self, ids: Vec<u32>, indices: Option<Vec<u32>>) -> Result<Job<B>> {
         let vocab = self.graph.sequence_config()?.vocab_size;
         if ids.is_empty() || vocab == 0 {
             return Err(CONDITIONING);
@@ -932,6 +955,14 @@ impl<B: EncoderOps> Session<B> {
             && self.state.payload.source_rows.is_none()
         {
             return Err(CONDITIONING);
+        }
+        if let Some(indices) = indices {
+            let source = Selection::admit(&self.graph, &self.state, ids, indices)?;
+            return Ok(Job::Root(Box::new(Prefill::new(
+                source,
+                self.state.prefix.clone(),
+                end,
+            ))));
         }
         // Matching prompt IDs alone say nothing about encoded source content.
         let sharing = self
@@ -981,7 +1012,10 @@ impl<B: EncoderOps> Session<B> {
         let max = self.limits.max_tokens;
         let position = self.position();
         let job = match input {
-            InputChunk::Tokens(ids) => self.token_prefill(ids)?,
+            InputChunk::Tokens(ids) => self.token_prefill(ids, None)?,
+            InputChunk::ConditionedTokens { tokens, indices } => {
+                self.token_prefill(tokens, Some(indices))?
+            }
             InputChunk::Embeddings(rows) => {
                 let config = graph.sequence_config()?;
                 if graph
@@ -1065,8 +1099,8 @@ impl<B: EncoderOps> Session<B> {
     /// Admit an emission request. Sampling, decoding and prefix mutation are deferred.
     pub fn generate(&mut self, request: GenerateParams) -> Result<()> {
         self.check_idle()?;
-        let task = Generate::admit(&self.graph, &self.state, self.limits.max_tokens, request)?;
-        self.start(Operation(Job::Generate(task)));
+        let job = Generate::admit(&self.graph, &self.state, self.limits.max_tokens, request)?;
+        self.start(Operation(job));
         Ok(())
     }
 

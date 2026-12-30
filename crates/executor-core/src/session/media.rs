@@ -12,6 +12,10 @@ use std::{
     rc::Rc,
 };
 
+mod device;
+pub(crate) use device::{Device, DeviceTask, TemporalTask, Tensor};
+
+#[derive(Clone, Copy)]
 struct Binding {
     data: usize,
     scales: Option<usize>,
@@ -85,15 +89,15 @@ impl<B: EncoderOps> MediaWeights<B> {
             } else {
                 (None, item.source_shape)
             };
-            bindings.insert(
-                name,
-                Binding {
-                    data,
-                    scales,
-                    shape,
-                    bias: None,
-                },
-            );
+            let binding = Binding {
+                data,
+                scales,
+                shape,
+                bias: None,
+            };
+            if bindings.insert(name, binding).is_some() {
+                return Err(ExecutorError::DuplicateName);
+            }
         }
         // Resolve optional biases once, not by formatting a physical name on every projection.
         for item in requirements {
@@ -102,10 +106,19 @@ impl<B: EncoderOps> MediaWeights<B> {
                     .get(item.role.as_str())
                     .ok_or(ExecutorError::MissingRequiredTensor)?
                     .data;
-                let weight = bindings
-                    .get_mut(format!("{base}.weight").as_str())
-                    .ok_or(ExecutorError::MissingRequiredTensor)?;
-                weight.bias = Some(bias);
+                if let Some(weight) = bindings.get_mut(format!("{base}.weight").as_str()) {
+                    weight.bias = Some(bias);
+                } else {
+                    // A normalized projection consumes these three operands directly.
+                    for suffix in ["direction", "gain"] {
+                        let operand = bindings
+                            .get(format!("{base}.{suffix}").as_str())
+                            .ok_or(ExecutorError::MissingRequiredTensor)?;
+                        if operand.scales.is_some() {
+                            return Err(ExecutorError::InvalidDType("expected dense operand"));
+                        }
+                    }
+                }
             }
         }
         Ok(Self {
@@ -207,24 +220,51 @@ impl<B: EncoderOps> MediaWeights<B> {
         input: &B::Buffer,
         rows: u64,
     ) -> Result<B::Buffer> {
+        self.project(
+            backend,
+            name,
+            input,
+            rows,
+            AllocationClass::Scratch,
+            &mut None,
+        )
+    }
+
+    fn project(
+        &self,
+        backend: &mut B,
+        name: &str,
+        input: &B::Buffer,
+        rows: u64,
+        class: AllocationClass,
+        reuse: &mut Option<(Shape, usize)>,
+    ) -> Result<B::Buffer> {
         self.check(backend)?;
         let binding = self.binding(name)?;
         let shape = Shape::new(&[rows, binding.shape.dim(0)?])?;
-        let mut output = backend.allocate_f32_uninit(shape, AllocationClass::Scratch)?;
-        let result = match self.resolve(binding) {
-            ResolvedWeight::Dense(weight) => backend.linear(&mut output, input, weight),
+        let project = |backend: &B, output: &mut B::Buffer| match self.resolve(binding) {
+            ResolvedWeight::Dense(weight) => backend.linear(output, input, weight),
             ResolvedWeight::Packed { codes, scales } => {
-                backend.packed_linear(&mut output, input, codes, scales)
+                backend.packed_linear(output, input, codes, scales)
             }
         };
-        let projected = self.written(output, result)?;
         let Some(bias) = binding.bias else {
-            return Ok(projected);
+            let mut output = backend.allocate_f32_uninit(shape, class)?;
+            let result = project(backend, &mut output);
+            return self.written(output, result);
         };
         let mut retained = self.retained.borrow_mut();
-        let slot = retained.len();
-        retained.push(projected);
-        let mut biased = backend.allocate_f32_uninit(shape, AllocationClass::Scratch)?;
+        let slot = match *reuse {
+            Some((prior, slot)) if prior == shape => slot,
+            _ => {
+                let slot = retained.len();
+                retained.push(backend.allocate_f32_uninit(shape, AllocationClass::Scratch)?);
+                *reuse = Some((shape, slot));
+                slot
+            }
+        };
+        project(backend, &mut retained[slot])?;
+        let mut biased = backend.allocate_f32_uninit(shape, class)?;
         let result = backend.add_bias(
             &mut biased,
             &retained[slot],
@@ -261,34 +301,58 @@ impl<B: EncoderOps> MediaWeights<B> {
     ) -> Result<MediaTask<B>> {
         let mut backend = self.backend()?;
         let mut scratch = Vec::new();
-        let result = submit(&mut backend, &mut scratch);
+        let output = submit(&mut backend, &mut scratch);
         scratch.append(&mut self.retained.borrow_mut());
+        let result = output.map(|value| scratch.push(value));
+        let (fence, scratch, ()) = self.fenced(&backend, scratch, result)?;
+        Ok(MediaTask {
+            weights: Rc::clone(self),
+            phase: Phase::Fence(fence),
+            scratch,
+            expected,
+        })
+    }
+
+    fn fenced<T>(
+        &self,
+        backend: &B,
+        scratch: Vec<B::Buffer>,
+        result: Result<T>,
+    ) -> Result<(B::Fence, Vec<B::Buffer>, T)> {
         let fence = match backend.fence() {
             Ok(fence) => fence,
             Err(error) => {
-                if let Ok(output) = result {
-                    scratch.push(output);
-                }
                 self.quarantined.set(true);
                 self.retained.replace(scratch);
                 return Err(error);
             }
         };
         match result {
-            Ok(output) => {
-                scratch.push(output);
-                Ok(MediaTask {
-                    weights: Rc::clone(self),
-                    phase: Phase::Fence(fence),
-                    scratch,
-                    expected,
-                })
-            }
+            Ok(value) => Ok((fence, scratch, value)),
             Err(error) => {
                 self.retire(fence, scratch)?;
                 Err(error)
             }
         }
+    }
+
+    pub(crate) fn read(self: &Rc<Self>, value: Tensor<B>, expected: usize) -> Result<MediaTask<B>> {
+        let task = self.read_buffer(&value, expected)?;
+        drop(value);
+        Ok(task)
+    }
+
+    pub(crate) fn read_dense(self: &Rc<Self>, name: &str, expected: usize) -> Result<MediaTask<B>> {
+        self.read_buffer(self.dense(name)?, expected)
+    }
+
+    fn read_buffer(self: &Rc<Self>, value: &B::Buffer, expected: usize) -> Result<MediaTask<B>> {
+        Ok(MediaTask {
+            weights: Rc::clone(self),
+            phase: Phase::Readback(self.backend()?.read_f32_async(value)?),
+            scratch: Vec::new(),
+            expected,
+        })
     }
 
     fn retire(&self, fence: B::Fence, scratch: Vec<B::Buffer>) -> Result<()> {

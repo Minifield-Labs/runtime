@@ -24,14 +24,16 @@ fn synthesis_inventory_binds_independent_sequences_and_all_physical_roles() {
     assert_eq!(synthesis.sequence.config().vocab_size, 8);
     assert!(!synthesis.sequence.config().tie_embedding);
     assert!(matches!(
-        BundleLoadTask::new(
+        BundleLoadTask::new_with_kv_options(
             fixtures::backend(),
             fixture.clone().source(),
-            fixtures::options()
+            fixtures::options(),
+            crate::KvOptions {
+                precision: crate::KvPrecision::Int8G64,
+                ..crate::KvOptions::default()
+            },
         ),
-        Err(ExecutorError::Unsupported(
-            "synthesis execution is unavailable"
-        ))
+        Err(ExecutorError::Unsupported("synthesis requires F32 caches"))
     ));
     limits.max_source_tensor_bytes -= 1;
     assert!(matches!(

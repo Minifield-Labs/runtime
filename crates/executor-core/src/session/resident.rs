@@ -4,7 +4,7 @@ use super::{
     BundleInventory, BundleOptions, ModelCapabilities, PrefixSharing, Session, SessionLimits,
     StagePlan,
     media::MediaWeights,
-    schema::{BundlePlan, RootPlan},
+    schema::{BundlePlan, RootPlan, synthesis::SynthesisPlan},
     shared_prefix::Domains,
 };
 use crate::{
@@ -12,7 +12,7 @@ use crate::{
     SequenceExecutionOptions, SequenceExecutor, SequenceModelConfig, SequencePointerEncoder,
     TypedWeights, WeightFormat,
     audio::AudioEncoder,
-    codec::{FsqWaveformDecoder, MaskedCodePredictor},
+    codec::{FsqWaveformDecoder, MaskedCodePredictor, synthesis::Synthesis},
     sequence::stage::continuation::PairedSequence,
 };
 use minifield_engine_api::{EncoderOps, ExecutorError, Result};
@@ -128,6 +128,7 @@ pub(crate) struct Graph<B: EncoderOps> {
     pub(super) audio: Option<AudioEncoder<B>>,
     pub(crate) predictor: Option<MaskedCodePredictor<B>>,
     pub(super) decoder: Option<FsqWaveformDecoder<B>>,
+    pub(super) synthesis: Option<Rc<Synthesis<B>>>,
     media: Option<Rc<MediaWeights<B>>>,
     shared_decoder: bool,
     capabilities: Rc<ModelCapabilities>,
@@ -141,6 +142,7 @@ impl<B: EncoderOps> Graph<B> {
             audio: None,
             predictor: None,
             decoder: None,
+            synthesis: None,
             media: None,
             shared_decoder: false,
         }
@@ -175,6 +177,8 @@ impl<B: EncoderOps> Graph<B> {
             // Each prediction still processes a complete segment of codebooks.
             predictor: self.predictor.as_ref().map(MaskedCodePredictor::fork_view),
             decoder,
+            // Code positions have an independent context and immutable prompt.
+            synthesis: self.synthesis.clone(),
             media: self.media.clone(),
             shared_decoder: self.shared_decoder,
             capabilities: Rc::clone(&self.capabilities),
@@ -225,6 +229,7 @@ impl<B: EncoderOps> Graph<B> {
                 .as_ref()
                 .filter(|_| !self.shared_decoder)
                 .map(FsqWaveformDecoder::executor),
+            self.synthesis.as_ref().map(|s| s.sequence()),
         ]
         .into_iter()
         .flatten()
@@ -256,9 +261,10 @@ impl<B: EncoderOps> Graph<B> {
             .predictor
             .as_ref()
             .map_or(0, MaskedCodePredictor::unit_scale_bytes);
+        let base = self.synthesis.as_ref().map_or(Ok(0), |s| s.base_bytes())?;
         self.sequences()
             .map(|executor| executor.session_info().5)
-            .chain([media, predictor_scale])
+            .chain([media, predictor_scale, base])
             .try_fold(primary, |sum, bytes| {
                 sum.checked_add(bytes)
                     .ok_or(ExecutorError::Overflow("resident weight bytes"))
@@ -324,6 +330,7 @@ impl<B: EncoderOps> Graph<B> {
             audio,
             predictor,
             codec,
+            synthesis,
             media,
             ..
         } = bundle;
@@ -334,7 +341,7 @@ impl<B: EncoderOps> Graph<B> {
         let (primary, shared_decoder) =
             Root::bind(backend, &root, &mut weights, options, shared_stack, kv)?;
         let mut graph = Self::new(primary);
-        if audio.is_some() || predictor.is_some() || codec.is_some() {
+        if audio.is_some() || predictor.is_some() || codec.is_some() || synthesis.is_some() {
             let lane = graph.primary.backend()?;
             let part = weights.take_plan(media.generic_plan())?;
             let operands = Rc::new(MediaWeights::bind(media, part, Rc::clone(&lane))?);
@@ -409,12 +416,44 @@ impl<B: EncoderOps> Graph<B> {
                     Rc::clone(&operands),
                 )?);
             }
+            if let Some(plan) = synthesis {
+                graph.bind_synthesis(plan, &operands, lane, &mut weights, options.execution)?;
+            }
             graph.media = Some(operands);
         }
         if !weights.tensors().is_empty() {
             return Err(ExecutorError::UnexpectedTensor);
         }
         Ok(graph)
+    }
+
+    fn bind_synthesis(
+        &mut self,
+        plan: Box<SynthesisPlan>,
+        operands: &Rc<MediaWeights<B>>,
+        backend: Rc<RefCell<B>>,
+        weights: &mut TypedWeights<B::Buffer>,
+        options: SequenceExecutionOptions,
+    ) -> Result<()> {
+        let limit = plan
+            .sequence
+            .config()
+            .max_position_embeddings
+            .ok_or(ExecutorError::InvalidArgument("missing code context"))?;
+        let executor = sequence(
+            backend,
+            weights,
+            &plan.sequence,
+            limit,
+            options,
+            crate::KvOptions::default(),
+        )?;
+        let capabilities = Rc::make_mut(&mut self.capabilities);
+        capabilities.inputs.push("conditioned_tokens");
+        capabilities.outputs.push("conditioned_pcm");
+        capabilities.sample_rate = Some(plan.harmonic.sample_rate);
+        self.synthesis = Some(Synthesis::new(plan, Rc::clone(operands), executor));
+        Ok(())
     }
 }
 
@@ -518,7 +557,8 @@ impl<B: EncoderOps> ResidentModel<B> {
     pub fn inventory(&self) -> Option<&BundleInventory> {
         self.inventory.as_ref()
     }
-    /// Uploaded bytes for this graph only, including constants and admitted backend repacks.
+    /// Resident bytes for this graph only, including constants, immutable prompt
+    /// state and admitted backend repacks. Excludes per-session storage.
     #[must_use]
     pub fn resident_bytes(&self) -> u64 {
         self.resident_bytes
@@ -621,9 +661,10 @@ impl<B: EncoderOps> Views<B> {
                 return Ok(Self::stepped_only());
             }
             Root::Paired(_) => return Ok(Self::stepped_only()),
-            // A root-only view can't carry source memory or an encoder cursor.
+            // A root-only view can't carry source memory, encoder or synthesis state.
             Root::Sequence(executor)
-                if executor.uses_source_memory()
+                if graph.synthesis.is_some()
+                    || executor.uses_source_memory()
                     || graph.audio.as_ref().is_some_and(AudioEncoder::is_streamed) =>
             {
                 return Ok(Self::stepped_only());

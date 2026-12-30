@@ -133,21 +133,29 @@ impl Sampling {
             *value = ((*value - best.1) / f64::from(self.temperature)).exp();
             sum += *value;
         }
-        if !sum.is_finite() || sum <= 0. {
-            return Err(ExecutorError::InvalidArgument(
-                "invalid sampling probabilities",
-            ));
-        }
-        let target = uniform(rng) * sum;
-        let mut cumulative = 0.;
-        for (id, mass) in candidates {
-            cumulative += mass;
-            if cumulative > target {
-                return Ok(id);
-            }
-        }
-        Err(ExecutorError::InvalidArgument("invalid sampling interval"))
+        categorical(candidates, sum, rng)
     }
+}
+
+pub(super) fn categorical(
+    candidates: impl IntoIterator<Item = (u32, f64)>,
+    sum: f64,
+    rng: &mut u64,
+) -> Result<u32> {
+    if !sum.is_finite() || sum <= 0. {
+        return Err(ExecutorError::InvalidArgument(
+            "invalid sampling probabilities",
+        ));
+    }
+    let target = uniform(rng) * sum;
+    let mut cumulative = 0.;
+    for (id, mass) in candidates {
+        cumulative += mass;
+        if cumulative > target {
+            return Ok(id);
+        }
+    }
+    Err(ExecutorError::InvalidArgument("invalid sampling interval"))
 }
 
 fn splitmix64(state: &mut u64) -> u64 {

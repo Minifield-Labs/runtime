@@ -10,12 +10,31 @@ use crate::sequence::executor::{LAYERS_PER_STEP, PAGE_ROWS};
 
 #[derive(Default)]
 pub(crate) struct SynthesisDemand {
+    // Exact immutable device cache owned after successful preparation.
     pub(crate) base_bytes: u64,
     pub(crate) history_bytes: u64,
     pub(crate) append_bytes: u64,
-    pub(crate) scratch_bytes: u64,
     pub(crate) largest_allocation_bytes: u64,
+    pub(super) host_bytes: u64,
     largest_elements: u64,
+    prepare: Peak,
+    run: Peak,
+    increments: u64,
+}
+
+// Host admission and aggregate admission need not peak at the same stage.
+#[derive(Default)]
+struct Peak {
+    host: u64,
+    combined: u64,
+}
+
+impl Peak {
+    fn include(&mut self, device: u64, host: u64) -> Result<()> {
+        self.host = self.host.max(host);
+        self.combined = self.combined.max(sum(&[device, host])?);
+        Ok(())
+    }
 }
 
 fn sum(terms: &[u64]) -> Result<u64> {
@@ -33,11 +52,11 @@ fn product(a: u64, b: u64) -> Result<u64> {
 
 impl SynthesisDemand {
     pub(crate) fn total_bytes(&self) -> Result<u64> {
+        let run = sum(&[self.history_bytes, self.append_bytes, self.run.combined])?;
         sum(&[
             self.base_bytes,
-            self.history_bytes,
-            self.append_bytes,
-            self.scratch_bytes,
+            self.increments,
+            self.prepare.combined.max(run),
         ])
     }
 
@@ -77,7 +96,7 @@ impl SynthesisDemand {
         sum(&[full, tile(self, TILE - 1)?])
     }
 
-    fn causal(&mut self, plan: &SynthesisPlan) -> Result<()> {
+    fn causal(&mut self, plan: &SynthesisPlan) -> Result<u64> {
         let config = plan.sequence.config();
         let context = config
             .max_position_embeddings
@@ -113,33 +132,49 @@ impl SynthesisDemand {
         let hidden = self.slot(rows, width)?;
         let projection = self.slot(rows, plan.conditioning.intermediate_size.into())?;
         let conditioning = sum(&[
-            2 * self.slot(rows, plan.conditioning.input_width.into())?,
-            2 * projection,
-            4 * hidden,
+            self.slot(rows, plan.conditioning.input_width.into())?,
+            // Distinct pre-bias outputs when the two projection widths differ.
+            3 * projection,
+            6 * hidden,
+            // The plain suffix has its own gather and ID allocation.
+            self.slot(2, width)?,
             self.slot(rows, 1)?,
+            self.slot(2, 1)?,
         ])?;
         // Recorder slots persist across a slice. Backend rotation tables and
         // score or split-reduction storage can overlap for each queued layer.
-        let queries = rows * heads;
-        let per_layer = sum(&[
-            2 * self.slot(rows, dim)?,
-            self.slot(queries, context.max(8 * (dim + 2)))?,
-        ])?;
-        let forward = sum(&[
-            8 * hidden,
-            3 * self.slot(rows, inner)?,
-            self.slot(rows, 1)?,
-            5 * self.slot(1, width)?,
-            3 * self.slot(1, inner)?,
-            3 * self.slot(queries, dim)?,
-            3 * self.slot(rows, kv)?,
-            self.slot(queries, 1)?,
-            2 * self.slot(context, kv)?,
-            product(depth.min(LAYERS_PER_STEP as u64), per_layer)?,
-        ])?;
-        // Sampling retains a pinned read, host result and probability vector.
-        self.scratch_bytes = conditioning.max(forward).max(4 * scores);
-        Ok(())
+        let mut forward = |rows| {
+            let queries = rows * heads;
+            let per_layer = sum(&[
+                2 * self.slot(rows, dim)?,
+                self.slot(queries, context.max(8 * (dim + 2)))?,
+            ])?;
+            sum(&[
+                8 * self.slot(rows, width)?,
+                3 * self.slot(rows, inner)?,
+                self.slot(rows, 1)?,
+                5 * self.slot(1, width)?,
+                3 * self.slot(1, inner)?,
+                3 * self.slot(queries, dim)?,
+                3 * self.slot(rows, kv)?,
+                self.slot(queries, 1)?,
+                2 * self.slot(context, kv)?,
+                product(depth.min(LAYERS_PER_STEP as u64), per_layer)?,
+            ])
+        };
+        let first = forward(rows)?;
+        let later = forward(1)?;
+        // A fragmented page gathers a contiguous ID list, its F32 conversion
+        // and encoded upload. The forward then retains its activation slots
+        // through readback. Later draws also keep the F64 masses and codes.
+        self.run.include(conditioning, 12 * rows)?;
+        self.run.include(first, 2 * scores)?;
+        let draws = u64::from(plan.sampling.max_draws - 1);
+        let codes = 4 * draws.max(4).next_power_of_two();
+        let masses = 8 * u64::from(config.vocab_size.max(4));
+        self.run
+            .include(later, sum(&[codes, masses, 2 * scores])?)?;
+        Ok(ids)
     }
 
     fn flow_state(&mut self, plan: &SynthesisPlan, fresh: u64, pending: u64) -> Result<()> {
@@ -164,29 +199,34 @@ impl SynthesisDemand {
             ])?,
         )?;
         let estimator_row = product(8 * hidden, lanes)?;
-        let tails = sum(&[
-            self.retained(u64::from(encoder.lookahead_left_kernel - 1), width)?,
-            self.retained(u64::from(encoder.upsample_kernel - 1), width)?,
-            product(
-                2 * lanes,
-                self.retained(u64::from(estimator.conv_kernel - 1), hidden)?,
-            )?,
-        ])?;
+        let left = u64::from(encoder.lookahead_left_kernel - 1);
+        let up = u64::from(encoder.upsample_kernel - 1);
+        let conv = u64::from(estimator.conv_kernel - 1);
+        let mut tail_bytes = |codes, repeated, features| {
+            sum(&[
+                self.retained(codes, width)?,
+                self.retained(repeated, width)?,
+                product(2 * lanes, self.retained(features, hidden)?)?,
+            ])
+        };
+        let tails = tail_bytes(left, up, conv)?;
+        // Zero padding before the prompt isn't physically stored.
+        let prompt_tails = tail_bytes(left.min(prompt), up.min(frames), conv.min(frames))?;
         // One shared, centered relative-position table serves both rates.
-        let memory = sum(&[frames, retained, product(fresh, rate)?])?;
+        let memory = plan.position_capacity()?;
         let positions = self.retained(product(2, memory)? - 1, width)?;
-        let modulation = self.retained(steps, 9 * hidden)?;
-        let output = self.retained(steps, 2 * hidden)?;
-        let schedule = self.retained(steps + 1, 1)?;
+        // Time projections are split into individual channel vectors.
+        let vector = self.retained(1, hidden)?;
+        let modulation = product(9 * steps, vector)?;
+        let output = product(2 * steps, vector)?;
         let speaker = self.retained(1, flow.feature_size.into())?;
         self.base_bytes = sum(&[
             product(prompt, encoder_row)?,
             product(frames, estimator_row)?,
-            tails,
+            prompt_tails,
             positions,
             product(depth, modulation)?,
             output,
-            schedule,
             speaker,
         ])?;
         // New-first trimming preserves only min(prompt, history) immutable
@@ -207,19 +247,27 @@ impl SynthesisDemand {
             product(pending, encoder_row)?,
             product(product(pending, rate)?, estimator_row)?,
         ])?;
-        let time = self.slot(steps, estimator.time_size.into())?;
-        let projected = self.slot(steps, hidden)?;
-        let setup = sum(&[2 * time, 3 * projected, self.slot(steps, 9 * hidden)?])?;
-        let normalize = self.slot(1, flow.speaker_size.into())? + 2 * speaker;
-        self.scratch_bytes = self
-            .scratch_bytes
-            .max(setup)
-            .max(normalize)
-            .max(2 * positions);
-        Ok(())
+        // Prompt IDs (including wraparound) survive speaker, time and
+        // position setup. Each upload has both F32 and encoded host data.
+        self.increments = 4 * steps;
+        let ids = 4 * (prompt + u64::from(flow.lookahead));
+        self.prepare.include(0, ids + 2 * positions)?;
+        // A single time step records all blocks, sharing the pre-bias slot.
+        let setup = sum(&[
+            4, // Current time during preparation.
+            self.slot(1, estimator.time_size.into())?,
+            5 * self.slot(1, hidden)?,
+            product(depth + 1, self.slot(1, 9 * hidden)?)?,
+            2 * self.slot(1, 2 * hidden)?,
+        ])?;
+        let normalize =
+            2 * self.slot(1, flow.speaker_size.into())? + self.slot(1, flow.feature_size.into())?;
+        self.prepare.include(normalize, ids)?;
+        self.prepare
+            .include(setup, ids + 8 * u64::from(estimator.time_size))
     }
 
-    fn flow_call(&mut self, plan: &SynthesisPlan, codes: u64, past: u64) -> Result<()> {
+    fn flow_call(&mut self, plan: &SynthesisPlan, codes: u64, past: u64) -> Result<u64> {
         let flow = &plan.flow;
         let encoder = &flow.encoder;
         let estimator = &flow.estimator;
@@ -229,8 +277,16 @@ impl SynthesisDemand {
         let frames = product(codes, rate)?;
         let memory = product(past + codes, rate)?;
         let features = u64::from(flow.feature_size);
+        // Prompt finiteness is checked by reducing each feature row to an
+        // exactly representable F32 index before reducing across frames.
+        if features > 1 << 24 {
+            return Err(ExecutorError::Unsupported(
+                "flow feature width exceeds exact device argmax range",
+            ));
+        }
         let lookahead = u64::from(flow.lookahead);
         let input = self.slot(codes + lookahead, width)?;
+        let embedding = 6 * input + self.slot(codes + lookahead, 1)?;
         let rows = self.slot(frames, width)?;
         let relative = self.slot(product(2, memory)? - 1, width)?;
         let keys = self.slot(memory, width)?;
@@ -247,11 +303,22 @@ impl SynthesisDemand {
             width,
         )?;
         let up = self.windows(frames, u64::from(encoder.upsample_kernel) * width, width)?;
-        let front = sum(&[4 * input, 3 * rows, right.max(left).max(up)])?;
-        let attention = sum(&[6 * rows, 2 * keys, 2 * relative])?;
-        let feed_forward = sum(&[4 * rows, 2 * inner])?;
+        // Concatenating a retained tail can need more rows than the fresh
+        // call, even when all temporal projections fit a single tile.
+        let joined = self
+            .slot(codes + u64::from(encoder.lookahead_left_kernel - 1), width)?
+            .max(self.slot(frames + u64::from(encoder.upsample_kernel - 1), width)?);
+        let front = sum(&[
+            4 * input,
+            3 * rows,
+            right.max(left).max(up),
+            joined,
+            relative,
+        ])?;
+        let attention = sum(&[10 * rows, 2 * keys, 2 * relative])?;
+        let feed_forward = sum(&[5 * rows, 3 * inner, relative])?;
         let mean = self.slot(frames, features)?;
-        let feature_peak = front.max(attention).max(feed_forward);
+        let feature_peak = embedding.max(front).max(attention).max(feed_forward);
         // Guidance lanes run serially. The first velocity, current state,
         // mean, zero condition and guided update survive the second lane.
         let state = self.slot(frames, hidden)?;
@@ -259,7 +326,9 @@ impl SynthesisDemand {
         let cache = self.slot(memory, hidden)?;
         let queries = product(frames, estimator.num_attention_heads.into())?;
         let scores = self.slot(queries, memory)?;
-        let attention = sum(&[7 * state, 2 * cache, scores])?;
+        // Sealing a split suffix can briefly keep an extra fresh K/V pair.
+        let seal = past > 0 && estimator.history_frames > plan.condition.prompt_frames;
+        let attention = sum(&[7 * state, 2 * cache, scores, 2 * state * u64::from(seal)])?;
         let kernel = u64::from(estimator.conv_kernel);
         let convolution = sum(&[
             5 * state,
@@ -275,11 +344,10 @@ impl SynthesisDemand {
             .max(feed_forward)
             .max(packed + 2 * state);
         let work = sum(&[6 * mean, estimate])?;
-        self.scratch_bytes = self.scratch_bytes.max(feature_peak + 2 * mean).max(work);
-        Ok(())
+        Ok((feature_peak + 2 * mean).max(work))
     }
 
-    fn waveform(&mut self, plan: &SynthesisPlan, frames: u64) -> Result<()> {
+    fn waveform(&mut self, plan: &SynthesisPlan, frames: u64, pending_frames: u64) -> Result<u64> {
         let wave = &plan.harmonic;
         let hop = u64::from(wave.frame_hop);
         let bands = u64::from(wave.input_size);
@@ -298,14 +366,18 @@ impl SynthesisDemand {
             phase,
         ])?;
         let fft = u64::from(wave.spectral.fft_size);
-        self.base_bytes = sum(&[self.base_bytes, self.retained(fft, 3)?])?;
+        let coefficients = self.retained(fft, 3)?;
+        self.base_bytes = sum(&[self.base_bytes, coefficients])?;
+        self.prepare.include(0, 2 * coefficients)?;
         self.history_bytes = sum(&[self.history_bytes, tails])?;
-        // The first nonfinal pad replaces the withheld delay. A final drain
-        // can emit both the entire residue and the preceding delayed suffix.
-        let samples = product(frames + delay, hop)?;
-        let pcm = product(samples, 2)?;
-        isize::try_from(pcm).map_err(|_| ExecutorError::Overflow("synthesis PCM extent"))?;
-        self.append_bytes = sum(&[self.append_bytes, 2 * tails, pcm])?;
+        // A single publication aggregates all chunks and the final drain.
+        // Its destination and the current call's PCM live simultaneously.
+        let aggregate = product(sum(&[pending_frames, 2 * delay])?, 2 * hop)?;
+        let call = product(frames + delay, 2 * hop)?;
+        // The empty drain releases both right contexts. The terminal F32
+        // slice and its pin overlap the two already reserved PCM buffers.
+        let readback = product(block.max(delay), 8 * hop)?;
+        self.append_bytes = sum(&[self.append_bytes, 2 * tails])?;
         let advance = block.max(pitch_right);
         let pitch_rows = pitch_left + advance;
         let precise = product(pitch_rows, u64::from(wave.pitch.width) * 8)?;
@@ -324,8 +396,8 @@ impl SynthesisDemand {
             self.slot(mel + block, bands)?,
             generator.max(decoder),
         ])?;
-        self.scratch_bytes = self.scratch_bytes.max(work);
-        Ok(())
+        self.run.include(work, sum(&[aggregate, call, readback])?)?;
+        Ok(aggregate)
     }
 
     fn stages(&mut self, plan: &SynthesisPlan, frames: u64) -> Result<u64> {
@@ -374,19 +446,27 @@ impl SynthesisPlan {
         let rate = u64::from(self.flow.frames_per_code);
         // Initial prefix and every subsequent retained queue are below threshold.
         let pending = residue + u64::from(self.sampling.max_draws - 1);
-        let queue = demand.retained(pending, 1)?;
-        demand.causal(self)?;
+        let queue = product(pending, 4)?;
+        let marks = demand.causal(self)?;
+        // Draining a committed queue does not shrink its capacity. Its
+        // replacement and the original marked IDs survive until publication.
         demand.history_bytes = sum(&[demand.history_bytes, queue])?;
-        demand.append_bytes = sum(&[demand.append_bytes, 2 * queue])?;
-        // Every prior non-emitting call fits in the decoder delay. The first
-        // emitting call can be the larger final residue, not just a chunk.
-        let delay = u64::from(self.harmonic.delay).div_ceil(rate);
-        demand.flow_state(self, residue, pending.min(residue + delay))?;
-        demand.flow_call(self, self.condition.prompt_codes.into(), 0)?;
-        let past =
-            u64::from(self.condition.prompt_codes) + u64::from(self.flow.encoder.history_codes);
-        demand.flow_call(self, residue, past)?;
-        demand.waveform(self, product(residue, rate)?)?;
+        demand.append_bytes = sum(&[demand.append_bytes, queue])?;
+        demand.flow_state(self, residue, pending)?;
+        let prompt = u64::from(self.condition.prompt_codes);
+        let lookahead = u64::from(self.flow.lookahead);
+        let prime = demand.flow_call(self, prompt, 0)?;
+        // Covers the prompt readback and the subsequent staged ID gather.
+        demand.prepare.include(prime, 12 * (prompt + lookahead))?;
+        let aggregate = demand.waveform(self, product(residue, rate)?, product(pending, rate)?)?;
+        let past = prompt + u64::from(self.flow.encoder.history_codes);
+        let flow = demand.flow_call(self, residue, past)?;
+        // Full windows copy threshold IDs; the final residue moves the queue.
+        demand
+            .run
+            .include(flow, sum(&[aggregate, 12 * (residue + 1)])?)?;
+        let run = sum(&[marks, 2 * queue, demand.run.host])?;
+        demand.host_bytes = sum(&[demand.increments, demand.prepare.host.max(run)])?;
         demand.total_bytes()?;
         Ok(demand)
     }
@@ -459,6 +539,77 @@ mod tests {
 
     use super::*;
     use crate::session::fixtures;
+
+    #[test]
+    fn synthesis_inventory_charges_aggregate_and_last_waveform_together() -> Result<()> {
+        // Keep the host budget above the header but below device demand.
+        let mut fixture = fixtures::Fixture::text().synthesis();
+        let config = &mut fixture.config["causal_synthesis"];
+        config["sequence"]["max_position_embeddings"] = 3100.into();
+        config["sampling"]["max_draws"] = 3001.into();
+        // Five queued codes, 3000 returned, three frames per code, four
+        // delayed frames, twelve samples per frame. The last call can hold
+        // five codes and its own delayed suffix alongside the aggregate.
+        let aggregate = (3005 * 3 + 8) * 12 * 2;
+        let call = (5 * 3 + 4) * 12 * 2;
+        fixture.config["harmonic"]["block_frames"] = 12.into();
+        let readback = 12 * 12 * 8;
+        let mut limits = fixtures::options().loader;
+        limits.max_retained_host_bytes = aggregate + call + readback + (3100 + 2 * 3005 + 2) * 4;
+        fixture.clone().plan(limits)?;
+        limits.max_retained_host_bytes -= 1;
+        assert!(matches!(
+            fixture.plan(limits),
+            Err(ExecutorError::ResourceLimit(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn synthesis_inventory_bounds_staging_and_score_readback_before_upload() -> Result<()> {
+        let mut limits = fixtures::options().loader;
+        let mut plan = fixtures::Fixture::text()
+            .synthesis()
+            .plan(limits)?
+            .synthesis
+            .ok_or(ExecutorError::MissingRequiredTensor)?;
+        let mut boundary = |plan: &SynthesisPlan, bytes| -> Result<()> {
+            limits.max_retained_host_bytes = bytes;
+            plan.validate(limits)?;
+            limits.max_retained_host_bytes -= 1;
+            assert!(matches!(
+                plan.validate(limits),
+                Err(ExecutorError::ResourceLimit(_))
+            ));
+            Ok(())
+        };
+        // Enlarge only the geometry, without constructing the backing tables.
+        let mut config = plan.sequence.config().clone();
+        config.vocab_size = 786_432;
+        config.layers.push(crate::LayerKind::FullAttention);
+        config.raw_intermediate_size = 32_768;
+        config.effective_intermediate_size = 32_768;
+        plan.sequence = crate::ModelWeightPlan::for_component(
+            config,
+            "causal_synthesis.sequence.",
+            crate::WeightFormat::Dense,
+            &std::collections::HashMap::new(),
+        )?;
+        plan.sampling.eos_token_id = 786_431;
+        plan.flow.vocab_size = 786_431;
+        // Scores, pin and F64 masses coexist with four draws, two queues,
+        // marked IDs and time increments. Preparation is a separate peak.
+        boundary(&plan, 16 * 786_432 + 4 * (4 + 2 * 9 + 96 + 2))?;
+        let demand = plan.demand()?;
+        let retained = demand.base_bytes + demand.history_bytes + demand.append_bytes;
+        // A full prompt page keeps three FFN matrices during score readback.
+        assert!(demand.total_bytes()? >= retained + 3 * 32 * 32_768 * 4 + 8 * 786_432);
+
+        plan.flow.encoder.history_codes = 100_000;
+        plan.flow.estimator.history_frames = 300_000;
+        plan.condition.flow_noise_frames = 300_024;
+        boundary(&plan, (2 * 300_024 - 1) * 4 * 8 + (3 + 2 + 2) * 4)
+    }
 
     #[test]
     fn synthesis_inventory_requires_native_operations_and_peak_allocation() -> Result<()> {

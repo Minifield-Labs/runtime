@@ -10,7 +10,10 @@ use super::{
 use crate::{
     ForwardOutput, SequenceExecutor, SequencePrefix,
     audio::AudioEncoder,
-    codec::{DecoderState, FsqWaveformDecoder},
+    codec::{
+        DecoderState, FsqWaveformDecoder,
+        synthesis::{Mark, Turn},
+    },
     sequence::stage::continuation::PairedPrefix,
 };
 use minifield_engine_api::{EncoderOps, ExecutorError, Result};
@@ -77,6 +80,21 @@ pub(super) struct MelSegment<B: EncoderOps> {
     pub audio_final: Option<SequencePrefix<B>>,
 }
 
+// Shared by idle branches; only a committed marked append extends the queue.
+pub(super) struct Marks<B: EncoderOps> {
+    pub rows: u64,
+    pub groups: Vec<Rc<Mark<B>>>,
+}
+
+impl<B: EncoderOps> Clone for Marks<B> {
+    fn clone(&self) -> Self {
+        Self {
+            rows: self.rows,
+            groups: self.groups.clone(),
+        }
+    }
+}
+
 pub(super) struct State<B: EncoderOps> {
     pub position: u64,
     pub prefix: Option<RootPrefix<B>>,
@@ -85,6 +103,8 @@ pub(super) struct State<B: EncoderOps> {
     pub mel: Option<MelSegment<B>>,
     // Unlike a contiguous mel segment, this history survives root-only appends.
     pub block_prefix: Option<SequencePrefix<B>>,
+    pub marks: Option<Rc<Marks<B>>>,
+    pub turn: Option<Rc<Turn<B>>>,
     pub cursor: usize,
     pub decoder: Option<DecoderState<B>>,
     pub rng: u64,
@@ -147,6 +167,8 @@ impl<B: EncoderOps> State<B> {
             record: None,
             mel: None,
             block_prefix: None,
+            marks: None,
+            turn: None,
             cursor: 0,
             decoder: None,
             rng: 0,
@@ -197,6 +219,8 @@ impl<B: EncoderOps> State<B> {
             record: self.record.clone(),
             mel,
             block_prefix: transfer.prefix(nested, self.block_prefix.as_ref())?,
+            marks: self.marks.clone(),
+            turn: self.turn.clone(),
             cursor: self.cursor,
             decoder,
             rng: self.rng,

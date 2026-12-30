@@ -11,7 +11,7 @@ use super::{
     integer, positive, required_object, role_limit, width_product, workspace,
 };
 use crate::{
-    LayerKind, ModelWeightPlan, SequenceModelConfig, StorageDType, WeightFormat,
+    LayerKind, LoaderLimits, ModelWeightPlan, SequenceModelConfig, StorageDType, WeightFormat,
     sequence::config::{SYNTHESIS_COMPONENTS, parse_sequence_object},
 };
 
@@ -393,7 +393,7 @@ impl SynthesisPlan {
             harmonic,
             condition,
         };
-        plan.validate(planner)?;
+        plan.validate(planner.limits)?;
         condition.bind(planner)?;
         for role in &planner.media.plan.requirements[first..] {
             if role.storage_dtype != StorageDType::F32 {
@@ -413,7 +413,24 @@ impl SynthesisPlan {
         Ok(plan)
     }
 
-    fn validate(&self, planner: &Planner<'_>) -> Result<()> {
+    // Both encoder rates share a table centered on the longest frame history.
+    // The noise window starts at that same retained length, not elapsed time.
+    pub(crate) fn position_capacity(&self) -> Result<u64> {
+        let residue = self
+            .stream
+            .chunk_codes
+            .checked_add(self.flow.lookahead - 1)
+            .ok_or(ExecutorError::Overflow("code queue residue"))?;
+        let frames = width_product(residue, self.flow.frames_per_code)?;
+        self.condition
+            .prompt_frames
+            .checked_add(self.flow.estimator.history_frames)
+            .and_then(|offset| offset.checked_add(frames))
+            .map(u64::from)
+            .ok_or(ExecutorError::Overflow("flow noise extent"))
+    }
+
+    fn validate(&self, limits: LoaderLimits) -> Result<()> {
         let flow = &self.flow;
         let wave = &self.harmonic;
         let data = self.condition;
@@ -442,37 +459,14 @@ impl SynthesisPlan {
                 "invalid synthesis stream geometry",
             ));
         }
-        // Noise starts at the retained estimator length, not elapsed time. A
-        // final call may consume every queued code just below the threshold.
-        let frames = width_product(threshold - 1, flow.frames_per_code)?;
-        let noise_end = data
-            .prompt_frames
-            .checked_add(flow.estimator.history_frames)
-            .and_then(|offset| offset.checked_add(frames))
-            .ok_or(ExecutorError::Overflow("flow noise extent"))?;
-        if data.flow_noise_frames < noise_end {
+        if u64::from(data.flow_noise_frames) < self.position_capacity()? {
             return Err(ExecutorError::InvalidShape("flow noise table too short"));
         }
         let center = u64::from(stream.notch_center_frames) * u64::from(wave.frame_hop);
         if center > (1_u64 << 53) - u64::from(stream.notch_half_samples) {
             return Err(ExecutorError::Overflow("inexact notch sample position"));
         }
-        // One queue dispatch may also release the delayed suffix. Initial
-        // alignment padding is outside the real-sample clock.
-        let mut pcm_frames = u64::from(frames) + u64::from(wave.delay);
-        if stream.pad_first_nonfinal {
-            pcm_frames += u64::from(wave.delay);
-        }
-        workspace(
-            planner.limits,
-            &[
-                (u64::from(self.sequence.config().vocab_size), 4),
-                (u64::from(self.sampling.max_draws) + u64::from(threshold), 4),
-                (pcm_frames, u64::from(wave.frame_hop) * 2),
-            ],
-        )?;
-        self.demand()?;
-        Ok(())
+        workspace(limits, &[(self.demand()?.host_bytes, 1)])
     }
 }
 

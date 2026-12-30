@@ -250,7 +250,8 @@ impl<B: InferenceOps> PairedSequence<B> {
         let terminal = prefix.map(|state| &state.terminal);
         self.stages[1].validate_span(terminal, start, rows, output)?;
         let task = entry(prefix.map(|state| &state.entry))?;
-        Ok(PairedForward(Some(Quantum {
+        let quantum = Quantum {
+            selection: None,
             task,
             boundary: Some(Boundary::Entry(terminal.cloned())),
             rows,
@@ -262,7 +263,11 @@ impl<B: InferenceOps> PairedSequence<B> {
             },
             waiting: false,
             permit: None,
-        })))
+        };
+        Ok(PairedForward {
+            quantum: Some(quantum),
+            marked: None,
+        })
     }
 }
 
@@ -272,11 +277,27 @@ pub(crate) struct PairedOutput<B: InferenceOps> {
     pub(crate) scores: Vec<f32>,
 }
 
-pub(crate) struct PairedForward<B: InferenceOps>(Option<Quantum<B>>);
+pub(crate) struct PairedForward<B: InferenceOps> {
+    quantum: Option<Quantum<B>>,
+    marked: Option<Rc<B::Buffer>>,
+}
 
 impl<B: InferenceOps> PairedForward<B> {
+    pub(crate) fn select_hidden(&mut self, indices: Vec<u32>) -> Result<()> {
+        let quantum = self
+            .quantum
+            .as_mut()
+            .ok_or(ExecutorError::CompletionConsumed)?;
+        quantum.selection = Some(indices.into_boxed_slice());
+        Ok(())
+    }
+
+    pub(crate) fn take_marked(&mut self) -> Option<Rc<B::Buffer>> {
+        self.marked.take()
+    }
+
     pub(crate) fn waiting_for_stage(&self) -> bool {
-        self.0.as_ref().is_some_and(|quantum| quantum.waiting)
+        self.quantum.as_ref().is_some_and(|quantum| quantum.waiting)
     }
 }
 
@@ -290,6 +311,7 @@ enum Boundary<B: InferenceOps> {
 struct Quantum<B: InferenceOps> {
     task: ForwardTask<B>,
     boundary: Option<Boundary<B>>,
+    selection: Option<Box<[u32]>>,
     rows: u64,
     end: u64,
     output: SequenceOutput,
@@ -337,6 +359,9 @@ impl<B: InferenceOps> Quantum<B> {
                     result.hidden,
                     self.output,
                 )?;
+                if let Some(indices) = self.selection.take() {
+                    self.task.select_hidden(indices.into_vec());
+                }
                 self.boundary = Some(Boundary::Terminal(prefix));
                 Ok(None)
             }
@@ -360,20 +385,26 @@ impl<B: InferenceOps> InferenceCompletion for PairedForward<B> {
     type Output = PairedOutput<B>;
 
     fn poll_step(&mut self) -> CompletionPoll<Self::Output> {
-        let Some(quantum) = self.0.as_mut() else {
+        let Some(quantum) = self.quantum.as_mut() else {
             return CompletionPoll::Ready(Err(ExecutorError::CompletionConsumed));
         };
         let result = match quantum.advance() {
             Ok(None) => return CompletionPoll::Pending,
-            Ok(Some(output)) => Ok(output),
+            Ok(Some(output)) => {
+                self.marked = quantum.task.take_marked();
+                Ok(output)
+            }
             Err(error) => Err(error),
         };
-        self.0 = None;
+        self.quantum = None;
         CompletionPoll::Ready(result)
     }
 
     fn cancel(&mut self) -> Result<()> {
-        let mut quantum = self.0.take().ok_or(ExecutorError::CompletionConsumed)?;
+        let mut quantum = self
+            .quantum
+            .take()
+            .ok_or(ExecutorError::CompletionConsumed)?;
         quantum.task.cancel()
     }
 }

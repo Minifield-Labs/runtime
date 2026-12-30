@@ -22,6 +22,7 @@ mod batch;
 mod blocks;
 mod capacity;
 mod delta_branch;
+mod duplex;
 mod fork;
 mod kv;
 mod mel_block;

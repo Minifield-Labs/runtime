@@ -126,6 +126,7 @@ pub(super) enum Input<'a, B: InferenceOps> {
     Mixed(&'a [super::batch::Row<B>]),
     Tokens(TokenIds<'a, B>),
     Embeddings(&'a [f32]),
+    Device(&'a B::Buffer),
 }
 
 pub(crate) struct LayerCursor {
@@ -382,6 +383,11 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
         let extent = shape(self.rows, u64::from(config.hidden_size))?;
         let residual = match input {
             Input::Embeddings(values) => self.scratch.upload(self.backend, extent, values)?,
+            // A full copy checks the actual lease, generation, dtype and exact
+            // matrix shape before using the immutable source as a residual.
+            Input::Device(rows) => compute(self.backend, self.scratch, extent, |b, out, _| {
+                b.copy(out, rows)
+            })?,
             Input::Tokens(ids) => self.gather(ids, extent)?,
             Input::Mixed(rows) => self.mixed(rows, extent)?,
         };

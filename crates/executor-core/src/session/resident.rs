@@ -15,7 +15,7 @@ use crate::{
     TypedWeights, WeightFormat,
     audio::AudioEncoder,
     codec::{FsqWaveformDecoder, MaskedCodePredictor, synthesis::Synthesis},
-    sequence::stage::continuation::PairedSequence,
+    sequence::stage::{continuation::PairedSequence, placement::Admission},
 };
 use minifield_engine_api::{EncoderOps, ExecutorError, Result};
 use std::{
@@ -730,7 +730,7 @@ impl<B: EncoderOps> ResidentModel<B> {
                     "placed sequences require isolated prefix sharing",
                 ));
             }
-            sequence.admit()?;
+            sequence.admit(Admission::Operation { private_growth: 0 })?;
         }
         self.graph.validate_live()?;
         match sharing {

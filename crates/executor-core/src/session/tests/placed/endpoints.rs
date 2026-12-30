@@ -322,6 +322,118 @@ fn paired_endpoint_admission_precedes_upload() {
     }
 }
 
+fn page_fixture() -> Fixture {
+    let mut f = super::ordinary().streamed();
+    let encoder = &mut f.config["streamed_encoder"];
+    encoder["mean_pool"] = 8.into();
+    encoder["sequence"]["max_position_embeddings"] = 105.into();
+    let (shape, values) = f.tensors.get_mut("audio.position.weight").expect("table");
+    shape[0] = 105;
+    values.truncate(105 * 4);
+    f
+}
+
+fn reset(rows: usize) -> InputChunk {
+    InputChunk::MelBlock {
+        frames: vec![vec![-0.5, 0.75]; 2 * rows],
+        trim_left: 0,
+        trim_right: 0,
+        position: 0,
+        reset: true,
+    }
+}
+
+fn incremental<B: EncoderOps + RangedWeightOps>(
+    devices: &[Rc<RefCell<B>>; 2],
+    short: bool,
+) -> Vec<f32> {
+    let f = page_fixture();
+    let stage = paired(devices, f.clone()).placement().expect("plan").stages[0];
+    // Both entry histories have one four-wide K/V head. The snapshot keeps
+    // the old encoder and root alive across reset; the fork shares both tails.
+    let row = 2 * 4 * 4;
+    let live = (105 + 32 + 64 + 32) * row;
+    // [61,105) detaches page 1, adds page 2 and the nine-row final page.
+    // The two-row root step still reserves its entire 48-row worst case.
+    let private = (32 + 32 + 9 + 48) * row;
+    let host = stage.accounted_peak_bytes - stage.device_peak_bytes;
+    let mut policy = placement();
+    policy.budgets[0].limits.max_total_bytes =
+        stage.weight_bytes + live + private + stage.scratch_bytes + host - u64::from(short);
+    let pair = complete(
+        PlacedLoadTask::new(
+            devices.clone(),
+            source(f.source(), Delivery::Exact),
+            options(),
+            policy,
+        )
+        .expect("bounded pair"),
+    );
+    let cache = || devices[0].borrow().resource_report().cache_bytes;
+    let mut parent = open(&pair);
+    prefill(&mut parent, block(0, 210, 0));
+    let first = parent.snapshot().expect("pre-reset history");
+    prefill(&mut parent, reset(61));
+    assert_eq!(parent.position(), 20);
+    let scores = peek(&mut parent);
+    let mut child = parent.fork().expect("share partial tail");
+    let saved = child.snapshot().expect("save under pressure");
+    assert_eq!(cache(), live);
+
+    let append = || block(61, 90, 1);
+    for input in [Some(reset(105)), short.then(append)].into_iter().flatten() {
+        let work = child.inference_work();
+        child.prefill(input).expect("valid geometry");
+        assert!(matches!(
+            until_ready(|| child.poll()),
+            Err(ExecutorError::ResourceLimit(_))
+        ));
+        assert_eq!(child.inference_work(), work);
+        assert_eq!(child.position(), 20);
+        assert_eq!(peek(&mut child), scores);
+        assert_eq!(cache(), live);
+    }
+    if short {
+        // Releasing only the old snapshot's history makes the retry fit.
+        parent.restore(first).expect("old history");
+        assert_eq!(parent.position(), 13);
+        parent.close().expect("release old pages");
+        assert_eq!(cache(), (64 + 32) * row);
+        prefill(&mut child, append());
+    } else {
+        child.prefill(append()).expect("exact fit");
+        assert!(matches!(child.poll(), CompletionPoll::Pending));
+        assert!(matches!(
+            parent.snapshot(),
+            Err(ExecutorError::ResourceLimit(_))
+        ));
+        assert_eq!(step(&mut child), SessionStep::Prefilled);
+        parent.snapshot().expect("save after permit release");
+        assert_eq!(peek(&mut parent), scores);
+        assert_eq!(cache(), live + (32 + 32 + 9 + 32) * row);
+    }
+    assert_eq!(child.position(), 25);
+    let result = peek(&mut child);
+    child.restore(saved).expect("restore shared tail");
+    assert_eq!(peek(&mut child), scores);
+    prefill(&mut child, append());
+    assert_eq!(peek(&mut child), result);
+    result
+}
+
+#[test]
+fn paired_endpoint_incremental_pages() {
+    let control = load(page_fixture().source()).expect("single");
+    let mut serial = open(&control);
+    prefill(&mut serial, block(0, 210, 0));
+    prefill(&mut serial, reset(61));
+    prefill(&mut serial, block(61, 90, 1));
+    let expected = peek(&mut serial);
+    for short in [false, true] {
+        assert_eq!(incremental(&lanes(LIMITS), short), expected);
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires two native CUDA devices"]
@@ -358,4 +470,10 @@ fn paired_endpoint_cuda() {
         assert!(exit.get(name).is_some_and(|&n| n > 0), "{name}");
         assert!(!entry.contains_key(name));
     }
+    drop(pair);
+    devices[0].borrow().reset_dispatch_counts();
+    let scores = incremental(&devices, false);
+    super::super::close_scores(&scores, &incremental(&lanes(LIMITS), false));
+    let entry = devices[0].borrow().dispatch_counts();
+    assert_eq!(entry.get("mean_pool_rows"), Some(&4));
 }

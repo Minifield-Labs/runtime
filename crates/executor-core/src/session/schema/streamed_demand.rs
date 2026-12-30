@@ -7,12 +7,15 @@ use minifield_engine_api::{
 };
 
 use super::{AudioConfig, StreamedConfig};
-use crate::{audio::TILE_ROWS, sequence::executor::LAYERS_PER_STEP};
+use crate::{
+    audio::TILE_ROWS,
+    sequence::{executor::LAYERS_PER_STEP, stage::placement::StreamedCache},
+};
 
 #[derive(Default)]
 pub(in crate::session) struct StreamedDemand {
     pub history_bytes: u64,
-    pub append_bytes: u64,
+    pub cache: StreamedCache,
     pub scratch_bytes: u64,
     pub host_bytes: u64,
     pub largest_allocation_bytes: u64,
@@ -149,8 +152,11 @@ impl AudioConfig {
         let query = demand.slot(rows, spec.query_heads().packed_width()?)?;
         let keys = demand.slot(rows, kv)?;
         let inner = demand.slot(rows, sequence.effective_intermediate_size.into())?;
-        demand.history_bytes = product(depth, product(rows, 8 * kv)?)?;
-        demand.append_bytes = demand.history_bytes;
+        demand.cache = StreamedCache {
+            capacity: rows,
+            row_bytes: product(depth, product(8, kv)?)?,
+        };
+        demand.history_bytes = product(rows, demand.cache.row_bytes)?;
 
         // One upload and four residual/norm/bias slots. Q and FFN each reuse
         // their pre-bias slot; K/V need a third for biased V. With a prefix,
@@ -204,7 +210,7 @@ mod tests {
         let demand = audio.streamed_demand(&*device)?;
         let history = 160 * 4 * 2 * 4;
         assert_eq!(demand.history_bytes, history);
-        assert_eq!(demand.append_bytes, history);
+        assert_eq!(demand.cache.row_bytes, 4 * 2 * 4);
         let mut caps = device.capabilities();
         caps.max_allocation_bytes = demand.largest_allocation_bytes - 1;
         assert!(matches!(

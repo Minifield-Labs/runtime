@@ -164,17 +164,6 @@ impl<B: EncoderOps> AudioEncoder<B> {
         Ok((end, pooled))
     }
 
-    pub(crate) fn block_rows(
-        &self,
-        raw_frames: u64,
-        trim_left: u64,
-        trim_right: u64,
-        position: u64,
-    ) -> Result<u64> {
-        let (_, pooled) = self.block_extent(raw_frames, trim_left, trim_right, position)?;
-        Ok(pooled)
-    }
-
     pub(crate) fn begin_block(
         &self,
         source: Option<&SequencePrefix<B>>,

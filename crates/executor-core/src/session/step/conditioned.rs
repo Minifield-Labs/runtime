@@ -2,8 +2,9 @@
 //! separate operation consumes the queue without changing the root cursor.
 
 use super::{
-    CAPACITY, Endpoint, GenerateParams, Graph, Input, Job, PARAMETERS, RootForward, RootPrefix,
-    SequenceOutput, SessionStep, Source, State, UNAVAILABLE, checked_end, generated, samples, take,
+    Admission, CAPACITY, Endpoint, GenerateParams, Graph, Input, Job, PARAMETERS, RootForward,
+    RootPrefix, SequenceOutput, SessionStep, Source, State, UNAVAILABLE, checked_end, generated,
+    samples, take,
 };
 use crate::{
     codec::synthesis::{Mark, SynthesisTask},
@@ -220,7 +221,10 @@ pub(super) fn admit<B: EncoderOps>(
     } else {
         0
     };
-    Ok(Job::Conditioned(Box::new(Endpoint::new(task, growth))))
+    let admission = Admission::Operation {
+        private_growth: growth,
+    };
+    Ok(Job::Conditioned(Box::new(Endpoint::new(task, admission))))
 }
 
 pub(super) fn step<B: EncoderOps>(

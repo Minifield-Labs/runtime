@@ -14,7 +14,7 @@ use crate::{
         pipeline::{AudioGenerationPipeline, Frame},
         synthesis::SynthesisTask,
     },
-    sequence::stage::continuation::StagePermit,
+    sequence::stage::{continuation::StagePermit, placement::Admission},
 };
 use minifield_engine_api::{
     CompletionPoll, EncoderOps, ExecutorError, InferenceCompletion, Result,
@@ -104,16 +104,16 @@ fn poll_once<C: InferenceCompletion>(task: &mut C) -> Result<Option<C::Output>> 
 // Drop its task before releasing the pair, so abandoned work retires first.
 struct Endpoint<T> {
     task: T,
-    private_growth: u64,
+    admission: Admission,
     permit: Option<StagePermit>,
     waiting: bool,
 }
 
 impl<T: InferenceCompletion> Endpoint<T> {
-    fn new(task: T, private_growth: u64) -> Self {
+    fn new(task: T, admission: Admission) -> Self {
         Self {
             task,
-            private_growth,
+            admission,
             permit: None,
             waiting: false,
         }
@@ -123,7 +123,7 @@ impl<T: InferenceCompletion> Endpoint<T> {
         if self.permit.is_none()
             && let Some(pair) = graph.paired()
         {
-            self.permit = pair.reserve_endpoint(self.private_growth)?;
+            self.permit = pair.reserve_for(self.admission)?;
             self.waiting = self.permit.is_none();
             if self.waiting {
                 return Ok(None);
@@ -291,7 +291,8 @@ impl<B: EncoderOps> Prefill<B> {
                 let encoder = graph.audio.as_ref().ok_or(UNAVAILABLE)?;
                 let previous = self.mel.as_ref().and_then(|m| m.audio_edge.as_ref());
                 let task = encoder.begin(previous, std::mem::take(frames), *skip)?;
-                self.source = Source::Encoding(Box::new(Endpoint::new(task, 0)));
+                let admission = Admission::Operation { private_growth: 0 };
+                self.source = Source::Encoding(Box::new(Endpoint::new(task, admission)));
             }
             Source::Encoding(task) => {
                 if let Some(output) = task.poll(graph)? {
@@ -1086,11 +1087,13 @@ impl<B: EncoderOps> Session<B> {
                 if start != source.map_or(0, SequencePrefix::logical_length) {
                     return Err(ExecutorError::InvalidArgument("stale encoder position"));
                 }
-                let rows = encoder.block_rows(frames.len() as u64, trim_left, trim_right, start)?;
-                let end = checked_end(position, rows, max)?;
+                let (end, pooled) =
+                    encoder.block_extent(frames.len() as u64, trim_left, trim_right, start)?;
+                let admission = Admission::Block { start, end };
+                let end = checked_end(position, pooled, max)?;
                 let task = encoder.begin_block(source, frames, trim_left, trim_right, start)?;
                 Job::Root(Box::new(Prefill::new(
-                    Source::Encoding(Box::new(Endpoint::new(task, 0))),
+                    Source::Encoding(Box::new(Endpoint::new(task, admission))),
                     self.state.prefix.clone(),
                     end,
                 )))

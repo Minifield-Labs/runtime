@@ -133,6 +133,12 @@ two-device reservation.
 
 A paired mel block must fit the encoder's position table **before** trimming
 the stem output. Its retained rows must also fit alongside the active cache.
+Placement budgets for a full encoder history. During an append, the entry
+stage charges new storage only for the pages it writes, including a private
+copy of the shared tail. Untouched pages, snapshots and work awaiting a
+fence remain charged as long as they're live. A checkpoint can share the
+existing pages without reserving space for a hypothetical encoder run.
+
 Selected token rows stay on the continuation device. Endpoint tasks reserve
 the pair for the duration of their device work, releasing it before the
 next root operation. A waiting session yields instead of polling a busy

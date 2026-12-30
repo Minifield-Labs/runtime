@@ -14,7 +14,7 @@ use crate::{
         DecoderState, FsqWaveformDecoder,
         synthesis::{Mark, Turn},
     },
-    sequence::stage::continuation::PairedPrefix,
+    sequence::stage::{continuation::PairedPrefix, placement::Admission},
 };
 use minifield_engine_api::{EncoderOps, ExecutorError, Result};
 use std::{cell::Cell, collections::HashMap, rc::Rc, sync::Arc};
@@ -180,7 +180,7 @@ impl<B: EncoderOps> State<B> {
     pub fn checkpoint(&self, graph: &Graph<B>, transfer: Transfer) -> Result<Self> {
         if let Some(root) = graph.paired() {
             if matches!(transfer, Transfer::Save) {
-                root.admit()?;
+                root.admit(Admission::Save)?;
             }
             let position = match &self.prefix {
                 Some(RootPrefix::Paired(prefix)) => prefix.position(),

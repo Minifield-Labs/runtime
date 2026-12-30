@@ -6,7 +6,7 @@ use minifield_engine_api::{
     BackendCapabilities, BackendIdentity, ExecutorError, InferenceOps, ResourceLimits, Result,
 };
 
-use crate::{ModelWeightPlan, WeightPlan};
+use crate::{ModelWeightPlan, WeightPlan, sequence::executor::PAGE_ROWS};
 
 mod demand;
 use demand::{Demand, Inventory};
@@ -42,6 +42,27 @@ pub struct PlacementPolicy {
     pub cut: Option<usize>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct StreamedCache {
+    pub capacity: u64,
+    pub row_bytes: u64,
+}
+
+impl StreamedCache {
+    fn append_bytes(self, start: u64, end: u64) -> Result<u64> {
+        if start >= end || end > self.capacity {
+            return Err(ExecutorError::OutOfBounds("invalid streamed cache span"));
+        }
+        // A shared first page must be replaced in full. Only the last
+        // physical page can be shorter than PAGE_ROWS.
+        let first = start - start % PAGE_ROWS;
+        let last = end - 1;
+        let base = last - last % PAGE_ROWS;
+        let limit = base + PAGE_ROWS.min(self.capacity - base);
+        product(limit - first, self.row_bytes)
+    }
+}
+
 /// Assigned, disjoint physical inventories and work above their upload costs.
 #[derive(Default)]
 pub(crate) struct StageExtras<'a> {
@@ -49,6 +70,7 @@ pub(crate) struct StageExtras<'a> {
     pub base_bytes: u64,
     pub history_bytes: u64,
     pub append_bytes: u64,
+    pub streamed_cache: Option<StreamedCache>,
     pub scratch_bytes: u64,
     /// Increment over the device peak needed to cover simultaneous host use.
     pub host_bytes: u64,
@@ -56,8 +78,10 @@ pub(crate) struct StageExtras<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Admission {
+pub(crate) enum Admission {
     Prepare,
+    Save,
+    Block { start: u64, end: u64 },
     Operation { private_growth: u64 },
     Root { capture_bytes: u64 },
 }
@@ -83,6 +107,7 @@ pub struct StageReport {
     pub budget: StageBudget,
     pub(crate) root_weight_bytes: u64,
     base_bytes: u64,
+    streamed_cache: Option<StreamedCache>,
     transfer_bytes: u64,
     root_step_bytes: u64,
     root_transfer_bytes: u64,
@@ -148,17 +173,15 @@ impl Available {
             .ok_or(ExecutorError::ResourceLimit(
                 "stage budget already exceeded",
             ))?;
-        let device = match free {
-            Some(free) => Some(free.saturating_sub(budget.safety_floor_bytes)),
-            None if budget.safety_floor_bytes == 0 => None,
-            None => return Err(ExecutorError::Unsupported("no independent device budget")),
-        };
+        if free.is_none() && budget.safety_floor_bytes != 0 {
+            return Err(ExecutorError::Unsupported("no independent device budget"));
+        }
         Ok(Self {
             identity: backend.identity(),
             caps: backend.capabilities(),
             budget,
             accounted,
-            device,
+            device: free,
         })
     }
 
@@ -178,13 +201,22 @@ impl Available {
         Ok(true)
     }
 
+    // Even a zero-growth save needs the full safety floor after reclamation.
+    fn fits_device(&self, bytes: u64) -> bool {
+        self.device.is_none_or(|free| {
+            free.checked_sub(self.budget.safety_floor_bytes)
+                .is_some_and(|headroom| bytes <= headroom)
+        })
+    }
+
     fn load(&self, report: &StageReport) -> Option<Load> {
         let mut load = Load(report.accounted_peak_bytes, self.accounted);
         if let Some(free) = self.device {
-            if report.device_peak_bytes > free {
+            let headroom = free.checked_sub(self.budget.safety_floor_bytes)?;
+            if report.device_peak_bytes > headroom {
                 return None;
             }
-            load = load.worst(Load(report.device_peak_bytes, free));
+            load = load.worst(Load(report.device_peak_bytes, headroom));
         }
         Some(load)
     }
@@ -237,6 +269,7 @@ impl Available {
             budget: self.budget,
             root_weight_bytes,
             base_bytes: extras.base_bytes,
+            streamed_cache: extras.streamed_cache,
             transfer_bytes: transfer,
             root_step_bytes: add(root_step, cost.scratch)?,
             root_transfer_bytes: cost.transfer,
@@ -346,6 +379,7 @@ impl StagePlan {
                 return Err(ExecutorError::StaleBuffer);
             }
             let (device, host) = match admission {
+                Admission::Save => (0, 0),
                 // A completed encoder append or earlier captured rows can
                 // already be live when the next root quantum gets its permit.
                 Admission::Root { capture_bytes } => {
@@ -355,7 +389,19 @@ impl StagePlan {
                         stage.root_transfer_bytes,
                     )
                 }
-                Admission::Prepare | Admission::Operation { .. } => {
+                Admission::Block { start, end } if index == 0 => {
+                    let cache = stage.streamed_cache.ok_or(ExecutorError::InvalidArgument(
+                        "missing streamed cache geometry",
+                    ))?;
+                    let full = product(cache.capacity, cache.row_bytes)?;
+                    let root = stage
+                        .step_history_bytes
+                        .checked_sub(full)
+                        .ok_or(ExecutorError::Overflow("streamed append reservation"))?;
+                    let history = add(root, cache.append_bytes(start, end)?)?;
+                    (add(history, stage.scratch_bytes)?, stage.transfer_bytes)
+                }
+                Admission::Prepare | Admission::Operation { .. } | Admission::Block { .. } => {
                     let step = add(stage.step_history_bytes, stage.scratch_bytes)?;
                     let extra = match admission {
                         Admission::Prepare => stage.base_bytes,
@@ -366,13 +412,10 @@ impl StagePlan {
                 }
             };
             let accounted = add(device, host)?;
-            if accounted <= available.accounted
-                && available.device.is_some_and(|free| device > free)
-            {
+            if accounted <= available.accounted && !available.fits_device(device) {
                 available.reclaim(lane)?;
             }
-            if accounted > available.accounted || available.device.is_some_and(|free| device > free)
-            {
+            if accounted > available.accounted || !available.fits_device(device) {
                 return Err(ExecutorError::ResourceLimit(
                     "stage working set no longer fits",
                 ));

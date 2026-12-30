@@ -3,7 +3,9 @@ use std::{cell::RefCell, rc::Rc};
 use minifield_backend_cpu::CpuBackend;
 use minifield_engine_api::{ResourceLimits, Result, RouterSpec, Shape};
 
-use super::{Admission, PlacementPolicy, StageBudget, StageExtras, StagePlan};
+use super::{
+    Admission, Available, PlacementPolicy, StageBudget, StageExtras, StagePlan, StreamedCache,
+};
 use crate::{
     BlockSpec, FeedForward, LayerKind, ModelWeightPlan, StorageDType, WeightFormat, WeightLayout,
     WeightPlan, WeightRequirement, parse_sequence_config, sequence::executor::stage::PAGE_ROWS,
@@ -152,6 +154,55 @@ fn stage_placement_moves_cut_for_auxiliary_weights_and_separates_live_work() -> 
     drop(live);
     exact.admit(&lanes, operation)?;
     assert_eq!(lanes[0].borrow().resource_report().total_owned_bytes()?, 0);
+    Ok(())
+}
+
+#[test]
+fn stage_placement_save_accepts_exact_limits_but_not_a_deficit() -> Result<()> {
+    let lane = RefCell::new(CpuBackend::new(1, LIMITS));
+    let _live = lane.borrow_mut().allocate_f32(Shape::new(&[1])?)?;
+    let mut budget = StageBudget::new(LIMITS);
+    budget.limits.max_total_bytes = 4;
+    let mut available = Available::read(&lane, budget)?;
+    assert_eq!(available.accounted, 0);
+    budget.limits.max_total_bytes -= 1;
+    assert!(matches!(
+        Available::read(&lane, budget),
+        Err(minifield_engine_api::ExecutorError::ResourceLimit(_))
+    ));
+
+    available.budget.safety_floor_bytes = 1024;
+    available.device = Some(1023);
+    assert!(!available.fits_device(0));
+    available.device = Some(1024);
+    assert!(available.fits_device(0));
+    assert!(!available.fits_device(1));
+    Ok(())
+}
+
+#[test]
+fn paired_endpoint_block_charges_only_private_pages() -> Result<()> {
+    let cache = StreamedCache {
+        capacity: 3 * PAGE_ROWS + 5,
+        row_bytes: 24,
+    };
+    let page = PAGE_ROWS * cache.row_bytes;
+    assert_eq!(cache.append_bytes(PAGE_ROWS, 2 * PAGE_ROWS)?, page);
+    assert_eq!(
+        cache.append_bytes(PAGE_ROWS - 1, 2 * PAGE_ROWS + 1)?,
+        3 * page
+    );
+    assert_eq!(cache.append_bytes(3 * PAGE_ROWS, cache.capacity)?, 5 * 24);
+    assert_eq!(cache.append_bytes(0, cache.capacity)?, 3 * page + 5 * 24);
+    assert!(cache.append_bytes(0, cache.capacity + 1).is_err());
+    let huge = StreamedCache {
+        capacity: u64::MAX,
+        row_bytes: 2,
+    };
+    assert!(matches!(
+        huge.append_bytes(0, u64::MAX),
+        Err(minifield_engine_api::ExecutorError::Overflow(_))
+    ));
     Ok(())
 }
 

@@ -190,13 +190,7 @@ impl<B: InferenceOps> PairedSequence<B> {
         &self.placement.backends
     }
 
-    // The endpoint holds one permit across all submissions. On the continuation
-    // reserve cumulative new pages beyond the private tails in the step bound.
-    pub(crate) fn reserve_endpoint(&self, private_growth: u64) -> Result<Option<StagePermit>> {
-        self.reserve_for(Admission::Operation { private_growth })
-    }
-
-    fn reserve_for(&self, admission: Admission) -> Result<Option<StagePermit>> {
+    pub(crate) fn reserve_for(&self, admission: Admission) -> Result<Option<StagePermit>> {
         self.validate()?;
         let permit = StagePermit::acquire(self.stages[0].lease(), self.stages[1].lease());
         if permit.is_some() {
@@ -205,8 +199,8 @@ impl<B: InferenceOps> PairedSequence<B> {
         Ok(permit)
     }
 
-    pub(crate) fn admit(&self) -> Result<()> {
-        self.reserve_endpoint(0)?
+    pub(crate) fn admit(&self, admission: Admission) -> Result<()> {
+        self.reserve_for(admission)?
             .ok_or(ExecutorError::ResourceLimit("sequence placement is busy"))?;
         Ok(())
     }

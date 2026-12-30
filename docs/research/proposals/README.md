@@ -14,12 +14,15 @@ This directory owns the ordered runtime experiment plan. Baseline profiles descr
 | 0006 | [KV-cache compression](0006-kv-cache-compression.md) | KV storage or traffic blocks a useful context length after earlier work | Planned, conditional |
 | 0007 | [Speculative decoding, including DSpark](0007-speculative-decoding.md) | Decode still accounts for enough action latency to justify extra work and memory | Planned, conditional |
 | 0008 | [Device-resident audio intermediates](0008-device-resident-audio.md) | The completion baseline is agreed and a fresh trace identifies redundant transfers | Planned, conditional |
+| 0009 | [Replay CUDA graphs across compatible rows](0009-bucketed-cuda-graphs.md) | A post-0008 trace shows enough exposed launch cost to justify capture | Planned, conditional |
 
 Start with 0001, then follow the order above. Each comparison uses a named control configuration. Earlier experiments can be rejected or deferred without blocking later independent work. Record the reason for any change in order; skip conditional experiments when their trigger is absent.
 
 ## Scope and ownership
 
 Keep batch 1, one active sequence, and a resident target model. Prefill chunks, multiple kernel threads, and verification of several draft tokens all operate within that sequence. General request batching and parallel candidate search require a separate product decision.
+
+For 0009, also measure the native server's existing [independent decode rows](../../architecture.md#independent-decode-rows) separately from batch 1. Don't change row admission or wait for partners to improve graph utilization.
 
 Core inference stays in Rust with thin browser integration. Runtime owns inference, context, tools, sessions, and device evidence. Training supplies versioned bundles and numerical references; platform persists canonical jobs, artifacts, and product validation results. Consume versioned artifacts without importing sibling source trees.
 

@@ -1,15 +1,14 @@
 //! Pollable causal and complete forward requests. Each slice, fence and requested
 //! readback has its own scheduling boundary; only the final poll returns state.
 
-use super::LayerKind;
 use super::{
-    CompletionPoll, ExecutorError, InferenceCompletion, InferenceOps, ModelContext, Rc, Result,
-    SequenceExecutor, SequencePrefix, TokenId, TokenIds,
+    CompletionPoll, ExecutorError, InferenceCompletion, InferenceOps, ModelContext, PrefixStorage,
+    Rc, Result, SequenceExecutor, SequencePrefix, TokenId, TokenIds,
     execution::{CompleteOps, Input, LAYERS_PER_STEP, LayerCursor, Recorder, positions, score},
-    prefix_task::{Boundary, CopyState, Submission},
+    prefix_task::{Boundary, CausalState, CopyState, Submission},
     sample_epilogue,
 };
-use crate::sequence::work::Pass;
+use crate::sequence::{FeedForward, Mixer, work::Pass};
 use minifield_engine_api::{DType, EncoderOps, EncoderSegments, OperationKind};
 
 /// Requested normalized hidden rows and/or raw last-row head scores.
@@ -43,6 +42,26 @@ pub struct ForwardOutput<B: InferenceOps> {
 enum Source {
     Tokens(Vec<TokenId>),
     Embeddings(Vec<f32>),
+}
+
+impl Source {
+    fn input<B: InferenceOps>(&self) -> Input<'_, B> {
+        match self {
+            Self::Tokens(ids) => Input::Tokens(TokenIds::Host(ids)),
+            Self::Embeddings(rows) => Input::Embeddings(rows),
+        }
+    }
+
+    fn append_history<B: InferenceOps>(&mut self, state: &mut PrefixStorage<B>) -> Result<()> {
+        match self {
+            Self::Tokens(ids) if state.history.is_empty() => {
+                state.history = Rc::new(std::mem::take(ids));
+            }
+            Self::Tokens(ids) => state.tokens_mut()?.append(ids),
+            Self::Embeddings(_) => state.continuous = true,
+        }
+        Ok(())
+    }
 }
 
 enum Mixing<B: InferenceOps> {
@@ -86,7 +105,7 @@ impl<B: InferenceOps> ModelContext<B> {
     // for the largest visible extent in this submission, never the session cap.
     pub(super) fn attention_rows(&self, end: u64, rows: u64) -> u64 {
         let config = self.config();
-        if config.layers.contains(&LayerKind::FullAttention) {
+        if config.blocks().any(|block| block.mixer.is_full()) {
             end
         } else {
             let history = u64::from(config.sliding_window.unwrap_or_default().saturating_sub(1));
@@ -94,16 +113,32 @@ impl<B: InferenceOps> ModelContext<B> {
         }
     }
 
+    // The packed filter includes both keys and queries plus every value
+    // channel. Routed expansion and contraction each have one row per choice.
+    fn composed_width(&self) -> u64 {
+        let config = self.config();
+        let mut width = 0;
+        for block in config.blocks() {
+            if let Mixer::GatedDelta(spec) = block.mixer {
+                width = width.max(spec.channels());
+            }
+            if let FeedForward::RoutedShared(spec) = block.ffn {
+                let route_width = spec.width().max(config.hidden_size);
+                width = width
+                    .max(u64::from(spec.experts()))
+                    .max(u64::from(spec.selected()) * u64::from(route_width));
+            }
+        }
+        width
+    }
+
     // Reject predictable per-buffer overflows before recording gathers or copies.
     // Aggregate/pool admission remains with the backend allocator.
     pub(super) fn validate_rows(&self, rows: u64, base: Option<u64>, all_rows: bool) -> Result<()> {
         let config = self.config();
         let hidden = u64::from(config.hidden_size);
-        let attention = config
-            .layers
-            .iter()
-            .any(|&kind| kind != LayerKind::ShortConv);
-        let conv = config.layers.contains(&LayerKind::ShortConv);
+        let attention = config.has_attention();
+        let conv = config.layers.iter().any(|kind| kind.is_conv());
         let mut width = if conv { hidden * 3 } else { hidden };
         if matches!(
             self.weights.branches,
@@ -114,10 +149,18 @@ impl<B: InferenceOps> ModelContext<B> {
         if attention {
             width = width.max(u64::from(config.attention_heads) * u64::from(config.head_dim));
         }
+        if self.composed {
+            if base.is_none() {
+                return Err(ExecutorError::Unsupported(
+                    "composed blocks require causal execution",
+                ));
+            }
+            width = width.max(self.composed_width());
+        }
         let mut elements = rows
             .checked_mul(width)
             .ok_or(ExecutorError::Overflow("activation extent overflows u64"))?;
-        let ffn_rows = if all_rows || config.layers.len() > 1 {
+        let ffn_rows = if all_rows || self.routed || config.layers.len() > 1 {
             rows
         } else {
             1
@@ -126,6 +169,10 @@ impl<B: InferenceOps> ModelContext<B> {
             .checked_mul(u64::from(config.effective_intermediate_size))
             .ok_or(ExecutorError::Overflow("feed-forward extent overflows u64"))?;
         elements = elements.max(ffn);
+        if self.composed {
+            u32::try_from(elements)
+                .map_err(|_| ExecutorError::Overflow("composed activation extent exceeds u32"))?;
+        }
         if let Some(base) = base
             && attention
             && self.kv.precision == crate::KvPrecision::F32
@@ -143,6 +190,8 @@ impl<B: InferenceOps> ModelContext<B> {
         let bytes = elements
             .checked_mul(4)
             .ok_or(ExecutorError::Overflow("activation bytes overflow u64"))?;
+        usize::try_from(bytes)
+            .map_err(|_| ExecutorError::Overflow("activation bytes exceed usize"))?;
         self.borrow_backend()?.capabilities().validate(
             DType::F32,
             OperationKind::RowRmsNorm,
@@ -321,19 +370,19 @@ impl<B: InferenceOps> ForwardTask<B> {
         let Some(request) = self.request.as_mut() else {
             return Err(ExecutorError::CompletionConsumed);
         };
-        let input = match &request.source {
-            Source::Tokens(ids) => Input::Tokens(TokenIds::Host(ids)),
-            Source::Embeddings(rows) => Input::Embeddings(rows),
-        };
         let memory = request.mixing.take_memory();
         let mut recorder = match &request.mixing {
             Mixing::Causal { positions, .. } => Recorder::causal(
                 &task.context,
                 &mut *backend,
                 &mut task.scratch,
-                task.staged
-                    .as_mut()
-                    .ok_or(ExecutorError::CompletionConsumed)?,
+                CausalState::new(
+                    task.staged
+                        .as_mut()
+                        .ok_or(ExecutorError::CompletionConsumed)?,
+                    task.source.as_ref(),
+                    task.composition.as_deref_mut(),
+                ),
                 positions,
                 self.rows,
             ),
@@ -350,7 +399,7 @@ impl<B: InferenceOps> ForwardTask<B> {
         }
         let output = recorder.advance(
             &mut self.cursor,
-            input,
+            request.source.input(),
             self.requested.hidden(),
             LAYERS_PER_STEP,
         )?;
@@ -384,13 +433,7 @@ impl<B: InferenceOps> ForwardTask<B> {
                             sample_epilogue(&mut *backend, state, None)?;
                         }
                     }
-                    match &mut request.source {
-                        Source::Tokens(ids) if state.history.is_empty() => {
-                            state.history = Rc::new(std::mem::take(ids));
-                        }
-                        Source::Tokens(ids) => state.tokens_mut()?.append(ids),
-                        Source::Embeddings(_) => state.continuous = true,
-                    }
+                    request.source.append_history(state)?;
                     state.length = task.context.checked_length(base, self.rows)?;
                     Pass::Causal {
                         base,
@@ -492,7 +535,7 @@ impl<B: InferenceOps> ForwardTask<B> {
     }
 
     fn advance(&mut self) -> Result<Option<ForwardOutput<B>>> {
-        match self.submission.poll()? {
+        match self.submission.poll_slice(self.normalized.is_some())? {
             Boundary::Start => {
                 let request = self
                     .request

@@ -1,31 +1,32 @@
 //! Validated construction and optional packed execution policy.
 
 use super::{
-    AppendChoiceTask, Cell, ExecutorError, FenceRetirement, HashMap, InferenceOps, LayerKind,
-    LayerWeightRole, ModelContext, ModelTypedWeights, ModelWeightRole, NormStyle,
-    PrefillChoiceTask, PrefixTask, Rc, RefCell, ResolvedWeight, Result, SequenceExecutionLimits,
-    SequenceExecutionOptions, SequenceExecutor, SequenceLut2Mode, SequenceModelConfig,
-    SequencePrefix, TokenChoiceExecutor, TokenChunk, TokenId, WeightFormat, layer_role,
+    AppendChoiceTask, Cell, ExecutorError, FenceRetirement, HashMap, InferenceOps, LayerWeightRole,
+    ModelContext, ModelTypedWeights, ModelWeightRole, NormStyle, PrefillChoiceTask, PrefixTask, Rc,
+    RefCell, ResolvedWeight, Result, SequenceExecutionLimits, SequenceExecutionOptions,
+    SequenceExecutor, SequenceLut2Mode, SequenceModelConfig, SequencePrefix, TokenChoiceExecutor,
+    TokenChunk, TokenId, WeightFormat, layer_role,
 };
-use crate::sequence::weights::Branches;
-use minifield_engine_api::{BackendCapabilities, DType, OperationKind as Op};
+use crate::sequence::{BlockSpec, FeedForward, Gate, Mixer, RotaryBasis, weights::Branches};
+use minifield_engine_api::{BackendCapabilities, DType, DeltaSpec, OperationKind as Op};
 
 impl<B: minifield_engine_api::DecodeBatchOps> SequenceExecutor<B> {
     /// Whether verification can report numerical errors at the first failing
-    /// row. Packed causal KV operations report only whole-batch failures.
+    /// row. Packed causal KV and composed blocks lack row-local verification.
     #[must_use]
     pub fn supports_batched_verification(&self) -> bool {
-        !self.uses_source_memory()
+        !self.is_composed()
+            && !self.uses_source_memory()
             && (self.context.kv.precision == crate::KvPrecision::F32
-                || self
-                    .config()
-                    .layers
-                    .iter()
-                    .all(|kind| *kind == LayerKind::ShortConv))
+                || !self.config().has_attention())
     }
 }
 
 impl<B: InferenceOps> SequenceExecutor<B> {
+    pub(crate) fn is_composed(&self) -> bool {
+        self.context.composed
+    }
+
     pub(crate) fn uses_source_memory(&self) -> bool {
         matches!(self.context.weights.branches, Branches::Cross { .. })
     }
@@ -110,7 +111,7 @@ impl<B: InferenceOps> SequenceExecutor<B> {
         if packed {
             super::kv::validate(&*device, weights.config(), limits.max_logical_tokens)?;
         }
-        validate_kernels(&*device, &weights, Some(limits.max_logical_tokens), packed)?;
+        let routed = validate_kernels(&*device, &weights, Some(limits.max_logical_tokens), packed)?;
         device.poll_retired_fences()?;
         let retirement = device.fence_retirement();
         let lut2 = repack_lut2(&mut *device, &weights, &*retirement, options)?;
@@ -128,6 +129,8 @@ impl<B: InferenceOps> SequenceExecutor<B> {
                 limits,
                 model: Rc::new(super::SharedModel {
                     kv,
+                    composed: weights.config().is_composed(),
+                    routed,
                     trims: RefCell::default(),
                     retired_kv: RefCell::new(Vec::new()),
                     work: Cell::new(crate::InferenceWork::default()),
@@ -511,7 +514,7 @@ pub(in crate::sequence) fn validate_backbone<B: InferenceOps>(
     weights: &ModelTypedWeights<B::Buffer>,
     causal_capacity: Option<u64>,
 ) -> Result<()> {
-    validate_kernels(backend, weights, causal_capacity, false)
+    validate_kernels(backend, weights, causal_capacity, false).map(|_| ())
 }
 
 fn validate_kernels<B: InferenceOps>(
@@ -519,8 +522,15 @@ fn validate_kernels<B: InferenceOps>(
     weights: &ModelTypedWeights<B::Buffer>,
     causal_capacity: Option<u64>,
     packed: bool,
-) -> Result<()> {
+) -> Result<bool> {
     let config = weights.config();
+    if config.is_composed()
+        && (causal_capacity.is_none() || !matches!(weights.branches, Branches::Standard))
+    {
+        return Err(ExecutorError::Unsupported(
+            "composed blocks require standard causal execution",
+        ));
+    }
     let caps = backend.capabilities();
     if !caps.supports_nonblocking_completion {
         return Err(ExecutorError::Unsupported(
@@ -593,10 +603,12 @@ fn validate_kernels<B: InferenceOps>(
             kernels.project(weights.output_role())?;
         }
     }
-    for (index, &kind) in config.layers.iter().enumerate() {
-        kernels.layer(index, kind, causal_capacity)?;
+    let mut routed = false;
+    for (index, block) in config.blocks().enumerate() {
+        kernels.layer(index, block, causal_capacity)?;
+        routed |= matches!(block.ffn, FeedForward::RoutedShared(_));
     }
-    Ok(())
+    Ok(routed)
 }
 
 struct Requirements<'a, Buffer> {
@@ -641,7 +653,57 @@ impl<Buffer> Requirements<'_, Buffer> {
         }
     }
 
-    fn layer(&self, index: usize, kind: LayerKind, capacity: Option<u64>) -> Result<()> {
+    fn delta(&self, index: usize, spec: DeltaSpec) -> Result<()> {
+        use LayerWeightRole as Role;
+        let role = |role| layer_role(index, role);
+        let [history, matrix] = super::storage::delta_shapes(spec)?;
+        self.cache(Op::CausalDepthwiseSilu, history.dim(0)?, history.dim(1)?)?;
+        self.cache(Op::GatedDelta, matrix.dim(0)?, matrix.dim(1)?)?;
+        self.require(Op::SwiGlu)?;
+        for control in [
+            Role::DeltaConv,
+            Role::DeltaNorm,
+            Role::DeltaLogRate,
+            Role::DeltaStepBias,
+        ] {
+            self.weights.buffer_for(role(control))?;
+        }
+        self.project(role(Role::DeltaQkv))?;
+        self.project(role(Role::DeltaGate))?;
+        self.pair(role(Role::DeltaStep), role(Role::DeltaMix))?;
+        self.project(role(Role::DeltaOut))
+    }
+
+    fn routed(&self, index: usize) -> Result<()> {
+        use LayerWeightRole as Role;
+        for op in [
+            Op::Linear,
+            Op::SoftmaxTopk,
+            Op::IndexedLinear,
+            Op::WeightedRows,
+            Op::SwiGlu,
+            Op::SigmoidGateHeads,
+            Op::Add,
+        ] {
+            self.require(op)?;
+        }
+        for control in [Role::Router, Role::SharedGate] {
+            self.weights.buffer_for(layer_role(index, control))?;
+        }
+        for bank in [Role::ExpertsW1, Role::ExpertsW3, Role::ExpertsW2] {
+            let role = layer_role(index, bank);
+            if matches!(self.weights.resolve(role)?, ResolvedWeight::Packed { .. })
+                && self.weights.role_quant(role) != WeightFormat::Nf4V1
+            {
+                return Err(ExecutorError::Unsupported(
+                    "unsupported indexed bank format",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn layer(&self, index: usize, block: BlockSpec, capacity: Option<u64>) -> Result<()> {
         use LayerWeightRole as Role;
         let role = |role| layer_role(index, role);
         let config = self.weights.config();
@@ -655,8 +717,9 @@ impl<Buffer> Requirements<'_, Buffer> {
                 self.weights.buffer_for(role(Role::PostFfnNorm))?;
             }
         }
-        match kind {
-            LayerKind::ShortConv => {
+        match block.mixer {
+            Mixer::GatedDelta(spec) => self.delta(index, spec)?,
+            Mixer::ShortConv => {
                 self.require(Op::GatedShortConvolution)?;
                 self.weights.buffer_for(role(Role::ConvKernel))?;
                 self.project(role(Role::ConvInProjection))?;
@@ -669,14 +732,14 @@ impl<Buffer> Requirements<'_, Buffer> {
                     )?;
                 }
             }
-            LayerKind::FullAttention | LayerKind::SlidingAttention => {
+            Mixer::Full { gate, basis } | Mixer::Sliding { gate, basis } => {
                 if !self.packed {
                     self.require(Op::GroupedQueryAttention)?;
                 }
                 if let Some(cap) = capacity
                     && !self.packed
                 {
-                    let rows = if kind == LayerKind::SlidingAttention {
+                    let rows = if block.mixer.is_sliding() {
                         cap.min(u64::from(config.sliding_window.unwrap_or_default()))
                     } else {
                         cap
@@ -687,14 +750,16 @@ impl<Buffer> Requirements<'_, Buffer> {
                         u64::from(config.key_value_heads) * u64::from(config.head_dim),
                     )?;
                 }
+                self.require(match basis {
+                    RotaryBasis::Prefix => Op::PrefixRotary,
+                    RotaryBasis::Head if config.qk_norm => Op::QkNormRope,
+                    RotaryBasis::Head => Op::Rotary,
+                })?;
                 if config.qk_norm {
-                    self.require(Op::QkNormRope)?;
                     self.weights.buffer_for(role(Role::QueryNorm))?;
                     self.weights.buffer_for(role(Role::KeyNorm))?;
-                } else {
-                    self.require(Op::Rotary)?;
                 }
-                if config.attention_gate {
+                if gate != Gate::None {
                     self.require(Op::SigmoidGateHeads)?;
                     self.project(role(Role::AttentionGate))?;
                 }
@@ -702,6 +767,9 @@ impl<Buffer> Requirements<'_, Buffer> {
                 self.pair(role(Role::KeyProjection), role(Role::ValueProjection))?;
                 self.project(role(Role::OutputProjection))?;
             }
+        }
+        if matches!(block.ffn, FeedForward::RoutedShared(_)) {
+            self.routed(index)?;
         }
         let packed_pair = self.pair(role(Role::FfnW1), role(Role::FfnW3))?;
         match self.weights.resolve(role(Role::FfnW2))? {

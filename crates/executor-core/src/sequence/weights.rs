@@ -13,7 +13,8 @@ use minifield_engine_api::{
 };
 
 use super::{
-    LayerKind, NormStyle, SequenceModelConfig, SequenceStorageDType, parse_sequence_config,
+    FeedForward, Gate, Mixer, NormStyle, SequenceModelConfig, SequenceStorageDType,
+    parse_sequence_config,
 };
 use crate::{
     LoadRequest, LoaderError, LoaderLimits, LoaderPoll, LoaderResourceReport, LoaderStage,
@@ -93,6 +94,20 @@ pub enum LayerWeightRole {
     PostOperatorNorm,
     PostFfnNorm,
     AttentionGate,
+    DeltaQkv,
+    DeltaGate,
+    DeltaStep,
+    DeltaMix,
+    DeltaOut,
+    DeltaConv,
+    DeltaNorm,
+    DeltaLogRate,
+    DeltaStepBias,
+    Router,
+    SharedGate,
+    ExpertsW1,
+    ExpertsW3,
+    ExpertsW2,
     LeadingNorm,
     LeadingW1,
     LeadingW2,
@@ -130,6 +145,20 @@ impl LayerWeightRole {
             LayerWeightRole::ValueProjection => "attention.v_projection",
             LayerWeightRole::OutputProjection => "attention.out_projection",
             LayerWeightRole::AttentionGate => "attention.gate_projection",
+            LayerWeightRole::DeltaQkv => "delta.qkv",
+            LayerWeightRole::DeltaGate => "delta.gate",
+            LayerWeightRole::DeltaStep => "delta.step",
+            LayerWeightRole::DeltaMix => "delta.mix",
+            LayerWeightRole::DeltaOut => "delta.out",
+            LayerWeightRole::DeltaConv => "delta.conv",
+            LayerWeightRole::DeltaNorm => "delta.norm",
+            LayerWeightRole::DeltaLogRate => "delta.log_rate",
+            LayerWeightRole::DeltaStepBias => "delta.step_bias",
+            LayerWeightRole::Router => "feed_forward.router",
+            LayerWeightRole::SharedGate => "feed_forward.shared_gate",
+            LayerWeightRole::ExpertsW1 => "feed_forward.experts.w1",
+            LayerWeightRole::ExpertsW3 => "feed_forward.experts.w3",
+            LayerWeightRole::ExpertsW2 => "feed_forward.experts.w2",
             LayerWeightRole::LeadingNorm => "leading_norm.weight",
             LayerWeightRole::LeadingW1 => "leading_ffn.w1.weight",
             LayerWeightRole::LeadingW2 => "leading_ffn.w2.weight",
@@ -226,6 +255,38 @@ struct Inventory<'a> {
 }
 
 impl Inventory<'_> {
+    fn matrix_format(&self, role: ModelWeightRole, name: &str) -> Result<WeightFormat> {
+        use LayerWeightRole as R;
+        if let ModelWeightRole::Layer {
+            role: R::DeltaStep | R::DeltaMix | R::Router | R::SharedGate,
+            ..
+        } = role
+        {
+            if self
+                .overrides
+                .get(name)
+                .is_some_and(|&f| f != WeightFormat::Dense)
+            {
+                return Err(ExecutorError::InvalidLayout(
+                    "control weights must be dense",
+                ));
+            }
+            return Ok(WeightFormat::Dense);
+        }
+        let format = matmul_format(self.format, self.overrides, name);
+        if let ModelWeightRole::Layer {
+            role: R::ExpertsW1 | R::ExpertsW3 | R::ExpertsW2,
+            ..
+        } = role
+            && !matches!(format, WeightFormat::Dense | WeightFormat::Nf4V1)
+        {
+            return Err(ExecutorError::Unsupported(
+                "expert banks require dense or NF4 weights",
+            ));
+        }
+        Ok(format)
+    }
+
     fn add(&mut self, role: ModelWeightRole, name: &str, shape: &[u64]) -> Result<()> {
         let logical = role.logical_name(self.prefix);
         let physical = format!("{}{name}.weight", self.prefix);
@@ -233,7 +294,7 @@ impl Inventory<'_> {
         let format = if shape.len() == 2 && role != ModelWeightRole::ClassificationHead {
             let tied = (role == ModelWeightRole::TiedLmHead)
                 .then(|| ModelWeightRole::TokenEmbedding.logical_name(self.prefix));
-            let quant = matmul_format(self.format, self.overrides, &physical);
+            let quant = self.matrix_format(role, &physical)?;
             emit_matmul(
                 &mut self.requirements,
                 quant,
@@ -248,7 +309,7 @@ impl Inventory<'_> {
             let layout = if matches!(
                 role,
                 ModelWeightRole::Layer {
-                    role: LayerWeightRole::ConvKernel,
+                    role: LayerWeightRole::ConvKernel | LayerWeightRole::DeltaConv,
                     ..
                 }
             ) {
@@ -271,7 +332,7 @@ impl Inventory<'_> {
         Ok(())
     }
 
-    fn layer(&mut self, config: &SequenceModelConfig, index: usize, kind: LayerKind) -> Result<()> {
+    fn layer(&mut self, config: &SequenceModelConfig, index: usize) -> Result<()> {
         use LayerWeightRole as R;
 
         let hidden = u64::from(config.hidden_size);
@@ -283,8 +344,9 @@ impl Inventory<'_> {
                 shape,
             )
         };
-        match kind {
-            LayerKind::ShortConv => {
+        let block = config.block(index)?;
+        match block.mixer {
+            Mixer::ShortConv => {
                 let width = config
                     .conv_width
                     .ok_or(ExecutorError::InvalidShape("missing convolution width"))?;
@@ -292,7 +354,22 @@ impl Inventory<'_> {
                 add(R::ConvInProjection, "conv.in_proj", &[3 * hidden, hidden])?;
                 add(R::ConvOutProjection, "conv.out_proj", &[hidden, hidden])?;
             }
-            LayerKind::FullAttention | LayerKind::SlidingAttention => {
+            Mixer::GatedDelta(spec) => {
+                let channels = spec.channels();
+                let values = spec.value().packed_width()?;
+                let heads = u64::from(spec.value().heads());
+                let mut delta = |role: R, shape: &[u64]| add(role, role.suffix(), shape);
+                delta(R::DeltaQkv, &[channels, hidden])?;
+                delta(R::DeltaGate, &[values, hidden])?;
+                delta(R::DeltaStep, &[heads, hidden])?;
+                delta(R::DeltaMix, &[heads, hidden])?;
+                delta(R::DeltaOut, &[hidden, values])?;
+                delta(R::DeltaConv, &[channels, 1, u64::from(spec.taps())])?;
+                delta(R::DeltaNorm, &[u64::from(spec.value().head_dim())])?;
+                delta(R::DeltaLogRate, &[heads])?;
+                delta(R::DeltaStepBias, &[heads])?;
+            }
+            Mixer::Full { gate, .. } | Mixer::Sliding { gate, .. } => {
                 let heads = u64::from(config.attention_heads);
                 let dim = u64::from(config.head_dim);
                 let query = heads * dim;
@@ -305,14 +382,25 @@ impl Inventory<'_> {
                 add(R::KeyProjection, "self_attn.k_proj", &[kv, hidden])?;
                 add(R::ValueProjection, "self_attn.v_proj", &[kv, hidden])?;
                 add(R::OutputProjection, "self_attn.out_proj", &[hidden, query])?;
-                if config.attention_gate {
-                    add(R::AttentionGate, "self_attn.gate_proj", &[heads, hidden])?;
+                if gate != Gate::None {
+                    let width = if gate == Gate::Head { heads } else { query };
+                    add(R::AttentionGate, "self_attn.gate_proj", &[width, hidden])?;
                 }
             }
         }
         add(R::FfnW1, "feed_forward.w1", &[intermediate, hidden])?;
         add(R::FfnW2, "feed_forward.w2", &[hidden, intermediate])?;
         add(R::FfnW3, "feed_forward.w3", &[intermediate, hidden])?;
+        if let FeedForward::RoutedShared(spec) = block.ffn {
+            let experts = u64::from(spec.experts());
+            let width = u64::from(spec.width());
+            let mut routed = |role: R, shape: &[u64]| add(role, role.suffix(), shape);
+            routed(R::Router, &[experts, hidden])?;
+            routed(R::SharedGate, &[1, hidden])?;
+            routed(R::ExpertsW1, &[experts * width, hidden])?;
+            routed(R::ExpertsW3, &[experts * width, hidden])?;
+            routed(R::ExpertsW2, &[experts * hidden, width])?;
+        }
         add(R::FfnNorm, "ffn_norm", &[hidden])?;
         add(R::OperatorNorm, "operator_norm", &[hidden])?;
         if config.norm_style == NormStyle::SandwichNorm {
@@ -420,8 +508,8 @@ impl ModelWeightPlan {
             "model.embedding_norm",
             &[hidden],
         )?;
-        for (index, kind) in config.layers.iter().copied().enumerate() {
-            inventory.layer(&config, index, kind)?;
+        for index in 0..config.layers.len() {
+            inventory.layer(&config, index)?;
             inventory.branches(&config, index, branches)?;
         }
         if let Branches::Cross { source_width, .. } = branches {
@@ -618,12 +706,14 @@ pub(crate) fn push(
         ));
     }
     let shape = minifield_engine_api::Shape::new(dimensions)?;
-    shape
+    let bytes = shape
         .element_count()?
         .checked_mul(storage_dtype.uploaded_byte_width())
         .ok_or(ExecutorError::Overflow(
             "uploaded tensor size overflows u64",
         ))?;
+    usize::try_from(bytes)
+        .map_err(|_| ExecutorError::Overflow("uploaded tensor size exceeds usize"))?;
     requirements.push(WeightRequirement {
         role: role.to_owned(),
         tensor_name: tensor_name.to_owned(),

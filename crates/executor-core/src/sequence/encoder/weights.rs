@@ -49,6 +49,11 @@ impl EncoderWeightPlan {
         format: WeightFormat,
         overrides: &HashMap<String, WeightFormat>,
     ) -> Result<Self> {
+        if config.backbone.is_composed() {
+            return Err(ExecutorError::Unsupported(
+                "pointer encoder requires complete sequence blocks",
+            ));
+        }
         if !(1..=4096).contains(&config.pointer_width) {
             return Err(ExecutorError::InvalidShape(
                 "pointer projection width must be in 1..=4096",

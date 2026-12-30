@@ -49,6 +49,18 @@ Run `cargo +1.89.0 test --locked -p minifield-backend-cpu --lib causal_delta` an
 
 Run `cargo +1.89.0 test --locked -p minifield-backend-cpu --lib routed_rows` and, on Linux with CUDA, `MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-backend-cuda --test parity routed_rows -- --ignored --test-threads=1`. Require nonzero case counts, exact [route IDs](architecture.md#routed-rows) including cutoff ties, finite weighted results against independently decoded weights and sticky failure after a later valid call. Check native indexed dense and NF4 dispatch rather than full-bank projection.
 
+## Composed causal block checks
+
+Run the [composition](architecture.md#composed-causal-blocks) cases in addition to the operation checks above. Require nonzero test counts and actual native dispatch on CUDA.
+
+```sh
+cargo +1.89.0 test --locked -p minifield-executor-core --lib --tests -- composed_ delta_branch shared_routing
+# Linux with CUDA
+MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-executor-core -p minifield-backend-cuda --lib --tests -- --ignored --test-threads=1 composed_ delta_branch shared_routing
+```
+
+Compare hidden rows, scores and the next token after uninterrupted and chunked token and embedding inputs. Check exact replay on restore and independent continuations after fork. Cancel during a later chunk and repeat with insufficient cache. Neither failure may change the previous continuation. A bad route on an earlier row must prevent publication even when the last row is finite and no scores were requested.
+
 ## Complete encoder and decoder check
 
 For a conditioned bundle, freeze the valid mel rows and numeric prompt from an

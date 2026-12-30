@@ -2,12 +2,15 @@
 //! complete passes. Activations are indices into the current submission's arena.
 
 mod batch;
-use super::prefix_task::Submission;
 mod branches;
+mod delta;
+mod routing;
+
 use super::bitplane::TokenOutput;
+use super::prefix_task::{CausalState, Prior, Submission};
 use super::verification::Saved;
 use super::{
-    ExecutorError, InferenceOps, LayerCache, LayerKind, LayerWeightRole as Role, ModelContext,
+    ExecutorError, InferenceOps, LayerCache, LayerWeightRole as Role, ModelContext,
     ModelTypedWeights, ModelWeightRole, NormStyle, PrefixStorage, Rc, RectCopy2d, ResolvedWeight,
     Result, SequenceLut2Mode, Shape, TokenId, TokenIds, layer_role,
     paged_attention::causal_attention,
@@ -17,6 +20,7 @@ use super::{
 };
 use crate::sequence::weights::Branches;
 use crate::sequence::work::Pass;
+use crate::sequence::{FeedForward, Gate, Mixer, RotaryBasis};
 use minifield_engine_api::{DecodeBatchOps, PackedHeadSpec, VerificationStatus};
 
 // A causal-only backend need not implement any verification kernels. Capture
@@ -107,6 +111,8 @@ enum Mode<'a, B: InferenceOps> {
     },
     Causal {
         layers: &'a mut [LayerCache<B>],
+        prior: Option<Prior<'a, B>>,
+        fault: Option<&'a mut B::Buffer>,
         memory: &'a mut Vec<super::MemoryLayer<B>>,
         positions: &'a [u64],
     },
@@ -143,11 +149,7 @@ pub(super) fn positions(
     base: u64,
     rows: u64,
 ) -> Result<Vec<u64>> {
-    if config
-        .layers
-        .iter()
-        .all(|kind| *kind == LayerKind::ShortConv)
-    {
+    if !config.has_attention() {
         return Ok(Vec::new());
     }
     let end = base
@@ -197,7 +199,11 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
         context: &'a ModelContext<B>,
         backend: &'a mut B,
         scratch: &'a mut Scratch<B::Buffer>,
-        state: &'a mut PrefixStorage<B>,
+        CausalState {
+            state,
+            prior,
+            fault,
+        }: CausalState<'a, B>,
         positions: &'a [u64],
         rows: u64,
     ) -> Self {
@@ -213,6 +219,8 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
             verification: None,
             mode: Mode::Causal {
                 layers: &mut state.layers,
+                prior,
+                fault,
                 memory: &mut state.memory,
                 positions,
             },
@@ -406,10 +414,8 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
                     config.block_norm_epsilon,
                 )?;
             }
-            let op = match config.layers[index] {
-                LayerKind::ShortConv => self.convolution(index, current.normalized)?,
-                kind => self.attention(index, current.normalized, kind)?,
-            };
+            let block = config.block(index)?;
+            let op = self.mix(index, current.normalized, block.mixer)?;
             self.scratch.release(current.normalized)?;
             let next = match self.weights.branches {
                 Branches::Standard => Role::FfnNorm,
@@ -445,12 +451,7 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
             current.next_layer += 1;
             let last = current.next_layer == config.layers.len();
             let rows = if last && !all_rows { 1 } else { self.rows };
-            if rows < self.rows {
-                residual = last_row(self.backend, self.scratch, residual, self.rows, hidden)?;
-                operand = last_row(self.backend, self.scratch, operand, self.rows, hidden)?;
-            }
-            let down = self.feed_forward(index, operand, rows, false)?;
-            self.scratch.release(operand)?;
+            let (residual, down) = self.ffn_branch(index, residual, operand, rows, block.ffn)?;
             let (next, epsilon) = if last {
                 (ModelWeightRole::EmbeddingNorm, config.norm_epsilon)
             } else {
@@ -482,6 +483,45 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
         }
         self.scratch.release(current.residual)?;
         Ok(Some(current.normalized))
+    }
+
+    fn mix(&mut self, index: usize, operand: usize, mixer: Mixer) -> Result<usize> {
+        match mixer {
+            Mixer::ShortConv => self.convolution(index, operand),
+            Mixer::GatedDelta(spec) => self.delta(index, operand, spec),
+            Mixer::Full { gate, basis } => self.attention(index, operand, false, gate, basis),
+            Mixer::Sliding { gate, basis } => self.attention(index, operand, true, gate, basis),
+        }
+    }
+
+    fn ffn_branch(
+        &mut self,
+        index: usize,
+        mut residual: usize,
+        mut operand: usize,
+        rows: u64,
+        ffn: FeedForward,
+    ) -> Result<(usize, usize)> {
+        let hidden = u64::from(self.weights.config().hidden_size);
+        if rows < self.rows {
+            residual = last_row(self.backend, self.scratch, residual, self.rows, hidden)?;
+            if ffn == FeedForward::Dense {
+                operand = last_row(self.backend, self.scratch, operand, self.rows, hidden)?;
+            }
+        }
+        // Routing faults on discarded rows must still invalidate the submission.
+        let mut down = match ffn {
+            FeedForward::Dense => self.feed_forward(index, operand, rows, false)?,
+            FeedForward::RoutedShared(spec) => {
+                let shared = self.feed_forward(index, operand, self.rows, false)?;
+                self.routed(index, operand, self.rows, shared, spec)?
+            }
+        };
+        self.scratch.release(operand)?;
+        if rows < self.rows && ffn != FeedForward::Dense {
+            down = last_row(self.backend, self.scratch, down, self.rows, hidden)?;
+        }
+        Ok((residual, down))
     }
 
     fn residual_norm(
@@ -679,14 +719,21 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
         Ok(output)
     }
 
-    fn attention(&mut self, index: usize, operand: usize, kind: LayerKind) -> Result<usize> {
+    fn attention(
+        &mut self,
+        index: usize,
+        operand: usize,
+        sliding: bool,
+        gate: Gate,
+        basis: RotaryBasis,
+    ) -> Result<usize> {
         let config = self.weights.config();
         let mut spec = GqaSpec::new(
             config.attention_heads,
             config.key_value_heads,
             config.head_dim,
         )?;
-        let (theta, dim) = if kind == LayerKind::SlidingAttention {
+        let (theta, dim) = if sliding {
             spec = spec.with_window(
                 config
                     .sliding_window
@@ -711,7 +758,8 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
                 layer_role(index, Role::ValueProjection),
             ],
         )?;
-        let (rotated_query, rotated_key) = self.rotate(index, [query, key], spec, theta, dim)?;
+        let (rotated_query, rotated_key) =
+            self.rotate(index, [query, key], spec, theta, dim, basis)?;
         let projected = [rotated_query, rotated_key, value];
         let mut attended = match &mut self.mode {
             Mode::BatchedCausal { .. } => self.batched_attention(index, projected, spec)?,
@@ -748,31 +796,54 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
             self.scratch.release(rotated_key)?;
             self.scratch.release(value)?;
         }
-        if config.attention_gate {
-            let head_logits = self.project(
+        let heads = match gate {
+            Gate::None => None,
+            Gate::Head => Some(spec.query_heads()),
+            Gate::Element => Some(PackedHeadSpec::new(
+                u32::try_from(spec.query_heads().packed_width()?)
+                    .map_err(|_| ExecutorError::Overflow("element gate width"))?,
+                1,
+            )?),
+        };
+        if let Some(heads) = heads {
+            attended = self.gate(
                 operand,
-                shape(self.rows, u64::from(config.attention_heads))?,
+                attended,
+                query_shape,
                 layer_role(index, Role::AttentionGate),
+                heads,
             )?;
-            let gated = compute(self.backend, self.scratch, query_shape, |b, out, s| {
-                dispatch!(
-                    self.verification,
-                    b,
-                    sigmoid_gate_heads,
-                    out,
-                    s.buffer(attended)?,
-                    s.buffer(head_logits)?,
-                    spec.query_heads(),
-                )
-            })?;
-            self.scratch.release(head_logits)?;
-            self.scratch.release(attended)?;
-            attended = gated;
         }
         let extent = shape(self.rows, u64::from(config.hidden_size))?;
         let output = self.project(attended, extent, layer_role(index, Role::OutputProjection))?;
         self.scratch.release(attended)?;
         self.bias(output, extent, index, Role::OutputBias)
+    }
+
+    fn gate(
+        &mut self,
+        operand: usize,
+        input: usize,
+        extent: Shape,
+        role: ModelWeightRole,
+        heads: PackedHeadSpec,
+    ) -> Result<usize> {
+        let width = u64::from(heads.heads());
+        let logits = self.project(operand, shape(extent.dim(0)?, width)?, role)?;
+        let gated = compute(self.backend, self.scratch, extent, |b, out, s| {
+            dispatch!(
+                self.verification,
+                b,
+                sigmoid_gate_heads,
+                out,
+                s.buffer(input)?,
+                s.buffer(logits)?,
+                heads,
+            )
+        })?;
+        self.scratch.release(logits)?;
+        self.scratch.release(input)?;
+        Ok(gated)
     }
 
     fn batched_attention(
@@ -812,6 +883,7 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
         spec: GqaSpec,
         theta: f32,
         dim: u32,
+        basis: RotaryBasis,
     ) -> Result<(usize, usize)> {
         let config = self.weights.config();
         let positions = match &self.mode {
@@ -821,6 +893,40 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
         let rope = RotarySpec::new_partial(spec.query_heads(), theta, dim)?;
         let query_shape = shape(self.rows, spec.query_heads().packed_width()?)?;
         let kv_shape = shape(self.rows, spec.key_value_heads().packed_width()?)?;
+        if basis == RotaryBasis::Prefix {
+            let mut rotate = |input, extent, role, rotary: RotarySpec| {
+                let values = if config.qk_norm {
+                    let gain = self.weights.buffer_for(layer_role(index, role))?;
+                    let normalized = compute(self.backend, self.scratch, extent, |b, out, s| {
+                        b.head_rms_norm(
+                            out,
+                            s.buffer(input)?,
+                            gain,
+                            rotary.heads(),
+                            config.block_norm_epsilon,
+                        )
+                    })?;
+                    self.scratch.release(input)?;
+                    normalized
+                } else {
+                    input
+                };
+                let output = compute(self.backend, self.scratch, extent, |b, out, s| {
+                    b.prefix_rotary(out, s.buffer(values)?, positions, rotary)
+                })?;
+                self.scratch.release(values)?;
+                Ok::<_, ExecutorError>(output)
+            };
+            return Ok((
+                rotate(query, query_shape, Role::QueryNorm, rope)?,
+                rotate(
+                    key,
+                    kv_shape,
+                    Role::KeyNorm,
+                    RotarySpec::new_partial(spec.key_value_heads(), theta, dim)?,
+                )?,
+            ));
+        }
         let rotated = compute_pair(
             self.backend,
             self.scratch,
@@ -1113,7 +1219,11 @@ pub(super) fn score<B: InferenceOps>(
 pub(super) fn append_tokens<B: InferenceOps>(
     context: &ModelContext<B>,
     backend: &mut B,
-    state: &mut PrefixStorage<B>,
+    CausalState {
+        state,
+        prior,
+        fault,
+    }: CausalState<'_, B>,
     tokens: &[TokenId],
     ids: TokenIds<'_, B>,
     output: TokenOutput,
@@ -1126,9 +1236,20 @@ pub(super) fn append_tokens<B: InferenceOps>(
         state.reserve_tokens(tokens.len())?;
     }
     let positions = positions(context.config(), base, rows)?;
-    let normalized = Recorder::causal(context, backend, scratch, state, &positions, rows)
-        .advance(&mut None, Input::Tokens(ids), false, usize::MAX)?
-        .ok_or(ExecutorError::BackendFailure("incomplete token pass"))?;
+    let normalized = Recorder::causal(
+        context,
+        backend,
+        scratch,
+        CausalState {
+            state,
+            prior,
+            fault,
+        },
+        &positions,
+        rows,
+    )
+    .advance(&mut None, Input::Tokens(ids), false, usize::MAX)?
+    .ok_or(ExecutorError::BackendFailure("incomplete token pass"))?;
     let projected = match output {
         TokenOutput::Cache => false,
         TokenOutput::Greedy if context.weights.has_prepared_head() => {

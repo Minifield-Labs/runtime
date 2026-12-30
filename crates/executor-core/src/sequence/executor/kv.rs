@@ -25,8 +25,12 @@ fn ops<B: InferenceOps>(backend: &B) -> Result<&dyn KvOps<B::Buffer>> {
 }
 
 fn layout(config: &SequenceModelConfig, limit: u64, kind: LayerKind) -> Result<KvLayout> {
-    let count = config.layers.iter().filter(|&&layer| layer == kind).count();
-    let sliding = kind == LayerKind::SlidingAttention;
+    let sliding = kind.is_sliding();
+    let count = config
+        .layers
+        .iter()
+        .filter(|layer| layer.is_attention() && layer.is_sliding() == sliding)
+        .count();
     let capacity = if sliding {
         let window = config
             .sliding_window
@@ -54,8 +58,12 @@ pub(super) fn validate<B: InferenceOps>(
     config: &SequenceModelConfig,
     limit: u64,
 ) -> Result<()> {
-    for kind in [LayerKind::FullAttention, LayerKind::SlidingAttention] {
-        if config.layers.contains(&kind) {
+    for sliding in [false, true] {
+        if let Some(&kind) = config
+            .layers
+            .iter()
+            .find(|layer| layer.is_attention() && layer.is_sliding() == sliding)
+        {
             if !config.head_dim.is_multiple_of(KV_GROUP_SIZE) {
                 return Err(ExecutorError::Unsupported(
                     "INT8 KV requires a multiple of 64 per attention head",
@@ -201,7 +209,7 @@ impl<B: InferenceOps> Groups<B> {
         rows: u64,
         exclusive: bool,
     ) -> Result<Layer<B>> {
-        let sliding = kind == LayerKind::SlidingAttention;
+        let sliding = kind.is_sliding();
         let entry = &mut self.0[usize::from(sliding)];
         let base = prior.map_or(0, |layer| layer.length);
         let group = if let Some(group) = entry {
@@ -300,7 +308,7 @@ impl<B: InferenceOps> Layer<B> {
         self.length == self.pin.end
             && u64::from(self.length) == length
             && self.ordinal < slot.layout().layers()
-            && slot.layout().circular() == (kind == LayerKind::SlidingAttention)
+            && slot.layout().circular() == kind.is_sliding()
             && (visible(self.length, self.pin.window) == self.length
                 || slot.backed_rows() >= self.length.min(slot.layout().capacity()))
     }

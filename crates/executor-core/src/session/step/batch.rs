@@ -172,6 +172,7 @@ impl<B: EncoderOps> Session<B> {
     pub fn ready_for_backbone_batch(&self) -> bool {
         self.generation()
             .is_some_and(|task| task.ready(&self.state))
+            && self.graph.root().is_some_and(|root| !root.is_composed())
     }
 
     /// Whether this cursor still owns a row in a shared completion.

@@ -1,10 +1,10 @@
 //! Content-free work accounting for recorded sequence passes.
 
 use super::{
-    LayerKind, SequenceModelConfig,
+    FeedForward, Gate, Mixer, SequenceModelConfig,
     weights::{Branches, ModelTypedWeights},
 };
-use minifield_engine_api::EncoderSegments;
+use minifield_engine_api::{DeltaSpec, EncoderSegments};
 
 /// Dense-equivalent matrix, attention and convolution work. A multiply-add counts
 /// as two FLOPs. Excludes normalization, elementwise ops, decoding and transfers.
@@ -57,6 +57,18 @@ fn segment_pairs(segments: &EncoderSegments, window: u64) -> (u128, u128) {
         sliding += n + distance * (n - 1) + distance * (n - distance);
     }
     (full, sliding)
+}
+
+fn delta_work(spec: DeltaSpec, hidden: u128, rows: u128) -> u128 {
+    let channels = u128::from(spec.channels());
+    let heads = u128::from(spec.value().heads());
+    let values = heads * u128::from(spec.value().head_dim());
+    // Packed input, gate, step, mix and output projections.
+    let projections = 2 * hidden * (channels + 2 * values + 2 * heads);
+    let filter = 2 * channels * u128::from(spec.taps());
+    // Two matrix-vector products and one rank-one update per value head.
+    let recurrence = 6 * values * u128::from(spec.key().head_dim());
+    (projections + filter + recurrence).saturating_mul(rows)
 }
 
 fn branch_work<T>(weights: &ModelTypedWeights<T>, count: u128, pass: Pass<'_>) -> u128 {
@@ -160,33 +172,49 @@ impl InferenceWork {
             ),
         };
         flops = flops.saturating_add(branch_work(weights, count, pass));
-        for (index, kind) in config.layers.iter().enumerate() {
-            let mixing = match kind {
-                LayerKind::ShortConv => (8 * hidden
-                    + 2 * u128::from(config.conv_width.unwrap_or_default()))
-                .saturating_mul(hidden)
-                .saturating_mul(count),
-                LayerKind::FullAttention | LayerKind::SlidingAttention => {
-                    let pairs = if *kind == LayerKind::FullAttention {
+        for (index, block) in config.blocks().enumerate() {
+            let mixing = match block.mixer {
+                Mixer::ShortConv => {
+                    let taps = u128::from(config.conv_width.unwrap_or_default());
+                    (8 * hidden + 2 * taps)
+                        .saturating_mul(hidden)
+                        .saturating_mul(count)
+                }
+                Mixer::GatedDelta(spec) => delta_work(spec, hidden, count),
+                Mixer::Full { gate, .. } | Mixer::Sliding { gate, .. } => {
+                    let pairs = if matches!(block.mixer, Mixer::Full { .. }) {
                         full
                     } else {
                         sliding
                     };
-                    let gate = if config.attention_gate { 2 * heads } else { 0 };
-                    (4 * (query + kv) + gate)
+                    let gate_width = match gate {
+                        Gate::None => 0,
+                        Gate::Head => heads,
+                        Gate::Element => query,
+                    };
+                    (4 * (query + kv) + 2 * gate_width)
                         .saturating_mul(hidden)
                         .saturating_mul(count)
                         .saturating_add((4 * query).saturating_mul(pairs))
                 }
             };
-            let ffn_rows = if index + 1 == config.layers.len() {
-                last_rows
-            } else {
-                count
+            let ffn = match block.ffn {
+                FeedForward::Dense => {
+                    let rows = if index + 1 == config.layers.len() {
+                        last_rows
+                    } else {
+                        count
+                    };
+                    (6 * hidden * intermediate).saturating_mul(rows)
+                }
+                FeedForward::RoutedShared(spec) => {
+                    // Even the final block routes every row to detect numerical faults.
+                    let selected = u128::from(spec.selected()) * u128::from(spec.width());
+                    let controls = u128::from(spec.experts()) + 1;
+                    (2 * hidden * (controls + 3 * (intermediate + selected))).saturating_mul(count)
+                }
             };
-            flops = flops
-                .saturating_add(mixing)
-                .saturating_add((6 * hidden * intermediate).saturating_mul(ffn_rows));
+            flops = flops.saturating_add(mixing).saturating_add(ffn);
         }
         self.forward_passes = self.forward_passes.saturating_add(1);
         self.token_positions_processed = self.token_positions_processed.saturating_add(rows);

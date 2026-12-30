@@ -18,7 +18,10 @@ use serde_json::{Value, json};
 use std::rc::Rc;
 
 mod batch;
+#[path = "../../tests/model_executor/blocks.rs"]
+mod blocks;
 mod capacity;
+mod delta_branch;
 mod fork;
 mod kv;
 mod shared_prefix;

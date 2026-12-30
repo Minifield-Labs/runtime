@@ -50,12 +50,22 @@ Identity is optional and opaque. JSON checks `architecture`, then `model_type`, 
 }
 ```
 
-- `hidden_size` is residual width `H`. The number of ordered `layer_types` must equal `num_hidden_layers`. Each entry is `conv` or `short_conv`, `full_attention` or `sliding_attention`. Only short convolution needs `conv_width` or `conv_L_cache`; only sliding attention needs a positive `sliding_window`. Short convolution is bias-free. A convolution-only tower doesn't require attention or rotary geometry.
+- `hidden_size` is residual width `H`. The number of ordered `layer_types` must equal `num_hidden_layers`. Each entry is `conv` or `short_conv`, `full_attention`, `sliding_attention` or `gated_delta`. Only short convolution needs `conv_width` or `conv_L_cache`; only sliding attention needs a positive `sliding_window`. Short convolution is bias-free. A sequence without attention doesn't require attention or rotary geometry.
 - Each block has a SwiGLU FFN. Its width `F` is `intermediate_size` unless `block_auto_adjust_ff_dim` is true. Then truncate `2 * intermediate_size / 3`, multiply by `block_ffn_dim_multiplier`, truncate again and round up to `block_multiple_of`. Matching aliases such as `block_dim`, `conv_dim` and `block_ff_dim` must agree with the corresponding original dimensions.
 - For attention, `num_attention_heads` (or `num_heads`) must be a positive multiple of `num_key_value_heads`. `head_dim` (`D`) defaults to `H / heads` only for exact division. Explicit `heads * D` can differ from `H`: the example has query width 8 and KV width 4.
 - `norm_style` is `pre_norm` (default) or `sandwich_norm`. Both use input RMS normalization. Sandwich mode also normalizes each branch before residual addition. `norm_eps` and `block_norm_eps` (defaults to `norm_eps`) must be finite and positive. `attention_gate` defaults to false; if set, apply one sigmoid per head before the output projection. `qk_norm` defaults to true. Boolean aliases `use_sandwich_norm` and `use_attn_gate` must agree with explicit settings.
-- Full attention uses `rope_theta` and `rope_dim` (default `D`). `sliding_rope_theta` and `sliding_rope_dim` inherit the full settings unless specified. Matching `full_attn_theta`, `full_attn_rotary_dim`, `sliding_attn_theta`, `sliding_attn_rotary_dim` and default `rope_parameters.rope_theta` are accepted. Use positive finite bases and positive even rotary widths at most `D`. Rotate the first `rope_dim / 2` split-half pairs across the full head, retaining denominator `D`; scaled RoPE isn't supported.
+- Full attention uses `rope_theta` and `rope_dim` (default `D`). `sliding_rope_theta` and `sliding_rope_dim` inherit the full settings unless specified. Matching `full_attn_theta`, `full_attn_rotary_dim`, `sliding_attn_theta`, `sliding_attn_rotary_dim` and default `rope_parameters.rope_theta` are accepted. Use positive finite bases and positive even rotary widths at most `D`. By default, rotate the first `rope_dim / 2` split-half pairs across the full head, retaining denominator `D`; scaled RoPE isn't supported.
 - `max_position_embeddings`, when present, bounds logical context. Optional `bos_token_id` and `eos_token_id` must lie in the vocabulary. Token models declare a positive `vocab_size` and an explicit boolean `tie_word_embeddings` (alias `tie_embedding`). Continuous-only sequences omit the vocabulary or set it to zero, with no tie, token IDs, embedding or LM head. A root without a prediction head needs a consumer for its hidden rows, such as a predictor or shared decoder.
+
+### Composed causal blocks
+
+Declare these objects alongside `layer_types` in JSON. Each applies to all matching layers. Supply all listed fields and no extra ones. Omit the objects to keep the original attention and FFN behavior.
+
+- `gated_delta` is required exactly when `layer_types` includes `gated_delta`. Set `key_heads` (`A`), `key_dim` (`K`), `value_heads` (`B`), `value_dim` (`V`) and `kernel_size` (`W`) to positive integers, with `B` a multiple of `A`. Set `l2_epsilon` to a finite positive number. The [filter and update](#causal-filtering-and-gated-delta-updates) consume `C = 2*A*K + B*V` projected channels without rotary positions. RMS-normalize each output head over `V` with the shared gain and block epsilon, multiply by SiLU of the gate projection, then project from `P = B*V` back to `H`.
+- `attention_output` requires attention and replaces both `attention_gate` and `use_attn_gate`. Set `gate` to `none`, `head` or `element` for no gate, one sigmoid per query head or one per attended coordinate before output projection. `rotary_basis` selects [pairing and frequencies](#rotary-operations): `head` retains the full-head basis and `prefix` rotates only the contiguous active prefix. Q/K normalization still spans `D`.
+- `feed_forward` sets `kind` to `routed_shared` for every block. Set `experts` (`E`), `selected` (`L`) and `expert_width` (`J`) to positive integers with `L <= E <= 2^24`. The usual width `F` applies only to the shared SwiGLU. From the same normalized input, compute the [weighted sum](#routed-rows) of selected width-`J` SwiGLUs and add the shared output multiplied by a scalar sigmoid gate. Apply the FFN residual once.
+
+Use causal execution on a backend with the required operations. Complete sequences, expanded blocks and cross attention can't use this composition. Appends run eagerly without graph replay, dependent suffix verification or independent decode grouping. Rust callers matching `LayerKind` exhaustively must handle `LayerKind::Composed(BlockSpec)`; `SequenceModelConfig::block(index)` returns the mixer and FFN for either spelling.
 
 ### Roles and heads
 
@@ -70,7 +80,13 @@ Shapes below are logical row-major `[out,in]` for matrices, before packing. `mod
 | `self_attn.q_proj.weight`, `self_attn.out_proj.weight` | `[heads*D,H]`, `[H,heads*D]` | Attention |
 | `self_attn.k_proj.weight`, `self_attn.v_proj.weight` | `[kv_heads*D,H]` each | Attention |
 | `self_attn.q_layernorm.weight`, `self_attn.k_layernorm.weight` | `[D]` each | Attention with `qk_norm` |
-| `self_attn.gate_proj.weight` | `[heads,H]` | Attention with `attention_gate` |
+| `self_attn.gate_proj.weight` | `[heads,H]` or `[heads*D,H]` | Head gate (including `attention_gate`) or element gate, respectively |
+| `delta.qkv.weight`, `delta.gate.weight`, `delta.out.weight` | `[C,H]`, `[P,H]`, `[H,P]` | Gated delta |
+| `delta.step.weight`, `delta.mix.weight` | `[B,H]` each | Gated delta, dense |
+| `delta.conv.weight`, `delta.norm.weight` | `[C,1,W]`, `[V]` | Gated delta, dense, oldest tap first |
+| `delta.log_rate.weight`, `delta.step_bias.weight` | `[B]` each | Gated delta, dense |
+| `feed_forward.router.weight`, `feed_forward.shared_gate.weight` | `[E,H]`, `[1,H]` | Routed and shared FFN, dense |
+| `feed_forward.experts.w1.weight`, `feed_forward.experts.w3.weight`, `feed_forward.experts.w2.weight` | `[E*J,H]`, `[E*J,H]`, `[E*H,J]` | Expert-major banks, dense or NF4 |
 
 Where accepted, `model.norm`, `o_proj`, `q_norm`, `k_norm`, `post_attention_norm` and `post_ffw_norm` are alternative spellings, not extra weights. Never supply both names for one role.
 
@@ -223,6 +239,8 @@ Under either policy, call `Session::fork()` on an idle stepped session to branch
 
 Closing a branch doesn't invalidate the others. Every live cursor and checkpoint can keep immutable cache pages and saved outputs alive. F32 attention detaches shared pages on write.
 
+A gated delta layer keeps `4*((W-1)*C + B*K*V)` bytes of F32 history and matrix state per generation before padding. Forks and snapshots share both. Budget for the committed state and a separate destination, plus an intermediate generation during multi-chunk prefill. Snapshots, branches and unfinished work can retain additional generations.
+
 For F32 full attention, a single token prefill can group newly written pages into aligned blocks of 512 rows, even when the session processes just 32 tokens per step. Completing a block costs an extra copy and can temporarily keep both layouts live. Later steps gather each block with fewer device commands, but still read all active KV rows into contiguous working storage. This bounds the size of each consolidation, not decode latency. Previously published prefixes aren't repacked. Partial tails and sliding windows keep small pages so a branch writing one row doesn't copy an entire block. Budget for working storage and private branch pages in addition to the shared cache.
 
 - Start one `prefill` while idle. `Session::poll` advances bounded work; `Prefilled` commits the entire input atomically. Inputs include tokens, embedding rows, mel frames, queued code frames or a segmented pointer request as admitted. Full attention keeps active history. Sliding attention retains at most `window - 1` old KV rows, with absolute rotary positions. A window of one needs no previous rows. Short convolution keeps `conv_width - 1` rows. Complete segments restart positions, exclude padding and other segments, and apply `abs(i-j) < window` for sliding attention.
@@ -267,7 +285,7 @@ CPU and native CUDA expose two F32 operations with separate prior and next state
 
 On CPU and native CUDA, `softmax_topk` computes F32 probabilities over all experts for each input row, selects the largest `L` (lower ID wins ties), then renormalizes the selected probabilities. It returns pairs in increasing expert ID order. `indexed_linear` reads only the chosen matrices from an expert-major dense or group-128 NF4 bank. It broadcasts an input row to its routes for expansion or takes one row per route for contraction. `weighted_rows` sums those results in the supplied order.
 
-Use one zero-initialized F32 `[1]` fault flag across all routing calls in a submission. Nonfinite routing data or results and invalid expert IDs set it to one. Later successful calls never clear it. Check the flag at completion before accepting results.
+One zero-initialized F32 `[1]` fault flag covers all routing calls in a submission. Nonfinite routing data or results and invalid expert IDs set it to one. Later successful calls never clear it. The executor checks it asynchronously once before publishing any output or prefix, even when scores are deferred. A failed check leaves the committed prefix unchanged.
 
 ### Attention and cache storage
 

@@ -1,8 +1,8 @@
 //! Additional pre-normalized residual branches for complete encoders and conditioned decoders.
 
 use super::{
-    ExecutorError, Inventory, LayerKind, LayerWeightRole as Role, ModelWeightRole, NormStyle,
-    PlannedRole, Result, SequenceModelConfig, WeightFormat, WeightLayout, push,
+    ExecutorError, Inventory, LayerWeightRole as Role, ModelWeightRole, NormStyle, PlannedRole,
+    Result, SequenceModelConfig, WeightFormat, WeightLayout, push,
 };
 use minifield_engine_api::GqaSpec;
 
@@ -27,7 +27,8 @@ impl Branches {
         }
         if format != WeightFormat::Dense
             || c.norm_style != NormStyle::PreNorm
-            || c.layers.contains(&LayerKind::ShortConv)
+            || c.is_composed()
+            || !c.layers.iter().all(|kind| kind.is_attention())
         {
             return Err(ExecutorError::Unsupported(
                 "additional branches require dense pre-normalized attention",

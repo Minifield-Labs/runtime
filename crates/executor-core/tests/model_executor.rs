@@ -23,6 +23,10 @@ use minifield_executor_core::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+#[path = "model_executor/blocks.rs"]
+mod blocks;
+#[path = "model_executor/composed.rs"]
+mod composed;
 #[path = "model_executor/verification.rs"]
 mod verification;
 
@@ -335,14 +339,18 @@ fn feed_forward(weights: &Dense, layer: usize, x: &[f32], epsilon: f32) -> Vec<f
     let post = weights
         .get(&format!("{prefix}.post_ffn_norm.weight"))
         .map(Vec::as_slice);
-    residual(x, project(matrix(2), &product), post, epsilon)
+    let mut branch = project(matrix(2), &product);
+    if weights.contains_key(&format!("{prefix}.feed_forward.router.weight")) {
+        composed::routed(&input, &mut branch);
+    }
+    residual(x, branch, post, epsilon)
 }
 
 fn rotate_heads(
     row: &mut [f32],
     dim: usize,
     position: usize,
-    frequencies: &[f32],
+    (frequencies, stride): (&[f32], usize),
     scale: Option<&[f32]>,
     epsilon: f32,
 ) {
@@ -354,9 +362,9 @@ fn rotate_heads(
         }
         for (i, frequency) in frequencies.iter().enumerate() {
             let (sin, cos) = (time * frequency).sin_cos();
-            let (left, right) = (head[i], head[i + dim / 2]);
+            let (left, right) = (head[i], head[i + stride]);
             head[i] = left * cos - right * sin;
-            head[i + dim / 2] = right * cos + left * sin;
+            head[i + stride] = right * cos + left * sin;
         }
     }
 }
@@ -366,7 +374,7 @@ fn attention_rows(
     layer: usize,
     input: &[Vec<f32>],
     dim: usize,
-    frequencies: &[f32],
+    frequencies: (&[f32], usize),
     window: usize,
     epsilon: f32,
 ) -> Vec<f32> {
@@ -410,10 +418,15 @@ fn attention_rows(
             let peak = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let exp: Vec<_> = scores.into_iter().map(|v| (v - peak).exp()).collect();
             let sum: f32 = exp.iter().sum();
-            let gate = gates
-                .as_ref()
-                .map_or(1.0, |g| (1.0 + (-g[head]).exp()).recip());
             for column in start..start + dim {
+                let gate = gates.as_ref().map_or(1.0, |g| {
+                    let i = if g.len() == query.len() {
+                        joined.len()
+                    } else {
+                        head
+                    };
+                    (1.0 + (-g[i]).exp()).recip()
+                });
                 let mixed: f32 = values[first..]
                     .iter()
                     .zip(&exp)
@@ -458,7 +471,15 @@ fn hybrid_reference(weights: &Dense, ids: &[u32]) -> Vec<f32> {
         ));
     }
     // Full split-half rotation, D=4 and theta=1e6.
-    attention_rows(weights, 1, &conv_rows, 4, &[1.0, 0.001], ids.len(), EPS)
+    attention_rows(
+        weights,
+        1,
+        &conv_rows,
+        4,
+        (&[1.0, 0.001], 2),
+        ids.len(),
+        EPS,
+    )
 }
 
 fn sliding_weights(tied: bool) -> Vec<u8> {
@@ -537,7 +558,7 @@ fn check_sliding_projection(tied: bool) {
         .map(<[f32]>::to_vec)
         .collect();
     // Only pairs (0,4) and (1,5) rotate. The second frequency is 16^(-2/8), not 16^(-2/4).
-    let hidden = attention_rows(&weights, 0, &input, 8, &[1.0, 0.5], 3, 0.02);
+    let hidden = attention_rows(&weights, 0, &input, 8, (&[1.0, 0.5], 4), 3, 0.02);
     let head = if tied {
         "model.embed_tokens.weight"
     } else {

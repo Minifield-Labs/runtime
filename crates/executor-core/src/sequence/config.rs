@@ -2,7 +2,12 @@
 //! descriptive metadata only; operators and dimensions come from the component itself.
 
 use minifield_engine_api::{ExecutorError, GatedShortConvSpec, GqaSpec, Result, RotarySpec};
+use serde::de::DeserializeSeed;
 use serde_json::{Map, Value};
+
+mod blocks;
+mod json;
+pub use blocks::{BlockSpec, FeedForward, Gate, Mixer, RotaryBasis};
 
 /// Mixing operator in one sequence block, in execution order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -10,6 +15,9 @@ pub enum LayerKind {
     ShortConv,
     FullAttention,
     SlidingAttention,
+    /// Explicit causal composition. Exhaustive consumers can use [`SequenceModelConfig::block`]
+    /// to handle both flat and composed declarations.
+    Composed(BlockSpec),
 }
 
 /// Placement of normalization relative to the two residual branches in a block.
@@ -116,7 +124,19 @@ impl SequenceModelConfig {
                 "token ID outside vocabulary",
             ));
         }
-        if self.layers.contains(&LayerKind::ShortConv) {
+        self.validate_layers()
+    }
+
+    fn validate_layers(&self) -> Result<()> {
+        if self.attention_gate && self.is_composed() && !self.has_attention() {
+            return Err(ExecutorError::InvalidArgument("unused attention gate"));
+        }
+        for &layer in &self.layers {
+            if let LayerKind::Composed(block) = layer {
+                self.validate_composition(block)?;
+            }
+        }
+        if self.layers.iter().copied().any(LayerKind::is_conv) {
             let width = self.conv_width.ok_or(ExecutorError::InvalidArgument(
                 "short convolution requires conv_width",
             ))?;
@@ -127,8 +147,8 @@ impl SequenceModelConfig {
                     "short convolution projection width exceeds u32",
                 ))?;
         }
-        let full = self.layers.contains(&LayerKind::FullAttention);
-        let sliding = self.layers.contains(&LayerKind::SlidingAttention);
+        let full = self.blocks().any(|block| block.mixer.is_full());
+        let sliding = self.layers.iter().copied().any(LayerKind::is_sliding);
         if full || sliding {
             let attention =
                 GqaSpec::new(self.attention_heads, self.key_value_heads, self.head_dim)?;
@@ -164,8 +184,13 @@ pub fn parse_sequence_config(bytes: &[u8]) -> Result<SequenceModelConfig> {
 }
 
 pub(crate) fn config_object(bytes: &[u8]) -> Result<Map<String, Value>> {
-    serde_json::from_slice(bytes)
-        .map_err(|_| ExecutorError::InvalidArgument("configuration must be a JSON object"))
+    let mut input = serde_json::Deserializer::from_slice(bytes);
+    match json::Unique.deserialize(&mut input) {
+        Ok(Value::Object(object)) if input.end().is_ok() => Ok(object),
+        _ => Err(ExecutorError::InvalidArgument(
+            "configuration must be a JSON object with unique keys",
+        )),
+    }
 }
 
 /// Normalize an already parsed component, including nested towers and pointer backbones.
@@ -212,6 +237,7 @@ pub(crate) fn parse_sequence_object(object: &Map<String, Value>) -> Result<Seque
         ));
     }
     let norm_epsilon = required_f32(object, "norm_eps")?;
+    let attention_gate = bool_alias(object, "attention_gate", "use_attn_gate")?;
     let config = SequenceModelConfig {
         architecture: architecture(object).map(str::to_owned),
         hidden_size,
@@ -223,7 +249,7 @@ pub(crate) fn parse_sequence_object(object: &Map<String, Value>) -> Result<Seque
         conv_width: u32_alias(object, "conv_width", "conv_L_cache")?,
         sliding_window: optional_u32(object, "sliding_window")?,
         vocab_size,
-        layers: parse_layers(object)?,
+        layers: parse_layers(object, attention_gate)?,
         rope_theta,
         rope_dim,
         sliding_rope_theta: aliases(
@@ -234,7 +260,8 @@ pub(crate) fn parse_sequence_object(object: &Map<String, Value>) -> Result<Seque
         .unwrap_or(rope_theta),
         sliding_rope_dim: u32_alias(object, "sliding_rope_dim", "sliding_attn_rotary_dim")?
             .unwrap_or(rope_dim),
-        attention_gate: bool_alias(object, "attention_gate", "use_attn_gate")?.unwrap_or(false),
+        // Routed blocks have already lowered any legacy gate into their mixer.
+        attention_gate: !object.contains_key("feed_forward") && attention_gate.unwrap_or(false),
         qk_norm: optional_bool(object, "qk_norm")?.unwrap_or(true),
         tie_embedding: tie_embedding.unwrap_or(false),
         norm_style: norm_style(object)?,
@@ -247,6 +274,16 @@ pub(crate) fn parse_sequence_object(object: &Map<String, Value>) -> Result<Seque
         numerical_mode: NumericalMode::F32ReciprocalSqrtMultiply,
         weight_storage_dtype: parse_weight_storage_dtype(object)?,
     };
+    if config.is_composed()
+        && (optional_bool(object, "use_cache")? == Some(false)
+            || object.contains_key("expanded_block")
+            || object.contains_key("cross_attention")
+            || object.contains_key("pointer_head"))
+    {
+        return Err(ExecutorError::Unsupported(
+            "composed blocks require standard causal execution",
+        ));
+    }
     config.validate()?;
     Ok(config)
 }
@@ -259,7 +296,7 @@ fn architecture(object: &Map<String, Value>) -> Option<&str> {
         .or_else(|| object.get("architectures")?.as_array()?.first()?.as_str())
 }
 
-fn parse_layers(object: &Map<String, Value>) -> Result<Vec<LayerKind>> {
+fn parse_layers(object: &Map<String, Value>, gate: Option<bool>) -> Result<Vec<LayerKind>> {
     let count = required_u32(object, "num_hidden_layers")?;
     let values = object
         .get("layer_types")
@@ -273,15 +310,7 @@ fn parse_layers(object: &Map<String, Value>) -> Result<Vec<LayerKind>> {
             "layer_types length differs from num_hidden_layers",
         ));
     }
-    values
-        .iter()
-        .map(|value| match value.as_str() {
-            Some("conv" | "short_conv") => Ok(LayerKind::ShortConv),
-            Some("full_attention") => Ok(LayerKind::FullAttention),
-            Some("sliding_attention") => Ok(LayerKind::SlidingAttention),
-            _ => Err(ExecutorError::Unsupported("unsupported layer type")),
-        })
-        .collect()
+    blocks::compose(object, values, gate)
 }
 
 fn norm_style(object: &Map<String, Value>) -> Result<NormStyle> {

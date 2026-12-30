@@ -106,6 +106,8 @@ minifield-serve --clear-kernel-cache "$CACHE"
 
 [Architecture and bundle schema](docs/architecture.md) describes validated layer geometry, tied and independent heads, optional media components and bounded cooperative sessions. Dense F32, BF16 and F16 SafeTensors expand to F32; ternary, NF4 and signed INT8 matrices use group-128 scales, including mixed per-role formats. GGUF v3 supports F32 and Q8_0, with an optional in-memory INT8 repack for eligible matrices. Neither container implies support for arbitrary operations or layouts.
 
+For [composed causal blocks](docs/architecture.md#composed-causal-blocks), use JSON and SafeTensors. A sequence can interleave gated delta updates with attention and combine selected experts with a shared feed-forward branch. These blocks use eager execution, not grouped decode or graph replay.
+
 Hosts expose different parts of the engine. The [evaluation host](crates/evaluation-host/README.md) measures frozen classifier and pointer requests. The [browser harness](web/README.md) uses WebGPU for generation, constrained decoding, choice scoring, classification and pointer prediction. [Offline conversion](tools/converters/README.md) supports a narrower set of inputs than the loader. Rust inference doesn't invoke Python.
 
 ## Build and qualify

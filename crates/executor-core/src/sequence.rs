@@ -8,8 +8,8 @@ pub mod work;
 pub use work::{FLOPS_ESTIMATOR_VERSION, InferenceWork};
 
 pub use config::{
-    LayerKind, NormStyle, NumericalMode, SequenceModelConfig, SequenceStorageDType,
-    parse_sequence_config,
+    BlockSpec, FeedForward, Gate, LayerKind, Mixer, NormStyle, NumericalMode, RotaryBasis,
+    SequenceModelConfig, SequenceStorageDType, parse_sequence_config,
 };
 pub use encoder::{
     EncoderConfig, EncoderInput, EncoderLimits, EncoderLoadRequest, EncoderTypedWeights,

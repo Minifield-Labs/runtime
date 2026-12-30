@@ -652,6 +652,11 @@ impl<'a> Planner<'a> {
             ));
         }
         let sequence = self.nested(nested, "predictor.sequence.")?;
+        if sequence.config().is_composed() {
+            return Err(ExecutorError::Unsupported(
+                "predictor requires complete sequence blocks",
+            ));
+        }
         check_context(sequence.config(), codebook_count)?;
         let width = sequence.config().hidden_size;
         let projected = width_product(codebook_count, width)?;

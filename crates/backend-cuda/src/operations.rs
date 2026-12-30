@@ -718,7 +718,7 @@ impl CudaBackend {
                 0,
             );
         }
-        // The scalar attention fallback addresses each score with a 32-bit index.
+        // Both materialized attention kernels use 32-bit score indices.
         p(product(rows, key_tokens)?)?;
         let scores = self.new_scratch(Shape::new(&[rows, key_tokens])?)?;
         let words = [
@@ -731,12 +731,20 @@ impl CudaBackend {
             mode as u32,
             window,
         ];
-        self.device.dispatch(
-            Kernel::Attention,
-            &[output, query, key, value, &scores, segments],
-            &words,
-            rows,
-        )
+        let buffers: &[&CudaBuffer] = &[output, query, key, value, &scores, segments];
+        if matches!(mode, AttentionMode::Causal) && spec.query_heads().head_dim() == 256 {
+            // The checked query extent (rows * 256) also bounds grid.x below 2^31.
+            return self.device.launch(
+                Kernel::AttentionOrdered,
+                buffers,
+                &words,
+                [p(rows)?, 1, 1],
+                [256, 1, 1],
+                0,
+            );
+        }
+        self.device
+            .dispatch(Kernel::Attention, buffers, &words, rows)
     }
 
     // Rotary phases use F32 even when absolute positions exceed its exact integer range.
@@ -1159,7 +1167,7 @@ impl CudaBackend {
         } else {
             None
         };
-        if matches!(policy, RowPolicy::Decode) {
+        if matches!(policy, RowPolicy::Decode) || spec.query_heads().head_dim() == 256 {
             // Both the cache copy and the attention kernels use 32-bit element offsets.
             p(product(total, width)?)?;
             p(Self::shape(query).element_count()?)?;

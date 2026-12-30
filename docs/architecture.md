@@ -563,6 +563,8 @@ One zero-initialized F32 `[1]` fault flag covers all routing calls in a submissi
 
 Dense CUDA attention uses online softmax for head widths of one through five warp strides and up to eight query heads per key/value head. The warp keeps the running sum and output in registers without a score matrix. Long causal rows can use split-K with bounded partials. Eager dispatch and graph topology share the same shape check.
 
+For 256-wide heads, eager causal CUDA attention with F32 keys and values uses a block per query head. Independent score dots and output coordinates run in parallel. Each reduction visits the same entries in the same order as the scalar kernel, including at a sliding-window boundary. This path uses the existing score workspace. It doesn't change segmented attention, packed caches or graph replay.
+
 `KvOptions` selects causal attention storage independently of weight formats. `SequenceExecutor`, `SequenceClassifier` and `BundleLoadTask` accept it through `new_with_kv_options`. Existing constructors default to `KvPrecision::F32`. A resident graph shares the policy across opens, not the mutable state. Complete encoders and short convolution are unchanged.
 
 `KvPrecision::Int8G64` requires CPU, native Metal or CUDA for causal attention and a head dimension divisible by 64. Each 64-token page stores K and V separately with signed codes and one F16 scale per 64 values per head and row. Attention reads these lossy values directly, accumulating in F32. Each group costs 66 bytes instead of 256 before page padding, allocation granularity and tables. Short contexts can cost more than dense storage.

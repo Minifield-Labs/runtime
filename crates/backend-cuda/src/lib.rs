@@ -46,6 +46,8 @@ mod graph_assets;
 mod kernels;
 mod kv;
 mod operations;
+#[cfg(all(test, target_os = "linux"))]
+mod ordered_tests;
 mod vmm;
 
 pub use completion::{CudaFence, CudaFenceRetirement, CudaReadback};

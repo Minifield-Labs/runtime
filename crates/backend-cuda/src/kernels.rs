@@ -140,6 +140,7 @@ kernels! {
     CenteredSpectrum = 113 => "centered_spectrum",
     CenteredWaveform = 114 => "centered_waveform",
     PrefixMinRows = 115 => "prefix_min_rows",
+    AttentionOrdered = 116 => "attention_ordered",
 }
 
 #[cfg(any(target_os = "linux", test))]

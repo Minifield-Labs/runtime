@@ -584,6 +584,81 @@ extern "C" __global__ void attention(
     attention_impl(out, query, key, value, scores, segments, p);
 }
 
+// Causal only: one block per query head, one thread per output column.
+// Tile independent dots and exponentials, but fold each tile in source order.
+extern "C" __global__ void attention_ordered(
+    float* out,
+    const float* query,
+    const float* key,
+    const float* value,
+    float* scores,
+    const unsigned int* segments,
+    Params p
+) {
+    constexpr unsigned int dimension = 256u;
+    unsigned int row = blockIdx.x;
+    unsigned int column = threadIdx.x;
+    unsigned int heads = p.v[1], kv_heads = p.v[3];
+    unsigned int kv_head = (row % heads) / (heads / kv_heads);
+    AttentionBounds bounds = attention_bounds(row / heads, p);
+    float* row_scores = scores + row * p.v[4];
+    float scale = rsqrtf(static_cast<float>(dimension));
+
+    __shared__ float q[dimension];
+    __shared__ float tile[dimension];
+    __shared__ float maximum;
+    __shared__ float denominator;
+    q[column] = query[row * dimension + column];
+    if (column == 0u) {
+        maximum = cuda_neg_inf();
+        denominator = 0.0f;
+    }
+    __syncthreads();
+
+    for (unsigned int base = bounds.start; base < bounds.end;) {
+        unsigned int count = min(dimension, bounds.end - base);
+        if (column < count) {
+            unsigned int source = base + column;
+            const float* k = key + (source * kv_heads + kv_head) * dimension;
+            float score = 0.0f;
+            for (unsigned int i = 0u; i < dimension; i++) {
+                score += q[i] * k[i];
+            }
+            score *= scale;
+            row_scores[source] = score;
+            tile[column] = score;
+        }
+        __syncthreads();
+        if (column == 0u) {
+            float peak = maximum;
+            for (unsigned int i = 0u; i < count; i++) peak = fmaxf(peak, tile[i]);
+            maximum = peak;
+        }
+        __syncthreads();
+        base += count;
+    }
+
+    float sum = 0.0f;
+    for (unsigned int base = bounds.start; base < bounds.end;) {
+        unsigned int count = min(dimension, bounds.end - base);
+        if (column < count) {
+            tile[column] = expf(row_scores[base + column] - maximum);
+        }
+        __syncthreads();
+        if (column == 0u) {
+            float total = denominator;
+            for (unsigned int i = 0u; i < count; i++) total += tile[i];
+            denominator = total;
+        }
+        for (unsigned int i = 0u; i < count; i++) {
+            sum += tile[i] * value[((base + i) * kv_heads + kv_head) * dimension + column];
+        }
+        __syncthreads();
+        base += count;
+    }
+    out[row * dimension + column] = sum / denominator;
+}
+
 // Params: [tokens,hidden,width,epsilon]. Channels are contiguous within time.
 extern "C" __global__ void centered_glu_conv(
     float* out, const float* projection, const float* kernel,

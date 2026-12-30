@@ -128,6 +128,8 @@ Require the protocol pin, golden frames and real CPU socket cases to run. Repeat
 3. Check cancellation with no credit, atomic grants, priority and equal-tier rotation across models. A stream waiting for its next poll must let ready peers and lower tiers run without consuming another credit. Reuse a request ID after success, recoverable error and cancellation, keeping the session open. For cancellation, wait for the target's terminal, not just the `Cancel` reply. Duplicating an outstanding ID must disconnect that client.
 4. Test `SIGINT` and `SIGTERM` while idle and with blocked clients. Require successful exit, closed connections and removal of the owned socket. Restart on the same path. If the entry was replaced, the replacement must survive shutdown. After an unhandled termination, verify the process is gone and the entry is its stale socket before unlinking it. Never clear the path unconditionally on startup.
 
+For paired `Live` generation, check that an early poll keeps the existing writer reservation and that a second pending result doesn't move the original deadline. Check cancellation between polls and peer progress during the wait. For timing comparisons, alternate warmed runs with identical inputs and credit grants. Compare packet boundaries, content and terminals, then report elapsed time, server process CPU time and concurrent `Inspect` latency separately.
+
 Run each applicable server gate on real hardware, alongside `scripts/check.sh gpu`, `gpu-metal` or `gpu-cuda` respectively:
 
 ```sh

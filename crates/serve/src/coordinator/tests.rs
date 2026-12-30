@@ -1524,7 +1524,7 @@ fn stalled_load_does_not_block_inspection_prefill_or_generation_on_another_lane(
     assert_eq!(body["devices"][1]["peak_bytes"], u64::MAX);
 }
 
-const PRIMARY: Device = Device::Cuda(2);
+pub(super) const PRIMARY: Device = Device::Cuda(2);
 
 fn pair_host() -> (Coordinator, Peer) {
     let mut host = Coordinator::new(&Config {
@@ -1627,7 +1627,7 @@ fn pair_reserves_both_members_and_retires_after_rejected_load() {
     assert_eq!(body["devices"][2]["available"], false);
 }
 
-fn pair_reply(host: &mut Coordinator, key: Key, outcome: Outcome, reserved: bool) {
+pub(super) fn pair_reply(host: &mut Coordinator, key: Key, outcome: Outcome, reserved: bool) {
     host.complete(Reply {
         device: PRIMARY,
         key,
@@ -1641,8 +1641,7 @@ fn pair_reply(host: &mut Coordinator, key: Key, outcome: Outcome, reserved: bool
     });
 }
 
-#[test]
-fn permit_waiters_yield_to_holder_and_resume_by_priority_on_cancellation() {
+pub(super) fn paired_sessions() -> (Coordinator, Peer, [u64; 3]) {
     let (mut host, peer) = pair_host();
     request_pair(&mut host, &peer, 1, "A");
     let load = next(&mut host, PRIMARY);
@@ -1662,13 +1661,19 @@ fn permit_waiters_yield_to_holder_and_resume_by_priority_on_cancellation() {
     }
     pair_reply(&mut host, load.key, model, false);
     peer.frame(&mut host, 1, 1);
-    let [low, medium, high] = [2, 3, 4].map(|id| {
+    let ids = [2, 3, 4].map(|id| {
         peer.request_open(&mut host, id, "A");
         let open = next(&mut host, PRIMARY);
         pair_reply(&mut host, open.key, Outcome::Ack, false);
         peer.frame(&mut host, id, 1);
         open.session
     });
+    (host, peer, ids)
+}
+
+#[test]
+fn permit_waiters_yield_to_holder_and_resume_by_priority_on_cancellation() {
+    let (mut host, peer, [low, medium, high]) = paired_sessions();
     peer.generate(&mut host, 5, low, Priority::Warmup, 1);
     let holder = next(&mut host, PRIMARY);
     peer.generate(&mut host, 6, medium, Priority::Speculative, 1);

@@ -434,6 +434,8 @@ Under `a.gen.code.`, `embd.weight` and `out_embd.weight` split into contiguous b
 
 The server returns to the scheduler after every load, prefill or generation quantum. Once the lane has polled retired fences, it uses the pending operation count in its regular resource report to decide whether to delay the next poll. A zero count permits an immediate retry. Publication and memory release still require the original completion checks.
 
+For paired `Live` generation, a short device operation can finish during the trip back to the coordinator. The stream gets one early scheduling opportunity before the usual 250 µs retry deadline. If the poll still finds device work pending, the original deadline stands. A timed retry or progress starts a new cycle. The worker never spins, and every poll still goes through normal scheduling.
+
 Media stages on the same backend can hand off immutable device buffers without
 a host readback. A handoff publishes all its results together only after the
 submission fence succeeds and the backend instance and generation still match.

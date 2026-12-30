@@ -3,7 +3,9 @@
 use super::*;
 mod coalescing;
 
-use crate::coordinator::tests::{CPU, distinct_sessions, reply, step};
+use crate::coordinator::tests::{
+    CPU, PRIMARY, distinct_sessions, pair_reply, paired_sessions, reply, step,
+};
 use crate::wire::Op;
 use Priority::{Live, Speculative, Warmup};
 use minifield_executor_core::session::InputChunk;
@@ -86,6 +88,111 @@ fn preemption_and_cancellation_at_a_cooperative_yield_return_each_reservation_on
     }
     assert!(host.next_work(CPU, now, &mut None).is_none());
     assert_eq!(host.clients[&1].slots, 0);
+}
+
+#[test]
+fn paired_live_retries_once_in_place_then_yields_until_the_original_deadline() {
+    let (mut host, peer, [a, b, c]) = paired_sessions();
+    let now = Instant::now();
+    peer.generate(&mut host, 5, a, Live, 1);
+    peer.generate(&mut host, 6, b, Live, 1);
+    let first = host.next_work(PRIMARY, now, &mut None).expect("first turn");
+    assert_eq!(first.session, a);
+    pair_reply(&mut host, first.key, Outcome::Pending, false);
+    let Retry::Fallback(due) = host.streams[&first.key].retry else {
+        panic!("missing original deadline");
+    };
+
+    // A control gets its normal turn, but the equal-tier peer hasn't overtaken us.
+    peer.send(&mut host, 5, 7, c, Op::Prefill(InputChunk::Tokens(vec![1])));
+    let control = host.next_work(PRIMARY, now, &mut None).expect("prefill");
+    assert!(matches!(control.action, Action::Prefill(_)));
+    pair_reply(
+        &mut host,
+        control.key,
+        Outcome::Step(SessionStep::Prefilled),
+        false,
+    );
+    peer.frame(&mut host, 7, 1);
+    let poll = |host: &mut Coordinator, at| {
+        let work = host.next_work(PRIMARY, at, &mut None).expect("live poll");
+        assert_eq!(work.key, first.key);
+        assert!(matches!(work.action, Action::Poll));
+        assert_eq!(host.clients[&work.key.client].slots, 1);
+    };
+    poll(&mut host, now);
+    pair_reply(&mut host, first.key, Outcome::Pending, false);
+    let mut wake = None;
+    let other = host.next_work(PRIMARY, now, &mut wake).expect("ready peer");
+    assert_eq!(other.session, b);
+    assert_eq!(wake, Some(due));
+    pair_reply(&mut host, other.key, step(false), false);
+    peer.frame(&mut host, 6, 2);
+    let before = due
+        .checked_sub(Duration::from_nanos(1))
+        .expect("before deadline");
+    assert!(host.next_work(PRIMARY, before, &mut None).is_none());
+
+    // The timed poll and each progress boundary rearm one immediate attempt.
+    for outcome in [Outcome::Yielded, Outcome::Backbone, step(false)] {
+        poll(&mut host, due);
+        pair_reply(&mut host, first.key, Outcome::Pending, false);
+        poll(&mut host, due);
+        pair_reply(&mut host, first.key, outcome, false);
+    }
+    peer.frame(&mut host, 5, 2);
+    assert!(host.next_work(PRIMARY, due, &mut None).is_none());
+    peer.grant(&mut host, 8, &[(5, 1)]);
+    peer.frame(&mut host, 8, 1);
+    poll(&mut host, due);
+    pair_reply(&mut host, first.key, Outcome::Pending, false);
+    poll(&mut host, due);
+    pair_reply(&mut host, first.key, step(true), false);
+    peer.frame(&mut host, 5, 2);
+    peer.frame(&mut host, 5, 1);
+    assert_eq!(host.clients[&first.key.client].slots, 0);
+}
+
+#[test]
+fn paired_lower_tiers_wait_and_stage_release_rearms_live_retry() {
+    let (mut host, peer, [a, b, c]) = paired_sessions();
+    let now = Instant::now();
+    let next = |host: &mut Coordinator, request| {
+        let work = host
+            .next_work(PRIMARY, now, &mut None)
+            .expect("paired turn");
+        assert_eq!(work.key.request, request);
+        work
+    };
+    for (request, session, priority) in [(5, a, Warmup), (6, b, Speculative)] {
+        peer.generate(&mut host, request, session, priority, 1);
+        let work = next(&mut host, request);
+        pair_reply(&mut host, work.key, Outcome::Pending, session == b);
+        assert!(host.next_work(PRIMARY, now, &mut None).is_none());
+    }
+    peer.generate(&mut host, 7, c, Live, 1);
+    let live = next(&mut host, 7);
+    pair_reply(&mut host, live.key, Outcome::Pending, true);
+    assert!(matches!(next(&mut host, 7).action, Action::Poll));
+    pair_reply(&mut host, live.key, Outcome::WaitingForStage, true);
+    assert!(host.next_work(PRIMARY, now, &mut None).is_none());
+
+    let cancel = |host: &mut Coordinator, request_id| {
+        peer.send(host, 9, 8, 0, Op::Cancel { request_id });
+        let work = next(host, request_id);
+        assert!(matches!(work.action, Action::Cancel));
+        pair_reply(host, work.key, Outcome::Ack, false);
+        peer.error(host, request_id, "cancelled");
+        peer.frame(host, 8, 1);
+    };
+    cancel(&mut host, 6);
+    assert!(matches!(next(&mut host, 7).action, Action::Poll));
+    pair_reply(&mut host, live.key, Outcome::Pending, false);
+    assert!(matches!(next(&mut host, 7).action, Action::Poll));
+    pair_reply(&mut host, live.key, Outcome::Pending, false);
+    cancel(&mut host, 7);
+    assert_eq!(host.clients[&live.key.client].slots, 1);
+    assert!(host.next_work(PRIMARY, now, &mut None).is_none());
 }
 
 #[test]

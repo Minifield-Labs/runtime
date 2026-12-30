@@ -33,6 +33,12 @@ enum Turn {
     Cancelling,
 }
 
+enum Retry {
+    Timed,
+    Early,
+    Fallback(Instant), // Original deadline while the early poll is runnable or in flight.
+}
+
 #[derive(Clone, Copy)]
 enum Stop {
     Cancel(Key),
@@ -54,6 +60,7 @@ pub(super) struct Stream {
     // An immediate regrant retains the next round earned at publication.
     round: Option<u64>,
     turn: Turn,
+    retry: Retry,
     stop: Option<Stop>,
 }
 
@@ -78,6 +85,7 @@ impl Stream {
             joined: None,
             round: None,
             turn: Turn::Waiting,
+            retry: Retry::Timed,
             stop: None,
         }
     }
@@ -391,6 +399,9 @@ impl Coordinator {
         // the publisher taking the last slot parks ahead of its ready peers.
         stream.turn = Turn::Ready;
         if let Some(lane) = self.lanes.get_mut(&stream.device) {
+            if lane.continuation.is_some() && stream.priority == Priority::Live {
+                stream.retry = Retry::Early;
+            }
             let current = lane.ready.rounds[stream.priority as usize];
             stream.round = stream.round.filter(|&due| due > current);
             lane.ready.tier(stream.priority).push_back(key);
@@ -452,6 +463,7 @@ impl Coordinator {
             return;
         };
         stream.stop = Some(reason);
+        stream.retry = Retry::Timed;
         if let Some(session) = self.sessions.get_mut(&stream.session) {
             session.generation = None;
         }
@@ -516,6 +528,15 @@ impl Coordinator {
         };
         stream.joined = joined;
         stream.backbone = matches!(result, Ok(Outcome::Backbone));
+        if let Retry::Fallback(at) = stream.retry {
+            // Progress discards the deadline. Another Pending must honor it
+            // before the next early poll, even if it's already due.
+            stream.retry = Retry::Early;
+            if matches!(result, Ok(Outcome::Pending)) && !stream.stopping() {
+                stream.turn = Turn::Pending(at);
+                return;
+            }
+        }
         match result {
             Ok(Outcome::Yielded | Outcome::Backbone) if !stream.stopping() => {
                 stream.turn = Turn::Yielded;
@@ -526,7 +547,13 @@ impl Coordinator {
                 return;
             }
             Ok(Outcome::Pending) if !stream.stopping() => {
-                stream.turn = Turn::Pending(*retry.get_or_insert_with(|| Instant::now() + RETRY));
+                let at = *retry.get_or_insert_with(retry_at);
+                stream.turn = if matches!(stream.retry, Retry::Early) {
+                    stream.retry = Retry::Fallback(at);
+                    Turn::Yielded
+                } else {
+                    Turn::Pending(at)
+                };
                 return;
             }
             _ => {}

@@ -46,6 +46,7 @@ mod graph_assets;
 mod kernels;
 mod kv;
 mod operations;
+mod upload;
 #[cfg(all(test, target_os = "linux"))]
 mod upload_tests;
 mod vmm;
@@ -191,6 +192,8 @@ struct ScratchPool {
     buckets: BTreeMap<u64, Vec<bridge::Buffer>>,
     readback: Option<(u64, bridge::PinnedHost)>,
     readback_epoch: u64,
+    uploads: [Option<bridge::PinnedHost>; 2],
+    upload_pins: u8,
     total_bytes: u64,
     max_bytes: u64,
 }
@@ -201,6 +204,8 @@ impl ScratchPool {
             buckets: BTreeMap::new(),
             readback: None,
             readback_epoch: 0,
+            uploads: [None, None],
+            upload_pins: 0,
             total_bytes: 0,
             max_bytes: (max_total_bytes / 4).min(64 << 20),
         }
@@ -252,11 +257,55 @@ impl ScratchPool {
         }
     }
 
+    fn take_upload(&mut self) -> Option<bridge::PinnedHost> {
+        for slot in &mut self.uploads {
+            if let Some(pinned) = slot.take() {
+                self.total_bytes -= upload::STAGING_SLOT_CAPACITY;
+                return Some(pinned);
+            }
+        }
+        None
+    }
+
+    fn put_upload(&mut self, pinned: bridge::PinnedHost) {
+        if upload::STAGING_SLOT_CAPACITY <= self.max_bytes.saturating_sub(self.total_bytes)
+            && let Some(slot) = self.uploads.iter_mut().find(|slot| slot.is_none())
+        {
+            *slot = Some(pinned);
+            self.total_bytes += upload::STAGING_SLOT_CAPACITY;
+            return;
+        }
+        drop(pinned);
+        self.note_upload_pin_dropped();
+    }
+
+    fn note_upload_pin_dropped(&mut self) {
+        debug_assert!(self.upload_pins > 0);
+        self.upload_pins -= 1;
+    }
+
+    fn release_uploads(&mut self) {
+        let mut count = 0_u8;
+        for slot in &mut self.uploads {
+            if slot.take().is_some() {
+                count += 1;
+            }
+        }
+        debug_assert!(self.upload_pins >= count);
+        self.total_bytes -= u64::from(count) * upload::STAGING_SLOT_CAPACITY;
+        self.upload_pins -= count;
+    }
+
     fn evict_to_fit(&mut self, available: u64) {
         if self.total_bytes > available {
             self.take_readback();
         }
         while self.total_bytes > available {
+            if let Some(pinned) = self.take_upload() {
+                drop(pinned);
+                self.note_upload_pin_dropped();
+                continue;
+            }
             let Some((&size, _)) = self.buckets.last_key_value() else {
                 break;
             };
@@ -303,7 +352,9 @@ impl Drop for Allocation {
         } else if self.bucket == Bucket::Classified(AllocationClass::Weight)
             && !self.accounting.borrow().has_live_weights()
         {
-            self.pool.borrow_mut().clear_readback_on_last_weight();
+            let mut pool = self.pool.borrow_mut();
+            pool.clear_readback_on_last_weight();
+            pool.release_uploads();
         }
     }
 }
@@ -340,6 +391,7 @@ struct Submission {
     kv_pins: Vec<vmm::Pin>,
     graphs: Vec<Rc<graph::Executable>>,
     readback: Option<(Rc<Allocation>, Rc<ReadbackStaging>)>,
+    upload: Option<(Rc<Allocation>, Rc<upload::UploadPin>)>,
 }
 
 struct Device {
@@ -368,8 +420,12 @@ impl Device {
             #[cfg(all(test, target_os = "linux"))]
             match self.graphs.fault.get() {
                 graph::Fault::HoldEvent => return None,
-                graph::Fault::Query => {
-                    self.graphs.fault.set(graph::Fault::None);
+                fault @ (graph::Fault::Query | graph::Fault::QueryThenHoldEvent) => {
+                    self.graphs.fault.set(if fault == graph::Fault::Query {
+                        graph::Fault::None
+                    } else {
+                        graph::Fault::HoldEvent
+                    });
                     return Some(Err(ExecutorError::BackendFailure(
                         "injected CUDA query failure",
                     )));
@@ -411,7 +467,8 @@ impl Device {
                 return !submission.retained.is_empty()
                     || !submission.kv_pins.is_empty()
                     || !submission.graphs.is_empty()
-                    || submission.readback.is_some();
+                    || submission.readback.is_some()
+                    || submission.upload.is_some();
             }
             active += 1;
             true
@@ -549,6 +606,10 @@ impl Device {
     fn prepare_submission(&self) -> Result<Submission> {
         self.reject_trace()?;
         self.reap();
+        self.prepare_submission_reaped()
+    }
+
+    fn prepare_submission_reaped(&self) -> Result<Submission> {
         self.accounting.borrow().admit_submission(self.limits)?;
         let serial = self
             .serial
@@ -567,6 +628,7 @@ impl Device {
             kv_pins: Vec::new(),
             graphs: Vec::new(),
             readback: None,
+            upload: None,
         })
     }
 
@@ -575,8 +637,23 @@ impl Device {
         submission.kv_pins = std::mem::take(&mut *self.batch_kv.borrow_mut());
         submission.graphs = self.graphs.batch.take();
         self.int8_scratch.take();
+        self.record_submission(submission)
+    }
+
+    fn record_submission(&self, submission: Submission) -> Result<SubmissionResult> {
         self.serial.set(submission.serial);
-        if let Err(err) = submission.event.record() {
+        #[cfg(all(test, target_os = "linux"))]
+        let result = if self.graphs.fault.get() == graph::Fault::Record {
+            self.graphs.fault.set(graph::Fault::None);
+            Err(ExecutorError::BackendFailure(
+                "injected CUDA event record failure",
+            ))
+        } else {
+            submission.event.record()
+        };
+        #[cfg(not(all(test, target_os = "linux")))]
+        let result = submission.event.record();
+        if let Err(err) = result {
             if !submission.graphs.is_empty() {
                 self.invalidate_graph();
             }

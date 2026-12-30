@@ -6,7 +6,7 @@ use super::{
 };
 use crate::BitplaneHeadPolicy;
 use crate::{
-    LoadRequest, LoaderError, LoaderLimits, LoaderPoll, StorageDType, TypedWeights, WeightFormat,
+    LoaderError, LoaderLimits, LoaderPoll, StorageDType, TypedWeights, WeightFormat,
     WeightLoadTask, WeightPlan,
     loaders::{
         gguf::{GgufLoadTask, GgufOptions},
@@ -14,12 +14,12 @@ use crate::{
     },
 };
 use minifield_engine_api::{
-    CompletionPoll, EncoderOps, ExecutorError, InferenceCompletion, MemoryAssetProvider,
-    MemoryAssetRead, Result,
+    AssetBytes, AssetProvider, ByteRange, CompletionPoll, EncoderOps, ExecutorError,
+    InferenceCompletion, MemoryAssetProvider, MemoryAssetRead, Result,
 };
-use sha2::{Digest, Sha256};
 use std::{cell::RefCell, rc::Rc};
 
+mod stream;
 #[cfg(test)]
 mod tests;
 
@@ -114,10 +114,76 @@ impl<Buffer> Publication<Buffer> {
     }
 }
 
+pub(crate) enum BundleAssetProvider {
+    Memory(MemoryAssetProvider),
+    Stream(safetensors::stream::StreamAssetProvider),
+}
+
+pub(crate) enum BundleAssetRead {
+    Memory(MemoryAssetRead),
+    Stream(safetensors::stream::StreamAssetRead),
+}
+
+impl AssetProvider for BundleAssetProvider {
+    type Read = BundleAssetRead;
+
+    fn read_range(&mut self, range: ByteRange) -> Result<Self::Read> {
+        match self {
+            Self::Memory(provider) => provider.read_range(range).map(BundleAssetRead::Memory),
+            Self::Stream(provider) => provider.read_range(range).map(BundleAssetRead::Stream),
+        }
+    }
+}
+
+impl InferenceCompletion for BundleAssetRead {
+    type Output = AssetBytes;
+
+    fn poll_step(&mut self) -> CompletionPoll<Self::Output> {
+        match self {
+            Self::Memory(read) => read.poll_step(),
+            Self::Stream(read) => read.poll_step(),
+        }
+    }
+
+    fn cancel(&mut self) -> Result<()> {
+        match self {
+            Self::Memory(read) => read.cancel(),
+            Self::Stream(read) => read.cancel(),
+        }
+    }
+}
+
+fn prepare_safe<Buffer>(
+    config: &[u8],
+    stored: safetensors::StoredRepresentation,
+    limits: LoaderLimits,
+) -> Result<(
+    Box<Publication<Buffer>>,
+    WeightPlan,
+    safetensors::CheckedHeader,
+)> {
+    let safetensors::StoredRepresentation {
+        header,
+        format,
+        quantization,
+        dense_dtypes,
+    } = stored;
+    let bundle = BundlePlan::safetensors_with_dtypes(
+        config,
+        &header.parsed,
+        format,
+        quantization,
+        &dense_dtypes,
+        limits,
+    )?;
+    let (publication, plan) = Publication::prepare(bundle)?;
+    Ok((publication, plan, header))
+}
+
 enum Reader<B: EncoderOps> {
     Safe {
-        provider: MemoryAssetProvider,
-        task: Box<WeightLoadTask<MemoryAssetRead, B::Fence, B::Buffer>>,
+        provider: BundleAssetProvider,
+        task: Box<WeightLoadTask<BundleAssetRead, B::Fence, B::Buffer>>,
     },
     Gguf(Box<GgufLoadTask<B>>),
 }
@@ -131,26 +197,16 @@ impl<B: EncoderOps> Reader<B> {
         let (bytes, companion, config, repack_int8) = match source {
             BundleSource::Safetensors { config, weights } => {
                 let stored = safetensors::inspect(config.len(), &weights, limits)?;
-                let bundle = BundlePlan::safetensors_with_dtypes(
-                    &config,
-                    &stored.header.parsed,
-                    stored.format,
-                    stored.quantization,
-                    &stored.dense_dtypes,
-                    limits,
-                )?;
-                let (publication, plan) = Publication::prepare(bundle)?;
-                let request = LoadRequest {
-                    config_name: plan.config_name.clone(),
-                    expected_config_sha256: Sha256::digest(&config).into(),
-                    config_bytes: config,
-                    declared_asset_bytes: stored.header.parsed.asset_bytes,
-                    expected_asset_sha256: Sha256::digest(&weights).into(),
+                let (publication, plan, header) = prepare_safe(&config, stored, limits)?;
+                let declared_asset_bytes = header.parsed.asset_bytes;
+                let task = WeightLoadTask::begin_owned(
+                    config,
+                    declared_asset_bytes,
                     plan,
                     limits,
-                };
-                let task = WeightLoadTask::begin_checked(request, Some(stored.header))
-                    .map_err(|e| e.cause)?;
+                    Some(header),
+                )
+                .map_err(|e| e.cause)?;
                 let read_limit = limits
                     .max_header_bytes
                     .max(limits.max_source_tensor_bytes)
@@ -158,7 +214,7 @@ impl<B: EncoderOps> Reader<B> {
                 let provider = MemoryAssetProvider::new(weights, read_limit);
                 return Ok((
                     Self::Safe {
-                        provider,
+                        provider: BundleAssetProvider::Memory(provider),
                         task: Box::new(task),
                     },
                     publication,

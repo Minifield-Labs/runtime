@@ -1139,6 +1139,98 @@ fn gguf_v3_honors_f16_and_bf16_dense_tags_and_rejects_nonfinite() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires native CUDA sm_80+"]
+fn cuda_gguf_bad_bf16_tail_retires_before_same_lane_retry() {
+    use minifield_backend_cuda::CudaBackend;
+    use std::time::{Duration, Instant};
+
+    let mut backend = CudaBackend::new_on_device(
+        81,
+        0,
+        ResourceLimits {
+            max_allocation_bytes: 64 << 20,
+            max_total_bytes: 128 << 20,
+            max_pending_operations: 64,
+        },
+    )
+    .expect("CUDA device");
+    let limits = LoaderLimits {
+        max_asset_bytes: 32 << 20,
+        max_source_tensor_bytes: 32 << 20,
+        max_retained_host_bytes: 96 << 20,
+        ..limits()
+    };
+    let shape = [8193, 1024];
+    let len = 2 * WEIGHT_CHUNK_BYTES + 2048;
+    let mut file = File {
+        metadata: vec![],
+        tensors: vec![Entry {
+            name: "w".into(),
+            canonical: "w".into(),
+            shape: shape.to_vec(),
+            kind: 30,
+            data: vec![0; len],
+        }],
+    };
+    let plan = WeightPlan {
+        config_name: "sequence".into(),
+        requirements: vec![WeightRequirement {
+            layout: WeightLayout::Dense16,
+            storage_dtype: StorageDType::BF16,
+            ..dense_requirement("w", &shape)
+        }],
+    };
+    let baseline = backend.resource_report();
+    // Prepare both inputs now: resource_report itself can reap completed work.
+    let tasks = [0x7f80_u16, 0].map(|word| {
+        file.tensors[0].data[len - 2..].copy_from_slice(&word.to_le_bytes());
+        let (task, ()) = GgufLoadTask::begin_owned(
+            file.binary(),
+            None,
+            None,
+            limits,
+            GgufOptions::default(),
+            &backend,
+            |_| Ok(((), plan.clone())),
+        )
+        .expect("index BF16 fixture");
+        (word, task)
+    });
+    for (word, mut task) in tasks {
+        assert!(matches!(task.poll_step(&mut backend), LoaderPoll::Pending));
+        assert_eq!(
+            backend.resource_report().pending_operation_bytes,
+            baseline.pending_operation_bytes + 2 * WEIGHT_CHUNK_BYTES as u64
+        );
+        // No external reaper between the first piece and the terminal result.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let result = loop {
+            match task.poll_step(&mut backend) {
+                LoaderPoll::Pending => {
+                    assert!(Instant::now() < deadline, "GGUF upload stalled");
+                    std::thread::yield_now();
+                }
+                LoaderPoll::Ready(result) => break result,
+            }
+        };
+        if word == 0 {
+            let weights = result.expect("same-lane retry");
+            assert_eq!(weights.owned_uploaded_bytes(), len as u64);
+        } else {
+            assert!(matches!(
+                result,
+                Err(LoaderError {
+                    stage: LoaderStage::TensorDecode,
+                    cause: ExecutorError::InvalidLayout(_),
+                })
+            ));
+        }
+    }
+    assert_eq!(backend.resource_report(), baseline);
+}
+
 #[test]
 fn gguf_v3_parses_f32_and_repacks_q8_0_to_g128() {
     let mut bias = Entry::dense("bias", "", &[4]);

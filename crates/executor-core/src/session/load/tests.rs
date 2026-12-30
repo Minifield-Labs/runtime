@@ -14,7 +14,11 @@ use minifield_engine_api::{
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::RefCell,
+    io::{self, Cursor, Read},
+    rc::Rc,
+};
 
 type Model = ResidentModel<CpuBackend>;
 
@@ -143,6 +147,223 @@ fn capabilities_identities_positions_and_view_exclusion() -> Result<()> {
     Ok(())
 }
 
+struct ShortReader {
+    bytes: Vec<u8>,
+    pos: usize,
+    step: usize,
+    fail_at: Option<usize>,
+    interrupt_at: Option<usize>,
+}
+
+impl Read for ShortReader {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if self.interrupt_at == Some(self.pos) {
+            self.interrupt_at = None;
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        if self.fail_at.is_some_and(|limit| self.pos >= limit) {
+            return Err(io::Error::other("injected stream read failure"));
+        }
+        let remaining = self.bytes.len() - self.pos;
+        let take = output.len().min(self.step).min(remaining);
+        output[..take].copy_from_slice(&self.bytes[self.pos..self.pos + take]);
+        self.pos += take;
+        Ok(take)
+    }
+}
+
+fn stream_task(
+    lane: &Rc<RefCell<CpuBackend>>,
+    config: Vec<u8>,
+    declared: u64,
+    stream: Box<dyn Read + Send>,
+    options: crate::session::BundleOptions,
+) -> Result<BundleLoadTask<CpuBackend>> {
+    BundleLoadTask::new_safetensors_stream(
+        Rc::clone(lane),
+        config,
+        declared,
+        stream,
+        options,
+        crate::KvOptions::default(),
+    )
+}
+
+fn check_stream_budget(
+    lane: &Rc<RefCell<CpuBackend>>,
+    fixture: &Fixture,
+    header_dominant: bool,
+) -> Result<()> {
+    let BundleSource::Safetensors { config, weights } = fixture.clone().source() else {
+        return Err(ExecutorError::BackendFailure(
+            "stream fixture is not SafeTensors",
+        ));
+    };
+    let expected_hash: [u8; 32] = Sha256::digest(&weights).into();
+    let expected_config: [u8; 32] = Sha256::digest(&config).into();
+    let expected_scores = scores(
+        &load(fixture.clone().source())?,
+        InputChunk::Tokens(vec![1, 2]),
+    )?;
+    let header_len = u64::from_le_bytes(
+        weights[..8]
+            .try_into()
+            .map_err(|_| ExecutorError::InvalidArgument("fixture prefix"))?,
+    );
+    let max_source = u64::try_from(
+        fixture
+            .tensors
+            .values()
+            .map(|(_, values)| values.len() * 4)
+            .max()
+            .unwrap_or_default(),
+    )
+    .map_err(|_| ExecutorError::Overflow("fixture tensor bytes"))?;
+    let config_len =
+        u64::try_from(config.len()).map_err(|_| ExecutorError::Overflow("fixture config bytes"))?;
+    let header_peak = config_len + header_len.max(8);
+    let payload_peak = config_len + max_source + max_source;
+    assert_eq!(header_peak > payload_peak, header_dominant);
+    let exact = header_peak.max(payload_peak);
+    let mut exact_options = options();
+    exact_options.loader.max_retained_host_bytes = exact;
+    let header_end = usize::try_from(header_len + 8)
+        .map_err(|_| ExecutorError::Overflow("fixture header end"))?;
+    let weights_len =
+        u64::try_from(weights.len()).map_err(|_| ExecutorError::Overflow("fixture length"))?;
+    let reader = ShortReader {
+        bytes: weights.clone(),
+        pos: 0,
+        step: 5,
+        fail_at: None,
+        interrupt_at: Some(header_end),
+    };
+    let model = finish_load(stream_task(
+        lane,
+        config.clone(),
+        weights_len,
+        Box::new(reader),
+        exact_options,
+    )?)?;
+    assert_eq!(model.config_hash(), expected_config);
+    assert_eq!(model.weights_hash(), expected_hash);
+    assert_eq!(
+        scores(&model, InputChunk::Tokens(vec![1, 2]))?,
+        expected_scores
+    );
+    drop(model);
+    lane.borrow().poll_retired_fences()?;
+    assert_eq!(lane.borrow().resource_report().resident_weight_bytes, 0);
+    let mut short_options = exact_options;
+    short_options.loader.max_retained_host_bytes = exact - 1;
+    let rejected = stream_task(
+        lane,
+        config,
+        weights_len,
+        Box::new(Cursor::new(weights)),
+        short_options,
+    )
+    .and_then(finish_load);
+    assert!(matches!(rejected, Err(ExecutorError::ResourceLimit(_))));
+    Ok(())
+}
+
+#[test]
+fn streamed_safetensors_short_reads_eof_failure_budget_and_retry() -> Result<()> {
+    let fixture = Fixture::text();
+    let BundleSource::Safetensors { config, weights } = fixture.clone().source() else {
+        return Err(ExecutorError::BackendFailure(
+            "stream fixture is not SafeTensors",
+        ));
+    };
+    let expected_hash: [u8; 32] = Sha256::digest(&weights).into();
+    let expected_config: [u8; 32] = Sha256::digest(&config).into();
+    let expected = load(fixture.clone().source())?;
+    let expected_scores = scores(&expected, InputChunk::Tokens(vec![1, 2]))?;
+    let lane = backend();
+    let short = |bytes: Vec<u8>, fail_at| ShortReader {
+        bytes,
+        pos: 0,
+        step: 5,
+        fail_at,
+        interrupt_at: None,
+    };
+    let streamed = finish_load(stream_task(
+        &lane,
+        config.clone(),
+        weights.len() as u64,
+        Box::new(short(weights.clone(), None)),
+        options(),
+    )?)?;
+    assert_eq!(streamed.config_hash(), expected_config);
+    assert_eq!(streamed.weights_hash(), expected_hash);
+    assert_eq!(
+        scores(&streamed, InputChunk::Tokens(vec![1, 2]))?,
+        expected_scores
+    );
+    drop(streamed);
+    lane.borrow().poll_retired_fences()?;
+    assert_eq!(lane.borrow().resource_report().resident_weight_bytes, 0);
+    let attempt = |bytes, fail_at| {
+        finish_load(stream_task(
+            &lane,
+            config.clone(),
+            weights.len() as u64,
+            Box::new(short(bytes, fail_at)),
+            options(),
+        )?)
+    };
+    let mut grown = weights.clone();
+    grown.push(0);
+    assert!(matches!(
+        attempt(grown, None),
+        Err(ExecutorError::ResourceLimit(_))
+    ));
+    let truncated = weights[..weights.len() - 1].to_vec();
+    assert!(matches!(
+        attempt(truncated, None),
+        Err(ExecutorError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        attempt(weights.clone(), Some(weights.len() - 1)),
+        Err(ExecutorError::BackendFailure(_))
+    ));
+    lane.borrow().poll_retired_fences()?;
+    assert_eq!(lane.borrow().resource_report().resident_weight_bytes, 0);
+    check_stream_budget(&lane, &Fixture::text(), true)?;
+    check_stream_budget(&lane, &Fixture::wide(16), false)?;
+    let mut cancelled = stream_task(
+        &lane,
+        config.clone(),
+        weights.len() as u64,
+        Box::new(short(weights.clone(), None)),
+        options(),
+    )?;
+    assert!(matches!(cancelled.poll_step(), CompletionPoll::Pending));
+    cancelled.cancel()?;
+    assert!(matches!(
+        cancelled.poll_step(),
+        CompletionPoll::Ready(Err(ExecutorError::Cancelled))
+    ));
+    drop(cancelled);
+    let retried = finish_load(stream_task(
+        &lane,
+        config,
+        weights.len() as u64,
+        Box::new(Cursor::new(weights)),
+        options(),
+    )?)?;
+    assert_eq!(retried.weights_hash(), expected_hash);
+    assert_eq!(
+        scores(&retried, InputChunk::Tokens(vec![1, 2]))?,
+        expected_scores
+    );
+    drop(retried);
+    lane.borrow().poll_retired_fences()?;
+    assert_eq!(lane.borrow().resource_report().resident_weight_bytes, 0);
+    Ok(())
+}
+
 #[test]
 fn shared_device_only_counts_each_models_own_storage() -> Result<()> {
     let lane = backend();
@@ -242,7 +463,10 @@ fn failed_or_cancelled_loads_release_partial_storage_and_preserve_lane() -> Resu
         let last = weights.len() - 4;
         weights[last..].copy_from_slice(&f32::NAN.to_le_bytes());
     }
-    assert!(finish_load(new_load(corrupt)?).is_err());
+    assert!(matches!(
+        finish_load(new_load(corrupt)?),
+        Err(ExecutorError::InvalidLayout(_))
+    ));
     assert_eq!(lane.borrow().resource_report().resident_weight_bytes, 0);
     assert!(matches!(
         finish_load(new_load(Fixture::text().classifier().source())?),

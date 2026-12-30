@@ -17,7 +17,7 @@ use minifield_engine_api::{
     AllocationClass, CompletionPoll, Conv2dStride2Spec, DType, DecodeDenseOps, EncoderOps,
     EncoderSegments, ExecutorError, FenceRetirement, GatedShortConvSpec, GqaSpec,
     InferenceCompletion, InferenceOps, PackedHeadSpec, RectCopy2d, ResourceLimits, RotarySpec,
-    Shape, TokenIds, VerificationStatus,
+    Shape, TokenIds, VerificationStatus, WEIGHT_CHUNK_BYTES, WeightPiece,
 };
 use std::time::{Duration, Instant};
 
@@ -151,6 +151,169 @@ fn synth_bytes(count: usize, seed: u64) -> Vec<u8> {
         out.push((state >> 40) as u8);
     }
     out
+}
+
+#[test]
+#[ignore = "requires real native CUDA device"]
+fn staged_uploads_three_piece_charge_under_budget_width_and_abandonment() {
+    fn poll<T>(gpu: &CudaBackend, mut step: impl FnMut() -> CompletionPoll<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match step() {
+                CompletionPoll::Ready(Ok(value)) => return value,
+                CompletionPoll::Ready(Err(error)) => panic!("staged upload failed: {error}"),
+                CompletionPoll::Pending => {
+                    assert!(Instant::now() < deadline, "staged upload stalled");
+                    gpu.poll_retired_fences().expect("reap");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+    }
+    fn state(gpu: &CudaBackend) -> (u64, u64, u64, u32) {
+        let report = gpu.resource_report();
+        (
+            report.resident_weight_bytes,
+            report.pending_operation_bytes,
+            report.scratch_bytes,
+            report.pending_operations,
+        )
+    }
+    let budget = ResourceLimits {
+        max_total_bytes: 128 << 20,
+        ..limits()
+    };
+    let mut gpu = CudaBackend::new(80, budget).expect("device");
+    assert!(gpu.supports_staged_upload());
+    let total = 3 * (WEIGHT_CHUNK_BYTES / 4) + 424;
+    let values = synth(total, 181);
+    let shape = Shape::new(&[total as u64]).expect("shape");
+    let mut upload = gpu
+        .begin_weight_upload(shape, DType::F32)
+        .expect("begin staged")
+        .expect("staged upload");
+    assert_eq!(state(&gpu), ((total * 4) as u64, 16 << 20, 0, 0));
+    for piece in values.chunks(WEIGHT_CHUNK_BYTES / 4) {
+        poll(&gpu, || upload.stage(WeightPiece::F32(piece)));
+    }
+    let destination = poll(&gpu, || upload.finish());
+    assert!(matches!(
+        upload.finish(),
+        CompletionPoll::Ready(Err(ExecutorError::CompletionConsumed))
+    ));
+    assert!(matches!(
+        upload.stage(WeightPiece::U8(&[])),
+        CompletionPoll::Ready(Err(ExecutorError::CompletionConsumed))
+    ));
+    assert_eq!(state(&gpu), ((total * 4) as u64, 0, 16 << 20, 0));
+    let output = wait(gpu.read_f32_async(&destination).expect("readback"));
+    assert_eq!(output, values);
+    drop(destination);
+    drop(upload);
+    assert_eq!(state(&gpu), (0, 0, 0, 0));
+
+    let mut short = gpu
+        .begin_weight_upload(Shape::new(&[1024]).expect("shape"), DType::F32)
+        .expect("short begin")
+        .expect("short upload");
+    let short_values = synth(256, 183);
+    assert!(matches!(
+        short.stage(WeightPiece::F32(&short_values)),
+        CompletionPoll::Ready(Err(ExecutorError::InvalidArgument(_)))
+    ));
+    assert_eq!(state(&gpu), (0, 0, 0, 0));
+    drop(short);
+
+    let bytes = synth_bytes(16, 191);
+    let mut abandoned = gpu
+        .begin_weight_upload(Shape::new(&[bytes.len() as u64]).expect("shape"), DType::U8)
+        .expect("u8 begin")
+        .expect("u8 upload");
+    assert_eq!(gpu.resource_report().pending_operation_bytes, 16 << 20);
+    poll(&gpu, || abandoned.stage(WeightPiece::U8(&bytes)));
+    drop(abandoned);
+    wait(gpu.fence().expect("retirement fence"));
+    assert_eq!(state(&gpu), (0, 0, 0, 0));
+
+    let tight = ResourceLimits {
+        max_allocation_bytes: 8 << 20,
+        max_total_bytes: 12 << 20,
+        max_pending_operations: 8,
+    };
+    let mut small = CudaBackend::new(81, tight).expect("small");
+    let small_shape = Shape::new(&[1024]).expect("shape");
+    assert!(matches!(
+        small.begin_weight_upload(small_shape, DType::F32),
+        Ok(None)
+    ));
+    assert_eq!(state(&small), (0, 0, 0, 0));
+    let small_values = synth(1024, 193);
+    let pageable = small
+        .upload_f32_classified(small_shape, &small_values, AllocationClass::Weight)
+        .expect("pageable fallback");
+    assert_eq!(small.resource_report().resident_weight_bytes, 4096);
+    drop(pageable);
+    small.poll_retired_fences().expect("reap");
+    assert_eq!(state(&small), (0, 0, 0, 0));
+
+    assert!(matches!(
+        gpu.begin_weight_upload(Shape::new(&[256]).expect("shape"), DType::F16),
+        Err(ExecutorError::InvalidShape(_))
+    ));
+    assert!(matches!(
+        gpu.begin_weight_upload(Shape::new(&[2, 64]).expect("shape"), DType::I8),
+        Err(ExecutorError::InvalidDType(_))
+    ));
+    let mut wrong = gpu
+        .begin_weight_upload(Shape::new(&[2, 64]).expect("shape"), DType::F16)
+        .expect("f16 begin")
+        .expect("f16 upload");
+    assert!(matches!(
+        wrong.stage(WeightPiece::Dense16(&[0_u8; 4], DType::BF16)),
+        CompletionPoll::Ready(Err(ExecutorError::InvalidDType(_)))
+    ));
+    assert!(matches!(
+        wrong.finish(),
+        CompletionPoll::Ready(Err(ExecutorError::CompletionConsumed))
+    ));
+    assert_eq!(state(&gpu), (0, 0, 0, 0));
+    drop(wrong);
+
+    let dense_shape = Shape::new(&[1, (WEIGHT_CHUNK_BYTES / 2 + 2) as u64]).expect("dense shape");
+    let mut dense = vec![0_u8; WEIGHT_CHUNK_BYTES + 4];
+    dense[WEIGHT_CHUNK_BYTES + 2..].copy_from_slice(&0x7c00_u16.to_le_bytes());
+    assert!(matches!(
+        WeightPiece::Dense16(&dense[..3], DType::F16).validate_dense16(),
+        Err(ExecutorError::InvalidArgument(_))
+    ));
+    let mut nonfinite = gpu
+        .begin_weight_upload(dense_shape, DType::F16)
+        .expect("dense begin")
+        .expect("dense upload");
+    assert_eq!(
+        state(&gpu),
+        ((WEIGHT_CHUNK_BYTES + 4) as u64, 16 << 20, 0, 0)
+    );
+    poll(&gpu, || {
+        nonfinite.stage(WeightPiece::Dense16(
+            &dense[..WEIGHT_CHUNK_BYTES],
+            DType::F16,
+        ))
+    });
+    assert!(matches!(
+        nonfinite.stage(WeightPiece::Dense16(
+            &dense[WEIGHT_CHUNK_BYTES..],
+            DType::F16
+        )),
+        CompletionPoll::Ready(Err(ExecutorError::InvalidLayout(_)))
+    ));
+    assert!(matches!(
+        nonfinite.finish(),
+        CompletionPoll::Ready(Err(ExecutorError::CompletionConsumed))
+    ));
+    wait(gpu.fence().expect("retirement fence"));
+    assert_eq!(state(&gpu), (0, 0, 0, 0));
+    drop(nonfinite);
 }
 
 #[test]

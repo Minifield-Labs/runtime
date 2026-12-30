@@ -37,7 +37,7 @@ pub use bitplane::{BitplaneHeadRef, BitplaneLayout, BitplaneScale, BitplaneSpec}
 pub use encoder::{EncoderOps, EncoderSegments};
 pub use error::{ExecutorError, Result};
 pub use greedy::{GreedyDecision, GreedyStep};
-pub use inference::{InferenceOps, TokenIds};
+pub use inference::{InferenceOps, TokenIds, WEIGHT_CHUNK_BYTES, WeightPiece, WeightUpload};
 pub use kernel_cache::KernelCacheConfig;
 pub use kv::{
     KV_GROUP_SIZE, KV_PAGE_ROWS, KvBacking, KvLayout, KvOffsets, KvOps, KvOptions, KvPrecision,

@@ -263,6 +263,26 @@ fn independent_asset_format_fixture_is_pinned_and_all_34_cases_match_policy() {
             parse_safetensors_header(header, length, bytes.len() as u64, configured)
         });
         assert_eq!(parsed.is_ok(), expected == "accept", "{}", case["id"]);
+        if case["load_expect"] == "reject_nonfinite" {
+            let task =
+                WeightLoadTask::<MemoryAssetRead, CpuCompletion<()>, CpuBuffer>::begin(request(
+                    "format",
+                    b"format-config",
+                    &bytes,
+                    plan_from_parsed("format", &parsed.expect("valid header")),
+                    configured,
+                ))
+                .expect("task");
+            let mut provider = MemoryAssetProvider::new(bytes, 4096);
+            let mut runtime = backend(4096);
+            let error = drive_immediate(task, &mut provider, &mut runtime).expect_err(file);
+            assert_eq!(error.stage, LoaderStage::TensorDecode, "{file}");
+            assert!(
+                matches!(error.cause, ExecutorError::InvalidLayout(_)),
+                "{file}"
+            );
+            assert_eq!(runtime.resource_report().total_owned_bytes(), Ok(0));
+        }
     }
 }
 

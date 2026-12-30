@@ -4,35 +4,22 @@ use std::rc::Rc;
 
 use crate::{
     AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, BitplaneHeadRef,
-    BitplaneLayout, Conv2dStride2Spec, DType, ExecutorError, FenceRetirement, GatedShortConvSpec,
-    GqaSpec, GreedyDecision, GreedyStep, InferenceCompletion, PackedHeadSpec, RectCopy2d,
-    ResourceReport, Result, RotarySpec, Shape, TokenId,
+    BitplaneLayout, CompletionPoll, Conv2dStride2Spec, DType, ExecutorError, FenceRetirement,
+    GatedShortConvSpec, GqaSpec, GreedyDecision, GreedyStep, InferenceCompletion, PackedHeadSpec,
+    RectCopy2d, ResourceReport, Result, RotarySpec, Shape, TokenId,
 };
 
-fn validate_dense_weight_bytes(shape: Shape, dtype: DType, bytes: &[u8]) -> Result<()> {
-    if shape.rank() != 2 {
-        return Err(ExecutorError::InvalidShape(
-            "dense weight requires rank two",
-        ));
+fn dense16_mask(dtype: DType) -> Result<u16> {
+    match dtype {
+        DType::F16 => Ok(0x7c00_u16),
+        DType::BF16 => Ok(0x7f80_u16),
+        _ => Err(ExecutorError::InvalidDType(
+            "dense weight requires F16 or BF16",
+        )),
     }
-    let mask = match dtype {
-        DType::F16 => 0x7c00_u16,
-        DType::BF16 => 0x7f80_u16,
-        _ => {
-            return Err(ExecutorError::InvalidDType(
-                "dense weight requires F16 or BF16",
-            ));
-        }
-    };
-    let expected = shape
-        .element_count()?
-        .checked_mul(dtype.byte_width())
-        .ok_or(ExecutorError::Overflow("dense weight byte count overflows"))?;
-    if u64::try_from(bytes.len()).ok() != Some(expected) {
-        return Err(ExecutorError::InvalidArgument(
-            "dense weight byte extent differs from shape",
-        ));
-    }
+}
+
+fn validate_dense16_words(mask: u16, bytes: &[u8]) -> Result<()> {
     let (chunks, _) = bytes.as_chunks::<2>();
     if chunks
         .iter()
@@ -45,6 +32,85 @@ fn validate_dense_weight_bytes(shape: Shape, dtype: DType, bytes: &[u8]) -> Resu
     Ok(())
 }
 
+fn validate_dense_weight_bytes(shape: Shape, dtype: DType, bytes: &[u8]) -> Result<()> {
+    if shape.rank() != 2 {
+        return Err(ExecutorError::InvalidShape(
+            "dense weight requires rank two",
+        ));
+    }
+    let mask = dense16_mask(dtype)?;
+    let expected = shape
+        .element_count()?
+        .checked_mul(dtype.byte_width())
+        .ok_or(ExecutorError::Overflow("dense weight byte count overflows"))?;
+    if u64::try_from(bytes.len()).ok() != Some(expected) {
+        return Err(ExecutorError::InvalidArgument(
+            "dense weight byte extent differs from shape",
+        ));
+    }
+    validate_dense16_words(mask, bytes)
+}
+
+/// Maximum byte payload of one staged weight upload piece.
+pub const WEIGHT_CHUNK_BYTES: usize = 8 << 20;
+
+/// One bounded staged weight upload piece.
+pub enum WeightPiece<'a> {
+    F32(&'a [f32]),
+    U8(&'a [u8]),
+    /// Raw little-endian F16 or BF16 dense weight bytes.
+    Dense16(&'a [u8], DType),
+}
+
+impl WeightPiece<'_> {
+    /// Check that a bounded, nonempty piece contains complete finite 16-bit words.
+    pub fn validate_dense16(&self) -> Result<()> {
+        let Self::Dense16(bytes, dtype) = self else {
+            return Err(ExecutorError::InvalidDType(
+                "staged piece is not dense 16-bit",
+            ));
+        };
+        let mask = dense16_mask(*dtype)?;
+        if bytes.is_empty() || bytes.len() > WEIGHT_CHUNK_BYTES || !bytes.len().is_multiple_of(2) {
+            return Err(ExecutorError::InvalidArgument(
+                "invalid dense weight piece length",
+            ));
+        }
+        validate_dense16_words(mask, bytes)
+    }
+}
+
+/// Owned staged weight upload transaction for one classified F32, U8, or raw
+/// dense16 buffer.
+///
+/// Each stage call supplies exactly [`WEIGHT_CHUNK_BYTES`] bytes, except a
+/// nonempty final short tail. Dense16 pieces carry even byte lengths and match
+/// the destination F16 or BF16 dtype. `Pending` requires retrying the same
+/// piece and forbids supplying new bytes first. A stage advances only on
+/// `Ready(Ok(()))`. `finish` returns the buffer only after every byte was
+/// staged and all staged copies completed without error. A stage or finish
+/// error, successful finish, or abort permanently ends staging and publication:
+/// further calls to stage or finish report `CompletionConsumed`. Dropping the
+/// handle abandons work without waiting; the backend retains any storage and
+/// charges still needed by submitted work.
+pub trait WeightUpload<Buffer> {
+    fn stage(&mut self, piece: WeightPiece<'_>) -> CompletionPoll<()>;
+    fn finish(&mut self) -> CompletionPoll<Buffer>;
+
+    /// Prevent publication and cooperatively observe retirement of this upload's copies.
+    ///
+    /// May be called on an active upload or after a terminal stage or finish
+    /// error. Yields `Pending` until every submission has retired or failed.
+    /// The first terminal result reports the first device error encountered
+    /// while observing retirement, even if a later boundary proved storage was safe
+    /// to release. The backend retains any unconfirmed storage and charges.
+    /// Returns `Ready(Ok(()))` if no such error occurred, including when there
+    /// was no transfer to retire. After the error is reported, subsequent
+    /// polls may return `Ready(Ok(()))` once retirement is confirmed. Aborting
+    /// does not report unrelated stage or finish errors or affect a buffer
+    /// already returned by `finish`.
+    fn poll_abort(&mut self) -> CompletionPoll<()>;
+}
 /// Row selector source for gather operations.
 ///
 /// `Host` carries caller-held token ids. `Device` points at a backend-resident
@@ -161,10 +227,11 @@ pub trait InferenceOps {
 
     /// Validate a rank-two little-endian F16 or BF16 dense weight payload:
     /// exact byte extent, finite values, valid subnormals and no all-ones
-    /// exponent. Backends call this once before allocation so direct uploads
-    /// and loader uploads share one payload traversal. Descriptor faults return
-    /// `InvalidShape` or `InvalidDType`, an extent mismatch returns
-    /// `InvalidArgument`, and non-finite weight encoding returns `InvalidLayout`.
+    /// exponent. Direct uploads call this before allocation; staged uploads
+    /// validate each [`WeightPiece::Dense16`] payload with the same finite
+    /// rules before writing it. Descriptor faults return `InvalidShape` or
+    /// `InvalidDType`, an extent mismatch returns `InvalidArgument`, and
+    /// non-finite weight encoding returns `InvalidLayout`.
     fn validate_dense_weight(shape: Shape, dtype: DType, bytes: &[u8]) -> Result<()>
     where
         Self: Sized,
@@ -187,6 +254,30 @@ pub trait InferenceOps {
         Err(ExecutorError::Unsupported(
             "native dense weight upload is unsupported by backend",
         ))
+    }
+
+    /// Whether this backend may accept staged weight uploads. Hosts use this
+    /// only to choose between a transaction and portable direct uploads.
+    fn supports_staged_upload(&self) -> bool {
+        false
+    }
+
+    /// Begin one classified `Weight` upload transaction for F32, U8, or raw
+    /// F16/BF16 dense weights.
+    ///
+    /// `Ok(None)` means the backend is portable or declines under current
+    /// pressure before starting; callers then use the direct upload path.
+    /// Backends return `Err` for unexpected validation, allocation or driver
+    /// failures. Direct uploads validate dense payloads before allocation;
+    /// staged dense16 pieces are validated before writing each piece and the
+    /// destination is published only through `finish`. No incomplete
+    /// destination is exposed to other operations.
+    fn begin_weight_upload(
+        &mut self,
+        _shape: Shape,
+        _dtype: DType,
+    ) -> Result<Option<Box<dyn WeightUpload<Self::Buffer>>>> {
+        Ok(None)
     }
 
     /// Allocate transient work storage. Model/prefix loaders must use the classified form.

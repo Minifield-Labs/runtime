@@ -301,13 +301,7 @@ impl<B: EncoderOps + DecodeBatchOps + 'static> Lane<B> {
                 self.loading
                     .try_reserve(1)
                     .map_err(|_| Fault::ResourceLimit)?;
-                let (source, options, kv) = assets::read(&source, self.bytes)?;
-                let task = BundleLoadTask::new_with_kv_options(
-                    Rc::clone(&self.backend),
-                    source,
-                    options,
-                    kv,
-                )?;
+                let task = self.load_task(&source)?;
                 self.loading.insert(key, Loading { id: model_id, task });
                 return self.poll_load(key);
             }
@@ -492,6 +486,29 @@ impl<B: EncoderOps + DecodeBatchOps + 'static> Lane<B> {
 
     fn cursor(&mut self, id: u64) -> Result<&mut Cursor<B>, Fault> {
         self.sessions.get_mut(&id).ok_or(Fault::NotFound)
+    }
+
+    fn load_task(&self, source: &wire::LoadSource) -> Result<BundleLoadTask<B>, Fault> {
+        let stream_weights = self.backend.borrow().supports_staged_upload();
+        let (input, options, kv) = assets::read(source, self.bytes, stream_weights)?;
+        let backend = Rc::clone(&self.backend);
+        Ok(match input {
+            assets::AssetInput::Bundle(source) => {
+                BundleLoadTask::new_with_kv_options(backend, source, options, kv)?
+            }
+            assets::AssetInput::SafeStream {
+                config,
+                declared_bytes,
+                stream,
+            } => BundleLoadTask::new_safetensors_stream(
+                backend,
+                config,
+                declared_bytes,
+                stream,
+                options,
+                kv,
+            )?,
+        })
     }
 
     fn poll_load(&mut self, key: Key) -> Result<Outcome, Fault> {

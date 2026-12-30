@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 
 use minifield_engine_api::{
-    DType, ExecutorError, MAX_TENSOR_REQUIREMENTS, Result, Shape, TensorRequirement,
+    CompletionPoll, DType, ExecutorError, MAX_TENSOR_REQUIREMENTS, Result, Shape,
+    TensorRequirement, WeightUpload,
 };
 
 use crate::WeightFormat;
@@ -354,6 +355,37 @@ impl core::fmt::Display for LoaderError {
 
 impl std::error::Error for LoaderError {}
 
+/// A failed tensor can still own earlier transfers. Keep the original error
+/// until their retirement is confirmed, without permitting another upload.
+struct UploadAbort<Buffer> {
+    upload: Box<dyn WeightUpload<Buffer>>,
+    original: LoaderError,
+}
+
+impl<Buffer> UploadAbort<Buffer> {
+    fn new(upload: Box<dyn WeightUpload<Buffer>>, original: LoaderError) -> Self {
+        Self { upload, original }
+    }
+
+    fn poll(&mut self) -> Option<LoaderError> {
+        after_upload_abort(&self.original, self.upload.poll_abort())
+    }
+}
+
+fn after_upload_abort(
+    original: &LoaderError,
+    retirement: CompletionPoll<()>,
+) -> Option<LoaderError> {
+    match retirement {
+        CompletionPoll::Pending => None,
+        CompletionPoll::Ready(Ok(())) => Some(original.clone()),
+        CompletionPoll::Ready(Err(cause)) => Some(LoaderError {
+            stage: LoaderStage::Upload,
+            cause,
+        }),
+    }
+}
+
 #[derive(Debug)]
 pub enum LoaderPoll<T> {
     Pending,
@@ -380,5 +412,31 @@ impl LoaderResourceReport {
             .ok_or(ExecutorError::Overflow(
                 "loader resource report total overflows u64",
             ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_upload_withholds_input_error_until_retirement_and_prioritizes_device_fault() {
+        let input = LoaderError {
+            stage: LoaderStage::TensorDecode,
+            cause: ExecutorError::InvalidLayout("non-finite weight"),
+        };
+        assert_eq!(after_upload_abort(&input, CompletionPoll::Pending), None);
+        assert_eq!(
+            after_upload_abort(&input, CompletionPoll::Ready(Ok(()))),
+            Some(input.clone())
+        );
+        let fault = ExecutorError::BackendFailure("transfer retirement failed");
+        assert_eq!(
+            after_upload_abort(&input, CompletionPoll::Ready(Err(fault.clone()))),
+            Some(LoaderError {
+                stage: LoaderStage::Upload,
+                cause: fault,
+            })
+        );
     }
 }

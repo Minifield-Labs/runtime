@@ -86,6 +86,9 @@ case "$mode" in
         python3 tools/check_spills.py
         MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test -p minifield-backend-cuda \
             --locked --lib --test parity -- --ignored --nocapture --test-threads=1
+        MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test -p minifield-executor-core \
+            --locked --lib bad_bf16_tail_retires_before_same_lane_retry \
+            -- --ignored --nocapture --test-threads=1
         ;;
     wasm)
         [[ $# -eq 0 ]] || usage

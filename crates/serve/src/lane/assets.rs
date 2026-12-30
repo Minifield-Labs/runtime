@@ -40,10 +40,20 @@ pub(super) fn options(bytes: u64, gguf: bool) -> Result<BundleOptions, Fault> {
     })
 }
 
+pub(super) enum AssetInput {
+    Bundle(BundleSource),
+    SafeStream {
+        config: Vec<u8>,
+        declared_bytes: u64,
+        stream: File,
+    },
+}
+
 pub(super) fn read(
     input: &LoadSource,
     bytes: u64,
-) -> Result<(BundleSource, BundleOptions, KvOptions), Fault> {
+    stream_weights: bool,
+) -> Result<(AssetInput, BundleOptions, KvOptions), Fault> {
     // Known children require search permission, not permission to list the directory.
     let directory = fs::metadata(&input.path)
         .map_err(|error| file_fault(error.kind()))?
@@ -57,12 +67,23 @@ pub(super) fn read(
         {
             return Err(Fault::InvalidRequest);
         }
-        BundleSource::Safetensors {
-            config: regular(&input.path.join("config.json"), JSON_LIMIT)?,
-            weights: regular(&input.path.join("model.safetensors"), limit)?,
+        let config = regular(&input.path.join("config.json"), JSON_LIMIT)?;
+        if stream_weights {
+            let (stream, declared_bytes) =
+                stream_regular(&input.path.join("model.safetensors"), limit)?;
+            AssetInput::SafeStream {
+                config,
+                declared_bytes,
+                stream,
+            }
+        } else {
+            AssetInput::Bundle(BundleSource::Safetensors {
+                config,
+                weights: regular(&input.path.join("model.safetensors"), limit)?,
+            })
         }
     } else {
-        gguf(input, limit)?
+        AssetInput::Bundle(gguf(input, limit)?)
     };
     let defaults = KvOptions::default();
     let kv = KvOptions {
@@ -111,6 +132,13 @@ fn file_fault(kind: io::ErrorKind) -> Fault {
 fn regular(path: &Path, limit: u64) -> Result<Vec<u8>, Fault> {
     // A path can become a FIFO even after a successful regular-file stat.
     // Never wait for a writer, and trust only the descriptor we will read.
+    let (file, size) = stream_regular(path, limit)?;
+    read_bounded(file, size, limit)
+}
+
+fn stream_regular(path: &Path, limit: u64) -> Result<(File, u64), Fault> {
+    // A path can become a FIFO even after a successful regular-file stat.
+    // Never wait for a writer, and trust only the descriptor we will read.
     let file = File::options()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
@@ -120,7 +148,10 @@ fn regular(path: &Path, limit: u64) -> Result<Vec<u8>, Fault> {
     if !metadata.is_file() {
         return Err(Fault::InvalidRequest);
     }
-    read_bounded(file, metadata.len(), limit)
+    if metadata.len() > limit {
+        return Err(Fault::ResourceLimit);
+    }
+    Ok((file, metadata.len()))
 }
 
 pub(super) fn read_bounded(mut reader: impl Read, size: u64, limit: u64) -> Result<Vec<u8>, Fault> {

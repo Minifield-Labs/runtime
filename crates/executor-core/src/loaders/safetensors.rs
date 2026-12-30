@@ -6,20 +6,22 @@
 use std::collections::{BTreeMap, HashMap};
 
 use minifield_engine_api::{
-    AllocationClass, AssetBytes, AssetManifest, AssetProvider, ByteRange, CompletionPoll,
+    AllocationClass, AssetBytes, AssetManifest, AssetProvider, ByteRange, CompletionPoll, DType,
     ExecutorError, InferenceCompletion, InferenceOps, Result, Shape, TensorRecord,
+    WEIGHT_CHUNK_BYTES, WeightPiece, WeightUpload,
 };
 use sha2::{Digest, Sha256};
 
 use super::bitplane::{HeadRequest, Pair, Preparation};
 use super::{
     LoadedTensor, LoaderError, LoaderLimits, LoaderPoll, LoaderResourceReport, LoaderStage,
-    StorageDType, TypedWeights, WeightLayout, WeightPlan, publication::Publication,
+    StorageDType, TypedWeights, UploadAbort, WeightLayout, WeightPlan, publication::Publication,
     upload_error_stage,
 };
 use crate::WeightFormat;
 
 mod header;
+pub(crate) mod stream;
 
 pub use header::parse_safetensors_header;
 
@@ -63,7 +65,7 @@ pub struct ParsedTensor {
 }
 
 impl ParsedTensor {
-    fn uploaded_byte_len(&self, upload: StorageDType) -> Result<u64> {
+    pub(crate) fn uploaded_byte_len(&self, upload: StorageDType) -> Result<u64> {
         self.source_shape
             .element_count()?
             .checked_mul(upload.byte_width())
@@ -95,6 +97,32 @@ pub(crate) fn inspect(
     limits: LoaderLimits,
 ) -> Result<StoredRepresentation> {
     let mut header = CheckedHeader::from_asset(asset, config_bytes, limits)?;
+    let (format, quantization, dense_dtypes) = representation(&mut header.parsed)?;
+    Ok(StoredRepresentation {
+        header,
+        format,
+        quantization,
+        dense_dtypes,
+    })
+}
+
+/// Admit an already-read `SafeTensors` header against the exact declared asset extent.
+/// The caller hashes the prefix and header once during its single ordered traversal.
+pub(crate) fn inspect_stream(
+    config_bytes: usize,
+    header: &[u8],
+    declared_asset_bytes: u64,
+    limits: LoaderLimits,
+) -> Result<StoredRepresentation> {
+    let header_bytes = u64::try_from(header.len())
+        .map_err(|_| ExecutorError::Overflow("header length exceeds u64"))?;
+    let mut header = CheckedHeader::from_header(
+        header,
+        header_bytes,
+        declared_asset_bytes,
+        config_bytes,
+        limits,
+    )?;
     let (format, quantization, dense_dtypes) = representation(&mut header.parsed)?;
     Ok(StoredRepresentation {
         header,
@@ -351,14 +379,79 @@ pub(crate) struct CheckedHeader {
     digest: [u8; 32],
 }
 
+fn checked_header_extent(
+    config_len: usize,
+    declared_asset_bytes: u64,
+    header_len: u64,
+    limits: LoaderLimits,
+) -> Result<u64> {
+    let config_size = limits.config_size(config_len)?;
+    if declared_asset_bytes > limits.max_asset_bytes {
+        return Err(ExecutorError::ResourceLimit(
+            "asset exceeds configured byte limit",
+        ));
+    }
+    if header_len == 0 || header_len > limits.max_header_bytes {
+        return Err(ExecutorError::ResourceLimit(
+            "header exceeds configured byte limit",
+        ));
+    }
+    let payload_start = header_len
+        .checked_add(8)
+        .ok_or(ExecutorError::Overflow("header end overflows u64"))?;
+    if declared_asset_bytes < payload_start {
+        return Err(ExecutorError::OutOfBounds(
+            "header extends beyond declared asset bytes",
+        ));
+    }
+    let retained = config_size
+        .checked_add(header_len.max(8))
+        .ok_or(ExecutorError::Overflow(
+            "config and header retained bytes overflow u64",
+        ))?;
+    if retained > limits.max_retained_host_bytes {
+        return Err(ExecutorError::ResourceLimit(
+            "config and header exceed retained host byte limit",
+        ));
+    }
+    Ok(payload_start)
+}
+
 impl CheckedHeader {
-    pub(crate) fn from_asset(
-        asset: &[u8],
+    fn from_checked(
+        header: &[u8],
+        header_bytes: u64,
+        declared_asset_bytes: u64,
+        limits: LoaderLimits,
+    ) -> Result<Self> {
+        if header.len() as u64 != header_bytes {
+            return Err(ExecutorError::InvalidArgument(
+                "header length differs from declared header bytes",
+            ));
+        }
+        let parsed = parse_safetensors_header(header, header_bytes, declared_asset_bytes, limits)?;
+        Ok(Self {
+            parsed,
+            digest: Sha256::digest(header).into(),
+        })
+    }
+
+    fn from_header(
+        header: &[u8],
+        header_bytes: u64,
+        declared_asset_bytes: u64,
         config_bytes: usize,
         limits: LoaderLimits,
     ) -> Result<Self> {
-        let config_size = limits.config_size(config_bytes)?;
-        if asset.len() as u64 > limits.max_asset_bytes {
+        checked_header_extent(config_bytes, declared_asset_bytes, header_bytes, limits)?;
+        Self::from_checked(header, header_bytes, declared_asset_bytes, limits)
+    }
+
+    fn from_asset(asset: &[u8], config_bytes: usize, limits: LoaderLimits) -> Result<Self> {
+        limits.config_size(config_bytes)?;
+        let declared = u64::try_from(asset.len())
+            .map_err(|_| ExecutorError::Overflow("asset length exceeds u64"))?;
+        if declared > limits.max_asset_bytes {
             return Err(ExecutorError::ResourceLimit(
                 "asset exceeds configured byte limit",
             ));
@@ -371,44 +464,13 @@ impl CheckedHeader {
                 .try_into()
                 .map_err(|_| ExecutorError::InvalidArgument("safetensors prefix is unreadable"))?,
         );
-        if header_bytes == 0 || header_bytes > limits.max_header_bytes {
-            return Err(ExecutorError::ResourceLimit(
-                "header exceeds configured byte limit",
-            ));
-        }
-        let end = header_bytes
-            .checked_add(8)
-            .ok_or(ExecutorError::Overflow("header end overflows u64"))?;
-        let retained =
-            config_size
-                .checked_add(header_bytes.max(8))
-                .ok_or(ExecutorError::Overflow(
-                    "config and header retained bytes overflow u64",
-                ))?;
-        if retained > limits.max_retained_host_bytes {
-            return Err(ExecutorError::ResourceLimit(
-                "config and header exceed retained host byte limit",
-            ));
-        }
-        let header = asset
-            .get(
-                8..usize::try_from(end)
-                    .map_err(|_| ExecutorError::Overflow("header end exceeds usize"))?,
-            )
-            .ok_or(ExecutorError::OutOfBounds(
-                "header extends beyond asset bytes",
-            ))?;
-        let parsed = parse_safetensors_header(
-            header,
-            header_bytes,
-            u64::try_from(asset.len())
-                .map_err(|_| ExecutorError::Overflow("asset length exceeds u64"))?,
-            limits,
-        )?;
-        Ok(Self {
-            parsed,
-            digest: Sha256::digest(header).into(),
-        })
+        let payload_start = checked_header_extent(config_bytes, declared, header_bytes, limits)?;
+        let end = usize::try_from(payload_start)
+            .map_err(|_| ExecutorError::Overflow("header end exceeds usize"))?;
+        let header = asset.get(8..end).ok_or(ExecutorError::OutOfBounds(
+            "header extends beyond asset bytes",
+        ))?;
+        Self::from_checked(header, header_bytes, declared, limits)
     }
 
     fn verify(self, header: &[u8]) -> Result<ParsedAsset> {
@@ -466,28 +528,21 @@ pub(super) fn f16_to_f32(bits: u16) -> f32 {
     f32::from_bits(value.to_bits() | sign)
 }
 
-/// F32 decoded values and their explicitly converted operator shape.
-/// U8 packed payloads do not pass through here; they upload byte-exact.
-fn decode_tensor(
-    bytes: &[u8],
-    tensor: &ParsedTensor,
-    layout: WeightLayout,
-) -> Result<(Shape, Vec<f32>)> {
-    let expected = usize::try_from(tensor.bytes.len)
-        .map_err(|_| ExecutorError::Overflow("tensor byte length exceeds usize"))?;
-    if bytes.len() != expected {
+/// Decode dense storage bytes using the single scalar/finite validation path.
+fn decode_dense_values(dtype: StorageDType, bytes: &[u8]) -> Result<Vec<f32>> {
+    let width = usize::try_from(dtype.byte_width())
+        .map_err(|_| ExecutorError::Overflow("storage element width exceeds usize"))?;
+    if !bytes.len().is_multiple_of(width) {
         return Err(ExecutorError::InvalidArgument(
-            "tensor completion length differs from requested range",
+            "dense tensor bytes differ from element width",
         ));
     }
-    let output_shape = layout.output_shape(tensor.source_shape)?;
-    let element_count = usize::try_from(tensor.source_shape.element_count()?)
-        .map_err(|_| ExecutorError::Overflow("tensor element count exceeds usize"))?;
+    let count = bytes.len() / width;
     let mut values = Vec::new();
     values
-        .try_reserve_exact(element_count)
+        .try_reserve_exact(count)
         .map_err(|_| ExecutorError::ResourceLimit("decoded f32 allocation failed"))?;
-    match tensor.storage_dtype {
+    match dtype {
         StorageDType::F32 => {
             for chunk in bytes.chunks_exact(4) {
                 values.push(f32::from_bits(u32::from_le_bytes([
@@ -513,14 +568,47 @@ fn decode_tensor(
             ));
         }
     }
-    if values.len() != element_count {
-        return Err(ExecutorError::InvalidShape(
-            "decoded tensor length differs from source shape",
-        ));
-    }
     if !values.iter().all(|value| value.is_finite()) {
         return Err(ExecutorError::InvalidLayout(
             "decoded model tensor contains non-finite values",
+        ));
+    }
+    Ok(values)
+}
+
+fn validate_packed_bytes(layout: WeightLayout, bytes: &[u8]) -> Result<()> {
+    if layout == WeightLayout::TernaryCodes
+        && bytes.iter().any(|&byte| (byte & (byte >> 1)) & 0x55 != 0)
+    {
+        return Err(ExecutorError::InvalidArgument("ternary lane 3 is reserved"));
+    }
+    if layout == WeightLayout::SignedInt8Codes && bytes.contains(&128) {
+        return Err(ExecutorError::InvalidArgument("INT8 -128 code is reserved"));
+    }
+    Ok(())
+}
+
+/// F32 decoded values and their explicitly converted operator shape.
+/// U8 packed payloads do not pass through here; they upload byte-exact.
+fn decode_tensor(
+    bytes: &[u8],
+    tensor: &ParsedTensor,
+    layout: WeightLayout,
+) -> Result<(Shape, Vec<f32>)> {
+    let expected = usize::try_from(tensor.bytes.len)
+        .map_err(|_| ExecutorError::Overflow("tensor byte length exceeds usize"))?;
+    if bytes.len() != expected {
+        return Err(ExecutorError::InvalidArgument(
+            "tensor completion length differs from requested range",
+        ));
+    }
+    let output_shape = layout.output_shape(tensor.source_shape)?;
+    let element_count = usize::try_from(tensor.source_shape.element_count()?)
+        .map_err(|_| ExecutorError::Overflow("tensor element count exceeds usize"))?;
+    let values = decode_dense_values(tensor.storage_dtype, bytes)?;
+    if values.len() != element_count {
+        return Err(ExecutorError::InvalidShape(
+            "decoded tensor length differs from source shape",
         ));
     }
     if output_shape.element_count()?
@@ -539,6 +627,7 @@ enum Part {
     Prefix,
     Header,
     Tensor(usize),
+    TensorPiece { index: usize, offset: u64 },
 }
 
 impl Part {
@@ -546,22 +635,85 @@ impl Part {
         match self {
             Self::Prefix => LoaderStage::HeaderPrefix,
             Self::Header => LoaderStage::Header,
-            Self::Tensor(_) => LoaderStage::TensorRead,
+            Self::Tensor(_) | Self::TensorPiece { .. } => LoaderStage::TensorRead,
         }
     }
 }
 
-enum LoadPhase<Read> {
+enum LoadPhase<Read, Buffer> {
     NeedPrefix,
     NeedHeader(u64),
     NeedTensor,
     Reading { part: Part, read: Read },
+    Staging,
+    Aborting(UploadAbort<Buffer>),
     Publishing([u8; 32]),
     Terminal,
 }
 
+struct LoadSpec {
+    config_name: String,
+    config_bytes: Vec<u8>,
+    expected_config_sha256: [u8; 32],
+    declared_asset_bytes: u64,
+    plan: WeightPlan,
+    limits: LoaderLimits,
+}
+
+#[derive(Clone, Copy)]
+enum AssetIdentity {
+    Expected([u8; 32]),
+    Owned,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct StreamSeed<'a> {
+    pub(crate) header: &'a [u8],
+    pub(crate) provider_retained: u64,
+}
+
+struct StagedTensor<Buffer> {
+    index: usize,
+    source_dtype: StorageDType,
+    upload_dtype: StorageDType,
+    operator_shape: Shape,
+    range: ByteRange,
+    upload: Box<dyn WeightUpload<Buffer>>,
+    pending: Option<PendingData>,
+}
+
+impl<Buffer> StagedTensor<Buffer> {
+    fn native_dense16(&self) -> bool {
+        self.upload_dtype == self.source_dtype
+            && matches!(self.source_dtype, StorageDType::F16 | StorageDType::BF16)
+    }
+}
+
+enum PendingData {
+    F32 { values: Vec<f32>, source_len: u64 },
+    U8 { bytes: AssetBytes, source_len: u64 },
+    Dense16 { bytes: AssetBytes, source_len: u64 },
+}
+
 fn at(stage: LoaderStage) -> impl FnOnce(ExecutorError) -> LoaderError {
     move |cause| LoaderError { stage, cause }
+}
+
+fn native_upload_error(cause: ExecutorError) -> LoaderError {
+    at(upload_error_stage(&cause))(cause)
+}
+
+fn load_spec(request: LoadRequest) -> (LoadSpec, AssetIdentity) {
+    let identity = AssetIdentity::Expected(request.expected_asset_sha256);
+    let spec = LoadSpec {
+        config_name: request.config_name,
+        config_bytes: request.config_bytes,
+        expected_config_sha256: request.expected_config_sha256,
+        declared_asset_bytes: request.declared_asset_bytes,
+        plan: request.plan,
+        limits: request.limits,
+    };
+    (spec, identity)
 }
 
 enum SafeHead {
@@ -576,16 +728,19 @@ enum SafeHead {
 /// A portable, poll-driven loader task. It owns staged weights until its final identity and fence
 /// checks complete, so an error cannot expose a partially usable model.
 pub struct WeightLoadTask<Read, Fence, Buffer> {
-    request: LoadRequest,
-    phase: LoadPhase<Read>,
+    request: LoadSpec,
+    identity: AssetIdentity,
+    phase: LoadPhase<Read, Buffer>,
     parsed: Option<ParsedAsset>,
     checked_header: Option<CheckedHeader>,
     sequence_inventory: bool,
     publication: Publication<Fence, Buffer>,
     sorted_indexes: Vec<usize>,
     next_tensor: usize,
+    staged: Option<StagedTensor<Buffer>>,
     hasher: Sha256,
     report: LoaderResourceReport,
+    provider_retained: u64,
     head: Option<Box<SafeHead>>,
 }
 
@@ -599,20 +754,69 @@ where
     }
 
     pub fn begin(request: LoadRequest) -> core::result::Result<Self, LoaderError> {
-        Self::begin_inner(request, None, false)
+        let (spec, identity) = load_spec(request);
+        Self::begin_inner(spec, None, false, identity)
     }
 
     pub(crate) fn begin_checked(
         request: LoadRequest,
         checked_header: Option<CheckedHeader>,
     ) -> core::result::Result<Self, LoaderError> {
-        Self::begin_inner(request, checked_header, true)
+        let (spec, identity) = load_spec(request);
+        Self::begin_inner(spec, checked_header, true, identity)
+    }
+
+    pub(crate) fn begin_owned(
+        config_bytes: Vec<u8>,
+        declared_asset_bytes: u64,
+        plan: WeightPlan,
+        limits: LoaderLimits,
+        checked_header: Option<CheckedHeader>,
+    ) -> core::result::Result<Self, LoaderError> {
+        let config_name = plan.config_name.clone();
+        let expected_config_sha256: [u8; 32] = Sha256::digest(&config_bytes).into();
+        let spec = LoadSpec {
+            config_name,
+            config_bytes,
+            expected_config_sha256,
+            declared_asset_bytes,
+            plan,
+            limits,
+        };
+        Self::begin_inner(spec, checked_header, true, AssetIdentity::Owned)
+    }
+
+    pub(crate) fn begin_streamed<B: InferenceOps<Buffer = Buffer, Fence = Fence>>(
+        config_bytes: Vec<u8>,
+        declared_asset_bytes: u64,
+        plan: WeightPlan,
+        limits: LoaderLimits,
+        checked_header: CheckedHeader,
+        seed: StreamSeed<'_>,
+        backend: &B,
+    ) -> core::result::Result<Self, LoaderError> {
+        let prefix = checked_header.parsed.header_bytes.to_le_bytes();
+        let mut task = Self::begin_owned(
+            config_bytes,
+            declared_asset_bytes,
+            plan,
+            limits,
+            Some(checked_header),
+        )?;
+        task.hasher.update(prefix);
+        task.hasher.update(seed.header);
+        task.accept_header(backend, seed.header)
+            .map_err(at(LoaderStage::Inventory))?;
+        task.report.retained_source_bytes = seed.provider_retained;
+        task.provider_retained = seed.provider_retained;
+        Ok(task)
     }
 
     fn begin_inner(
-        request: LoadRequest,
+        request: LoadSpec,
         checked_header: Option<CheckedHeader>,
         sequence_inventory: bool,
+        identity: AssetIdentity,
     ) -> core::result::Result<Self, LoaderError> {
         let config_len = request
             .limits
@@ -650,7 +854,9 @@ where
                 cause: ExecutorError::ResourceLimit("asset exceeds configured byte limit"),
             });
         }
-        if Sha256::digest(&request.config_bytes).as_slice() != request.expected_config_sha256 {
+        if matches!(identity, AssetIdentity::Expected(_))
+            && Sha256::digest(&request.config_bytes).as_slice() != request.expected_config_sha256
+        {
             return Err(LoaderError {
                 stage: LoaderStage::Identity,
                 cause: ExecutorError::InvalidArgument("config content digest mismatch"),
@@ -658,6 +864,7 @@ where
         }
         Ok(Self {
             request,
+            identity,
             phase: LoadPhase::NeedPrefix,
             head: None,
             parsed: None,
@@ -666,11 +873,13 @@ where
             publication: Publication::new(),
             sorted_indexes: Vec::new(),
             next_tensor: 0,
+            staged: None,
             hasher: Sha256::new(),
             report: LoaderResourceReport {
                 retained_config_bytes: config_len,
                 ..LoaderResourceReport::default()
             },
+            provider_retained: 0,
         })
     }
 
@@ -683,9 +892,11 @@ where
         self.head = None;
         self.checked_header = None;
         self.parsed = None;
+        self.staged = None;
         self.request.config_bytes = Vec::new();
         self.request.plan.requirements = Vec::new();
         self.sorted_indexes = Vec::new();
+        self.provider_retained = 0;
         self.report = LoaderResourceReport::default();
     }
 
@@ -713,13 +924,17 @@ where
         P: AssetProvider<Read = Read>,
         Backend: InferenceOps<Buffer = Buffer, Fence = Fence>,
     {
-        let result = match self.phase {
+        let result = match &mut self.phase {
+            LoadPhase::Aborting(abort) => match abort.poll() {
+                None => LoaderPoll::Pending,
+                Some(error) => self.publication.fail(error),
+            },
             LoadPhase::Publishing(digest) => match self.publication.poll_step(
                 backend,
                 self.request.expected_config_sha256,
-                digest,
+                *digest,
             ) {
-                LoaderPoll::Ready(Ok(_)) if digest != self.request.expected_asset_sha256 => {
+                LoaderPoll::Ready(Ok(_)) if matches!(self.identity, AssetIdentity::Expected(expected) if *digest != expected) => {
                     LoaderPoll::Ready(Err(LoaderError {
                         stage: LoaderStage::Identity,
                         cause: ExecutorError::InvalidArgument("asset content digest mismatch"),
@@ -744,7 +959,20 @@ where
                     .and_then(|()| self.step_inner(provider, backend));
                 match step {
                     Ok(()) => LoaderPoll::Pending,
-                    Err(error) => self.publication.fail(error),
+                    Err(error) => {
+                        if let Some(staged) = self.staged.take() {
+                            // The upload owns any submitted copies. Discard the failed
+                            // read and host pieces, but keep charging the stream provider.
+                            self.phase =
+                                LoadPhase::Aborting(UploadAbort::new(staged.upload, error));
+                            self.head = None;
+                            self.report.retained_source_bytes = self.provider_retained;
+                            self.report.decoded_f32_bytes = 0;
+                            self.report.pending_requested_bytes = 0;
+                            return LoaderPoll::Pending;
+                        }
+                        self.publication.fail(error)
+                    }
                 }
             }
         };
@@ -786,27 +1014,40 @@ where
                 if self.head.is_some() && self.advance_head(backend)? {
                     return Ok(());
                 }
+                if self.staged.is_some() {
+                    self.request_staged_piece(provider)?;
+                    return Ok(());
+                }
                 if let Some(&index) = self.sorted_indexes.get(self.next_tensor) {
-                    let tensor = self
-                        .parsed
-                        .as_ref()
-                        .and_then(|parsed| parsed.tensors.get(index))
-                        .ok_or_else(|| {
-                            at(LoaderStage::TensorRead)(ExecutorError::MissingRequiredTensor)
-                        })?;
-                    let decoded = if matches!(self.head.as_deref(),Some(SafeHead::Collect {pair,..}) if index==pair.codes || index==pair.scales)
-                    {
-                        0
-                    } else {
-                        let upload = self
-                            .publication
-                            .upload_dtype(index)
-                            .map_err(at(LoaderStage::TensorDecode))?;
-                        tensor
-                            .uploaded_byte_len(upload)
-                            .map_err(at(LoaderStage::TensorDecode))?
+                    let (range, uploaded) = {
+                        let tensor = self
+                            .parsed
+                            .as_ref()
+                            .and_then(|parsed| parsed.tensors.get(index))
+                            .ok_or_else(|| {
+                                at(LoaderStage::TensorRead)(ExecutorError::MissingRequiredTensor)
+                            })?;
+                        let uploaded = if matches!(self.head.as_deref(),Some(SafeHead::Collect {pair,..}) if index==pair.codes || index==pair.scales)
+                        {
+                            0
+                        } else {
+                            let upload = self
+                                .publication
+                                .upload_dtype(index)
+                                .map_err(at(LoaderStage::TensorDecode))?;
+                            tensor
+                                .uploaded_byte_len(upload)
+                                .map_err(at(LoaderStage::TensorDecode))?
+                        };
+                        (tensor.bytes, uploaded)
                     };
-                    self.request_read(provider, Part::Tensor(index), tensor.bytes, decoded)?;
+                    if uploaded >= WEIGHT_CHUNK_BYTES as u64
+                        && self.begin_staged_tensor(backend, index)?
+                    {
+                        self.request_staged_piece(provider)?;
+                        return Ok(());
+                    }
+                    self.request_read(provider, Part::Tensor(index), range, uploaded)?;
                 } else {
                     self.phase =
                         LoadPhase::Publishing(core::mem::take(&mut self.hasher).finalize().into());
@@ -834,13 +1075,310 @@ where
                         .accept_header(backend, bytes.as_slice())
                         .map_err(at(LoaderStage::Inventory))?,
                     Part::Tensor(index) => self.upload_tensor(backend, index, bytes)?,
+                    Part::TensorPiece { index, offset } => {
+                        self.accept_tensor_piece(index, offset, bytes)?;
+                    }
                 }
             }
-            LoadPhase::Publishing(_) | LoadPhase::Terminal => {
-                unreachable!("publication is polled separately")
+            LoadPhase::Staging => self.stage_pending_piece()?,
+            LoadPhase::Aborting(_) | LoadPhase::Publishing(_) | LoadPhase::Terminal => {
+                unreachable!("upload abort and publication are polled separately")
             }
         }
         Ok(())
+    }
+
+    fn begin_staged_tensor<B: InferenceOps<Buffer = Buffer>>(
+        &mut self,
+        backend: &mut B,
+        index: usize,
+    ) -> core::result::Result<bool, LoaderError> {
+        let (source_dtype, source_shape, range) = {
+            let tensor = self
+                .parsed
+                .as_ref()
+                .and_then(|parsed| parsed.tensors.get(index))
+                .ok_or_else(|| at(LoaderStage::TensorRead)(ExecutorError::MissingRequiredTensor))?;
+            (tensor.storage_dtype, tensor.source_shape, tensor.bytes)
+        };
+        let layout = self.publication.layout(index);
+        let upload_dtype = self
+            .publication
+            .upload_dtype(index)
+            .map_err(at(LoaderStage::TensorDecode))?;
+        let operator_shape = layout
+            .output_shape(source_shape)
+            .map_err(at(LoaderStage::TensorDecode))?;
+        if source_dtype == StorageDType::U8 {
+            if operator_shape != source_shape {
+                return Err(at(LoaderStage::TensorDecode)(ExecutorError::InvalidShape(
+                    "u8 packed payloads require an identity layout",
+                )));
+            }
+        } else if operator_shape
+            .element_count()
+            .map_err(at(LoaderStage::TensorDecode))?
+            != source_shape
+                .element_count()
+                .map_err(at(LoaderStage::TensorDecode))?
+        {
+            return Err(at(LoaderStage::TensorDecode)(ExecutorError::InvalidShape(
+                "owned tensor layout conversion changes element count",
+            )));
+        }
+        let native = layout == WeightLayout::Dense16
+            && upload_dtype == source_dtype
+            && matches!(upload_dtype, StorageDType::F16 | StorageDType::BF16);
+        let dtype = if source_dtype == StorageDType::U8 {
+            DType::U8
+        } else if native {
+            upload_dtype.as_dtype()
+        } else {
+            DType::F32
+        };
+        let Some(upload) = backend
+            .begin_weight_upload(operator_shape, dtype)
+            .map_err(|cause| {
+                if native {
+                    native_upload_error(cause)
+                } else {
+                    at(LoaderStage::Upload)(cause)
+                }
+            })?
+        else {
+            return Ok(false);
+        };
+        self.staged = Some(StagedTensor {
+            index,
+            source_dtype,
+            upload_dtype,
+            operator_shape,
+            range,
+            upload,
+            pending: None,
+        });
+        Ok(true)
+    }
+
+    fn request_staged_piece<P: AssetProvider<Read = Read>>(
+        &mut self,
+        provider: &mut P,
+    ) -> core::result::Result<(), LoaderError> {
+        let staged = self.staged.as_ref().ok_or_else(|| {
+            at(LoaderStage::TensorRead)(ExecutorError::BackendFailure(
+                "staged tensor state missing",
+            ))
+        })?;
+        let ratio = staged.upload_dtype.byte_width() / staged.source_dtype.byte_width();
+        let piece_source = u64::try_from(WEIGHT_CHUNK_BYTES).map_err(|_| {
+            at(LoaderStage::TensorDecode)(ExecutorError::Overflow(
+                "staged piece size overflows u64",
+            ))
+        })? / ratio;
+        let piece_len = piece_source.min(staged.range.len);
+        if piece_len == 0 {
+            return Err(at(LoaderStage::TensorDecode)(ExecutorError::InvalidLayout(
+                "staged tensor has no remaining bytes",
+            )));
+        }
+        let decoded = piece_len.checked_mul(ratio).ok_or_else(|| {
+            at(LoaderStage::TensorDecode)(ExecutorError::Overflow(
+                "staged decoded piece overflows u64",
+            ))
+        })?;
+        let range = ByteRange {
+            offset: staged.range.offset,
+            len: piece_len,
+        };
+        self.request_read(
+            provider,
+            Part::TensorPiece {
+                index: staged.index,
+                offset: staged.range.offset,
+            },
+            range,
+            decoded,
+        )
+    }
+
+    fn accept_tensor_piece(
+        &mut self,
+        index: usize,
+        offset: u64,
+        bytes: AssetBytes,
+    ) -> core::result::Result<(), LoaderError> {
+        let staged = self.staged.as_mut().ok_or_else(|| {
+            at(LoaderStage::TensorRead)(ExecutorError::BackendFailure(
+                "staged tensor state missing",
+            ))
+        })?;
+        if staged.index != index || staged.range.offset != offset {
+            return Err(at(LoaderStage::TensorRead)(ExecutorError::InvalidArgument(
+                "staged tensor piece differs from expected order",
+            )));
+        }
+        let source_len = u64::try_from(bytes.len()).map_err(|_| {
+            at(LoaderStage::TensorDecode)(ExecutorError::Overflow(
+                "staged source piece overflows u64",
+            ))
+        })?;
+        let layout = self.publication.layout(index);
+        let u8 = staged.source_dtype == StorageDType::U8;
+        if u8 {
+            validate_packed_bytes(layout, bytes.as_slice())
+                .map_err(at(LoaderStage::TensorDecode))?;
+        }
+        let pending = if u8 || staged.native_dense16() {
+            self.report.retained_source_bytes = self
+                .report
+                .retained_source_bytes
+                .checked_add(source_len)
+                .ok_or_else(|| {
+                    at(LoaderStage::TensorDecode)(ExecutorError::Overflow(
+                        "retained source bytes overflow u64",
+                    ))
+                })?;
+            if u8 {
+                PendingData::U8 { bytes, source_len }
+            } else {
+                PendingData::Dense16 { bytes, source_len }
+            }
+        } else {
+            let values = decode_dense_values(staged.source_dtype, bytes.as_slice())
+                .map_err(at(LoaderStage::TensorDecode))?;
+            let output_bytes = u64::try_from(values.len())
+                .map_err(|_| {
+                    at(LoaderStage::TensorDecode)(ExecutorError::Overflow(
+                        "decoded value count overflows u64",
+                    ))
+                })?
+                .checked_mul(4)
+                .ok_or_else(|| {
+                    at(LoaderStage::TensorDecode)(ExecutorError::Overflow(
+                        "decoded bytes overflow u64",
+                    ))
+                })?;
+            self.report.decoded_f32_bytes = output_bytes;
+            PendingData::F32 { values, source_len }
+        };
+        staged.pending = Some(pending);
+        self.phase = LoadPhase::Staging;
+        Ok(())
+    }
+
+    fn stage_pending_piece(&mut self) -> core::result::Result<(), LoaderError> {
+        let staged = self.staged.as_mut().ok_or_else(|| {
+            at(LoaderStage::Upload)(ExecutorError::BackendFailure("staged tensor state missing"))
+        })?;
+        if let Some(piece) = staged.pending.take() {
+            let (weight, source_len, native) = match &piece {
+                PendingData::F32 { values, source_len } => {
+                    (WeightPiece::F32(values), *source_len, false)
+                }
+                PendingData::U8 { bytes, source_len } => {
+                    (WeightPiece::U8(bytes.as_slice()), *source_len, false)
+                }
+                PendingData::Dense16 { bytes, source_len } => (
+                    WeightPiece::Dense16(bytes.as_slice(), staged.upload_dtype.as_dtype()),
+                    *source_len,
+                    true,
+                ),
+            };
+            match staged.upload.stage(weight) {
+                CompletionPoll::Pending => {
+                    staged.pending = Some(piece);
+                    return Ok(());
+                }
+                CompletionPoll::Ready(Err(cause)) => {
+                    return Err(if native {
+                        native_upload_error(cause)
+                    } else {
+                        at(LoaderStage::Upload)(cause)
+                    });
+                }
+                CompletionPoll::Ready(Ok(())) => {
+                    staged.range.offset =
+                        staged.range.offset.checked_add(source_len).ok_or_else(|| {
+                            at(LoaderStage::Upload)(ExecutorError::Overflow(
+                                "staged tensor offset overflows u64",
+                            ))
+                        })?;
+                    staged.range.len =
+                        staged.range.len.checked_sub(source_len).ok_or_else(|| {
+                            at(LoaderStage::Upload)(ExecutorError::BackendFailure(
+                                "staged tensor range underflow",
+                            ))
+                        })?;
+                    match &piece {
+                        PendingData::F32 { .. } => self.report.decoded_f32_bytes = 0,
+                        PendingData::U8 { .. } | PendingData::Dense16 { .. } => {
+                            self.report.retained_source_bytes = self
+                                .report
+                                .retained_source_bytes
+                                .checked_sub(source_len)
+                                .ok_or_else(|| {
+                                    at(LoaderStage::Upload)(ExecutorError::BackendFailure(
+                                        "loader source accounting underflow",
+                                    ))
+                                })?;
+                        }
+                    }
+                    if staged.range.len != 0 {
+                        self.phase = LoadPhase::NeedTensor;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        self.finish_staged_tensor()
+    }
+
+    fn finish_staged_tensor(&mut self) -> core::result::Result<(), LoaderError> {
+        let finished = self.staged.as_mut().ok_or_else(|| {
+            at(LoaderStage::Upload)(ExecutorError::BackendFailure("staged tensor state missing"))
+        })?;
+        let native = finished.native_dense16();
+        match finished.upload.finish() {
+            CompletionPoll::Pending => Ok(()),
+            CompletionPoll::Ready(Err(cause)) => Err(if native {
+                native_upload_error(cause)
+            } else {
+                at(LoaderStage::Upload)(cause)
+            }),
+            CompletionPoll::Ready(Ok(buffer)) => {
+                let staged = self.staged.take().ok_or_else(|| {
+                    at(LoaderStage::Upload)(ExecutorError::BackendFailure(
+                        "staged tensor state missing",
+                    ))
+                })?;
+                let (name, source_shape) = {
+                    let tensor = self
+                        .parsed
+                        .as_mut()
+                        .and_then(|parsed| parsed.tensors.get_mut(staged.index))
+                        .ok_or_else(|| {
+                            at(LoaderStage::TensorRead)(ExecutorError::MissingRequiredTensor)
+                        })?;
+                    (core::mem::take(&mut tensor.name), tensor.source_shape)
+                };
+                self.publication
+                    .stage(
+                        staged.index,
+                        LoadedTensor::new(
+                            name,
+                            staged.source_dtype,
+                            source_shape,
+                            staged.operator_shape,
+                            buffer,
+                        ),
+                    )
+                    .map_err(at(LoaderStage::Upload))?;
+                self.report.decoded_f32_bytes = 0;
+                self.next_tensor += 1;
+                self.phase = LoadPhase::NeedTensor;
+                Ok(())
+            }
+        }
     }
 
     fn advance_head<B: InferenceOps<Buffer = Buffer, Fence = Fence>>(
@@ -866,11 +1404,20 @@ where
                     .step(backend, &mut self.publication)
                     .map_err(at(LoaderStage::Upload))?
                 else {
-                    self.report.retained_source_bytes = 0;
+                    self.report.retained_source_bytes = self.provider_retained;
                     self.report.decoded_f32_bytes = 0;
                     return Ok(true);
                 };
                 next.report(&mut self.report);
+                self.report.retained_source_bytes = self
+                    .report
+                    .retained_source_bytes
+                    .checked_add(self.provider_retained)
+                    .ok_or_else(|| {
+                        at(LoaderStage::Upload)(ExecutorError::Overflow(
+                            "retained loader bytes overflow u64",
+                        ))
+                    })?;
                 advanced = true;
                 SafeHead::Preparing(next)
             }
@@ -888,7 +1435,11 @@ where
             return Err(ExecutorError::MissingRequiredTensor);
         };
         let Some(previous) = first.take() else {
-            self.report.retained_source_bytes = bytes.len() as u64;
+            self.report.retained_source_bytes = (bytes.len() as u64)
+                .checked_add(self.provider_retained)
+                .ok_or(ExecutorError::Overflow(
+                    "retained loader bytes overflow u64",
+                ))?;
             *first = Some(bytes);
             return Ok(());
         };
@@ -902,8 +1453,15 @@ where
             .as_ref()
             .ok_or(ExecutorError::MissingRequiredTensor)?
             .tensors[pair.scales];
-        let budget =
-            self.request.limits.max_retained_host_bytes - self.report.retained_config_bytes;
+        let budget = self
+            .request
+            .limits
+            .max_retained_host_bytes
+            .checked_sub(self.report.retained_config_bytes)
+            .and_then(|budget| budget.checked_sub(self.provider_retained))
+            .ok_or(ExecutorError::ResourceLimit(
+                "INT8 source and scale decode exceed host limit",
+            ))?;
         let upload = self.publication.upload_dtype(pair.scales)?;
         let decoded = scales.uploaded_byte_len(upload)?;
         if (codes.len() as u64)
@@ -925,6 +1483,13 @@ where
             budget,
         )?;
         preparation.report(&mut self.report);
+        self.report.retained_source_bytes = self
+            .report
+            .retained_source_bytes
+            .checked_add(self.provider_retained)
+            .ok_or(ExecutorError::Overflow(
+                "retained loader bytes overflow u64",
+            ))?;
         *head = SafeHead::Preparing(preparation);
         Ok(())
     }
@@ -936,7 +1501,7 @@ where
         range: ByteRange,
         decoded: u64,
     ) -> core::result::Result<(), LoaderError> {
-        let stage = if matches!(part, Part::Tensor(_)) {
+        let stage = if matches!(part, Part::Tensor(_) | Part::TensorPiece { .. }) {
             LoaderStage::TensorDecode
         } else {
             part.stage()
@@ -945,6 +1510,7 @@ where
             .report
             .retained_config_bytes
             .checked_add(self.report.retained_source_bytes)
+            .and_then(|size| size.checked_add(self.report.retained_header_bytes))
             .and_then(|size| size.checked_add(range.len))
             .and_then(|size| size.checked_add(decoded))
             .ok_or_else(|| {
@@ -1064,18 +1630,7 @@ where
             .map_err(at(LoaderStage::TensorDecode))?;
         self.report.retained_source_bytes += tensor.bytes.len;
         let (operator_shape, buffer) = if tensor.storage_dtype == StorageDType::U8 {
-            if layout == WeightLayout::TernaryCodes
-                && bytes.iter().any(|&byte| (byte & (byte >> 1)) & 0x55 != 0)
-            {
-                return Err(at(LoaderStage::TensorDecode)(
-                    ExecutorError::InvalidArgument("ternary lane 3 is reserved"),
-                ));
-            }
-            if layout == WeightLayout::SignedInt8Codes && bytes.contains(&128) {
-                return Err(at(LoaderStage::TensorDecode)(
-                    ExecutorError::InvalidArgument("INT8 -128 code is reserved"),
-                ));
-            }
+            validate_packed_bytes(layout, bytes).map_err(at(LoaderStage::TensorDecode))?;
             let operator_shape = layout
                 .output_shape(tensor.source_shape)
                 .map_err(at(LoaderStage::TensorDecode))?;
@@ -1097,7 +1652,7 @@ where
                 .map_err(at(LoaderStage::TensorDecode))?;
             let buffer = backend
                 .upload_dense_weight(operator_shape, upload.as_dtype(), bytes)
-                .map_err(|cause| at(upload_error_stage(&cause))(cause))?;
+                .map_err(native_upload_error)?;
             (operator_shape, buffer)
         } else {
             let (operator_shape, values) =

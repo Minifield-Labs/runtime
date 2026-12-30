@@ -1,3 +1,5 @@
+mod staged;
+
 use super::{CudaBackend, CudaBuffer};
 use minifield_engine_api::{
     AllocationClass, CompletionPoll, DType, ExecutorError, InferenceCompletion, InferenceOps,

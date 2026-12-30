@@ -610,6 +610,7 @@ dependencies = [
 name = "minifield-infer"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "minifield-backend-cpu",
  "minifield-backend-cuda",
  "minifield-engine-api",

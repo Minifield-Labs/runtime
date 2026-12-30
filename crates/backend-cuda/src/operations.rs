@@ -12,7 +12,7 @@ use minifield_engine_api::{
     BitplaneLayout, Conv2dStride2Spec, DType, DecodeAttentionOps, DecodeBatchOps, DecodeConvOps,
     DecodeDenseOps, DecodePackedOps, ExecutorError, FenceRetirement, GatedShortConvSpec, GqaSpec,
     GreedyDecision, GreedyStep, InferenceOps, PackedHeadSpec, RectCopy2d, ResourceReport, Result,
-    RotarySpec, Shape, TokenId, TokenIds, VerificationStatus,
+    RotarySpec, Shape, TokenId, TokenIds, VerificationStatus, WeightUpload,
 };
 use std::rc::Rc;
 
@@ -1441,6 +1441,20 @@ impl InferenceOps for CudaBackend {
         self.allocate(shape, dtype, AllocationClass::Weight, Some(bytes))
     }
 
+    fn supports_staged_upload(&self) -> bool {
+        self.device.limits.max_allocation_bytes >= crate::upload::STAGING_SLOT_CAPACITY
+            && self.device.limits.max_total_bytes
+                >= crate::upload::STAGING_SLOT_CAPACITY.saturating_mul(2)
+            && self.device.limits.max_pending_operations >= 2
+    }
+
+    fn begin_weight_upload(
+        &mut self,
+        shape: Shape,
+        dtype: DType,
+    ) -> Result<Option<Box<dyn WeightUpload<CudaBuffer>>>> {
+        self.begin_weight_upload_transaction(shape, dtype)
+    }
     fn fence(&self) -> Result<CudaFence> {
         let submission = self.device.prepare_submission()?;
         Ok(CudaFence::new(

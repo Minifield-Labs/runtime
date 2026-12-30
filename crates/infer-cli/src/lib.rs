@@ -20,7 +20,7 @@ use minifield_engine_api::{
     BackendKind, CompletionPoll, EncoderOps, InferenceCompletion, KernelCacheConfig, ResourceLimits,
 };
 use minifield_executor_core::{
-    LoaderLimits, SequenceExecutionOptions,
+    KvOptions, LoaderLimits, SequenceExecutionOptions,
     session::{BundleLoadTask, BundleOptions, BundleSource, ResidentModel, SessionLimits},
 };
 use minifield_runtime_telemetry::{Hardware, Measurement, Model};
@@ -621,11 +621,46 @@ fn parse_u64_option(name: &str, value: &str, allow_zero: bool) -> Result<u64, Cl
 }
 
 fn read_file(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>, CliError> {
-    let file = File::open(path).map_err(|source| CliError::Io {
+    let (file, _) = open_stream(path, max_bytes, label)?;
+    read_bounded(file, max_bytes, label)
+}
+
+fn open_stream(path: &Path, max_bytes: u64, label: &str) -> Result<(File, u64), CliError> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(path)
+    };
+    #[cfg(not(unix))]
+    let file = File::open(path);
+    let file = file.map_err(|source| CliError::Io {
         context: format!("opening {}", path.display()),
         source,
     })?;
-    read_bounded(file, max_bytes, label)
+    let metadata = file.metadata().map_err(|source| CliError::Io {
+        context: format!("reading {label}"),
+        source,
+    })?;
+    if !metadata.is_file() {
+        return Err(CliError::Io {
+            context: format!("opening {}", path.display()),
+            source: io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{label} must be a regular file"),
+            ),
+        });
+    }
+    let size = metadata.len();
+    if size > max_bytes {
+        return Err(CliError::InputTooLarge {
+            actual: size,
+            limit: max_bytes,
+        });
+    }
+    Ok((file, size))
 }
 
 fn read_bounded(mut reader: impl Read, max_bytes: u64, label: &str) -> Result<Vec<u8>, CliError> {
@@ -703,19 +738,41 @@ fn load_bundle<B: EncoderOps>(
             max_rank: 4,
         },
     };
-    let source = match &options.source {
-        ModelSource::Directory(dir) => BundleSource::Safetensors {
-            config: read_file(&dir.join("config.json"), MAX_CONFIG_BYTES, "config.json")?,
-            weights: read_file(
-                &dir.join("model.safetensors"),
-                options.max_asset_bytes,
-                "model.safetensors",
-            )?,
-        },
-        ModelSource::Gguf(path) => BundleSource::Gguf {
-            bytes: read_file(path, options.max_asset_bytes, "GGUF")?,
-            repack_int8: options.repack_int8,
-        },
+    let stream_weights = minifield_engine_api::InferenceOps::supports_staged_upload(&backend);
+    let mut task = match &options.source {
+        ModelSource::Directory(dir) => {
+            let config = read_file(&dir.join("config.json"), MAX_CONFIG_BYTES, "config.json")?;
+            if stream_weights {
+                let (stream, declared_bytes) = open_stream(
+                    &dir.join("model.safetensors"),
+                    options.max_asset_bytes,
+                    "model.safetensors",
+                )?;
+                BundleLoadTask::new_safetensors_stream(
+                    Rc::new(RefCell::new(backend)),
+                    config,
+                    declared_bytes,
+                    stream,
+                    admission,
+                    KvOptions::default(),
+                )?
+            } else {
+                let weights = read_file(
+                    &dir.join("model.safetensors"),
+                    options.max_asset_bytes,
+                    "model.safetensors",
+                )?;
+                let source = BundleSource::Safetensors { config, weights };
+                BundleLoadTask::new(Rc::new(RefCell::new(backend)), source, admission)?
+            }
+        }
+        ModelSource::Gguf(path) => {
+            let source = BundleSource::Gguf {
+                bytes: read_file(path, options.max_asset_bytes, "GGUF")?,
+                repack_int8: options.repack_int8,
+            };
+            BundleLoadTask::new(Rc::new(RefCell::new(backend)), source, admission)?
+        }
         ModelSource::GgufPair {
             primary,
             companion,
@@ -727,7 +784,7 @@ fn load_bundle<B: EncoderOps>(
                 remaining -= bytes.len() as u64;
                 Ok(bytes)
             };
-            BundleSource::GgufPair {
+            let source = BundleSource::GgufPair {
                 bytes: read(primary, options.max_asset_bytes, "GGUF")?,
                 companion: read(companion, options.max_asset_bytes, "companion GGUF")?,
                 config: config
@@ -735,10 +792,10 @@ fn load_bundle<B: EncoderOps>(
                     .map(|path| read(path, MAX_CONFIG_BYTES, "companion config"))
                     .transpose()?,
                 repack_int8: options.repack_int8,
-            }
+            };
+            BundleLoadTask::new(Rc::new(RefCell::new(backend)), source, admission)?
         }
     };
-    let mut task = BundleLoadTask::new(Rc::new(RefCell::new(backend)), source, admission)?;
     for _ in 0..MAX_PENDING_POLLS {
         match task.poll_step() {
             CompletionPoll::Pending => std::thread::yield_now(),

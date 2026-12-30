@@ -1,0 +1,402 @@
+//! Bounded host-stream asset provider for `SafeTensors` admission.
+
+use std::{
+    cell::Cell,
+    io::{self, Read},
+    rc::Rc,
+};
+
+#[cfg(not(target_arch = "wasm32"))]
+use std::{
+    io::Cursor,
+    sync::mpsc::{self, Receiver, TryRecvError},
+    thread::JoinHandle,
+};
+
+use minifield_engine_api::{
+    AssetBytes, AssetProvider, ByteRange, CompletionPoll, ExecutorError, InferenceCompletion,
+    Result, WEIGHT_CHUNK_BYTES,
+};
+
+use super::checked_header_extent;
+use crate::loaders::LoaderLimits;
+
+fn blank(len: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len)
+        .map_err(|_| ExecutorError::ResourceLimit("asset stream buffer allocation failed"))?;
+    bytes.resize(len, 0);
+    Ok(bytes)
+}
+
+fn read_exact<R: Read>(stream: &mut R, buffer: &mut [u8]) -> Result<()> {
+    stream.read_exact(buffer).map_err(|error| {
+        if error.kind() == io::ErrorKind::UnexpectedEof {
+            ExecutorError::InvalidArgument("asset stream ended before declared length")
+        } else {
+            ExecutorError::BackendFailure("asset stream read failed")
+        }
+    })
+}
+
+fn eof_step(reader: &mut dyn Read) -> Result<bool> {
+    let mut extra = [0_u8; 1];
+    match reader.read(&mut extra) {
+        Ok(0) => Ok(true),
+        Ok(_) => Err(ExecutorError::ResourceLimit(
+            "asset stream exceeds declared length",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(false),
+        Err(_) => Err(ExecutorError::BackendFailure("asset stream read failed")),
+    }
+}
+
+/// Read the fixed prefix and bounded header synchronously, checking declared
+/// asset and retained config/header limits before header allocation.
+pub(crate) fn read_stream_header<R: Read>(
+    stream: &mut R,
+    declared_bytes: u64,
+    config_len: usize,
+    limits: LoaderLimits,
+) -> Result<Vec<u8>> {
+    let config_size = limits.config_size(config_len)?;
+    if declared_bytes > limits.max_asset_bytes {
+        return Err(ExecutorError::ResourceLimit(
+            "asset exceeds configured byte limit",
+        ));
+    }
+    if declared_bytes < 8 {
+        return Err(ExecutorError::OutOfBounds(
+            "asset is shorter than a safetensors prefix",
+        ));
+    }
+    let prefix_retained = config_size.checked_add(8).ok_or(ExecutorError::Overflow(
+        "retained header bytes overflow u64",
+    ))?;
+    if prefix_retained > limits.max_retained_host_bytes {
+        return Err(ExecutorError::ResourceLimit(
+            "config and header exceed retained host byte limit",
+        ));
+    }
+    let header_bytes = {
+        let mut prefix = [0_u8; 8];
+        read_exact(stream, &mut prefix)?;
+        u64::from_le_bytes(prefix)
+    };
+    checked_header_extent(config_len, declared_bytes, header_bytes, limits)?;
+    let header_len = usize::try_from(header_bytes)
+        .map_err(|_| ExecutorError::Overflow("header length exceeds address space"))?;
+    let mut header = blank(header_len)?;
+    read_exact(stream, &mut header)?;
+    Ok(header)
+}
+
+/// Bounded producer read-ahead admitted only after reserving the largest
+/// single-tensor source plus decoded staging and the retained head pair.
+pub(crate) fn stream_readahead(
+    payload_bytes: u64,
+    config_len: usize,
+    max_tensor_retained: u64,
+    head_requested: bool,
+    limits: LoaderLimits,
+) -> Result<Option<u64>> {
+    let config_size = limits.config_size(config_len)?;
+    if cfg!(target_arch = "wasm32") || head_requested || payload_bytes == 0 {
+        return Ok(None);
+    }
+    let chunk_limit = u64::try_from(WEIGHT_CHUNK_BYTES)
+        .map_err(|_| ExecutorError::Overflow("asset stream chunk size overflows u64"))?;
+    let reserve = chunk_limit
+        .checked_mul(2)
+        .ok_or(ExecutorError::Overflow("asset stream window overflows u64"))?
+        .min(payload_bytes);
+    let required = config_size
+        .checked_add(max_tensor_retained)
+        .and_then(|base| base.checked_add(reserve))
+        .ok_or(ExecutorError::Overflow(
+            "retained loader bytes overflow u64",
+        ))?;
+    if required > limits.max_retained_host_bytes {
+        return Ok(None);
+    }
+    Ok(Some(reserve))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct JoinGuard(Option<JoinHandle<()>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for JoinGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+enum Source {
+    Direct(Box<dyn Read + Send>),
+    #[cfg(not(target_arch = "wasm32"))]
+    Prefetch {
+        rx: Receiver<Result<Vec<u8>>>,
+        current: Cursor<Vec<u8>>,
+        _worker: JoinGuard,
+    },
+}
+
+impl Source {
+    fn try_fill(&mut self, dst: &mut [u8]) -> Result<Option<usize>> {
+        match self {
+            Self::Direct(reader) => match reader.read(dst) {
+                Ok(0) => Err(ExecutorError::InvalidArgument(
+                    "asset stream ended before declared length",
+                )),
+                Ok(read) => Ok(Some(read)),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(None),
+                Err(_) => Err(ExecutorError::BackendFailure("asset stream read failed")),
+            },
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Prefetch { rx, current, .. } => {
+                let len = current.get_ref().len();
+                let pos = usize::try_from(current.position())
+                    .map_err(|_| ExecutorError::Overflow("asset stream position exceeds usize"))?;
+                if pos >= len {
+                    *current = Cursor::new(Vec::new());
+                    match rx.try_recv() {
+                        Ok(result) => *current = Cursor::new(result?),
+                        Err(TryRecvError::Empty) => return Ok(None),
+                        Err(TryRecvError::Disconnected) => {
+                            return Err(ExecutorError::BackendFailure(
+                                "asset stream producer ended before verified EOF",
+                            ));
+                        }
+                    }
+                }
+                current
+                    .read(dst)
+                    .map(Some)
+                    .map_err(|_| ExecutorError::BackendFailure("asset stream read failed"))
+            }
+        }
+    }
+
+    fn eof(&mut self) -> Result<bool> {
+        match self {
+            Self::Direct(reader) => eof_step(reader.as_mut()),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Prefetch { .. } => Ok(true),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_producer(
+    mut stream: Box<dyn Read + Send>,
+    payload_bytes: u64,
+) -> Result<(Receiver<Result<Vec<u8>>>, JoinGuard)> {
+    let chunk_limit = u64::try_from(WEIGHT_CHUNK_BYTES)
+        .map_err(|_| ExecutorError::Overflow("asset stream chunk size overflows u64"))?;
+    let (sender, receiver) = mpsc::sync_channel(0);
+    let handle = std::thread::Builder::new()
+        .name("minifield-asset-stream".into())
+        .spawn(move || {
+            let mut remaining = payload_bytes;
+            while remaining > 0 {
+                let result = (|| -> Result<Vec<u8>> {
+                    let take_bytes = remaining.min(chunk_limit);
+                    let take = usize::try_from(take_bytes).map_err(|_| {
+                        ExecutorError::Overflow("asset stream chunk size exceeds usize")
+                    })?;
+                    let mut chunk = blank(take)?;
+                    read_exact(&mut stream, &mut chunk)?;
+                    remaining -= take_bytes;
+                    if remaining == 0 {
+                        while !eof_step(stream.as_mut())? {}
+                    }
+                    Ok(chunk)
+                })();
+                let failed = result.is_err();
+                if sender.send(result).is_err() || failed {
+                    break;
+                }
+            }
+        })
+        .map_err(|_| ExecutorError::BackendFailure("asset stream producer failed to start"))?;
+    Ok((receiver, JoinGuard(Some(handle))))
+}
+
+/// Bounded streaming provider over a host-owned payload stream already
+/// positioned after the pre-read and validated prefix/header. Without
+/// read-ahead budget it serves checked direct ranges from the same descriptor.
+pub(crate) struct StreamAssetProvider {
+    declared_bytes: u64,
+    next_offset: u64,
+    max_read_bytes: u64,
+    source: Rc<Cell<Option<Source>>>,
+}
+
+impl StreamAssetProvider {
+    pub(crate) fn new<R: Read + Send + 'static>(
+        mut stream: R,
+        payload_start: u64,
+        declared_bytes: u64,
+        limits: LoaderLimits,
+        prefetch: bool,
+    ) -> Result<Self> {
+        if payload_start > declared_bytes {
+            return Err(ExecutorError::OutOfBounds(
+                "header extends beyond declared asset bytes",
+            ));
+        }
+        let payload_bytes = declared_bytes - payload_start;
+        let max_read_bytes = limits
+            .max_header_bytes
+            .max(limits.max_source_tensor_bytes)
+            .max(8);
+        if payload_bytes == 0 {
+            while !eof_step(&mut stream)? {}
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let source = if payload_bytes > 0 && prefetch {
+            let (rx, worker) = spawn_producer(Box::new(stream), payload_bytes)?;
+            Source::Prefetch {
+                rx,
+                current: Cursor::new(Vec::new()),
+                _worker: worker,
+            }
+        } else {
+            Source::Direct(Box::new(stream))
+        };
+        #[cfg(target_arch = "wasm32")]
+        let source = {
+            let _ = prefetch;
+            Source::Direct(Box::new(stream))
+        };
+        Ok(Self {
+            declared_bytes,
+            next_offset: payload_start,
+            max_read_bytes,
+            source: Rc::new(Cell::new(Some(source))),
+        })
+    }
+}
+
+impl AssetProvider for StreamAssetProvider {
+    type Read = StreamAssetRead;
+
+    fn read_range(&mut self, range: ByteRange) -> Result<Self::Read> {
+        range.validate_within(self.declared_bytes)?;
+        if range.len == 0 {
+            return Ok(StreamAssetRead::ready());
+        }
+        if range.offset != self.next_offset {
+            return Err(ExecutorError::InvalidArgument(
+                "asset provider ranges must be exact and increasing",
+            ));
+        }
+        if range.len > self.max_read_bytes {
+            return Err(ExecutorError::ResourceLimit(
+                "asset read exceeds configured byte limit",
+            ));
+        }
+        let end = range.end()?;
+        let len = usize::try_from(range.len)
+            .map_err(|_| ExecutorError::Overflow("asset range length exceeds usize"))?;
+        let Some(source) = self.source.take() else {
+            return Err(ExecutorError::BackendFailure(
+                "asset stream has an outstanding read",
+            ));
+        };
+        let output = blank(len)?;
+        self.next_offset = end;
+        Ok(StreamAssetRead {
+            active: Some((Rc::clone(&self.source), source)),
+            output,
+            filled: 0,
+            probe_eof: end == self.declared_bytes,
+            result: None,
+        })
+    }
+}
+
+/// Poll completion that assembles one exact requested range from bounded chunks.
+pub(crate) struct StreamAssetRead {
+    active: Option<(Rc<Cell<Option<Source>>>, Source)>,
+    output: Vec<u8>,
+    filled: usize,
+    probe_eof: bool,
+    result: Option<Result<AssetBytes>>,
+}
+
+impl StreamAssetRead {
+    fn ready() -> Self {
+        Self {
+            active: None,
+            output: Vec::new(),
+            filled: 0,
+            probe_eof: false,
+            result: Some(Ok(AssetBytes::new(Vec::new()))),
+        }
+    }
+
+    fn complete_ok(&mut self) -> CompletionPoll<AssetBytes> {
+        if let Some((slot, source)) = self.active.take() {
+            slot.set(Some(source));
+        }
+        CompletionPoll::Ready(Ok(AssetBytes::new(core::mem::take(&mut self.output))))
+    }
+
+    fn fail(&mut self, error: ExecutorError) -> CompletionPoll<AssetBytes> {
+        self.active = None;
+        self.output = Vec::new();
+        CompletionPoll::Ready(Err(error))
+    }
+}
+
+impl InferenceCompletion for StreamAssetRead {
+    type Output = AssetBytes;
+
+    fn poll_step(&mut self) -> CompletionPoll<Self::Output> {
+        if let Some(result) = self.result.take() {
+            return CompletionPoll::Ready(result);
+        }
+        let Some((_, source)) = self.active.as_mut() else {
+            return CompletionPoll::Ready(Err(ExecutorError::CompletionConsumed));
+        };
+        if self.filled == self.output.len() {
+            if self.probe_eof {
+                match source.eof() {
+                    Ok(true) => {}
+                    Ok(false) => return CompletionPoll::Pending,
+                    Err(error) => return self.fail(error),
+                }
+            }
+            return self.complete_ok();
+        }
+        let remaining = self.output.len() - self.filled;
+        let step = remaining.min(WEIGHT_CHUNK_BYTES);
+        match source.try_fill(&mut self.output[self.filled..self.filled + step]) {
+            Ok(Some(read)) => {
+                self.filled += read;
+                if self.filled == self.output.len() && !self.probe_eof {
+                    return self.complete_ok();
+                }
+                CompletionPoll::Pending
+            }
+            Ok(None) => CompletionPoll::Pending,
+            Err(error) => self.fail(error),
+        }
+    }
+
+    fn cancel(&mut self) -> Result<()> {
+        if self.active.is_some() || self.result.is_some() {
+            self.active = None;
+            self.output = Vec::new();
+            self.result = Some(Err(ExecutorError::Cancelled));
+            Ok(())
+        } else {
+            Err(ExecutorError::CompletionConsumed)
+        }
+    }
+}

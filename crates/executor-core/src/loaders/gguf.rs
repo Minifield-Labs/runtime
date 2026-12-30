@@ -8,7 +8,10 @@ use std::{
     rc::Rc,
 };
 
-use minifield_engine_api::{AllocationClass, ExecutorError, InferenceOps, MAX_RANK, Result, Shape};
+use minifield_engine_api::{
+    AllocationClass, CompletionPoll, DType, ExecutorError, InferenceOps, MAX_RANK, Result, Shape,
+    WEIGHT_CHUNK_BYTES, WeightPiece, WeightUpload,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -511,6 +514,14 @@ impl SourceBytes {
             Self::Owned { bytes, companion } => (bytes, companion.as_deref()),
         }
     }
+
+    fn for_origin(&self, origin: Origin) -> Result<&[u8]> {
+        let (primary, companion) = self.parts();
+        match origin {
+            Origin::Primary => Ok(primary),
+            Origin::Companion => companion.ok_or(ExecutorError::MissingRequiredTensor),
+        }
+    }
 }
 
 enum Head {
@@ -519,20 +530,266 @@ enum Head {
     Preparing(Box<Preparation>),
 }
 
-struct Source {
+enum StagedValues {
+    F32(Vec<f32>),
+    U8(Vec<u8>),
+    Dense16(Tensor),
+}
+
+impl StagedValues {
+    fn len(&self) -> usize {
+        match self {
+            Self::F32(values) => values.len(),
+            Self::U8(bytes) => bytes.len(),
+            Self::Dense16(tensor) => tensor.len,
+        }
+    }
+
+    fn piece<'a>(
+        &'a self,
+        source: &'a SourceBytes,
+        offset: usize,
+    ) -> Result<Option<(WeightPiece<'a>, usize)>> {
+        match self {
+            Self::F32(values) => {
+                let Some(remaining) = values.len().checked_sub(offset) else {
+                    return Ok(None);
+                };
+                let take = (WEIGHT_CHUNK_BYTES / std::mem::size_of::<f32>()).min(remaining);
+                Ok((take > 0).then(|| (WeightPiece::F32(&values[offset..offset + take]), take)))
+            }
+            Self::U8(bytes) => {
+                let Some(remaining) = bytes.len().checked_sub(offset) else {
+                    return Ok(None);
+                };
+                let take = WEIGHT_CHUNK_BYTES.min(remaining);
+                Ok((take > 0).then(|| (WeightPiece::U8(&bytes[offset..offset + take]), take)))
+            }
+            Self::Dense16(tensor) => {
+                let bytes = tensor.bytes(source.for_origin(tensor.origin)?)?;
+                let Some(remaining) = tensor.len.checked_sub(offset) else {
+                    return Ok(None);
+                };
+                let take = WEIGHT_CHUNK_BYTES.min(remaining);
+                let Some(end) = offset.checked_add(take) else {
+                    return Ok(None);
+                };
+                let Some(raw) = bytes.get(offset..end) else {
+                    return Ok(None);
+                };
+                Ok((take > 0).then(|| {
+                    (
+                        WeightPiece::Dense16(raw, tensor.storage_dtype().as_dtype()),
+                        take,
+                    )
+                }))
+            }
+        }
+    }
+}
+
+fn upload_error(cause: ExecutorError) -> LoaderError {
+    LoaderError {
+        stage: LoaderStage::Upload,
+        cause,
+    }
+}
+
+fn native_upload_error(cause: ExecutorError) -> LoaderError {
+    LoaderError {
+        stage: upload_error_stage(&cause),
+        cause,
+    }
+}
+
+struct PendingUpload<B: InferenceOps> {
+    upload: Box<dyn WeightUpload<B::Buffer>>,
+    values: StagedValues,
+    offset: usize,
+    target: Destination,
+}
+
+struct Source<B: InferenceOps> {
     bytes: SourceBytes,
     uploads: std::vec::IntoIter<Upload>,
     // Split streams are uploaded in separate polls, without decoding the group twice.
     pending_scales: Option<(Destination, Vec<f32>)>,
+    pending_upload: Option<PendingUpload<B>>,
     head: Option<Head>,
     staging_budget: u64,
     digest: Sha256,
     hashed: [usize; 2],
 }
 
-impl Source {
-    #[allow(clippy::too_many_lines)]
-    fn step<B: InferenceOps>(
+impl<B: InferenceOps> Source<B> {
+    /// Hash at most one 1 MiB slice; return true only when the full framed
+    /// source extent is covered.
+    fn advance_hash(&mut self) -> bool {
+        let (primary, companion) = self.bytes.parts();
+        // Cover gaps, metadata tensors and trailing padding in file order,
+        // independent of plan order. Frame both files, but not legacy singles.
+        for (bytes, hashed) in std::iter::once(primary)
+            .chain(companion)
+            .zip(&mut self.hashed)
+        {
+            if *hashed < bytes.len() {
+                if *hashed == 0 && companion.is_some() {
+                    self.digest.update((bytes.len() as u64).to_le_bytes());
+                }
+                let end = hashed.saturating_add(1 << 20).min(bytes.len());
+                self.digest.update(&bytes[*hashed..end]);
+                *hashed = end;
+                return false;
+            }
+        }
+        true
+    }
+
+    fn upload_values(
+        &mut self,
+        backend: &mut B,
+        publication: &mut Publication<B::Fence, B::Buffer>,
+        target: Destination,
+        values: StagedValues,
+    ) -> std::result::Result<(), LoaderError> {
+        let decode_error = |cause| LoaderError {
+            stage: LoaderStage::TensorDecode,
+            cause,
+        };
+        let (dtype, bytes, native) = match &values {
+            StagedValues::F32(values) => (
+                DType::F32,
+                u64::try_from(values.len())
+                    .map_err(|_| {
+                        upload_error(ExecutorError::Overflow("GGUF F32 count overflows u64"))
+                    })?
+                    .checked_mul(4)
+                    .ok_or_else(|| {
+                        upload_error(ExecutorError::Overflow("GGUF F32 bytes overflow"))
+                    })?,
+                false,
+            ),
+            StagedValues::U8(codes) => (
+                DType::U8,
+                u64::try_from(codes.len()).map_err(|_| {
+                    upload_error(ExecutorError::Overflow("GGUF code bytes overflow u64"))
+                })?,
+                false,
+            ),
+            StagedValues::Dense16(tensor) => {
+                if tensor.storage_dtype() != target.upload {
+                    return Err(decode_error(ExecutorError::InvalidLayout(
+                        "GGUF native upload dtype differs from source",
+                    )));
+                }
+                let raw = tensor
+                    .bytes(self.bytes.for_origin(tensor.origin).map_err(decode_error)?)
+                    .map_err(decode_error)?;
+                let bytes = u64::try_from(raw.len()).map_err(|_| {
+                    upload_error(ExecutorError::Overflow("GGUF native bytes overflow u64"))
+                })?;
+                (target.upload.as_dtype(), bytes, true)
+            }
+        };
+        let map_error: fn(ExecutorError) -> LoaderError = if native {
+            native_upload_error
+        } else {
+            upload_error
+        };
+        let chunk_bytes = u64::try_from(WEIGHT_CHUNK_BYTES)
+            .map_err(|_| upload_error(ExecutorError::Overflow("GGUF chunk bytes overflow u64")))?;
+        if bytes >= chunk_bytes
+            && let Some(upload) = backend
+                .begin_weight_upload(target.operator, dtype)
+                .map_err(map_error)?
+        {
+            self.pending_upload = Some(PendingUpload {
+                upload,
+                values,
+                offset: 0,
+                target,
+            });
+            return Ok(());
+        }
+        let buffer = match values {
+            StagedValues::F32(values) => {
+                backend.upload_f32_classified(target.operator, &values, AllocationClass::Weight)
+            }
+            StagedValues::U8(codes) => {
+                backend.upload_u8_classified(target.operator, &codes, AllocationClass::Weight)
+            }
+            StagedValues::Dense16(tensor) => {
+                let raw = tensor
+                    .bytes(self.bytes.for_origin(tensor.origin).map_err(decode_error)?)
+                    .map_err(decode_error)?;
+                backend.upload_dense_weight(target.operator, dtype, raw)
+            }
+        }
+        .map_err(map_error)?;
+        target
+            .stage::<B>(buffer, publication)
+            .map_err(upload_error)?;
+        Ok(())
+    }
+
+    fn poll_pending_upload(
+        &mut self,
+        publication: &mut Publication<B::Fence, B::Buffer>,
+    ) -> std::result::Result<(), LoaderError> {
+        let Some(mut pending) = self.pending_upload.take() else {
+            return Err(upload_error(ExecutorError::BackendFailure(
+                "GGUF pending upload missing",
+            )));
+        };
+        let map_error: fn(ExecutorError) -> LoaderError =
+            if matches!(&pending.values, StagedValues::Dense16(_)) {
+                native_upload_error
+            } else {
+                upload_error
+            };
+        if pending.offset == pending.values.len() {
+            match pending.upload.finish() {
+                CompletionPoll::Pending => {
+                    self.pending_upload = Some(pending);
+                    return Ok(());
+                }
+                CompletionPoll::Ready(Err(cause)) => return Err(map_error(cause)),
+                CompletionPoll::Ready(Ok(buffer)) => {
+                    pending
+                        .target
+                        .stage::<B>(buffer, publication)
+                        .map_err(upload_error)?;
+                    return Ok(());
+                }
+            }
+        }
+        let offset = pending.offset;
+        let (piece, take) = pending
+            .values
+            .piece(&self.bytes, offset)
+            .map_err(upload_error)?
+            .ok_or_else(|| {
+                upload_error(ExecutorError::BackendFailure("GGUF staged piece missing"))
+            })?;
+        match pending.upload.stage(piece) {
+            CompletionPoll::Pending => {
+                self.pending_upload = Some(pending);
+                Ok(())
+            }
+            CompletionPoll::Ready(Ok(())) => {
+                pending.offset = offset.checked_add(take).ok_or_else(|| {
+                    upload_error(ExecutorError::Overflow(
+                        "GGUF staged offset overflows usize",
+                    ))
+                })?;
+                self.pending_upload = Some(pending);
+                Ok(())
+            }
+            CompletionPoll::Ready(Err(cause)) => Err(map_error(cause)),
+        }
+    }
+
+    fn step(
         &mut self,
         backend: &mut B,
         publication: &mut Publication<B::Fence, B::Buffer>,
@@ -541,14 +798,7 @@ impl Source {
             stage: LoaderStage::TensorDecode,
             cause,
         };
-        let upload_error = |cause| LoaderError {
-            stage: LoaderStage::Upload,
-            cause,
-        };
-        let native_upload_error = |cause| LoaderError {
-            stage: upload_error_stage(&cause),
-            cause,
-        };
+        let hash_done = self.advance_hash();
         match self.head.take() {
             Some(Head::Requested(request)) => {
                 self.head = request
@@ -568,40 +818,22 @@ impl Source {
             }
             other => self.head = other,
         }
-        let (primary, companion) = self.bytes.parts();
-        // Cover gaps, metadata tensors and trailing padding in file order,
-        // independent of plan order. Frame both files, but not legacy singles.
-        for (bytes, hashed) in std::iter::once(primary)
-            .chain(companion)
-            .zip(&mut self.hashed)
-        {
-            if *hashed < bytes.len() {
-                if *hashed == 0 && companion.is_some() {
-                    self.digest.update((bytes.len() as u64).to_le_bytes());
-                }
-                let end = hashed.saturating_add(1 << 20).min(bytes.len());
-                self.digest.update(&bytes[*hashed..end]);
-                *hashed = end;
-                return Ok(false);
-            }
+        if self.pending_upload.is_some() {
+            self.poll_pending_upload(publication)?;
+            return Ok(false);
         }
-        let (target, values) = if let Some(scales) = self.pending_scales.take() {
-            scales
+        let (target, values) = if let Some((target, values)) = self.pending_scales.take() {
+            (target, StagedValues::F32(values))
         } else if let Some(Upload {
             tensor,
             target,
             scales,
         }) = self.uploads.next()
         {
-            let bytes = match tensor.origin {
-                Origin::Primary => primary,
-                Origin::Companion => {
-                    companion.ok_or_else(|| decode_error(ExecutorError::MissingRequiredTensor))?
-                }
-            };
             if let Some(scales_target) = scales {
+                let source = self.bytes.for_origin(tensor.origin).map_err(decode_error)?;
                 let (codes, values) =
-                    repack(tensor.bytes(bytes).map_err(decode_error)?).map_err(decode_error)?;
+                    repack(tensor.bytes(source).map_err(decode_error)?).map_err(decode_error)?;
                 if let Some(Head::Admitted(pair)) = &self.head
                     && pair.codes == target.index
                 {
@@ -623,40 +855,23 @@ impl Source {
                     self.head = Some(Head::Preparing(Box::new(preparation)));
                     return Ok(false);
                 }
-                let buffer = backend
-                    .upload_u8_classified(target.operator, &codes, AllocationClass::Weight)
-                    .map_err(upload_error)?;
-                target
-                    .stage::<B>(buffer, publication)
-                    .map_err(upload_error)?;
+                self.upload_values(backend, publication, target, StagedValues::U8(codes))?;
                 self.pending_scales = Some((scales_target, values));
                 return Ok(false);
             }
             if matches!(target.upload, StorageDType::F16 | StorageDType::BF16) {
-                if tensor.storage_dtype() != target.upload {
-                    return Err(decode_error(ExecutorError::InvalidLayout(
-                        "GGUF native upload dtype differs from source",
-                    )));
-                }
-                let raw = tensor.bytes(bytes).map_err(decode_error)?;
-                let buffer = backend
-                    .upload_dense_weight(target.operator, target.upload.as_dtype(), raw)
-                    .map_err(native_upload_error)?;
-                target
-                    .stage::<B>(buffer, publication)
-                    .map_err(upload_error)?;
-                return Ok(false);
+                (target, StagedValues::Dense16(tensor))
+            } else {
+                let source = self.bytes.for_origin(tensor.origin).map_err(decode_error)?;
+                (
+                    target,
+                    StagedValues::F32(decode(tensor, source).map_err(decode_error)?),
+                )
             }
-            (target, decode(tensor, bytes).map_err(decode_error)?)
         } else {
-            return Ok(true);
+            return Ok(hash_done);
         };
-        let buffer = backend
-            .upload_f32_classified(target.operator, &values, AllocationClass::Weight)
-            .map_err(upload_error)?;
-        target
-            .stage::<B>(buffer, publication)
-            .map_err(upload_error)?;
+        self.upload_values(backend, publication, target, values)?;
         Ok(false)
     }
 }
@@ -664,7 +879,7 @@ impl Source {
 /// A lease-bound upload transaction. No weights are observable before the final fence.
 pub struct GgufLoadTask<B: InferenceOps> {
     publication: Publication<B::Fence, B::Buffer>,
-    source: Option<Source>,
+    source: Option<Source<B>>,
     config_hash: [u8; 32],
     asset_hash: [u8; 32],
 }
@@ -811,6 +1026,7 @@ impl<B: InferenceOps> GgufLoadTask<B> {
                 bytes,
                 uploads: uploads.into_iter(),
                 pending_scales: None,
+                pending_upload: None,
                 head: None,
                 staging_budget,
                 digest,

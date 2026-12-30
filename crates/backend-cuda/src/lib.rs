@@ -46,6 +46,7 @@ mod graph_assets;
 mod kernels;
 mod kv;
 mod operations;
+mod upload;
 mod vmm;
 
 pub use completion::{CudaFence, CudaFenceRetirement, CudaReadback};
@@ -175,6 +176,8 @@ impl Accounting {
 struct ScratchPool {
     buckets: BTreeMap<u64, Vec<bridge::Buffer>>,
     readback: Option<(u64, bridge::PinnedHost)>,
+    uploads: [Option<bridge::PinnedHost>; 2],
+    upload_pins: u8,
     total_bytes: u64,
     max_bytes: u64,
 }
@@ -184,6 +187,8 @@ impl ScratchPool {
         Self {
             buckets: BTreeMap::new(),
             readback: None,
+            uploads: [None, None],
+            upload_pins: 0,
             total_bytes: 0,
             max_bytes: (max_total_bytes / 4).min(64 << 20),
         }
@@ -227,11 +232,55 @@ impl ScratchPool {
         }
     }
 
+    fn take_upload(&mut self) -> Option<bridge::PinnedHost> {
+        for slot in &mut self.uploads {
+            if let Some(pinned) = slot.take() {
+                self.total_bytes -= upload::STAGING_SLOT_CAPACITY;
+                return Some(pinned);
+            }
+        }
+        None
+    }
+
+    fn put_upload(&mut self, pinned: bridge::PinnedHost) {
+        if upload::STAGING_SLOT_CAPACITY <= self.max_bytes.saturating_sub(self.total_bytes)
+            && let Some(slot) = self.uploads.iter_mut().find(|slot| slot.is_none())
+        {
+            *slot = Some(pinned);
+            self.total_bytes += upload::STAGING_SLOT_CAPACITY;
+            return;
+        }
+        drop(pinned);
+        self.note_upload_pin_dropped();
+    }
+
+    fn note_upload_pin_dropped(&mut self) {
+        debug_assert!(self.upload_pins > 0);
+        self.upload_pins -= 1;
+    }
+
+    fn release_uploads(&mut self) {
+        let mut count = 0_u8;
+        for slot in &mut self.uploads {
+            if slot.take().is_some() {
+                count += 1;
+            }
+        }
+        debug_assert!(self.upload_pins >= count);
+        self.total_bytes -= u64::from(count) * upload::STAGING_SLOT_CAPACITY;
+        self.upload_pins -= count;
+    }
+
     fn evict_to_fit(&mut self, available: u64) {
         if self.total_bytes > available {
             self.take_readback();
         }
         while self.total_bytes > available {
+            if let Some(pinned) = self.take_upload() {
+                drop(pinned);
+                self.note_upload_pin_dropped();
+                continue;
+            }
             let Some((&size, _)) = self.buckets.last_key_value() else {
                 break;
             };
@@ -278,7 +327,9 @@ impl Drop for Allocation {
         } else if self.bucket == Bucket::Classified(AllocationClass::Weight)
             && self.accounting.borrow().report.resident_weight_bytes == 0
         {
-            self.pool.borrow_mut().take_readback();
+            let mut pool = self.pool.borrow_mut();
+            pool.take_readback();
+            pool.release_uploads();
         }
     }
 }
@@ -314,6 +365,7 @@ struct Submission {
     kv_pins: Vec<vmm::Pin>,
     graphs: Vec<Rc<graph::Executable>>,
     readback: Option<(Rc<Allocation>, Rc<ReadbackStaging>)>,
+    upload: Option<(Rc<Allocation>, Rc<upload::UploadPin>)>,
 }
 
 struct Device {
@@ -385,7 +437,8 @@ impl Device {
                 return !submission.retained.is_empty()
                     || !submission.kv_pins.is_empty()
                     || !submission.graphs.is_empty()
-                    || submission.readback.is_some();
+                    || submission.readback.is_some()
+                    || submission.upload.is_some();
             }
             active += 1;
             true
@@ -512,6 +565,10 @@ impl Device {
     fn prepare_submission(&self) -> Result<Submission> {
         self.reject_trace()?;
         self.reap();
+        self.prepare_submission_reaped()
+    }
+
+    fn prepare_submission_reaped(&self) -> Result<Submission> {
         self.accounting.borrow().admit_submission(self.limits)?;
         let serial = self
             .serial
@@ -530,6 +587,7 @@ impl Device {
             kv_pins: Vec::new(),
             graphs: Vec::new(),
             readback: None,
+            upload: None,
         })
     }
 
@@ -538,6 +596,10 @@ impl Device {
         submission.kv_pins = std::mem::take(&mut *self.batch_kv.borrow_mut());
         submission.graphs = self.graphs.batch.take();
         self.int8_scratch.take();
+        self.record_submission(submission)
+    }
+
+    fn record_submission(&self, submission: Submission) -> Result<SubmissionResult> {
         self.serial.set(submission.serial);
         if let Err(err) = submission.event.record() {
             if !submission.graphs.is_empty() {

@@ -26,5 +26,8 @@ minifield-runtime-telemetry = { path = "../runtime-telemetry" }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ureq = { version = "=3.3.0", default-features = false, features = ["rustls"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.189"
+
 [lints]
 workspace = true

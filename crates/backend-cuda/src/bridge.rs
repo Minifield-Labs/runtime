@@ -46,6 +46,7 @@ pub(crate) fn valid_ptx(bytes: &[u8]) -> Option<&std::ffi::CStr> {
 mod native {
     mod graph;
     mod module;
+    mod upload;
     use crate::{CudaDeviceInfo, kernels};
     pub(crate) use graph::GraphExec;
     use minifield_engine_api::{ExecutorError, Result};
@@ -988,6 +989,14 @@ mod unsupported {
         pub(crate) fn read_f32_completed(&self, _bytes: usize) -> Result<Vec<f32>> {
             Err(ExecutorError::Unsupported("native CUDA requires Linux"))
         }
+
+        pub(crate) fn write_bytes(&mut self, _bytes: &[u8]) -> Result<()> {
+            Err(ExecutorError::Unsupported("native CUDA requires Linux"))
+        }
+
+        pub(crate) fn write_f32(&mut self, _values: &[f32]) -> Result<()> {
+            Err(ExecutorError::Unsupported("native CUDA requires Linux"))
+        }
     }
 
     pub(crate) struct Memory;
@@ -1095,6 +1104,16 @@ mod unsupported {
         }
 
         pub(crate) fn alloc_pinned(&self, _len: usize) -> Result<PinnedHost> {
+            Err(ExecutorError::Unsupported("native CUDA requires Linux"))
+        }
+
+        pub(crate) fn upload_pinned(
+            &self,
+            _dst: &Buffer,
+            _offset: usize,
+            _src: &PinnedHost,
+            _len: usize,
+        ) -> Result<()> {
             Err(ExecutorError::Unsupported("native CUDA requires Linux"))
         }
 

@@ -23,7 +23,7 @@ use minifield_engine_api::{
     BackendKind, CompletionPoll, EncoderOps, InferenceCompletion, KernelCacheConfig, ResourceLimits,
 };
 use minifield_executor_core::{
-    InferenceWork, LoaderLimits, SequenceExecutionOptions,
+    LoaderLimits, SequenceExecutionOptions,
     session::{BundleLoadTask, BundleOptions, BundleSource, ResidentModel, SessionLimits},
 };
 use minifield_runtime_telemetry::{Hardware, Measurement, Model};
@@ -90,10 +90,14 @@ pub struct CliOptions {
     pub repack_int8: bool,
     pub add_bos: bool,
     pub max_output_tokens: usize,
+    /// Required only for conditioned PCM or WAV from numeric chunks.
+    pub seed: Option<u64>,
     pub max_context_tokens: usize,
     pub max_prompt_bytes: u64,
     pub max_asset_bytes: u64,
     pub max_runtime_bytes: u64,
+    /// Optional second CUDA device budget. Defaults to `max_runtime_bytes`.
+    pub continuation_max_runtime_bytes: Option<u64>,
 }
 
 /// CLI input, loading, and generation failures.
@@ -185,10 +189,12 @@ struct Arguments {
     output: Option<OutputFormat>,
     bos: Option<bool>,
     steps: Option<usize>,
+    seed: Option<u64>,
     context: Option<usize>,
     prompt: Option<u64>,
     asset: Option<u64>,
     runtime: Option<u64>,
+    continuation_runtime: Option<u64>,
 }
 
 impl Arguments {
@@ -236,6 +242,7 @@ impl Arguments {
                 };
                 assign_once(slot, boolean, flag)
             }
+            "--seed" => assign_once(&mut self.seed, parse_u64_option(flag, value, true)?, flag),
             "--max-output-tokens" => assign_once(
                 &mut self.steps,
                 parse_usize_option(flag, value, true)?,
@@ -256,6 +263,11 @@ impl Arguments {
             }
             "--max-runtime-bytes" => assign_once(
                 &mut self.runtime,
+                parse_u64_option(flag, value, false)?,
+                flag,
+            ),
+            "--continuation-max-runtime-bytes" => assign_once(
+                &mut self.continuation_runtime,
                 parse_u64_option(flag, value, false)?,
                 flag,
             ),
@@ -323,6 +335,11 @@ pub fn parse_args(arguments: impl IntoIterator<Item = OsString>) -> Result<CliOp
     if matches!(source, ModelSource::Directory(_)) && args.repack.is_some() {
         return Err(CliError::Usage("--repack-int8 requires --gguf".into()));
     }
+    if args.seed.is_some() && (args.steps.is_none() || args.bos.is_some()) {
+        return Err(CliError::Usage(
+            "--seed requires explicit --max-output-tokens and excludes --bos".into(),
+        ));
+    }
     let backend = if let Some(second) = args.continuation {
         let Some((Backend::Cuda(first), true)) = args.backend else {
             return Err(CliError::Usage(
@@ -347,16 +364,26 @@ pub fn parse_args(arguments: impl IntoIterator<Item = OsString>) -> Result<CliOp
         repack_int8: args.repack.unwrap_or(false),
         add_bos: args.bos.unwrap_or(false),
         max_output_tokens: args.steps.unwrap_or(usize::from(!paired_scores)),
+        seed: args.seed,
         max_context_tokens: args.context.unwrap_or(512),
         max_prompt_bytes: args.prompt.unwrap_or(DEFAULT_MAX_PROMPT_BYTES),
         max_asset_bytes: args.asset.unwrap_or(DEFAULT_MAX_ASSET_BYTES),
         max_runtime_bytes: args.runtime.unwrap_or(DEFAULT_MAX_RUNTIME_BYTES),
+        continuation_max_runtime_bytes: args.continuation_runtime,
     };
     options.validate()?;
     Ok(options)
 }
 
 impl CliOptions {
+    fn paired_budgets(&self) -> [u64; 2] {
+        [
+            self.max_runtime_bytes,
+            self.continuation_max_runtime_bytes
+                .unwrap_or(self.max_runtime_bytes),
+        ]
+    }
+
     fn validate(&self) -> Result<(), CliError> {
         if self.add_bos && self.input != InputKind::Text {
             return Err(CliError::Usage("--bos true requires text input".into()));
@@ -376,12 +403,26 @@ impl CliOptions {
                 "context and byte limits must be positive".into(),
             ));
         }
-        if matches!(self.input, InputKind::Chunks | InputKind::Embeddings)
+        let conditioned = self.input == InputKind::Chunks
+            && matches!(self.output, OutputFormat::Pcm | OutputFormat::Wav);
+        if conditioned != self.seed.is_some() {
+            return Err(CliError::Usage(
+                "--seed is required only for chunks to PCM or WAV".into(),
+            ));
+        }
+        if conditioned {
+            if self.max_output_tokens == 0 || u32::try_from(self.max_output_tokens).is_err() {
+                return Err(CliError::Usage(
+                    "conditioned audio requires a positive 32-bit --max-output-tokens".into(),
+                ));
+            }
+        } else if matches!(self.input, InputKind::Chunks | InputKind::Embeddings)
             && (!matches!(self.output, OutputFormat::Logits | OutputFormat::Tokens)
                 || (self.output == OutputFormat::Tokens && self.max_output_tokens == 0))
         {
             return Err(CliError::Usage(
-                "chunks and embeddings require logits or positive token generation".into(),
+                "expected logits, positive token generation or conditioned audio from chunks"
+                    .into(),
             ));
         }
         if let Backend::CudaPair([first, second]) = self.backend {
@@ -395,24 +436,29 @@ impl CliOptions {
                     "paired placement requires distinct CUDA ordinals and --model-dir".into(),
                 ));
             }
-            if !matches!(
-                self.input,
-                InputKind::Tokens | InputKind::Embeddings | InputKind::Chunks
-            ) || !matches!(self.output, OutputFormat::Logits | OutputFormat::Tokens)
+            if !conditioned
+                && (!matches!(
+                    self.input,
+                    InputKind::Tokens | InputKind::Embeddings | InputKind::Chunks
+                ) || !matches!(self.output, OutputFormat::Logits | OutputFormat::Tokens))
             {
                 return Err(CliError::Usage(
-                    "paired placement requires tokens, embeddings or chunks to logits or tokens"
-                        .into(),
+                    "paired placement requires numeric scores, tokens or conditioned audio".into(),
                 ));
             }
-            if self.max_runtime_bytes == 0 || self.max_runtime_bytes.checked_mul(2).is_none() {
+            let [entry, continuation] = self.paired_budgets();
+            if entry == 0 || continuation == 0 || entry.checked_add(continuation).is_none() {
                 return Err(CliError::Usage(
                     "paired runtime limits must be positive and sum to at most u64::MAX".into(),
                 ));
             }
             #[cfg(all(feature = "cuda", target_os = "linux"))]
-            minifield_native_bundle::pair_asset_limit([self.max_runtime_bytes; 2])
+            minifield_native_bundle::pair_asset_limit([entry, continuation])
                 .map_err(|_| CliError::Usage("paired asset ceiling exceeds u64".into()))?;
+        } else if self.continuation_max_runtime_bytes.is_some() {
+            return Err(CliError::Usage(
+                "--continuation-max-runtime-bytes requires --continuation-device".into(),
+            ));
         } else if self.max_runtime_bytes < self.max_asset_bytes {
             return Err(CliError::Usage(
                 "--max-runtime-bytes must be at least --max-asset-bytes".into(),
@@ -472,10 +518,10 @@ fn parse_backend(value: &str) -> Result<Backend, CliError> {
 #[must_use]
 pub const fn help_text() -> &'static str {
     "Usage: minifield-infer (--model-dir DIR | --gguf FILE [--companion FILE [--companion-config FILE]])\n\
-     [--backend cpu|cuda|cuda:N] [--continuation-device cuda:M]\n\
+     [--backend cpu|cuda|cuda:N] [--continuation-device cuda:M [--continuation-max-runtime-bytes N]]\n\
      [--kernel-cache DIR [--kernel-cache-max-mb N]]\n\
      [--repack-int8 true|false] [--input text|tokens|embeddings|chunks|mel|mel-tokens|codes] [--output text|tokens|logits|classes|pcm|wav]\n\
-     [--bos true|false] [--max-output-tokens N] [--max-context-tokens N]\n\
+     [--bos true|false] [--max-output-tokens N] [--seed N] [--max-context-tokens N]\n\
      [--max-prompt-bytes N] [--max-asset-bytes N] [--max-runtime-bytes N]\n\n\
 Or: minifield-infer --clear-kernel-cache DIR\n\
 CUDA disk caching is off unless a private directory is supplied (default cap 64 MiB).\n\
@@ -486,11 +532,15 @@ Default text to text requires explicit BOS and both token limits. Reads strict U
 Other modes default to no BOS, one generated step and at most 512 context positions. BOS is text input only.\n\
 JSON stdin: tokens [id,...], mel [[feature,...],...], mel-tokens [mel,tokens], codes [[index,...],...] in time order.\n\
 Logits/classes are raw last-position JSON score arrays. PCM is mono signed 16-bit little endian; WAV adds a header.\n\
-Output limits count generated tokens or predicted frames, not one-shot scores or directly supplied code frames.\n\
+Output limits count generated tokens, predicted frames or acoustic draws, not scores or supplied code frames.\n\
 Embeddings are time-major JSON rows; chunks are ordered objects in one array, e.g. [{\"tokens\":[1]}].\n\
+Each chunk supplies tokens, embeddings, mel_block or conditioned_tokens. Only chunks to PCM/WAV require --seed N,\n\
+a positive explicit --max-output-tokens N (acoustic draws) and selected token rows. Omit --bos for this mode.\n\
 Byte defaults: stdin 4 MiB, assets 512 MiB, runtime 2 GiB. Single-device runtime must cover the asset limit.\n\
 Pair: distinct --backend cuda:N and --continuation-device cuda:M, --model-dir and explicit --max-context-tokens.\n\
-Runtime limit per device; tokens, embeddings or chunks to tokens or current logits only. Omit --bos; logits accept omitted or zero steps.\n\
+Runtime limit per device; --continuation-max-runtime-bytes overrides the second device only.\n\
+Pair accepts tokens, embeddings or chunks to tokens or current logits, and chunks to PCM/WAV.\n\
+Omit --bos for a pair; paired logits accept omitted or zero steps.\n\
 Failures return nonzero with diagnostics on stderr."
 }
 
@@ -597,14 +647,14 @@ fn run_bounded(
         options,
         read_bounded(input, options.max_prompt_bytes, "stdin")?,
     )?;
-    let limits = ResourceLimits {
-        max_allocation_bytes: options.max_runtime_bytes,
-        max_total_bytes: options.max_runtime_bytes,
+    let limits = |bytes| ResourceLimits {
+        max_allocation_bytes: bytes,
+        max_total_bytes: bytes,
         max_pending_operations: 256,
     };
     let result = match options.backend {
         Backend::Cpu => infer(
-            CpuBackend::new(BACKEND_OWNER, limits),
+            CpuBackend::new(BACKEND_OWNER, limits(options.max_runtime_bytes)),
             options,
             request,
             report,
@@ -615,7 +665,7 @@ fn run_bounded(
             let device = minifield_backend_cuda::CudaBackend::new_on_device_with_kernel_cache(
                 BACKEND_OWNER,
                 ordinal,
-                limits,
+                limits(options.max_runtime_bytes),
                 cache,
             )?;
             infer(device, options, request, report, text_poll_limit)
@@ -624,7 +674,7 @@ fn run_bounded(
         Backend::CudaPair(ordinals) => paired::infer(
             options,
             ordinals,
-            limits,
+            options.paired_budgets().map(limits),
             cache,
             request,
             diagnostics,
@@ -688,7 +738,6 @@ fn infer<B: EncoderOps>(
         report,
         text_poll_limit,
     )
-    .map(|(prediction, _)| prediction)
 }
 
 fn infer_resident<B: EncoderOps>(
@@ -699,7 +748,7 @@ fn infer_resident<B: EncoderOps>(
     (name, hardware): (&str, Hardware),
     mut report: impl FnMut(serde_json::Value),
     text_poll_limit: usize,
-) -> Result<(Prediction, InferenceWork), CliError> {
+) -> Result<Prediction, CliError> {
     let model = Model::from_bundle(
         resident.config(),
         resident
@@ -734,7 +783,7 @@ fn infer_resident<B: EncoderOps>(
     let mut record = measurement.finish(&model, work, result.is_ok(), name);
     record["hardware"] = serde_json::json!(hardware);
     report(record);
-    result.map(|prediction| (prediction, work))
+    result
 }
 
 fn assign_once<T>(slot: &mut Option<T>, value: T, name: &str) -> Result<(), CliError> {
@@ -1001,6 +1050,34 @@ mod tests {
             ])),
             Err(CliError::Usage(_))
         ));
+    }
+
+    #[test]
+    fn parser_bounds_conditioned_audio_and_continuation_budget() -> Result<(), CliError> {
+        let parse = |flags: &str| parse_args(flags.split_whitespace().map(OsString::from));
+        let base = "--model-dir a --input chunks --output pcm";
+        let args = format!("{base} --max-output-tokens 3 --seed 18446744073709551615");
+        let pair = "--backend cuda:0 --continuation-device cuda:1 --max-context-tokens 8";
+        let limits = "--max-runtime-bytes 10 --continuation-max-runtime-bytes 20";
+        let options = parse(&format!("{args} {pair} {limits}"))?;
+        assert_eq!(options.seed, Some(u64::MAX));
+        assert_eq!(options.paired_budgets(), [10, 20]);
+        for invalid in [
+            format!("{base} --seed 0"),
+            format!("{base} --max-output-tokens 3"),
+            format!("{base} --seed 0 --max-output-tokens 4294967296"),
+            format!("{args} --bos false"),
+            format!("{args} --continuation-max-runtime-bytes 20"),
+            format!("{args} {pair} --continuation-max-runtime-bytes 0"),
+            format!("{args} {pair} --continuation-max-runtime-bytes 18446744073709551615"),
+            "--model-dir a --input tokens --output pcm --max-output-tokens 3 --seed 0".into(),
+        ] {
+            assert!(
+                matches!(parse(&invalid), Err(CliError::Usage(_))),
+                "{invalid}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

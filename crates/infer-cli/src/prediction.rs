@@ -36,7 +36,10 @@ impl CliOptions {
     pub(super) fn mode(&self) -> Mode {
         match self.output {
             OutputFormat::Text | OutputFormat::Tokens => Mode::Autoregressive,
-            OutputFormat::Pcm | OutputFormat::Wav if self.input != InputKind::Codes => {
+            // A conditioned unit is one prediction, not greedy root-token decoding.
+            OutputFormat::Pcm | OutputFormat::Wav
+                if !matches!(self.input, InputKind::Codes | InputKind::Chunks) =>
+            {
                 Mode::Autoregressive
             }
             _ => Mode::SingleStep,
@@ -48,9 +51,13 @@ impl CliOptions {
             OutputFormat::Text | OutputFormat::Tokens => OutputKind::Tokens,
             OutputFormat::Logits => OutputKind::Logits,
             OutputFormat::Classes => OutputKind::Classes,
+            OutputFormat::Pcm | OutputFormat::Wav if self.input == InputKind::Chunks => {
+                OutputKind::ConditionedPcm { min_steps: 0 }
+            }
             OutputFormat::Pcm | OutputFormat::Wav => OutputKind::Pcm,
         };
-        let advance = self.mode() == Mode::Autoregressive;
+        let advance = self.mode() == Mode::Autoregressive
+            || matches!(output, OutputKind::ConditionedPcm { .. });
         let max_steps = if advance {
             Some(
                 u64::try_from(self.max_output_tokens)
@@ -64,7 +71,10 @@ impl CliOptions {
         Ok(GenerateParams {
             output,
             max_steps,
-            sampling: Sampling::default(),
+            sampling: Sampling {
+                seed: self.seed,
+                ..Sampling::default()
+            },
             advance,
             finish: matches!(self.output, OutputFormat::Pcm | OutputFormat::Wav),
         })
@@ -73,24 +83,35 @@ impl CliOptions {
     fn check_endpoints<B: EncoderOps>(&self, model: &ResidentModel<B>) -> Result<(), CliError> {
         let capabilities = model.capabilities();
         let input = match self.input {
-            InputKind::Text | InputKind::Tokens | InputKind::Chunks => "tokens",
-            InputKind::Embeddings => "embeddings",
-            InputKind::Mel | InputKind::MelTokens => "mel",
-            InputKind::Codes => "codes",
+            InputKind::Text | InputKind::Tokens => Some("tokens"),
+            InputKind::Mel | InputKind::MelTokens => Some("mel"),
+            InputKind::Codes => Some("codes"),
+            // Numeric admission checks every endpoint in input order.
+            InputKind::Embeddings | InputKind::Chunks => None,
         };
         let output = match self.output {
             OutputFormat::Text | OutputFormat::Tokens => "tokens",
             OutputFormat::Logits => "logits",
             OutputFormat::Classes => "classes",
+            OutputFormat::Pcm | OutputFormat::Wav if self.input == InputKind::Chunks => {
+                "conditioned_pcm"
+            }
             OutputFormat::Pcm | OutputFormat::Wav => "pcm",
         };
-        if !capabilities.inputs.contains(&input)
+        if input.is_some_and(|name| !capabilities.inputs.contains(&name))
             || !capabilities.outputs.contains(&output)
             || (self.input == InputKind::MelTokens && !capabilities.inputs.contains(&"tokens"))
         {
             return Err(CliError::Prediction(
                 "model does not declare the requested input and output",
             ));
+        }
+        if self.output == OutputFormat::Wav {
+            let rate = capabilities
+                .sample_rate
+                .ok_or(CliError::Prediction("missing audio sample rate"))?;
+            rate.checked_mul(2)
+                .ok_or_else(|| CliError::Limit("WAV byte rate exceeds u32".into()))?;
         }
         if output == "pcm"
             && self.input != InputKind::Codes
@@ -124,6 +145,13 @@ fn prepare_input<B: EncoderOps>(
         Request::Raw(bytes) => bytes,
         Request::Numeric(request) => {
             let (earlier, last) = request.admit(model, measurement)?;
+            if options.input == InputKind::Chunks
+                && matches!(options.output, OutputFormat::Pcm | OutputFormat::Wav)
+            {
+                let steps = u32::try_from(options.max_output_tokens)
+                    .map_err(|_| CliError::Limit("draw limit exceeds u32".into()))?;
+                check_audio_size(options, session.conditioned_pcm_limit(steps)?)?;
+            }
             for chunk in earlier {
                 session.prefill(chunk)?;
                 measurement.error_code = "execution_failed";
@@ -447,6 +475,18 @@ fn read_scores<B: EncoderOps>(
     })
 }
 
+fn check_audio_size(options: &CliOptions, samples: usize) -> Result<(), CliError> {
+    let bytes = samples.checked_mul(size_of::<i16>());
+    if options.output == OutputFormat::Wav {
+        check_size(
+            bytes.and_then(|n| n.checked_add(44)),
+            options.max_runtime_bytes.min(u64::from(u32::MAX) + 8),
+        )
+    } else {
+        check_size(bytes, options.max_runtime_bytes)
+    }
+}
+
 fn read_audio<B: EncoderOps>(
     session: &mut Session<B>,
     options: &CliOptions,
@@ -454,17 +494,7 @@ fn read_audio<B: EncoderOps>(
     measurement: &mut Measurement,
 ) -> Result<Prediction, CliError> {
     let mut samples = Vec::new();
-    let header = if options.output == OutputFormat::Wav {
-        44
-    } else {
-        0
-    };
-    let limit = if header == 0 {
-        options.max_runtime_bytes
-    } else {
-        options.max_runtime_bytes.min(u64::from(u32::MAX) + 8)
-    };
-    check_size(Some(header), limit)?;
+    check_audio_size(options, 0)?;
     if options.input == InputKind::Codes || options.max_output_tokens != 0 {
         let start = session.position();
         drain(session, |chunk| {
@@ -478,12 +508,11 @@ fn read_audio<B: EncoderOps>(
             if rate != sample_rate {
                 return Err(CliError::Prediction("inconsistent audio sample rate"));
             }
-            let bytes = samples
+            let count = samples
                 .len()
                 .checked_add(pcm.len())
-                .and_then(|n| n.checked_mul(2))
-                .and_then(|n| n.checked_add(header));
-            check_size(bytes, limit)?;
+                .ok_or_else(output_limit)?;
+            check_audio_size(options, count)?;
             if samples.is_empty() {
                 samples = pcm;
             } else {
@@ -493,7 +522,7 @@ fn read_audio<B: EncoderOps>(
             Ok(())
         })?;
         // Only non-EOS predictions advance conditioning, regardless of decoder overlap.
-        if options.input != InputKind::Codes
+        if !matches!(options.input, InputKind::Codes | InputKind::Chunks)
             && session.position() - start < options.max_output_tokens as u64
         {
             measurement.stop_reason = "end_token";

@@ -7,10 +7,7 @@ use minifield_engine_api::{
     CompletionPoll, ExecutorError, InferenceCompletion, InferenceOps, KernelCacheConfig,
     ResourceLimits,
 };
-use minifield_executor_core::{
-    InferenceWork,
-    session::{PlacementPolicy, ResidentModel},
-};
+use minifield_executor_core::session::{PlacementPolicy, ResidentModel};
 use minifield_native_bundle::{PairAssets, cuda::CudaPair};
 
 use crate::{
@@ -21,7 +18,7 @@ use crate::{
 pub(super) fn infer(
     options: &CliOptions,
     ordinals: [u32; 2],
-    limits: ResourceLimits,
+    limits: [ResourceLimits; 2],
     cache: &KernelCacheConfig,
     input: Request,
     diagnostics: &mut impl Write,
@@ -32,12 +29,7 @@ pub(super) fn infer(
             "paired placement requires --model-dir".into(),
         ));
     };
-    let pair = CudaPair::new(
-        [BACKEND_OWNER, BACKEND_OWNER + 1],
-        ordinals,
-        [limits; 2],
-        cache,
-    )?;
+    let pair = CudaPair::new([BACKEND_OWNER, BACKEND_OWNER + 1], ordinals, limits, cache)?;
     let policy = PlacementPolicy {
         budgets: pair.budgets(None)?,
         max_context_tokens: u64::try_from(options.max_context_tokens)
@@ -78,8 +70,8 @@ pub(super) fn infer(
         MAX_PENDING_POLLS,
     );
     retire(&pair, Some(&resident))?;
-    let (prediction, work) = result?;
-    write_report(&pair, &resident, work, source_peak, diagnostics)?;
+    let prediction = result?;
+    write_report(&pair, &resident, source_peak, diagnostics)?;
     Ok(prediction)
 }
 
@@ -144,7 +136,6 @@ fn retire(pair: &CudaPair, resident: Option<&ResidentModel<CudaBackend>>) -> Res
 fn write_report(
     pair: &CudaPair,
     resident: &ResidentModel<CudaBackend>,
-    work: InferenceWork,
     source_peak: u64,
     output: &mut impl Write,
 ) -> Result<(), CliError> {
@@ -187,8 +178,10 @@ fn write_report(
         )
         .map_err(write_error)?;
     }
-    // Successful isolated text forwards each hand off one full F32 residual.
-    // The executor counts a pass and its rows only at the entry stage.
+    // Only root forwards cross the cut. Encoder and synthesis work stays local.
+    let work = resident
+        .placement_work()
+        .ok_or(CliError::Prediction("missing paired work counters"))?;
     let bytes =
         u128::from(work.token_positions_processed) * u128::from(resident.config().hidden_size) * 4;
     writeln!(

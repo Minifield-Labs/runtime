@@ -150,7 +150,18 @@ impl<B: EncoderOps> AudioEncoder<B> {
             .projector
             .ok_or(ExecutorError::MissingRequiredTensor)?
             .block_rows(rows, stem.max_elements)?;
-        Ok((stem, rows, pooled))
+        Ok((stem, end, pooled))
+    }
+
+    pub(crate) fn block_extent(
+        &self,
+        raw_frames: u64,
+        trim_left: u64,
+        trim_right: u64,
+        position: u64,
+    ) -> Result<(u64, u64)> {
+        let (_, end, pooled) = self.geometry(raw_frames, trim_left, trim_right, position)?;
+        Ok((end, pooled))
     }
 
     pub(crate) fn block_rows(
@@ -160,7 +171,7 @@ impl<B: EncoderOps> AudioEncoder<B> {
         trim_right: u64,
         position: u64,
     ) -> Result<u64> {
-        let (_, _, pooled) = self.geometry(raw_frames, trim_left, trim_right, position)?;
+        let (_, pooled) = self.block_extent(raw_frames, trim_left, trim_right, position)?;
         Ok(pooled)
     }
 
@@ -174,7 +185,8 @@ impl<B: EncoderOps> AudioEncoder<B> {
     ) -> Result<AudioTask<B>> {
         self.validate_frames(&frames)?;
         let raw_frames = frames.len() as u64;
-        let (stem, rows, pooled) = self.geometry(raw_frames, trim_left, trim_right, position)?;
+        let (stem, end, pooled) = self.geometry(raw_frames, trim_left, trim_right, position)?;
+        let rows = end - position;
         if position != source.map_or(0, SequencePrefix::logical_length) {
             return Err(ExecutorError::InvalidArgument("stale audio block position"));
         }

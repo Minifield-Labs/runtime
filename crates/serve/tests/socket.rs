@@ -2,6 +2,10 @@
 
 #[path = "support/assets.rs"]
 mod assets;
+#[path = "support/conditioned.rs"]
+mod conditioned;
+#[path = "socket/playback.rs"]
+mod playback;
 mod support;
 
 use assets::{Cpu, companion, gguf, quantized_gguf};
@@ -23,6 +27,7 @@ use std::{
     thread,
     time::Instant,
 };
+use support as bundle;
 use support::{
     Bundle, CANCEL, CHUNK, CLOSE, CONTEXT, CREDIT, Client, Directory, FORK, GENERATE, INSPECT,
     LIMIT, LOAD, Load, OK, OPEN, PREFILL, Process, RESTORE, Result, SNAPSHOT, Server, Stream,
@@ -31,6 +36,36 @@ use support::{
 
 const CPU_BYTES: u64 = 64 << 20;
 const PROMPT: [u32; 7] = [2, 4, 7, 1, 9, 6, 3];
+
+#[test]
+fn numeric_stream_frames_are_v2_only() -> Result {
+    let server = Server::start(&[("cpu", CPU_BYTES)], 1, 1)?;
+    let mut v1 = server.connect()?;
+    let mut v2 = server.connect()?;
+    v2.version = 2;
+
+    // Only a well-formed, version-compatible frame reaches session lookup.
+    for (op, body) in [
+        (
+            PREFILL,
+            json!({"mel_block":{"frames":[[0.25]],"trim_left":0,"trim_right":0,
+                "position":0,"reset":true}}),
+        ),
+        (
+            PREFILL,
+            json!({"conditioned_tokens":{"tokens":[3],"indices":[]}}),
+        ),
+        (
+            GENERATE,
+            json!({"output":"conditioned_pcm","priority":"Live","credits":1,
+                "max_steps":0,"min_steps":0,"seed":u64::MAX,"finish":true}),
+        ),
+    ] {
+        v1.reject(op, 1, &body, "invalid_request")?;
+        v2.reject(op, 1, &body, "not_found")?;
+    }
+    server.terminate()
+}
 
 #[test]
 fn cow_shared_socket() -> Result {
@@ -514,6 +549,37 @@ fn numeric_stream_placement_binds_versions_and_rejects_invalid_loads() -> Result
         json!([{"device":"cpu","resident_bytes":0,"peak_bytes":0}])
     );
     Ok(())
+}
+
+#[test]
+fn numeric_stream_conditioned_playback() -> Result {
+    let (server, mut legacy) = loaded()?;
+    let mut client = server.connect()?;
+    client.version = 2;
+    let path = server.path("media");
+    conditioned::fixture().save(&path)?;
+    let baseline = client.inspect()?;
+    legacy.reject(LOAD, 0, &cpu_load("media", &path), "unsupported")?;
+    let rejected = client.inspect()?;
+    assert_eq!(rejected["models"], baseline["models"]);
+    let weights = |report: &Value| number(&device(report, "cpu")?["resident_weight_bytes"]);
+    assert_eq!(weights(&rejected)?, weights(&baseline)?);
+
+    client.load("media", &path, "cpu")?;
+    let visible = legacy.inspect()?;
+    model(&visible, "a")?;
+    assert!(model(&visible, "media").is_err());
+    legacy.reject(
+        OPEN,
+        0,
+        &json!({"model_id":"media","limits":{}}),
+        "not_found",
+    )?;
+    legacy.reject(UNLOAD, 0, &json!({"model_id":"media"}), "not_found")?;
+    playback::exercise(&mut client, "media")?;
+    client.unload("media")?;
+    assert_eq!(weights(&client.inspect()?)?, weights(&baseline)?);
+    server.terminate()
 }
 
 #[test]

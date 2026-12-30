@@ -149,12 +149,17 @@ On Metal, require both evaluation and serving to leave the supplied kernel cache
 
 On CPU, check both protocol versions on separate connections and reject switching versions on a live connection. In v2, read current logits twice without `max_steps` or `sampling`. Require identical scores, then prefill a different token from the greedy winner and compare the next scores with explicit replay. Check that v1 still requires `max_steps` and advances. Include zero-credit parking and cancellation.
 
-Run these startup and CLI checks without hardware. Then run both ignored targets on Linux with two available CUDA devices, separately from the single-card gates above. Require nonzero case counts for each command.
+Check a graph with both optional endpoints. Send interleaved blocks and tokens, including a reset, a position error and a selected row. Read the scores before and after conditioned output. Require the same scores, deterministic seeded PCM after restore and no leaked state across a finish or a fork. Include a unit with no output samples, a zero-step drain and a rejected change of seed. Check that v1 can't load or open the graph. Keep its schema pin unchanged.
+
+Run these startup and CLI checks without hardware. Then run the ignored targets on Linux with two available CUDA devices, separately from the single-card gates above. Require nonzero case counts for each command.
 
 ```sh
 cargo +1.89.0 test --locked -p minifield-serve --bin minifield-serve cuda_pair
-cargo +1.89.0 test --locked -p minifield-infer --test prediction placement
+cargo +1.89.0 test --locked -p minifield-executor-core --lib -- paired_endpoint duplex_wave
+cargo +1.89.0 test --locked -p minifield-infer --test prediction -- placement ordered_inputs
+cargo +1.89.0 test --locked -p minifield-serve --test protocol --test socket
 # Linux with two CUDA devices
+MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-executor-core --lib paired_endpoint_cuda -- --ignored --test-threads=1
 cargo +1.89.0 test --locked -p minifield-serve --features cuda --bin minifield-serve cuda_pair
 MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-serve --features cuda --test placement -- --ignored --test-threads=1
 MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-infer --features cuda --test placement -- --ignored --test-threads=1
@@ -163,6 +168,8 @@ MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-infer --feature
 For a release comparison, run the [paired CLI](../README.md#run-a-prediction) first. Wait for exit and release of both devices before starting the [paired server](../README.md#two-cuda-devices-and-current-scores). Use identical files, context, budgets and numeric inputs. Match `config_sha256` and `asset_sha256` in v2 `Inspect` to the files. Record requested and actual ordinals, driver, cut, contiguous layer ranges, per-device weight and peak charges, pending work, free memory and process peak RSS. Don't sum independent historical peaks. Compare full finite scores with the same-weight reference and require exact token IDs, including the next step after restore and fork.
 
 Reject a single-device load on either member, reversed request order and an insufficient continuation budget. Require no candidate in `Inspect` before joint success, successful retry after rejection and independent progress on another configured device. Check credit stalls, cancellation and replay. After closing and unloading, wait for retirement on both devices and distinguish retained pools from live model or session charges. Repeat the load to check recovery.
+
+For models with media endpoints, match the exact feature frames, trims, selected indices, append boundaries, seeds and draw budgets between hosts. Compare sample counts, rate and PCM, including the tail. Count the immutable prepared prompt in resident bytes separately from physical weights. Measure cold load, first returned samples and first audible playback separately. Report any forced inputs and any mismatch with the reference independently of the playback result.
 
 ### Independent decode rows
 

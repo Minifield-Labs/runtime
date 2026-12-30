@@ -8,10 +8,27 @@ use super::{
 use crate::{
     codec::synthesis::{Mark, SynthesisTask},
     sequence::executor::PAGE_ROWS,
-    session::{Sampling, state::Marks},
+    session::{Sampling, Session, state::Marks},
 };
 use minifield_engine_api::{EncoderOps, ExecutorError, Result};
 use std::{rc::Rc, vec::IntoIter};
+
+impl<B: EncoderOps> Session<B> {
+    /// Bound the number of mono `i16` samples in the next conditioned PCM
+    /// result using the committed turn and the requested draw limit. Pass
+    /// zero for a drain. This checks the model's draw cap, not whether the
+    /// pending selections, seed or finish flag form a valid generation request.
+    pub fn conditioned_pcm_limit(&self, max_steps: u32) -> Result<usize> {
+        if self.pending.is_some() {
+            return Err(ExecutorError::InvalidArgument("session is busy"));
+        }
+        self.graph
+            .synthesis
+            .as_ref()
+            .ok_or(UNAVAILABLE)?
+            .pcm_limit(self.state.turn.as_deref(), max_steps)
+    }
+}
 
 pub(super) struct Selection<B: EncoderOps> {
     tokens: IntoIter<u32>,

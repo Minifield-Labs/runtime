@@ -5,11 +5,16 @@
 mod bundle;
 #[path = "support/client.rs"]
 mod client;
+#[path = "support/conditioned.rs"]
+mod conditioned;
 #[path = "support/paired.rs"]
 mod paired;
+#[path = "socket/playback.rs"]
+mod playback;
 
 use client::{
-    Client, Directory, INSPECT, LOAD, OK, Process, Result, command, device, model, number,
+    Client, Directory, GENERATE, INSPECT, LOAD, OK, PREFILL, Process, Result, Stream, command,
+    device, logits, model, number,
 };
 use paired::{LONG_CONTEXT, PROMPT, compare, fixture};
 use serde_json::{Value, json};
@@ -22,13 +27,13 @@ use std::{
 
 const MEMBERS: [(&str, u64); 2] = [("cuda:0", 256 << 20), ("cuda:1", 3 << 20)];
 
-fn idle(client: &mut Client) -> Result {
+fn idle(client: &mut Client, members: [(&str, u64); 2]) -> Result {
     let deadline = Instant::now() + client::WAIT;
     loop {
         let report = client.inspect()?;
         assert!(model(&report, "pair").is_err());
         let mut retired = true;
-        for (name, limit) in MEMBERS {
+        for (name, limit) in members {
             let arena = device(&report, name)?;
             assert_eq!(arena["available"], true);
             assert_eq!(arena["limit_bytes"], limit);
@@ -81,7 +86,7 @@ fn admit(client: &mut Client, path: &Path) -> Result<Value> {
     assert!(model(&snapshot.body, "pair").is_err());
     model(&snapshot.body, "control")?;
     failed.error(LOAD, pending, 0, "resource_limit");
-    idle(client)?;
+    idle(client, MEMBERS)?;
 
     load["max_tokens"] = json!(64);
     client.ack(LOAD, 0, &load)?;
@@ -160,21 +165,16 @@ fn exercise(client: &mut Client, loaded: &Value) -> Result {
         client.close(session)?;
     }
     client.unload("pair")?;
-    idle(client)?;
+    idle(client, MEMBERS)?;
     client.unload("control")?;
     assert_eq!(client.inspect()?["models"], json!([]));
     Ok(())
 }
 
-#[test]
-#[ignore = "requires Linux with CUDA ordinals 0 and 1 and NVRTC"]
-fn cuda_pair_placement() -> Result {
-    let dir = Directory::new()?;
-    let path = dir.0.join("bundle");
-    fixture().save(&path)?;
+fn start(dir: &Directory, members: [(&str, u64); 2]) -> Result<(Process, Client)> {
     let socket = dir.0.join("s");
     let mut cmd = command(&socket);
-    for (name, limit) in MEMBERS {
+    for (name, limit) in members {
         cmd.arg("--memory-limit").arg(format!("{name}={limit}"));
     }
     cmd.args([
@@ -187,11 +187,57 @@ fn cuda_pair_placement() -> Result {
         "--max-sessions-per-model",
         "2",
     ]);
-    let mut process = Process::spawn(cmd)?;
+    let process = Process::spawn(cmd)?;
     let mut client = Client::connect(&socket, Duration::from_secs(120))?;
     client.version = 2;
+    Ok((process, client))
+}
+
+#[test]
+#[ignore = "requires Linux with CUDA ordinals 0 and 1 and NVRTC"]
+fn cuda_pair_placement() -> Result {
+    let dir = Directory::new()?;
+    let path = dir.0.join("bundle");
+    fixture().save(&path)?;
+    let (mut process, mut client) = start(&dir, MEMBERS)?;
     client.load("control", &path, "cpu")?;
     let loaded = admit(&mut client, &path)?;
     exercise(&mut client, &loaded)?;
+    process.stop("TERM")
+}
+
+#[test]
+#[ignore = "requires Linux with CUDA ordinals 0 and 1 and NVRTC"]
+fn numeric_stream_cuda_pair_conditioned_playback() -> Result {
+    let dir = Directory::new()?;
+    let path = dir.0.join("media");
+    conditioned::fixture().save(&path)?;
+    let members = MEMBERS.map(|(name, _)| (name, 256 << 20));
+    let (mut process, mut client) = start(&dir, members)?;
+    client.load("control", &path, "cpu")?;
+    let (expected, reference_pcm) = playback::exercise(&mut client, "control")?;
+    client.ack(
+        LOAD,
+        0,
+        &json!({
+            "model_id":"pair", "path":path, "device":"cuda:0",
+            "continuation_device":"cuda:1", "max_tokens":16
+        }),
+    )?;
+    let loaded = client.inspect()?;
+    let entry = model(&loaded, "pair")?;
+    assert_eq!(entry["max_tokens"], 16);
+    let (actual, samples) = playback::exercise(&mut client, "pair")?;
+    compare(&actual, &expected);
+    assert_eq!(samples, reference_pcm);
+    let live = client.inspect()?;
+    for (i, (name, _)) in members.into_iter().enumerate() {
+        assert_eq!(entry["stages"][i]["device"], name);
+        let before = number(&device(&loaded, name)?["dispatches"])?;
+        assert!(number(&device(&live, name)?["dispatches"])? > before);
+    }
+    client.unload("pair")?;
+    idle(&mut client, members)?;
+    client.unload("control")?;
     process.stop("TERM")
 }

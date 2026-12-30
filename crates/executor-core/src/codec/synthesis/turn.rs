@@ -51,6 +51,23 @@ pub(crate) struct SynthesisTask<B: EncoderOps> {
 }
 
 impl<B: EncoderOps> Synthesis<B> {
+    fn queue_capacity(&self, prior: Option<&Turn<B>>, max_steps: u32) -> Result<usize> {
+        let plan = self.plan();
+        if max_steps > plan.sampling.max_draws {
+            return Err(ExecutorError::InvalidArgument("invalid synthesis unit"));
+        }
+        // The committed queue includes any retained lookahead. The final
+        // draw is discarded, and a drain makes no new draws.
+        let count = prior.map_or(plan.stream.prefix_codes as usize, |turn| turn.queue.len());
+        count
+            .checked_add(max_steps.saturating_sub(1) as usize)
+            .ok_or(ExecutorError::Overflow("synthesis queue"))
+    }
+
+    pub(crate) fn pcm_limit(&self, prior: Option<&Turn<B>>, max_steps: u32) -> Result<usize> {
+        sample_limit(self.plan(), self.queue_capacity(prior, max_steps)?)
+    }
+
     pub(crate) fn begin(
         self: &Rc<Self>,
         prior: Option<Rc<Turn<B>>>,
@@ -71,10 +88,8 @@ impl<B: EncoderOps> Synthesis<B> {
         } else {
             max_steps
         };
-        if (!drain && (marks.is_empty() || max_steps == 0))
-            || max_steps > plan.sampling.max_draws
-            || min_steps != minimum
-        {
+        let capacity = self.queue_capacity(prior.as_deref(), max_steps)?;
+        if (!drain && (marks.is_empty() || max_steps == 0)) || min_steps != minimum {
             return Err(ExecutorError::InvalidArgument("invalid synthesis unit"));
         }
         if prior.as_ref().is_some_and(|turn| turn.seed != seed) {
@@ -84,12 +99,6 @@ impl<B: EncoderOps> Synthesis<B> {
         self.sequence().validate_live()?;
         let stream = plan.stream;
         let mut queue = Vec::new();
-        let count = prior
-            .as_ref()
-            .map_or(stream.prefix_codes as usize, |state| state.queue.len());
-        let capacity = count
-            .checked_add(max_steps.saturating_sub(1) as usize)
-            .ok_or(ExecutorError::Overflow("synthesis queue"))?;
         queue
             .try_reserve_exact(capacity)
             .map_err(|_| ExecutorError::ResourceLimit("synthesis queue"))?;
@@ -101,13 +110,14 @@ impl<B: EncoderOps> Synthesis<B> {
                 Rc::clone(&state.wave),
             )
         } else {
-            queue.resize(count, stream.silence_code);
+            queue.resize(stream.prefix_codes as usize, stream.silence_code);
             (
                 Rc::new(UnitState::new(seed)),
                 base.flow.state(),
                 Rc::new(WaveState::default()),
             )
         };
+        let initial_limit = sample_limit(plan, queue.len())?;
         let phase = if max_steps == 0 {
             Phase::Queue
         } else {
@@ -136,7 +146,7 @@ impl<B: EncoderOps> Synthesis<B> {
                 finish,
                 consumed: 0,
                 pcm: Vec::new(),
-                sample_limit: sample_limit(plan, count)?,
+                sample_limit: initial_limit,
             }),
         })
     }

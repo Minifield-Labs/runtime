@@ -37,7 +37,13 @@ fn request(op: u8, body: &[u8]) -> Vec<u8> {
 }
 
 fn decode(op: u8, body: &[u8]) -> Result<Op, Fault> {
-    match read(&mut &request(op, body)[..], &mut None) {
+    decode_version(Version::V1, op, body)
+}
+
+fn decode_version(version: Version, op: u8, body: &[u8]) -> Result<Op, Fault> {
+    let mut bytes = request(op, body);
+    bytes[4] = version as u8;
+    match read(&mut bytes.as_slice(), &mut None) {
         Ok(Some(Ok(request))) => Ok(request.body),
         Ok(Some(Err(rejection))) if !rejection.fatal => Err(rejection.code),
         other => panic!("expected recoverable request: {other:?}"),
@@ -502,6 +508,127 @@ fn generation_validates_output_specific_parameters_before_dispatch() {
                 advance,
                 finish
             }
+        );
+    }
+}
+
+#[test]
+fn v2_prefill_bounds_feature_blocks_and_relative_selections() {
+    let block = r#"{"mel_block":{"frames":[[-0.5],[1]],"trim_left":2,"trim_right":1,"position":3,"reset":false}}"#;
+    let marked = r#"{"conditioned_tokens":{"tokens":[8,1,4],"indices":[0,2]}}"#;
+    let prefill = |body: &str| decode_version(Version::V2, 5, body.as_bytes());
+    for body in [block, marked] {
+        assert!(matches!(
+            decode(5, body.as_bytes()),
+            Err(Fault::InvalidRequest)
+        ));
+    }
+    assert!(matches!(
+        prefill(block),
+        Ok(Op::Prefill(InputChunk::MelBlock {
+            frames, trim_left: 2, trim_right: 1, position: 3, reset: false,
+        })) if frames == [vec![-0.5], vec![1.0]]
+    ));
+    for indices in [vec![0, 2], vec![]] {
+        let body = marked.replace("[0,2]", &json!(indices).to_string());
+        assert!(matches!(
+            prefill(&body),
+            Ok(Op::Prefill(InputChunk::ConditionedTokens {tokens, indices: selected}))
+                if tokens == [8, 1, 4] && selected == indices
+        ));
+    }
+    for body in [
+        block.replace("false", "true"),
+        block.replace("[-0.5]", "[1,2]"),
+        block.replace("-0.5", "1e39"),
+        block.replace(":2,", ":18446744073709551615,"),
+        block.replace(r#","reset":false"#, ""),
+        r#"{"mel_block":[[[1]],0,0,0,true]}"#.into(),
+        r#"{"conditioned_tokens":[[1],[0]]}"#.into(),
+        marked.replace("[8,1,4]", "[4294967296,1,4]"),
+        marked.replace("[0,2]", "[2,1]"),
+        marked.replace("[0,2]", "[1,1]"),
+        marked.replace("[0,2]", "[3]"),
+        marked.replace("[0,2]", "null"),
+        marked.replace("[0,2]", r#"[],"indices":[]"#),
+        marked.replace("[0,2]", r#"[],"extra":0"#),
+    ] {
+        assert!(
+            matches!(prefill(&body), Err(Fault::InvalidRequest)),
+            "{body}"
+        );
+    }
+    let oversized = marked.replace("[8,1,4]", &format!("[{}1]", "1,".repeat(131_072)));
+    assert!(matches!(prefill(&oversized), Err(Fault::ResourceLimit)));
+}
+
+#[test]
+fn v2_conditioned_pcm_distinguishes_draws_drain_and_current_scores() {
+    let generate = |body: &str| decode_version(Version::V2, 6, body.as_bytes());
+    let scores = r#"{"output":"logits","credits":1,"priority":"Live"}"#;
+    assert!(matches!(
+        decode(6, scores.as_bytes()),
+        Err(Fault::InvalidRequest)
+    ));
+    assert!(matches!(
+        generate(scores),
+        Ok(Op::Generate {
+            params: GenerateParams {
+                output: OutputKind::Logits,
+                advance: false,
+                max_steps: Some(1),
+                ..
+            },
+            ..
+        })
+    ));
+    let pcm = r#"{"output":"conditioned_pcm","priority":"Live","credits":8,"max_steps":5,"min_steps":0,"seed":18446744073709551615,"finish":false}"#;
+    assert!(matches!(
+        decode(6, pcm.as_bytes()),
+        Err(Fault::InvalidRequest)
+    ));
+    for (max, min_steps, finish) in [(5, 0, false), (5, 5, false), (5, 0, true), (0, 0, true)] {
+        let body = pcm
+            .replace(":5,", &format!(":{max},"))
+            .replace(":0,", &format!(":{min_steps},"))
+            .replace("false", &finish.to_string());
+        let Ok(Op::Generate {
+            params,
+            priority: Priority::Live,
+            credits: 8,
+        }) = generate(&body)
+        else {
+            panic!("rejected {body}")
+        };
+        assert_eq!(
+            params,
+            GenerateParams {
+                output: OutputKind::ConditionedPcm { min_steps },
+                max_steps: Some(max),
+                sampling: Sampling {
+                    seed: Some(u64::MAX),
+                    ..Sampling::default()
+                },
+                advance: true,
+                finish,
+            }
+        );
+    }
+    for body in [
+        pcm.replace(":5,", ":0,"),
+        pcm.replace(":5,", ":4294967296,"),
+        pcm.replace(":0,", ":1,"),
+        pcm.replace(":0,", ":5,").replace("false", "true"),
+        pcm.replace(r#""min_steps":0,"#, ""),
+        pcm.replace("18446744073709551615", "null"),
+        pcm.replace("false", r#"false,"sampling":{}"#),
+        pcm.replace("false", r#"false,"seed":0"#),
+        pcm.replace("conditioned_pcm", "pcm"),
+        scores.replace('}', r#","max_steps":0}"#),
+    ] {
+        assert!(
+            matches!(generate(&body), Err(Fault::InvalidRequest)),
+            "{body}"
         );
     }
 }

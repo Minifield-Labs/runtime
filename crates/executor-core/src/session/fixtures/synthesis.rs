@@ -1,19 +1,103 @@
-use super::{BundleSource, Fixture, LoaderLimits, Result, json};
-use crate::{loaders::safetensors, session::schema::BundlePlan};
+//! Synthetic endpoint inventory shared with the native host tests.
+
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+#[derive(Clone)]
+#[must_use]
+pub(crate) struct Fixture {
+    pub config: Value,
+    pub tensors: BTreeMap<String, (Vec<usize>, Vec<f32>)>,
+}
 
 impl Fixture {
-    pub(in crate::session) fn plan(self, limits: LoaderLimits) -> Result<BundlePlan> {
-        let BundleSource::Safetensors { config, weights } = self.source() else {
-            unreachable!()
-        };
-        let stored = safetensors::inspect(config.len(), &weights, limits)?;
-        BundlePlan::safetensors(
-            &config,
-            &stored.header.parsed,
-            stored.format,
-            stored.quantization,
-            limits,
-        )
+    pub(super) fn tensor(&mut self, name: &str, shape: &[usize]) {
+        let len = shape.iter().product::<usize>();
+        // The independent decoder is a physical copy of the root backbone. Its
+        // namespace must not change the values in the shared-vs-separate PCM test.
+        let role = name.strip_prefix("codec.sequence.").unwrap_or(name);
+        let phase = role.bytes().map(usize::from).sum::<usize>();
+        let values = (0..len)
+            .map(|i| {
+                let Ok(sample) = u8::try_from((i * 17 + phase) % 31) else {
+                    unreachable!()
+                };
+                let value = (f32::from(sample) - 15.0) / 64.0;
+                if name.contains("norm.weight") {
+                    1.0 + value
+                } else {
+                    value
+                }
+            })
+            .collect();
+        assert!(
+            self.tensors
+                .insert(name.to_owned(), (shape.to_vec(), values))
+                .is_none()
+        );
+    }
+
+    pub(super) fn linear(&mut self, name: &str, output: usize, input: usize) {
+        self.tensor(&format!("{name}.weight"), &[output, input]);
+        self.tensor(&format!("{name}.bias"), &[output]);
+    }
+
+    pub(super) fn streamed_to(mut self, root: usize) -> Self {
+        self.config["max_position_embeddings"] = json!(160);
+        self.config["streamed_encoder"] = json!({
+            "input_size":2, "mean_pool":2,
+            "temporal_stem":[
+                {"output_size":3, "kernel_size":3, "padding":1, "stride":1, "activation":"gelu"},
+                {"output_size":4, "kernel_size":3, "padding":1, "stride":2, "activation":"gelu"}
+            ],
+            "projector":{"hidden_size":3, "normalization":"none", "activation":"relu"},
+            "sequence":{
+                "hidden_size":4, "intermediate_size":5, "block_auto_adjust_ff_dim":false,
+                "num_attention_heads":1, "num_key_value_heads":1, "head_dim":4,
+                "num_hidden_layers":1, "layer_types":["full_attention"],
+                "max_position_embeddings":160, "dtype":"float32", "use_cache":true,
+                "norm_eps":0.002, "block_norm_eps":0.003, "norm_style":"pre_norm", "qk_norm":false,
+                "attention_visibility":"append", "position_embedding":"absolute",
+                "normalization":"layer_norm", "attention_bias":["q","v","out"],
+                "feed_forward_activation":"gelu", "feed_forward_bias":true
+            }
+        });
+        self.linear("audio.temporal_stem.0", 3, 6);
+        self.linear("audio.temporal_stem.1", 4, 9);
+        self.tensor("audio.position.weight", &[160, 4]);
+        // Opposing slopes expose pooling before the rectifier.
+        self.tensors.insert(
+            "audio.projector.linear1.weight".into(),
+            (
+                vec![3, 4],
+                vec![0.7, -0.4, 0., 0., -0.7, 0.4, 0., 0., 0., 0.5, 0.2, -0.3],
+            ),
+        );
+        self.tensor("audio.projector.linear1.bias", &[3]);
+        self.linear("audio.projector.linear2", root, 3);
+        let layer = "audio.sequence.model.layers.0";
+        for norm in ["operator_norm", "ffn_norm"] {
+            for suffix in ["weight", "bias"] {
+                self.tensor(&format!("{layer}.{norm}.{suffix}"), &[4]);
+            }
+        }
+        for suffix in ["weight", "bias"] {
+            self.tensor(
+                &format!("audio.sequence.model.embedding_norm.{suffix}"),
+                &[4],
+            );
+        }
+        for role in ["q", "v", "out"] {
+            self.linear(&format!("{layer}.self_attn.{role}_proj"), 4, 4);
+        }
+        // Zero keys give a closed-form attention result over all visible values.
+        self.tensors.insert(
+            format!("{layer}.self_attn.k_proj.weight"),
+            (vec![4, 4], vec![0.; 16]),
+        );
+        self.linear(&format!("{layer}.feed_forward.w1"), 5, 4);
+        self.linear(&format!("{layer}.feed_forward.w2"), 4, 5);
+        self
     }
 
     pub fn synthesis(mut self) -> Self {

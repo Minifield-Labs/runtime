@@ -79,7 +79,7 @@ impl Bundle {
         config
     }
 
-    pub(super) fn feed_forward(&mut self, prefix: &str, layer: usize, intermediate: usize) {
+    pub(crate) fn feed_forward(&mut self, prefix: &str, layer: usize, intermediate: usize) {
         let stem = format!("{prefix}model.layers.{layer}");
         for role in ["operator_norm", "ffn_norm"] {
             self.tensor(&format!("{stem}.{role}.weight"), &[WIDTH]);
@@ -93,7 +93,7 @@ impl Bundle {
         }
     }
 
-    pub(super) fn attention(&mut self, prefix: &str, layer: usize) {
+    pub(crate) fn attention(&mut self, prefix: &str, layer: usize) {
         let stem = format!("{prefix}model.layers.{layer}.self_attn");
         for role in ["q_proj", "k_proj", "v_proj", "out_proj"] {
             self.tensor(&format!("{stem}.{role}.weight"), &[WIDTH, WIDTH]);

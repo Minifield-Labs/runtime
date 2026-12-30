@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 const SCHEMA: &[u8] = include_bytes!("../../../docs/serve-v1.schema.json");
 const V1_SHA256: &str = "1167bc71d35dc8e7b7aec9ad7adc0ae59e9e57a5e25158c4cbb990dcf78d3e99";
 const V2_SCHEMA: &[u8] = include_bytes!("../../../docs/serve-v2.schema.json");
-const V2_SHA256: &str = "5b5486c5925a272c26d3c06123952af5817d7d2583fc3e52808e2f005280a325";
+const V2_SHA256: &str = "ee51349d1ccd060df163233931c053320737df399b303b3e9adda888fdea7c77";
 
 #[test]
 fn v1_is_immutable() {

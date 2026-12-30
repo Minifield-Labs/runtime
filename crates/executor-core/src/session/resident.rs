@@ -604,6 +604,14 @@ impl<B: EncoderOps> ResidentModel<B> {
         self.graph.paired().map(PairedSequence::plan)
     }
 
+    /// Cumulative work recorded by the paired root stages across all sessions,
+    /// excluding the encoder and synthesis sequences. A single backend has no
+    /// placement. Recorded work includes operations later cancelled or discarded.
+    #[must_use]
+    pub fn placement_work(&self) -> Option<InferenceWork> {
+        self.graph.paired().map(PairedSequence::inference_work)
+    }
+
     /// Adopt a preloaded sequence. Its host retains the original inventory evidence.
     pub fn from_executor(executor: SequenceExecutor<B>) -> Result<Self> {
         Self::publish(Graph::new(Root::Sequence(executor)), None, [0; 32])
@@ -651,6 +659,24 @@ impl<B: EncoderOps> ResidentModel<B> {
     #[must_use]
     pub fn capabilities(&self) -> &ModelCapabilities {
         self.graph.capabilities()
+    }
+
+    /// Check streamed feature geometry and return `(encoder_end, root_rows)`.
+    /// Both trims count stem output rows. Supply position zero on reset.
+    /// The caller must check position continuity and the remaining root budget.
+    pub fn mel_block_rows(
+        &self,
+        frame_count: u64,
+        bands: u32,
+        trim_left: u64,
+        trim_right: u64,
+        position: u64,
+    ) -> Result<(u64, u64)> {
+        let encoder = self.graph.audio.as_ref().ok_or(super::step::UNAVAILABLE)?;
+        if bands != encoder.mel_bins() {
+            return Err(ExecutorError::InvalidShape("audio block width mismatch"));
+        }
+        encoder.block_extent(frame_count, trim_left, trim_right, position)
     }
 
     /// Shared backbone dispatches of two or more independent decode rows.

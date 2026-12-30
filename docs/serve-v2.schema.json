@@ -178,8 +178,8 @@
       "required": ["model_id", "device", "inputs", "outputs", "resident_bytes", "active_sessions", "max_tokens"],
       "properties": {
         "model_id": { "$ref": "#/$defs/modelId" }, "device": { "$ref": "#/$defs/canonicalDevice" },
-        "inputs": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "enum": ["tokens", "embeddings", "mel", "codes", "pointers"] } },
-        "outputs": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "enum": ["tokens", "logits", "classes", "codes", "pcm", "pointers"] } },
+        "inputs": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "enum": ["tokens", "embeddings", "mel", "mel_block", "conditioned_tokens", "codes", "pointers"] } },
+        "outputs": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "enum": ["tokens", "logits", "classes", "codes", "pcm", "conditioned_pcm", "pointers"] } },
         "resident_bytes": { "$ref": "#/$defs/u64" }, "active_sessions": { "$ref": "#/$defs/u64" },
         "max_tokens": { "$ref": "#/$defs/id", "maximum": 131072 }, "sample_rate": { "$ref": "#/$defs/positive32" },
         "continuation_device": { "$ref": "#/$defs/canonicalCuda" },
@@ -194,13 +194,33 @@
           ]
         }
       },
+      "allOf": [
+        {
+          "if": { "properties": { "inputs": { "contains": { "const": "conditioned_tokens" } } } },
+          "then": {
+            "required": ["sample_rate"],
+            "properties": { "outputs": { "contains": { "const": "conditioned_pcm" } } }
+          },
+          "else": {
+            "properties": { "outputs": { "not": { "contains": { "const": "conditioned_pcm" } } } },
+            "if": { "required": ["continuation_device"] },
+            "then": { "properties": { "sample_rate": false } }
+          }
+        }
+      ],
       "if": { "required": ["continuation_device"] },
       "then": {
         "required": ["config_sha256", "asset_sha256", "stages"],
         "properties": {
-          "device": { "$ref": "#/$defs/canonicalCuda" }, "sample_rate": false,
-          "inputs": { "minItems": 2, "items": { "enum": ["tokens", "embeddings"] } },
-          "outputs": { "minItems": 2, "items": { "enum": ["tokens", "logits"] } },
+          "device": { "$ref": "#/$defs/canonicalCuda" },
+          "inputs": {
+            "items": { "enum": ["tokens", "embeddings", "mel_block", "conditioned_tokens"] },
+            "contains": { "enum": ["tokens", "embeddings"] }, "minContains": 2
+          },
+          "outputs": {
+            "items": { "enum": ["tokens", "logits", "conditioned_pcm"] },
+            "contains": { "enum": ["tokens", "logits"] }, "minContains": 2
+          },
           "resident_bytes": { "minimum": 2 }
         }
       },
@@ -256,9 +276,32 @@
       "properties": {
         "tokens": { "$ref": "#/$defs/indices", "maxItems": 131072 },
         "embeddings": { "type": "array", "minItems": 1, "maxItems": 131072, "items": { "$ref": "#/$defs/scores" } },
-        "mel": { "type": "array", "minItems": 1, "maxItems": 1048576, "items": { "$ref": "#/$defs/scores" } },
+        "mel": { "$ref": "#/$defs/melFrames" },
+        "mel_block": { "$ref": "#/$defs/melBlock" },
+        "conditioned_tokens": { "$ref": "#/$defs/conditionedTokens" },
         "codes": { "type": "array", "minItems": 1, "maxItems": 131072, "items": { "$ref": "#/$defs/indices" } },
         "pointers": { "$ref": "#/$defs/pointerInput" }
+      }
+    },
+    "melFrames": { "type": "array", "minItems": 1, "maxItems": 1048576, "items": { "$ref": "#/$defs/scores" } },
+    "melBlock": {
+      "description": "Trim final stem rows, with a sum that fits u64. Position counts retained rows before pooling, starting at the committed encoder length or zero on reset.",
+      "type": "object", "additionalProperties": false,
+      "required": ["frames", "trim_left", "trim_right", "position", "reset"],
+      "properties": {
+        "frames": { "$ref": "#/$defs/melFrames" },
+        "trim_left": { "$ref": "#/$defs/u64" }, "trim_right": { "$ref": "#/$defs/u64" },
+        "position": { "$ref": "#/$defs/u64" }, "reset": { "type": "boolean" }
+      },
+      "if": { "properties": { "reset": { "const": true } } },
+      "then": { "properties": { "position": { "const": 0 } } }
+    },
+    "conditionedTokens": {
+      "description": "Indices must increase strictly and be less than the number of tokens in this append. An empty list selects no rows.",
+      "type": "object", "additionalProperties": false, "required": ["tokens", "indices"],
+      "properties": {
+        "tokens": { "$ref": "#/$defs/indices", "maxItems": 131072 },
+        "indices": { "type": "array", "maxItems": 131072, "uniqueItems": true, "items": { "$ref": "#/$defs/u32", "maximum": 131071 } }
       }
     },
     "pointerInput": {
@@ -297,10 +340,27 @@
         } } }
       ]
     },
+    "priority": { "enum": ["Live", "Speculative", "Warmup"] },
     "generate": {
+      "oneOf": [ { "$ref": "#/$defs/standardGenerate" }, { "$ref": "#/$defs/conditionedGenerate" } ]
+    },
+    "conditionedGenerate": {
+      "description": "Repeat the turn seed. min_steps is zero on the first or final unit and equals max_steps otherwise. Zero max_steps drains an active turn with no pending selections.",
+      "type": "object", "additionalProperties": false,
+      "required": ["output", "priority", "credits", "max_steps", "min_steps", "seed", "finish"],
+      "properties": {
+        "output": { "const": "conditioned_pcm" }, "priority": { "$ref": "#/$defs/priority" }, "credits": { "$ref": "#/$defs/u32" },
+        "max_steps": { "$ref": "#/$defs/u32" }, "min_steps": { "$ref": "#/$defs/u32" },
+        "seed": { "$ref": "#/$defs/u64" }, "finish": { "type": "boolean" }
+      },
+      "if": { "properties": { "finish": { "const": true } } },
+      "then": { "properties": { "min_steps": { "const": 0 } } },
+      "else": { "properties": { "max_steps": { "minimum": 1 } } }
+    },
+    "standardGenerate": {
       "type": "object", "additionalProperties": false, "required": ["output", "priority", "credits"],
       "properties": {
-        "output": { "type": "string" }, "priority": { "enum": ["Live", "Speculative", "Warmup"] }, "credits": { "$ref": "#/$defs/u32" },
+        "output": { "type": "string" }, "priority": { "$ref": "#/$defs/priority" }, "credits": { "$ref": "#/$defs/u32" },
         "max_steps": { "$ref": "#/$defs/id" }, "sampling": { "$ref": "#/$defs/sampling" }, "finish": { "type": "boolean", "default": false }
       },
       "dependentRequired": { "sampling": ["max_steps"] },

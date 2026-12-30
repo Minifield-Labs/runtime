@@ -3,11 +3,15 @@
 
 #[path = "../../serve/tests/support/bundle.rs"]
 mod bundle;
+#[path = "../../serve/tests/support/conditioned.rs"]
+mod conditioned;
+#[path = "prediction/ordered.rs"]
+mod ordered;
 #[path = "../../serve/tests/support/paired.rs"]
 mod paired;
 
 use minifield_engine_api::KernelCacheConfig;
-use minifield_infer::{CliOptions, parse_args, run_with_diagnostics};
+use minifield_infer::{Backend, CliOptions, InputKind, parse_args, run_with_diagnostics};
 use paired::{PROMPT, compare, fixture};
 use std::{ffi::OsString, fs, path::PathBuf, process};
 
@@ -53,6 +57,11 @@ impl Directory {
 
     fn predict(&self, output: &str, tokens: &[u32], pair: bool) -> Result<Vec<u8>> {
         let options = self.options(output, pair.then_some("cuda:1"))?;
+        self.run(&options, &serde_json::to_vec(tokens)?)
+    }
+
+    fn run(&self, options: &CliOptions, input: &[u8]) -> Result<Vec<u8>> {
+        let pair = matches!(options.backend, Backend::CudaPair(_));
         let mut stdout = Vec::new();
         let mut diagnostics = Vec::new();
         let cache = KernelCacheConfig {
@@ -61,9 +70,9 @@ impl Directory {
             ..KernelCacheConfig::default()
         };
         run_with_diagnostics(
-            &options,
+            options,
             &cache,
-            serde_json::to_vec(tokens)?.as_slice(),
+            input,
             &mut stdout,
             &mut diagnostics,
             |_| {},
@@ -71,7 +80,13 @@ impl Directory {
         if pair {
             let text = std::str::from_utf8(&diagnostics)?;
             let mut stages = text.lines().filter(|line| line.starts_with("stage="));
-            for i in 0..2 {
+            let limits = [
+                options.max_runtime_bytes,
+                options
+                    .continuation_max_runtime_bytes
+                    .unwrap_or(options.max_runtime_bytes),
+            ];
+            for (i, limit) in limits.into_iter().enumerate() {
                 let prefix = format!(
                     "stage={i} device=cuda:{i} start={i} end={} weight_bytes=",
                     i + 1
@@ -82,6 +97,7 @@ impl Directory {
                     .ok_or("missing CUDA stage report")?;
                 let mut fields = stage.split_whitespace();
                 let weight = fields.next().ok_or("missing weight size")?;
+                assert_eq!(fields.next(), Some(format!("limit_bytes={limit}").as_str()));
                 let dispatches = fields
                     .find_map(|field| field.strip_prefix("dispatches="))
                     .ok_or("missing CUDA dispatch count")?;
@@ -89,9 +105,45 @@ impl Directory {
                 assert!(dispatches.parse::<u64>()? > 0);
             }
             assert!(stages.next().is_none());
+            if options.input == InputKind::Chunks {
+                // Three root appends (1 + 2 + 5 rows), not the encoder or synthesis.
+                assert!(text.contains(" transfers=3 transfer_bytes=512\n"), "{text}");
+            }
         }
         Ok(stdout)
     }
+}
+
+#[test]
+#[ignore = "requires Linux with CUDA ordinals 0 and 1 and NVRTC"]
+fn cuda_pair_ordered_inputs() -> Result {
+    let path = PathBuf::from(format!("/tmp/mfrt-infer-stream-{}", process::id()));
+    conditioned::fixture().save(&path)?;
+    let dir = Directory(path);
+    let input = serde_json::to_vec(&ordered::chunks())?;
+    let predict = |output: &str, pair: bool| -> Result<Vec<u8>> {
+        let devices = if pair {
+            "--backend cuda:0 --continuation-device cuda:1 --max-runtime-bytes 1073741824 \
+             --continuation-max-runtime-bytes 536870912"
+        } else {
+            "--backend cpu"
+        };
+        let flags = format!("{devices} --max-context-tokens 16 --output {output}");
+        let options = ordered::options(&dir.0, &flags)?;
+        if pair {
+            assert_eq!(options.max_runtime_bytes, 1 << 30);
+            assert_eq!(options.continuation_max_runtime_bytes, Some(1 << 29));
+        }
+        dir.run(&options, &input)
+    };
+    let scores =
+        |pair| -> Result<Vec<f32>> { Ok(serde_json::from_slice(&predict("logits", pair)?)?) };
+    compare(&scores(true)?, &scores(false)?);
+    let audio = "pcm --seed 817 --max-output-tokens 3";
+    let pcm = predict(audio, false)?;
+    assert!(pcm.iter().any(|&byte| byte != 0));
+    assert_eq!(predict(audio, true)?, pcm);
+    Ok(())
 }
 
 #[test]

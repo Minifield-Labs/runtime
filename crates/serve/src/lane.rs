@@ -17,8 +17,8 @@ use minifield_engine_api::{
     KernelCacheConfig, ResourceLimits,
 };
 use minifield_executor_core::session::{
-    BundleLoadTask, GenerateParams, MAX_DECODE_BATCH, ResidentModel, Session, SessionLimits,
-    SessionStep,
+    BundleLoadTask, GenerateParams, MAX_DECODE_BATCH, OutputKind, ResidentModel, Session,
+    SessionLimits, SessionStep,
 };
 use std::{
     cell::RefCell,
@@ -622,9 +622,27 @@ impl<B: EncoderOps + DecodeBatchOps + 'static, D: Devices<B>> Lane<B, D> {
     }
 }
 
+// One unit commits atomically, so its entire worst-case chunk must fit before
+// generation starts. Allow a comma and "-32768" for every signed sample.
+fn check_conditioned_pcm(samples: usize) -> Result<(), Fault> {
+    const ENVELOPE: usize = br#"{"pcm":[],"sample_rate":4294967295}"#.len();
+    samples
+        .checked_mul(7)
+        .and_then(|bytes| bytes.checked_add(ENVELOPE))
+        .filter(|&bytes| bytes <= wire::MAX_PAYLOAD)
+        .map(|_| ())
+        .ok_or(Fault::ResourceLimit)
+}
+
 impl<B: EncoderOps> Cursor<B> {
     fn begin_generate(&mut self, params: GenerateParams) -> Result<(), Fault> {
-        wire::check_scores(params.output, self.model.config())?;
+        if matches!(params.output, OutputKind::ConditionedPcm { .. }) {
+            let steps = u32::try_from(params.max_steps.ok_or(Fault::InvalidRequest)?)
+                .map_err(|_| Fault::InvalidRequest)?;
+            check_conditioned_pcm(self.state.conditioned_pcm_limit(steps)?)?;
+        } else {
+            wire::check_scores(params.output, self.model.config())?;
+        }
         self.state.generate(params)?;
         Ok(())
     }

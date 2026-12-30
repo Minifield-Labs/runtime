@@ -228,7 +228,7 @@ pub(super) fn decode(version: Version, op: u8, body: &[u8]) -> Result<Op, Fault>
             // Externally tagged: the object must have exactly one variant key.
             let prefill: Prefill =
                 serde_json::from_slice(body).map_err(|_| Fault::InvalidRequest)?;
-            prefill.into_input().map(Op::Prefill)
+            prefill.into_input(version).map(Op::Prefill)
         }
         6 => object::<Generate>(body)?.into_op(version),
         7 => object::<Empty>(body).map(|_| Op::Snapshot),
@@ -293,12 +293,33 @@ impl<'de, T: Deserialize<'de>, const LIMIT: u64> Deserialize<'de> for Batch<T, L
     }
 }
 
+type MelFrames = Batch<Vec<f32>, 1_048_576>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MelBlock {
+    frames: MelFrames,
+    trim_left: u64,
+    trim_right: u64,
+    position: u64,
+    reset: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConditionedTokens {
+    tokens: Batch<u32>,
+    indices: Batch<u32>,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Prefill {
     Tokens(Batch<u32>),
+    ConditionedTokens(Object<ConditionedTokens>),
     Embeddings(Batch<Vec<f32>>),
-    Mel(Batch<Vec<f32>, 1_048_576>),
+    Mel(MelFrames),
+    MelBlock(Object<MelBlock>),
     Codes(Batch<Vec<u32>>),
     Pointers(Object<PointerInput>),
 }
@@ -316,7 +337,7 @@ fn features(rows: Vec<Vec<f32>>) -> Result<Vec<Vec<f32>>, Fault> {
 }
 
 impl Prefill {
-    fn into_input(self) -> Result<InputChunk, Fault> {
+    fn into_input(self, version: Version) -> Result<InputChunk, Fault> {
         match self {
             Self::Tokens(Batch(tokens)) => {
                 let tokens = tokens?;
@@ -325,8 +346,39 @@ impl Prefill {
                 }
                 Ok(InputChunk::Tokens(tokens))
             }
+            Self::ConditionedTokens(Object(input)) => {
+                if version != Version::V2 {
+                    return Err(Fault::InvalidRequest);
+                }
+                let tokens = input.tokens.0?;
+                let indices = input.indices.0?;
+                if tokens.is_empty()
+                    || indices
+                        .last()
+                        .is_some_and(|&i| u64::from(i) >= tokens.len() as u64)
+                    || indices.windows(2).any(|pair| pair[0] >= pair[1])
+                {
+                    return Err(Fault::InvalidRequest);
+                }
+                Ok(InputChunk::ConditionedTokens { tokens, indices })
+            }
             Self::Embeddings(Batch(rows)) => features(rows?).map(InputChunk::Embeddings),
             Self::Mel(Batch(rows)) => features(rows?).map(InputChunk::Mel),
+            Self::MelBlock(Object(block)) => {
+                if version != Version::V2
+                    || (block.reset && block.position != 0)
+                    || block.trim_left.checked_add(block.trim_right).is_none()
+                {
+                    return Err(Fault::InvalidRequest);
+                }
+                Ok(InputChunk::MelBlock {
+                    frames: features(block.frames.0?)?,
+                    trim_left: block.trim_left,
+                    trim_right: block.trim_right,
+                    position: block.position,
+                    reset: block.reset,
+                })
+            }
             Self::Codes(Batch(rows)) => {
                 let rows = rows?;
                 if !rectangular(&rows) {
@@ -496,7 +548,11 @@ struct Generate {
     priority: String,
     credits: u32,
     #[serde(default, deserialize_with = "present")]
-    max_steps: Option<NonZeroU64>,
+    max_steps: Option<u64>,
+    #[serde(default, deserialize_with = "present")]
+    min_steps: Option<u32>,
+    #[serde(default, deserialize_with = "present")]
+    seed: Option<u64>,
     #[serde(default, deserialize_with = "present")]
     sampling: Option<Object<Distribution>>,
     #[serde(default, deserialize_with = "present")]
@@ -530,7 +586,49 @@ impl Generate {
             "Warmup" => Priority::Warmup,
             _ => return Err(Fault::InvalidRequest),
         };
-        let max_steps = self.max_steps.map(NonZeroU64::get);
+        let credits = self.credits;
+        let params = if self.output == "conditioned_pcm" && version == Version::V2 {
+            self.conditioned_pcm()?
+        } else {
+            self.standard(version)?
+        };
+        Ok(Op::Generate {
+            params,
+            priority,
+            credits,
+        })
+    }
+
+    fn conditioned_pcm(&self) -> Result<GenerateParams, Fault> {
+        let (Some(max), Some(min_steps), Some(seed), Some(finish)) =
+            (self.max_steps, self.min_steps, self.seed, self.finish)
+        else {
+            return Err(Fault::InvalidRequest);
+        };
+        if self.sampling.is_some()
+            || u32::try_from(max).is_err()
+            || (max == 0 && !finish)
+            || (min_steps != 0 && (finish || u64::from(min_steps) != max))
+        {
+            return Err(Fault::InvalidRequest);
+        }
+        Ok(GenerateParams {
+            output: OutputKind::ConditionedPcm { min_steps },
+            max_steps: Some(max),
+            sampling: Sampling {
+                seed: Some(seed),
+                ..Sampling::default()
+            },
+            advance: true,
+            finish,
+        })
+    }
+
+    fn standard(self, version: Version) -> Result<GenerateParams, Fault> {
+        let max_steps = self.max_steps;
+        if max_steps == Some(0) || self.min_steps.is_some() || self.seed.is_some() {
+            return Err(Fault::InvalidRequest);
+        }
         let advance = max_steps.is_some();
         let output = match self.output.as_str() {
             "tokens" if advance => OutputKind::Tokens,
@@ -577,16 +675,12 @@ impl Generate {
         } else {
             max_steps
         };
-        Ok(Op::Generate {
-            params: GenerateParams {
-                output,
-                max_steps,
-                sampling,
-                advance,
-                finish: self.finish.unwrap_or(false),
-            },
-            priority,
-            credits: self.credits,
+        Ok(GenerateParams {
+            output,
+            max_steps,
+            sampling,
+            advance,
+            finish: self.finish.unwrap_or(false),
         })
     }
 }

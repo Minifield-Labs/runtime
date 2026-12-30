@@ -1227,6 +1227,92 @@ fn disconnect_rolls_back_queued_open_but_settles_started_load_and_pending_turn()
 }
 
 #[test]
+fn endpoint_load_keeps_its_version_and_rechecks_waiting_opens() {
+    let mut host = coordinator(&[CPU]);
+    let legacy = Peer::connect(&mut host, 1);
+    let mut peer = Peer::connect(&mut host, 2);
+    peer.version = Version::V2;
+    let owner = Peer::connect(&mut host, 3);
+    let load = owner.start_load(&mut host, 1, CPU, "A");
+    peer.request_open(&mut host, 2, "A");
+    reply(&mut host, CPU, load.key, Ok(Outcome::Yielded));
+    host.handle(Event::Disconnected { client: owner.id })
+        .expect("disconnect");
+    let resume = next(&mut host, CPU);
+    let mut feature = loaded();
+    if let Outcome::Loaded { inputs, .. } = &mut feature {
+        inputs.push("mel_block");
+    }
+    reply(&mut host, CPU, resume.key, Ok(feature));
+    let cleanup = next(&mut host, CPU);
+    assert!(matches!(cleanup.action, Action::Unload(id) if id == "A"));
+    reply(&mut host, CPU, cleanup.key, Ok(Outcome::Ack));
+    peer.error(&mut host, 2, "not_found");
+
+    let retry = peer.start_load(&mut host, 3, CPU, "A");
+    legacy.request_open(&mut host, 4, "A");
+    peer.request_open(&mut host, 5, "A");
+    let mut synthesis = loaded();
+    if let Outcome::Loaded {
+        inputs, outputs, ..
+    } = &mut synthesis
+    {
+        inputs.push("conditioned_tokens");
+        outputs.push("conditioned_pcm");
+    }
+    reply(&mut host, CPU, retry.key, Ok(synthesis));
+    peer.frame(&mut host, 3, 1);
+    legacy.error(&mut host, 4, "not_found");
+    let open = next(&mut host, CPU);
+    assert_eq!(open.key.client, peer.id);
+    reply(&mut host, CPU, open.key, Ok(Outcome::Ack));
+    peer.frame(&mut host, 5, 1);
+    // The refused waiter must not keep the second session slot.
+    let other = peer.open(&mut host, 6, "A");
+    assert_eq!(
+        legacy.inspect(&mut host, 7)["models"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        peer.inspect(&mut host, 8)["models"][0]["active_sessions"],
+        2
+    );
+
+    // A rejected unit returns its writer slot without joining a ready text row.
+    peer.send(
+        &mut host,
+        6,
+        9,
+        open.session,
+        Op::Generate {
+            params: GenerateParams {
+                output: OutputKind::ConditionedPcm { min_steps: 0 },
+                max_steps: Some(32),
+                sampling: Sampling {
+                    seed: Some(7),
+                    ..Sampling::default()
+                },
+                advance: true,
+                finish: true,
+            },
+            priority: Priority::Live,
+            credits: 1,
+        },
+    );
+    peer.generate(&mut host, 10, other, Priority::Live, 1);
+    let unit = next(&mut host, CPU);
+    assert!(matches!(unit.action, Action::Generate(_)));
+    reply(&mut host, CPU, unit.key, Err(Fault::ResourceLimit));
+    peer.error(&mut host, 9, "resource_limit");
+    let text = next(&mut host, CPU);
+    assert_eq!(text.session, other);
+    reply(&mut host, CPU, text.key, Ok(step(true)));
+    peer.frame(&mut host, 10, 2);
+    peer.frame(&mut host, 10, 1);
+    assert_eq!(host.clients[&peer.id].slots, 0);
+}
+
+#[test]
 fn yielded_load_keeps_the_staging_slot_without_arming_a_retry() {
     let mut host = coordinator(&[CPU]);
     let peer = Peer::connect(&mut host, 1);

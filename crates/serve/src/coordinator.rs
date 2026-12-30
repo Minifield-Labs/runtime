@@ -111,7 +111,7 @@ impl Lane {
                 self.ready.stage_reserved = pair.reserved;
                 member.retire = pair.retire.then(scheduler::retry_at);
             }
-            (Some(_), None) if matches!(ticket.kind, Kind::Load(_)) && reply.result.is_err() => {}
+            (Some(_), None) if matches!(ticket.kind, Kind::Load(..)) && reply.result.is_err() => {}
             _ => return false,
         }
         !matches!(reply.result, Err(Fault::BackendFailure))
@@ -150,8 +150,9 @@ struct Ticket {
 
 enum Kind {
     Retire,
-    Load(Rc<str>),
-    Reject(Rc<str>, Key),
+    // Started loads survive disconnection, including their protocol restrictions.
+    Load(Rc<str>, Version),
+    Reject(Rc<str>, Key, Fault),
     Unload(Rc<str>),
     Open,
     Fork { source: u64 },
@@ -167,6 +168,8 @@ enum Kind {
 
 struct Model {
     device: Device,
+    // Known for a pair at admission, otherwise determined by loaded capabilities.
+    v2_only: bool,
     // Absent until the real loaded capabilities fit an entire inspection.
     info: Option<Info>,
     // Includes pending paired candidates, not just visible models.
@@ -309,12 +312,12 @@ fn pair_charge(
     wire::encoded_len(&ModelSummary {
         model_id,
         device,
-        inputs: &["tokens", "embeddings"],
-        outputs: &["tokens", "logits"],
+        inputs: &["tokens", "embeddings", "mel_block", "conditioned_tokens"],
+        outputs: &["tokens", "logits", "conditioned_pcm"],
         resident_bytes: u64::MAX,
         active_sessions: usize::MAX,
         max_tokens: wire::MAX_TOKENS,
-        sample_rate: None,
+        sample_rate: Some(u32::MAX),
         placement: Some(ModelPlacement {
             continuation_device,
             stages,
@@ -496,7 +499,7 @@ impl Coordinator {
             // load with dependent opens, and every published model survive.
             for lane in self.lanes.values_mut() {
                 lane.controls.retain(|job| {
-                    if let Kind::Load(name) = &job.ticket.kind
+                    if let Kind::Load(name, _) = &job.ticket.kind
                         && matches!(job.action, Action::Load { .. })
                         && !self.clients.contains_key(&job.ticket.key.client)
                         && self.models[name].reserved == 0
@@ -613,7 +616,7 @@ impl Coordinator {
                 model_id,
                 source,
                 device,
-            } => self.load(key, device, model_id, source),
+            } => self.load(key, header.version, device, model_id, source),
             Op::Unload { model_id } => self.unload(key, model_id),
             Op::Open {
                 model_id,
@@ -642,6 +645,7 @@ impl Coordinator {
     fn load(
         &mut self,
         key: Key,
+        version: Version,
         device: Device,
         model_id: String,
         source: LoadSource,
@@ -658,7 +662,7 @@ impl Coordinator {
             return Err(Fault::AlreadyExists);
         }
         let charge = if let Some(member) = continuation {
-            if self.header(key).is_none_or(|h| h.version != Version::V2) {
+            if version != Version::V2 {
                 return Err(Fault::UnsupportedVersion);
             }
             let charge = pair_charge(&model_id, device, member)?;
@@ -674,6 +678,7 @@ impl Coordinator {
             Rc::clone(&name),
             Model {
                 device,
+                v2_only: continuation.is_some(),
                 info: None,
                 charge,
                 reserved: 0,
@@ -686,7 +691,7 @@ impl Coordinator {
             device,
             key,
             0,
-            Kind::Load(name),
+            Kind::Load(name, version),
             Action::Load { model_id, source },
         );
         Ok(())
@@ -696,7 +701,7 @@ impl Coordinator {
         self.models
             .get_key_value(id)
             .filter(|(_, model)| {
-                self.lanes[&model.device].continuation.is_none()
+                !model.v2_only
                     || self
                         .header(key)
                         .is_some_and(|header| header.version == Version::V2)
@@ -728,9 +733,16 @@ impl Coordinator {
             .ok_or(Fault::ResourceLimit)
     }
 
-    fn publish(&mut self, device: Device, name: &Rc<str>, info: Info) -> Result<(), Fault> {
-        let charge = wire::encoded_len(&info.summary(name, device, usize::MAX))?;
-        let previous = self.models[name].charge;
+    fn publish(&mut self, version: Version, name: &Rc<str>, info: Info) -> Result<(), Fault> {
+        let model = self.models.get_mut(name).ok_or(Fault::NotFound)?;
+        model.v2_only |= info.inputs.contains(&"mel_block")
+            || info.inputs.contains(&"conditioned_tokens")
+            || info.outputs.contains(&"conditioned_pcm");
+        if model.v2_only && version != Version::V2 {
+            return Err(Fault::Unsupported);
+        }
+        let charge = wire::encoded_len(&info.summary(name, model.device, usize::MAX))?;
+        let previous = model.charge;
         let total = self.project(charge, previous)?;
         let model = self.models.get_mut(name).ok_or(Fault::NotFound)?;
         model.info = Some(info);
@@ -750,7 +762,14 @@ impl Coordinator {
         }
     }
 
-    fn loaded(&mut self, device: Device, key: Key, name: &Rc<str>, result: Result<Outcome, Fault>) {
+    fn loaded(
+        &mut self,
+        device: Device,
+        key: Key,
+        name: &Rc<str>,
+        version: Version,
+        result: Result<Outcome, Fault>,
+    ) {
         let info = match result {
             Ok(Outcome::Loaded {
                 inputs,
@@ -779,7 +798,7 @@ impl Coordinator {
             self.lane_failed(device);
             return;
         }
-        if self.publish(device, name, info).is_err() {
+        if let Err(error) = self.publish(version, name, info) {
             let cleanup = Key {
                 client: 0,
                 request: self.lanes[&device].owner,
@@ -788,7 +807,7 @@ impl Coordinator {
                 device,
                 cleanup,
                 0,
-                Kind::Reject(Rc::clone(name), key),
+                Kind::Reject(Rc::clone(name), key, error),
                 Action::Unload(name.to_string()),
             );
             return;
@@ -894,14 +913,21 @@ impl Coordinator {
             limit,
         } = open;
         let route = &self.sessions[&session];
-        let Some(info) = &self.models[&route.model].info else {
+        let model = &self.models[&route.model];
+        let Some(info) = &model.info else {
             return;
         };
-        let max_tokens = limit.unwrap_or(info.max_tokens);
-        if max_tokens == 0
-            || max_tokens > info.max_tokens
-            || !self.clients.contains_key(&key.client)
+        // An Open queued behind Load reserved its slot before capabilities were known.
+        if self
+            .header(key)
+            .is_none_or(|header| model.v2_only && header.version != Version::V2)
         {
+            self.remove_session(session);
+            self.finish(key, Err(Fault::NotFound));
+            return;
+        }
+        let max_tokens = limit.unwrap_or(info.max_tokens);
+        if max_tokens == 0 || max_tokens > info.max_tokens {
             self.remove_session(session);
             self.finish(
                 key,
@@ -1094,11 +1120,11 @@ impl Coordinator {
             result,
             Ok(Outcome::Yielded | Outcome::Pending | Outcome::WaitingForStage)
         );
-        if matches!(ticket.kind, Kind::Load(_)) {
+        if matches!(ticket.kind, Kind::Load(..)) {
             lane.loading = unfinished;
         }
         let session = ticket.session;
-        if unfinished && matches!(ticket.kind, Kind::Load(_) | Kind::Prefill) {
+        if unfinished && matches!(ticket.kind, Kind::Load(..) | Kind::Prefill) {
             if matches!(ticket.kind, Kind::Prefill) && self.sessions[&session].closing {
                 self.enqueue(device, key, session, Kind::StopPrefill, Action::Cancel);
             } else {
@@ -1112,13 +1138,13 @@ impl Coordinator {
                     self.lane_failed(device);
                 }
             }
-            Kind::Load(name) => self.loaded(device, key, &name, result),
-            Kind::Reject(name, original) => {
+            Kind::Load(name, version) => self.loaded(device, key, &name, version, result),
+            Kind::Reject(name, original, error) => {
                 if ack(result).is_err() {
                     self.lane_failed(device);
                     return;
                 }
-                self.finish(original, Err(Fault::ResourceLimit));
+                self.finish(original, Err(error));
                 self.remove_model(&name);
             }
             Kind::Unload(name) => {
@@ -1257,7 +1283,7 @@ impl Coordinator {
             model
                 .info
                 .as_ref()
-                .filter(|info| v2 || info.placement.is_none())
+                .filter(|_| v2 || !model.v2_only)
                 .map(|info| info.summary(name, model.device, model.active))
         }));
         let mut devices = Vec::with_capacity(self.lanes.len());

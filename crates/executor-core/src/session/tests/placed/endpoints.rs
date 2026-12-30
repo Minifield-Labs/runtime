@@ -107,6 +107,10 @@ fn exercise<B: EncoderOps>(model: &ResidentModel<B>, input: bool, output: bool) 
     let mut scores = Vec::new();
     let mut pcm = Vec::new();
     if input {
+        let extent = |bands, pos| model.mel_block_rows(11, bands, 1, 0, pos);
+        assert_eq!(extent(2, 155).expect("exact position limit"), (160, 2));
+        assert!(extent(2, 156).is_err());
+        assert!(extent(1, 0).is_err());
         let before = s.inference_work();
         prefill(&mut s, block(0, 11, 1));
         // Five encoder positions, including an incomplete pool, plus two root positions.
@@ -142,12 +146,19 @@ fn exercise<B: EncoderOps>(model: &ResidentModel<B>, input: bool, output: bool) 
     assert_eq!(work.token_positions_processed, 5);
     if model.placement().is_some() {
         assert_eq!(work.forward_passes, 3);
+        let root = model.placement_work().expect("paired root");
+        assert_eq!(root.token_positions_processed, s.position());
+    } else {
+        assert_eq!(model.placement_work(), None);
     }
     scores.push(peek(&mut s));
     if output {
         // One discarded draw leaves only the prefix, with three marks and BOS consumed.
         let before = s.inference_work();
+        let root = model.placement_work();
+        assert!(s.conditioned_pcm_limit(6).is_err());
         wave(&mut s, unit(1, 0, false), 0);
+        assert_eq!(model.placement_work(), root);
         assert_eq!(
             s.inference_work().since(before).token_positions_processed,
             4
@@ -188,6 +199,11 @@ fn contention(devices: &Lanes, model: &ResidentModel<super::CpuBackend>) {
     prefill(&mut s, marked(&[1], &[0]));
     let saved = s.snapshot().expect("active turn and queued mark");
     let mut branch = s.fork_from_snapshot(saved).expect("both histories");
+    assert!(model.mel_block_rows(321, 2, 159, 0, 5).is_err());
+    assert_eq!(
+        model.mel_block_rows(320, 2, 158, 0, 5).expect("stem cap"),
+        (7, 1)
+    );
     assert!(branch.prefill(block(5, 321, 159)).is_err());
     branch.prefill(block(5, 320, 158)).expect("exact stem cap");
     let request = unit(5, 5, false);
@@ -208,6 +224,14 @@ fn contention(devices: &Lanes, model: &ResidentModel<super::CpuBackend>) {
     let expected = wave(&mut branch, request, 4 * 36);
     assert_eq!(wave(&mut s, request, expected.len()), expected);
     s.restore(saved).expect("restore both histories");
+    // Two new codes join the retained prefix without filling a flow window.
+    // The bound includes both the delayed suffix and the alignment allowance.
+    let mut short = s.fork().expect("short unit");
+    assert_eq!(short.conditioned_pcm_limit(3).expect("unit"), 4 * 36 + 96);
+    wave(&mut short, unit(3, 3, false), 0);
+    assert_eq!(short.conditioned_pcm_limit(0).expect("drain"), 4 * 36 + 96);
+    wave(&mut short, unit(0, 0, true), 4 * 36);
+    drop(short);
     prefill(&mut s, block(5, 320, 158));
     assert_eq!(peek(&mut s), peek(&mut branch));
     assert_eq!(wave(&mut s, request, expected.len()), expected);

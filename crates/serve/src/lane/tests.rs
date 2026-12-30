@@ -462,6 +462,16 @@ fn missing_or_nonregular_assets_do_not_reserve_the_id() -> io::Result<()> {
 }
 
 #[test]
+fn conditioned_pcm_reserves_a_complete_signed_chunk() {
+    let envelope = serde_json::json!({"pcm": [], "sample_rate": u32::MAX});
+    let limit = (wire::MAX_PAYLOAD - envelope.to_string().len()) / "-32768,".len();
+    assert_eq!(check_conditioned_pcm(limit), Ok(()));
+    for samples in [limit + 1, usize::MAX] {
+        assert_eq!(check_conditioned_pcm(samples), Err(Fault::ResourceLimit));
+    }
+}
+
+#[test]
 fn failed_upload_and_rejected_candidate_preserve_the_other_graph() -> io::Result<()> {
     let bundle = Bundle::new()?;
     // Two dense images fit, but a third runs out partway through upload.

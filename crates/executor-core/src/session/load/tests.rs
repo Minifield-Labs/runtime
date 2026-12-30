@@ -463,7 +463,10 @@ fn failed_or_cancelled_loads_release_partial_storage_and_preserve_lane() -> Resu
         let last = weights.len() - 4;
         weights[last..].copy_from_slice(&f32::NAN.to_le_bytes());
     }
-    assert!(finish_load(new_load(corrupt)?).is_err());
+    assert!(matches!(
+        finish_load(new_load(corrupt)?),
+        Err(ExecutorError::InvalidLayout(_))
+    ));
     assert_eq!(lane.borrow().resource_report().resident_weight_bytes, 0);
     assert!(matches!(
         finish_load(new_load(Fixture::text().classifier().source())?),

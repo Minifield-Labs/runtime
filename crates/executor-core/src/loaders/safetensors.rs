@@ -528,8 +528,6 @@ pub(super) fn f16_to_f32(bits: u16) -> f32 {
     f32::from_bits(value.to_bits() | sign)
 }
 
-const DECODED_NONFINITE: &str = "decoded model tensor contains non-finite values";
-
 /// Decode dense storage bytes using the single scalar/finite validation path.
 fn decode_dense_values(dtype: StorageDType, bytes: &[u8]) -> Result<Vec<f32>> {
     let width = usize::try_from(dtype.byte_width())
@@ -571,7 +569,9 @@ fn decode_dense_values(dtype: StorageDType, bytes: &[u8]) -> Result<Vec<f32>> {
         }
     }
     if !values.iter().all(|value| value.is_finite()) {
-        return Err(ExecutorError::BackendFailure(DECODED_NONFINITE));
+        return Err(ExecutorError::InvalidLayout(
+            "decoded model tensor contains non-finite values",
+        ));
     }
     Ok(values)
 }
@@ -699,12 +699,7 @@ fn at(stage: LoaderStage) -> impl FnOnce(ExecutorError) -> LoaderError {
 }
 
 fn native_upload_error(cause: ExecutorError) -> LoaderError {
-    match cause {
-        ExecutorError::InvalidLayout(_) => {
-            at(LoaderStage::TensorDecode)(ExecutorError::BackendFailure(DECODED_NONFINITE))
-        }
-        cause => at(upload_error_stage(&cause))(cause),
-    }
+    at(upload_error_stage(&cause))(cause)
 }
 
 fn load_spec(request: LoadRequest) -> (LoadSpec, AssetIdentity) {

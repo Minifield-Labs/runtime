@@ -96,7 +96,8 @@ pub struct ForwardTask<B: InferenceOps> {
     requested: SequenceOutput,
     rows: u64,
     cursor: Option<LayerCursor>,
-    normalized: Option<usize>,
+    // The entry stage returns the raw residual; terminal passes return normalized rows.
+    output_slot: Option<usize>,
     hidden: Vec<f32>,
 }
 
@@ -251,13 +252,12 @@ impl<B: InferenceOps> SequenceExecutor<B> {
         Ok((rows.len() / hidden) as u64)
     }
 
-    fn causal_task(
+    pub(super) fn validate_causal(
         &self,
         prefix: Option<&SequencePrefix<B>>,
         rows: u64,
-        source: Source,
         requested: SequenceOutput,
-    ) -> Result<ForwardTask<B>> {
+    ) -> Result<u64> {
         self.validate_live()?;
         if requested.scores() && self.context.weights.output_width() == 0 {
             return Err(ExecutorError::InvalidArgument(
@@ -271,6 +271,17 @@ impl<B: InferenceOps> SequenceExecutor<B> {
         self.context.checked_length(base, rows)?;
         self.context
             .validate_rows(rows, Some(base), requested.hidden())?;
+        Ok(base)
+    }
+
+    fn causal_task(
+        &self,
+        prefix: Option<&SequencePrefix<B>>,
+        rows: u64,
+        source: Source,
+        requested: SequenceOutput,
+    ) -> Result<ForwardTask<B>> {
+        let base = self.validate_causal(prefix, rows, requested)?;
         Ok(ForwardTask {
             submission: Submission::new(Rc::clone(&self.context), prefix.cloned()),
             request: Some(Request {
@@ -283,7 +294,7 @@ impl<B: InferenceOps> SequenceExecutor<B> {
             requested,
             rows,
             cursor: None,
-            normalized: None,
+            output_slot: None,
             hidden: Vec::new(),
         })
     }
@@ -337,7 +348,7 @@ impl<B: InferenceOps> SequenceExecutor<B> {
             requested: SequenceOutput::Hidden,
             rows: count,
             cursor: None,
-            normalized: None,
+            output_slot: None,
             hidden: Vec::new(),
         })
     }
@@ -406,8 +417,8 @@ impl<B: InferenceOps> ForwardTask<B> {
         if let Source::Embeddings(rows) = &mut request.source {
             *rows = Vec::new();
         }
-        if let Some(normalized) = output {
-            self.normalized = Some(normalized);
+        if let Some(slot) = output {
+            self.output_slot = Some(slot);
             let pass = match &request.mixing {
                 Mixing::Causal { .. } => {
                     let state = task
@@ -426,7 +437,7 @@ impl<B: InferenceOps> ForwardTask<B> {
                             &mut *backend,
                             state,
                             &mut task.scratch,
-                            normalized,
+                            slot,
                             last_rows,
                         )?;
                         if task.context.weights.classes().is_none() {
@@ -463,7 +474,7 @@ impl<B: InferenceOps> ForwardTask<B> {
         let task = &mut self.submission;
         let buffer = if hidden {
             task.scratch
-                .buffer(self.normalized.ok_or(ExecutorError::CompletionConsumed)?)?
+                .buffer(self.output_slot.ok_or(ExecutorError::CompletionConsumed)?)?
         } else {
             &task
                 .staged
@@ -535,7 +546,7 @@ impl<B: InferenceOps> ForwardTask<B> {
     }
 
     fn advance(&mut self) -> Result<Option<ForwardOutput<B>>> {
-        match self.submission.poll_slice(self.normalized.is_some())? {
+        match self.submission.poll_slice(self.output_slot.is_some())? {
             Boundary::Start => {
                 let request = self
                     .request
@@ -552,7 +563,7 @@ impl<B: InferenceOps> ForwardTask<B> {
                 }
                 self.record()?;
             }
-            Boundary::Fenced if self.normalized.is_none() => self.record()?,
+            Boundary::Fenced if self.output_slot.is_none() => self.record()?,
             Boundary::Fenced => self.read(self.requested.hidden())?,
             Boundary::Data(values) => return self.receive(values),
             Boundary::Pending => {}

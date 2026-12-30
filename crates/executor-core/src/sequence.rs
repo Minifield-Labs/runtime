@@ -3,6 +3,7 @@
 pub mod config;
 pub mod encoder;
 pub mod executor;
+pub(crate) mod stage;
 pub mod weights;
 pub mod work;
 pub use work::{FLOPS_ESTIMATOR_VERSION, InferenceWork};

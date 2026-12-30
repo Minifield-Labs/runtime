@@ -1353,6 +1353,34 @@ impl InferenceOps for CudaBackend {
             .report_with_pool(self.device.pool.borrow().total_bytes)
     }
 
+    fn driver_free_bytes(&self) -> Result<Option<u64>> {
+        self.memory_info().map(|(free, _)| Some(free))
+    }
+
+    fn release_idle_device_scratch(&self) -> Result<bool> {
+        self.device.reject_trace()?;
+        let mut pool = self.device.pool.borrow_mut();
+        if pool.buckets.is_empty() {
+            return Ok(false);
+        }
+        // Pending batches retain Allocation handles, not pooled blocks.
+        // The idle readback pin is accounted but cannot free device memory.
+        pool.buckets.clear();
+        pool.total_bytes = pool.readback.as_ref().map_or(0, |(bytes, _)| *bytes);
+        Ok(true)
+    }
+
+    fn admission_report(&self) -> Result<ResourceReport> {
+        self.device.reap();
+        for batch in self.device.pending.borrow().iter() {
+            if let Some(Err(error)) = batch.result.get() {
+                return Err(error.clone());
+            }
+        }
+        // reserve_buffers evicts idle blocks to enforce the accounted limit.
+        Ok(self.device.accounting.borrow().report)
+    }
+
     fn peak_accounted_bytes(&self) -> Result<u64> {
         Ok(self.device.accounting.borrow().peak)
     }

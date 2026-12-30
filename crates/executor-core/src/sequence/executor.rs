@@ -368,6 +368,7 @@ mod prefix_task;
 mod readback;
 mod scoring;
 pub(super) mod scratch;
+pub(super) mod stage;
 mod storage;
 mod verification;
 pub use verification::{VerifiedBatch, VerifyCommit, VerifyReadout, VerifyTask};

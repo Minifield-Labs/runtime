@@ -2,6 +2,7 @@
 
 use super::{
     BundleInventory, BundleOptions, ModelCapabilities, PrefixSharing, Session, SessionLimits,
+    StagePlan,
     media::MediaWeights,
     schema::{BundlePlan, RootPlan},
     shared_prefix::Domains,
@@ -12,6 +13,7 @@ use crate::{
     TypedWeights, WeightFormat,
     audio::AudioEncoder,
     codec::{FsqWaveformDecoder, MaskedCodePredictor},
+    sequence::stage::continuation::PairedSequence,
 };
 use minifield_engine_api::{EncoderOps, ExecutorError, Result};
 use std::{
@@ -21,6 +23,7 @@ use std::{
 
 enum Root<B: EncoderOps> {
     Sequence(SequenceExecutor<B>),
+    Paired(PairedSequence<B>),
     Pointer(SequencePointerEncoder<B>),
 }
 
@@ -37,6 +40,7 @@ impl<B: EncoderOps> Root<B> {
     fn info(&self) -> RootInfo<'_> {
         match self {
             Self::Sequence(executor) => executor.session_info(),
+            Self::Paired(sequence) => sequence.session_info(),
             Self::Pointer(encoder) => encoder.session_info(),
         }
     }
@@ -77,10 +81,13 @@ impl<B: EncoderOps> Root<B> {
         }
     }
 
-    fn backend(&self) -> Rc<RefCell<B>> {
+    fn backend(&self) -> Result<Rc<RefCell<B>>> {
         match self {
-            Self::Sequence(executor) => executor.backend_handle(),
-            Self::Pointer(encoder) => encoder.backend_handle(),
+            Self::Sequence(executor) => Ok(executor.backend_handle()),
+            Self::Pointer(encoder) => Ok(encoder.backend_handle()),
+            Self::Paired(_) => Err(ExecutorError::InvalidArgument(
+                "placed sequence has no single backend",
+            )),
         }
     }
 
@@ -93,11 +100,11 @@ impl<B: EncoderOps> Root<B> {
                 inputs.push("pointers");
                 outputs.push("pointers");
             }
-            Self::Sequence(executor) => {
+            Self::Sequence(_) | Self::Paired(_) => {
                 if config.vocab_size != 0 {
                     inputs.push("tokens");
                 }
-                if !executor.uses_source_memory() {
+                if !matches!(self, Self::Sequence(root) if root.uses_source_memory()) {
                     inputs.push("embeddings");
                 }
                 if config.num_labels.is_some() {
@@ -142,11 +149,13 @@ impl<B: EncoderOps> Graph<B> {
     // Bind once per open: every append and checkpoint must use the same prefix
     // owner and cache geometry. Complete pointer requests have no causal cache.
     pub(super) fn session_view(self: &Rc<Self>, max_tokens: u64) -> Result<Rc<Self>> {
-        let Some(root) = self
-            .root()
-            .filter(|_| max_tokens < self.capabilities.max_tokens)
-        else {
+        if max_tokens == self.capabilities.max_tokens {
             return Ok(Rc::clone(self));
+        }
+        let primary = match &self.primary {
+            Root::Sequence(root) => Root::Sequence(root.limited_view(max_tokens)?),
+            Root::Paired(root) => Root::Paired(root.limited_view(max_tokens)?),
+            Root::Pointer(_) => return Ok(Rc::clone(self)),
         };
         let decoder = self
             .decoder
@@ -157,7 +166,7 @@ impl<B: EncoderOps> Graph<B> {
             })
             .transpose()?;
         Ok(Rc::new(Self {
-            primary: Root::Sequence(root.limited_view(max_tokens)?),
+            primary,
             audio: self
                 .audio
                 .as_ref()
@@ -175,14 +184,29 @@ impl<B: EncoderOps> Graph<B> {
     pub(super) fn root(&self) -> Option<&SequenceExecutor<B>> {
         match &self.primary {
             Root::Sequence(executor) => Some(executor),
-            Root::Pointer(_) => None,
+            Root::Pointer(_) | Root::Paired(_) => None,
+        }
+    }
+
+    pub(super) fn paired(&self) -> Option<&PairedSequence<B>> {
+        match &self.primary {
+            Root::Paired(sequence) => Some(sequence),
+            Root::Sequence(_) | Root::Pointer(_) => None,
+        }
+    }
+
+    pub(super) fn sequence_config(&self) -> Result<&SequenceModelConfig> {
+        match &self.primary {
+            Root::Sequence(root) => Ok(root.config()),
+            Root::Paired(root) => Ok(root.session_info().0),
+            Root::Pointer(_) => Err(super::step::UNAVAILABLE),
         }
     }
 
     pub(super) fn pointer(&self) -> Option<&SequencePointerEncoder<B>> {
         match &self.primary {
             Root::Pointer(encoder) => Some(encoder),
-            Root::Sequence(_) => None,
+            Root::Sequence(_) | Root::Paired(_) => None,
         }
     }
 
@@ -207,6 +231,9 @@ impl<B: EncoderOps> Graph<B> {
     }
 
     pub(super) fn validate_live(&self) -> Result<()> {
+        if let Some(sequence) = self.paired() {
+            sequence.validate()?;
+        }
         if let Some(pointer) = self.pointer() {
             pointer.validate_live()?;
         }
@@ -220,7 +247,10 @@ impl<B: EncoderOps> Graph<B> {
     }
 
     fn owned_bytes(&self) -> Result<u64> {
-        let pointer = self.pointer().map_or(0, |p| p.session_info().5);
+        let primary = match &self.primary {
+            Root::Sequence(_) => 0, // Counted in sequences() below.
+            Root::Pointer(_) | Root::Paired(_) => self.primary.info().5,
+        };
         let media = self.media.as_ref().map_or(0, |w| w.owned_uploaded_bytes());
         let predictor_scale = self
             .predictor
@@ -229,17 +259,18 @@ impl<B: EncoderOps> Graph<B> {
         self.sequences()
             .map(|executor| executor.session_info().5)
             .chain([media, predictor_scale])
-            .try_fold(pointer, |sum, bytes| {
+            .try_fold(primary, |sum, bytes| {
                 sum.checked_add(bytes)
                     .ok_or(ExecutorError::Overflow("resident weight bytes"))
             })
     }
 
     pub(super) fn inference_work(&self) -> InferenceWork {
-        let mut total = self
-            .pointer()
-            .map(SequencePointerEncoder::inference_work)
-            .unwrap_or_default();
+        let mut total = match &self.primary {
+            Root::Sequence(_) => InferenceWork::default(),
+            Root::Paired(sequence) => sequence.inference_work(),
+            Root::Pointer(pointer) => pointer.inference_work(),
+        };
         for executor in self.sequences() {
             let work = executor.inference_work();
             total.forward_passes = total.forward_passes.saturating_add(work.forward_passes);
@@ -304,7 +335,7 @@ impl<B: EncoderOps> Graph<B> {
             Root::bind(backend, &root, &mut weights, options, shared_stack, kv)?;
         let mut graph = Self::new(primary);
         if audio.is_some() || predictor.is_some() || codec.is_some() {
-            let lane = graph.primary.backend();
+            let lane = graph.primary.backend()?;
             let part = weights.take_plan(media.generic_plan())?;
             let operands = Rc::new(MediaWeights::bind(media, part, Rc::clone(&lane))?);
             let capabilities = Rc::make_mut(&mut graph.capabilities);
@@ -418,6 +449,25 @@ impl<B: EncoderOps> ResidentModel<B> {
         Self::publish(graph, Some(inventory), options.tokenizer_hash)
     }
 
+    pub(super) fn bind_placed(
+        sequence: PairedSequence<B>,
+        inventory: BundleInventory,
+        tokenizer_hash: [u8; 32],
+    ) -> Result<Self> {
+        Self::publish(
+            Graph::new(Root::Paired(sequence)),
+            Some(inventory),
+            tokenizer_hash,
+        )
+    }
+
+    /// Admission report for both stages in execution order, including device
+    /// identities and generations. A single-backend graph has no placement.
+    #[must_use]
+    pub fn placement(&self) -> Option<&StagePlan> {
+        self.graph.paired().map(PairedSequence::plan)
+    }
+
     /// Adopt a preloaded sequence. Its host retains the original inventory evidence.
     pub fn from_executor(executor: SequenceExecutor<B>) -> Result<Self> {
         Self::publish(Graph::new(Root::Sequence(executor)), None, [0; 32])
@@ -474,10 +524,13 @@ impl<B: EncoderOps> ResidentModel<B> {
             .map_or(0, SequenceExecutor::decode_batches)
     }
 
-    /// Release abandoned sequence storage after the host polls the shared
-    /// backend's retired fences. Visit every resident on the lane, even if
+    /// Release abandoned sequence storage after the host polls retired fences
+    /// on every participating backend. Visit every resident on the lane, even if
     /// its last session closed while a submission was in flight.
     pub fn release_retired(&self) -> Result<()> {
+        if let Some(sequence) = self.graph.paired() {
+            sequence.release_retired()?;
+        }
         for executor in self.graph.sequences() {
             executor.release_retired()?;
         }
@@ -505,6 +558,14 @@ impl<B: EncoderOps> ResidentModel<B> {
             return Err(ExecutorError::ResourceLimit(
                 "session exceeds resident capacity",
             ));
+        }
+        if let Some(sequence) = self.graph.paired() {
+            if sharing != PrefixSharing::Isolated {
+                return Err(ExecutorError::InvalidArgument(
+                    "placed sequences require isolated prefix sharing",
+                ));
+            }
+            sequence.admit()?;
         }
         self.graph.validate_live()?;
         match sharing {
@@ -547,6 +608,7 @@ impl<B: EncoderOps> Views<B> {
             _ if limits.max_tokens < graph.capabilities.max_tokens => {
                 return Ok(Self::stepped_only());
             }
+            Root::Paired(_) => return Ok(Self::stepped_only()),
             // Only a stepped session can bind encoder output to the first prompt.
             Root::Sequence(executor) if executor.uses_source_memory() => {
                 return Ok(Self::stepped_only());

@@ -1,8 +1,8 @@
 //! One lane-local completion. Each ticket owns only its own publication right.
 
 use super::{
-    CONDITIONING, Child, Generate, Graph, Job, Operation, OutputKind, Session, SessionStep, State,
-    UNAVAILABLE, root_output,
+    CONDITIONING, Child, Generate, Graph, Input, Job, Operation, OutputKind, RootForward,
+    RootPrefix, Session, SessionStep, State, UNAVAILABLE, root_output,
 };
 use crate::{
     ForwardOutput,
@@ -129,7 +129,6 @@ impl<B: EncoderOps> Generate<B> {
         committed: &State<B>,
         input: BatchInput,
     ) -> Result<()> {
-        let root = graph.root().ok_or(UNAVAILABLE)?;
         let prefix = self
             .unpublished
             .as_deref()
@@ -138,13 +137,15 @@ impl<B: EncoderOps> Generate<B> {
             .as_ref();
         match (&mut self.child, input) {
             (Child::Token(slot), BatchInput::Token(id)) => {
-                let task = root.forward_tokens(prefix, vec![id], root_output(graph))?;
+                let task =
+                    RootForward::begin(graph, prefix, Input::Tokens(vec![id]), root_output(graph))?;
                 **slot = Some((id, task));
             }
             (Child::Frame(slot), BatchInput::Embedding(row)) => {
                 let pipeline = slot.as_mut().as_mut().ok_or(CONDITIONING)?;
+                let root = graph.root().ok_or(UNAVAILABLE)?;
                 pipeline.start_feedback(root.forward_embeddings(
-                    prefix,
+                    prefix.map(RootPrefix::single).transpose()?,
                     row,
                     root_output(graph),
                 )?);
@@ -273,7 +274,7 @@ impl<B: EncoderOps> Session<B> {
                 .unwrap_or(&session.state);
             slots.push(BatchSlot {
                 executor,
-                prefix: state.prefix.as_ref(),
+                prefix: state.prefix.as_ref().map(RootPrefix::single).transpose()?,
                 input,
                 readout,
             });

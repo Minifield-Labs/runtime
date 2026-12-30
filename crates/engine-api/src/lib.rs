@@ -29,9 +29,9 @@ pub use assets::{
     TensorRequirement, validate_asset_manifest,
 };
 pub use backend::{
-    BackendCapabilities, BackendIdentity, BackendKind, BackendLease, Conv2dStride2Spec, DeltaSpec,
-    GatedShortConvSpec, GqaSpec, OperationKind, OperationSet, PackedHeadSpec, PrecisionPolicy,
-    RectCopy2d, RotarySpec, RouterSpec,
+    BackendCapabilities, BackendIdentity, BackendKind, BackendLease, BackendReservation,
+    Conv2dStride2Spec, DeltaSpec, GatedShortConvSpec, GqaSpec, OperationKind, OperationSet,
+    PackedHeadSpec, PrecisionPolicy, RectCopy2d, RotarySpec, RouterSpec,
 };
 pub use bitplane::{BitplaneHeadRef, BitplaneLayout, BitplaneScale, BitplaneSpec};
 pub use encoder::{EncoderOps, EncoderSegments};

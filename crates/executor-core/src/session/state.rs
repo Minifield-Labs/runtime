@@ -11,6 +11,7 @@ use crate::{
     ForwardOutput, SequenceExecutor, SequencePrefix,
     audio::AudioEncoder,
     codec::{DecoderState, FsqWaveformDecoder},
+    sequence::stage::continuation::PairedPrefix,
 };
 use minifield_engine_api::{EncoderOps, ExecutorError, Result};
 use std::{cell::Cell, collections::HashMap, rc::Rc, sync::Arc};
@@ -21,16 +22,64 @@ thread_local! {
     static LAST_SNAPSHOT: Cell<u64> = const { Cell::new(0) };
 }
 
+// Keep the whole commit together. In particular, a paired prefix can never
+// supply just one half to a local view, batch, or prompt directory.
+pub(super) enum RootPrefix<B: EncoderOps> {
+    Single(SequencePrefix<B>),
+    Paired(PairedPrefix<B>),
+}
+
+impl<B: EncoderOps> Clone for RootPrefix<B> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Single(prefix) => Self::Single(prefix.clone()),
+            Self::Paired(prefix) => Self::Paired(prefix.clone()),
+        }
+    }
+}
+
+impl<B: EncoderOps> RootPrefix<B> {
+    pub fn single(&self) -> Result<&SequencePrefix<B>> {
+        match self {
+            Self::Single(prefix) => Ok(prefix),
+            Self::Paired(_) => Err(ExecutorError::InvalidArgument("expected local prefix")),
+        }
+    }
+
+    pub fn token_history(&self) -> &[u32] {
+        match self {
+            Self::Single(prefix) => prefix.token_history(),
+            Self::Paired(prefix) => prefix.token_history(),
+        }
+    }
+}
+
+pub(super) struct RootOutput<B: EncoderOps> {
+    pub prefix: Option<RootPrefix<B>>,
+    pub hidden: Vec<f32>,
+    pub scores: Vec<f32>,
+}
+
+impl<B: EncoderOps> From<ForwardOutput<B>> for RootOutput<B> {
+    fn from(output: ForwardOutput<B>) -> Self {
+        Self {
+            prefix: output.prefix.map(RootPrefix::Single),
+            hidden: output.hidden,
+            scores: output.scores,
+        }
+    }
+}
+
 pub(super) struct MelSegment<B: EncoderOps> {
     pub total: usize,
-    pub root_edge: Option<SequencePrefix<B>>,
+    pub root_edge: Option<RootPrefix<B>>,
     pub audio_edge: Option<SequencePrefix<B>>,
     pub audio_final: Option<SequencePrefix<B>>,
 }
 
 pub(super) struct State<B: EncoderOps> {
     pub position: u64,
-    pub prefix: Option<SequencePrefix<B>>,
+    pub prefix: Option<RootPrefix<B>>,
     pub payload: Arc<FrozenStatePayload>,
     pub record: Option<Rc<Record<B>>>,
     pub mel: Option<MelSegment<B>>,
@@ -48,6 +97,26 @@ pub(super) enum Transfer {
 }
 
 impl Transfer {
+    fn root<B: EncoderOps>(
+        self,
+        graph: &Graph<B>,
+        prefix: Option<&RootPrefix<B>>,
+    ) -> Result<Option<RootPrefix<B>>> {
+        match prefix {
+            None => Ok(None),
+            Some(RootPrefix::Single(prefix)) => Ok(self
+                .prefix(graph.root(), Some(prefix))?
+                .map(RootPrefix::Single)),
+            Some(RootPrefix::Paired(prefix)) => {
+                let root = graph.paired().ok_or(ExecutorError::InvalidArgument(
+                    "prefix has no owning placement",
+                ))?;
+                root.validate_prefix(prefix)?;
+                Ok(Some(RootPrefix::Paired(prefix.clone())))
+            }
+        }
+    }
+
     fn prefix<B: EncoderOps>(
         self,
         executor: Option<&SequenceExecutor<B>>,
@@ -84,13 +153,29 @@ impl<B: EncoderOps> State<B> {
     }
 
     pub fn checkpoint(&self, graph: &Graph<B>, transfer: Transfer) -> Result<Self> {
-        let root = graph.root();
-        let prefix = transfer.prefix(root, self.prefix.as_ref())?;
+        if let Some(root) = graph.paired() {
+            if matches!(transfer, Transfer::Save) {
+                root.admit()?;
+            }
+            let position = match &self.prefix {
+                Some(RootPrefix::Paired(prefix)) => prefix.position(),
+                Some(RootPrefix::Single(_)) => {
+                    return Err(ExecutorError::InvalidArgument("expected paired prefix"));
+                }
+                None => 0,
+            };
+            if position != self.position {
+                return Err(ExecutorError::InvalidArgument(
+                    "inconsistent prefix position",
+                ));
+            }
+        }
+        let prefix = transfer.root(graph, self.prefix.as_ref())?;
         let mel = if let Some(segment) = &self.mel {
             let nested = graph.audio.as_ref().and_then(AudioEncoder::sequence);
             Some(MelSegment {
                 total: segment.total,
-                root_edge: transfer.prefix(root, segment.root_edge.as_ref())?,
+                root_edge: transfer.root(graph, segment.root_edge.as_ref())?,
                 audio_edge: transfer.prefix(nested, segment.audio_edge.as_ref())?,
                 audio_final: transfer.prefix(nested, segment.audio_final.as_ref())?,
             })
@@ -116,7 +201,7 @@ impl<B: EncoderOps> State<B> {
         })
     }
 
-    pub fn set_root(&mut self, result: ForwardOutput<B>, width: usize) {
+    pub fn set_root(&mut self, result: RootOutput<B>, width: usize) {
         self.prefix = result.prefix;
         self.record = None;
         self.mel = None;

@@ -1,7 +1,7 @@
 //! Checked configuration, cooperative weight loading and portable sequence inference.
 //!
-//! Hosts supply bounded model assets and a backend. Sequence and media components share
-//! that backend and expose their state through pollable sessions.
+//! Hosts supply bounded model assets and backend handles. Resident graphs expose
+//! their state through pollable sessions.
 
 #![forbid(unsafe_code)]
 #![allow(clippy::missing_errors_doc)]

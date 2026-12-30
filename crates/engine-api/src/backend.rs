@@ -1,6 +1,6 @@
 //! Backend identity, capability declarations, and finite operation descriptors.
 
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
 use crate::{DType, DTypeSet, ExecutorError, Result, Shape};
 
@@ -30,7 +30,7 @@ pub struct BackendIdentity {
 #[derive(Clone, Debug)]
 pub struct BackendLease {
     identity: BackendIdentity,
-    actual: Rc<()>,
+    actual: Rc<Cell<bool>>,
 }
 
 impl BackendLease {
@@ -38,7 +38,7 @@ impl BackendLease {
     pub fn new(identity: BackendIdentity) -> Self {
         Self {
             identity,
-            actual: Rc::new(()),
+            actual: Rc::new(Cell::new(false)),
         }
     }
 
@@ -58,6 +58,36 @@ impl BackendLease {
     #[must_use]
     pub fn same_actual_instance(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.actual, &other.actual)
+    }
+
+    /// Reserve the right to budget future allocations on this instance. Returns
+    /// `None` while another cooperative task holds the reservation. This does
+    /// not charge storage or replace lease validation and allocator checks.
+    #[must_use]
+    pub fn try_reserve(&self) -> Option<BackendReservation> {
+        if self.actual.replace(true) {
+            return None;
+        }
+        Some(BackendReservation(Rc::clone(&self.actual)))
+    }
+}
+
+/// Exclusive admission guard shared by all leases of one actual backend.
+/// Dropping it releases the reservation, not any already allocated storage.
+#[derive(Debug)]
+pub struct BackendReservation(Rc<Cell<bool>>);
+
+impl BackendReservation {
+    /// Check the underlying instance, independently of generation.
+    #[must_use]
+    pub fn covers(&self, lease: &BackendLease) -> bool {
+        Rc::ptr_eq(&self.0, &lease.actual)
+    }
+}
+
+impl Drop for BackendReservation {
+    fn drop(&mut self) {
+        self.0.set(false);
     }
 }
 

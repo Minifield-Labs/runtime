@@ -1,4 +1,4 @@
-//! Single-lane admission, resident models and independent, cooperative inference sessions.
+//! Resident models and independent, cooperative inference sessions.
 //!
 //! Supply one backend handle per device lane. Loading a bundle publishes its complete graph
 //! after upload; opening a session shares those weights, not another session's mutable cursor.
@@ -22,7 +22,8 @@ mod tests;
 
 pub use crate::codec::Sampling;
 pub use crate::sequence::executor::MAX_DECODE_BATCH;
-pub use load::BundleLoadTask;
+pub use crate::sequence::stage::placement::{PlacementPolicy, StageBudget, StagePlan, StageReport};
+pub use load::{BundleLoadTask, PlacedLoadTask, PlacedSource};
 pub use resident::ResidentModel;
 pub use state::Session;
 

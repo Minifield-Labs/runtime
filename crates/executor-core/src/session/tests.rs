@@ -24,6 +24,7 @@ mod capacity;
 mod delta_branch;
 mod fork;
 mod kv;
+mod placed;
 mod shared_prefix;
 
 #[test]

@@ -178,6 +178,27 @@ pub trait InferenceOps {
     fn capabilities(&self) -> BackendCapabilities;
     fn resource_report(&self) -> ResourceReport;
 
+    /// Current free bytes on a separately managed device, after driver allocations.
+    /// Return `None` only when no independent device budget applies. A failed
+    /// driver query must propagate its error rather than disabling admission.
+    fn driver_free_bytes(&self) -> Result<Option<u64>> {
+        Ok(None)
+    }
+
+    /// On a physical headroom shortage, drop only idle device scratch.
+    /// Never reclaim pending work or live allocations. A `true` result means
+    /// the caller should query driver free space again, not assume any gain.
+    fn release_idle_device_scratch(&self) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Live charges for a new reservation. Exclude idle storage only if the
+    /// allocator reclaims it as needed before enforcing its aggregate limit.
+    /// This does not make that storage physically free for `driver_free_bytes`.
+    fn admission_report(&self) -> Result<ResourceReport> {
+        Ok(self.resource_report())
+    }
+
     /// Highest total backend-accounted storage since construction, including
     /// completion results and physical pools. Driver memory isn't included.
     fn peak_accounted_bytes(&self) -> Result<u64> {

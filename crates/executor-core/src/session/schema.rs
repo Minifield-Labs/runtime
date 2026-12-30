@@ -117,14 +117,98 @@ impl BundlePlan {
                 "bundle metadata exceeds loader limits",
             ));
         }
+        Self::from_inventory(&config_object(config)?, parsed, format, overrides, limits)
+    }
+
+    // The placed path admits only a causal vocabulary root. Don't silently
+    // discard declarations for components that aren't bound to either stage.
+    pub(super) fn placed_safetensors(
+        config: &[u8],
+        parsed: &ParsedAsset,
+        format: WeightFormat,
+        overrides: HashMap<String, WeightFormat>,
+        limits: LoaderLimits,
+    ) -> Result<Self> {
+        const ROOT_FIELDS: &[&str] = &[
+            "architecture",
+            "architectures",
+            "model_type",
+            "dtype",
+            "use_cache",
+            "vocab_size",
+            "tie_embedding",
+            "tie_word_embeddings",
+            "bos_token_id",
+            "eos_token_id",
+            "hidden_size",
+            "intermediate_size",
+            "num_hidden_layers",
+            "layer_types",
+            "max_position_embeddings",
+            "norm_eps",
+            "block_norm_eps",
+            "norm_style",
+            "use_sandwich_norm",
+            "block_use_swiglu",
+            "block_dim",
+            "block_ff_dim",
+            "block_auto_adjust_ff_dim",
+            "block_ffn_dim_multiplier",
+            "block_multiple_of",
+            "conv_bias",
+            "conv_dim",
+            "conv_width",
+            "conv_L_cache",
+            "gated_delta",
+            "feed_forward",
+            "attention_output",
+            "attention_gate",
+            "use_attn_gate",
+            "num_attention_heads",
+            "num_heads",
+            "num_key_value_heads",
+            "head_dim",
+            "qk_norm",
+            "sliding_window",
+            "rope_theta",
+            "rope_dim",
+            "rope_parameters",
+            "rope_type",
+            "rope_scaling",
+            "full_attn_theta",
+            "full_attn_rotary_dim",
+            "sliding_attn_theta",
+            "sliding_attn_rotary_dim",
+            "sliding_rope_theta",
+            "sliding_rope_dim",
+        ];
         let object = config_object(config)?;
+        if object
+            .keys()
+            .any(|key| !ROOT_FIELDS.contains(&key.as_str()))
+            || cache_mode(&object)? == Some(false)
+        {
+            return Err(ExecutorError::Unsupported(
+                "placed loading requires a causal sequence without additional components",
+            ));
+        }
+        Self::from_inventory(&object, parsed, format, overrides, limits)
+    }
+
+    fn from_inventory(
+        object: &Object,
+        parsed: &ParsedAsset,
+        format: WeightFormat,
+        overrides: HashMap<String, WeightFormat>,
+        limits: LoaderLimits,
+    ) -> Result<Self> {
         let mut inventory = HashMap::with_capacity(parsed.tensors.len());
         for tensor in &parsed.tensors {
             if inventory.insert(tensor.name.as_str(), tensor).is_some() {
                 return Err(ExecutorError::DuplicateName);
             }
         }
-        Planner::new(Source::Safe(inventory), format, overrides, limits).build(&object)
+        Planner::new(Source::Safe(inventory), format, overrides, limits).build(object)
     }
 
     fn plans(&self) -> impl Iterator<Item = &WeightPlan> {

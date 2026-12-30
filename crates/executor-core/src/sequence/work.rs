@@ -216,8 +216,11 @@ impl InferenceWork {
             };
             flops = flops.saturating_add(mixing).saturating_add(ffn);
         }
-        self.forward_passes = self.forward_passes.saturating_add(1);
-        self.token_positions_processed = self.token_positions_processed.saturating_add(rows);
+        // A continuation adds its local layer and head work to the same pass.
+        if weights.stage_start() == 0 {
+            self.forward_passes = self.forward_passes.saturating_add(1);
+            self.token_positions_processed = self.token_positions_processed.saturating_add(rows);
+        }
         self.estimated_flops = self.estimated_flops.saturating_add(flops);
     }
 }

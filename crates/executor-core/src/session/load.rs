@@ -20,8 +20,11 @@ use minifield_engine_api::{
 use sha2::{Digest, Sha256};
 use std::{cell::RefCell, rc::Rc};
 
+mod placed;
 #[cfg(test)]
 mod tests;
+
+pub use placed::{PlacedLoadTask, PlacedSource};
 
 impl BundleInventory {
     fn collect(bundle: &BundlePlan, merged: &WeightPlan) -> Result<Self> {

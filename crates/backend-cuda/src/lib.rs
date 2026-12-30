@@ -1166,6 +1166,34 @@ mod readback_tests {
 
     #[test]
     #[ignore = "requires real native CUDA device"]
+    fn stage_placement_reclaims_only_idle_device_scratch() -> Result<()> {
+        use super::graph::Fault;
+
+        let limits = ResourceLimits {
+            max_allocation_bytes: 4096,
+            max_total_bytes: 16384,
+            max_pending_operations: 1,
+        };
+        let mut backend = CudaBackend::new(1, limits)?;
+        let shape = Shape::new(&[4])?;
+        let source = backend.upload_f32(shape, &[2.0; 4])?;
+        drop(backend.allocate_f32(shape)?);
+        backend.device.graphs.fault.set(Fault::HoldEvent);
+        let mut reader = backend.read_f32_async(&source)?;
+        drop(source);
+        let held = backend.admission_report()?;
+        assert!(backend.resource_report().scratch_bytes > held.scratch_bytes);
+        assert!(backend.release_idle_device_scratch()?);
+        assert_eq!(backend.resource_report(), held);
+        assert!(!backend.release_idle_device_scratch()?);
+        backend.device.graphs.fault.set(Fault::None);
+        reap_all(&backend);
+        assert_eq!(reader.poll_step(), CompletionPoll::Ready(Ok(vec![2.0; 4])));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires real native CUDA device"]
     fn ranged_weight_requires_ordered_complete_immutable_storage() -> Result<()> {
         let limits = ResourceLimits {
             max_allocation_bytes: 4096,

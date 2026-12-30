@@ -368,12 +368,19 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
             Input::Tokens(ids) => self.gather(ids, extent)?,
             Input::Mixed(rows) => self.mixed(rows, extent)?,
         };
-        let normalized = self.normalize(
-            residual,
-            extent,
-            self.first_norm(0),
-            config.block_norm_epsilon,
-        )?;
+        let first = self.first_norm(0);
+        let epsilon = config.block_norm_epsilon;
+        let continuation = self.weights.stage_start() != 0;
+        let normalized = if continuation && config.norm_style == NormStyle::PreNorm {
+            // Match the unsplit reduction order: a standalone norm can group
+            // squares differently. Keep the original transferred residual.
+            let zero = self.scratch.zeroed(self.backend, extent)?;
+            let (sum, normalized) = self.add_normalize([residual, zero], extent, first, epsilon)?;
+            self.scratch.release(sum)?;
+            normalized
+        } else {
+            self.normalize(residual, extent, first, epsilon)?
+        };
         Ok(LayerCursor {
             next_layer: 0,
             residual,
@@ -382,7 +389,8 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
     }
 
     /// Carry both residual and already-normalized input across slice boundaries.
-    /// Only score-only or cache-only causal passes may shrink the final FFN.
+    /// A stage cut returns all raw residual rows. Only the terminal stage may
+    /// shrink the final FFN and apply the output normalization.
     pub(super) fn advance(
         &mut self,
         cursor: &mut Option<LayerCursor>,
@@ -450,8 +458,19 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
             }
             current.next_layer += 1;
             let last = current.next_layer == config.layers.len();
-            let rows = if last && !all_rows { 1 } else { self.rows };
+            let cut = last && !self.weights.is_terminal();
+            let rows = if last && !cut && !all_rows {
+                1
+            } else {
+                self.rows
+            };
             let (residual, down) = self.ffn_branch(index, residual, operand, rows, block.ffn)?;
+            let post = layer_role(index, Role::PostFfnNorm);
+            if cut {
+                return self
+                    .stage_residual([residual, down], extent, post)
+                    .map(Some);
+            }
             let (next, epsilon) = if last {
                 (ModelWeightRole::EmbeddingNorm, config.norm_epsilon)
             } else {
@@ -460,21 +479,12 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
                     config.block_norm_epsilon,
                 )
             };
+            let output = shape(rows, hidden)?;
             (current.residual, current.normalized) = match self.weights.branches {
-                Branches::Expanded { ffn_scale, .. } => self.scaled_residual_norm(
-                    [residual, down],
-                    shape(rows, hidden)?,
-                    ffn_scale,
-                    next,
-                    epsilon,
-                )?,
-                _ => self.residual_norm(
-                    [residual, down],
-                    shape(rows, hidden)?,
-                    layer_role(index, Role::PostFfnNorm),
-                    next,
-                    epsilon,
-                )?,
+                Branches::Expanded { ffn_scale, .. } => {
+                    self.scaled_residual_norm([residual, down], output, ffn_scale, next, epsilon)?
+                }
+                _ => self.residual_norm([residual, down], output, post, next, epsilon)?,
             };
         }
         if current.next_layer < config.layers.len() {
@@ -483,6 +493,24 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
         }
         self.scratch.release(current.residual)?;
         Ok(Some(current.normalized))
+    }
+
+    // The next stage owns its input norm. Only the raw residual crosses devices.
+    fn stage_residual(
+        &mut self,
+        [residual, down]: [usize; 2],
+        extent: Shape,
+        post: ModelWeightRole,
+    ) -> Result<usize> {
+        let sum = match self.weights.config().norm_style {
+            NormStyle::PreNorm => compute(self.backend, self.scratch, extent, |b, out, s| {
+                b.add(out, s.buffer(residual)?, s.buffer(down)?)
+            })?,
+            NormStyle::SandwichNorm => self.post_norm_add([residual, down], extent, post)?,
+        };
+        self.scratch.release(residual)?;
+        self.scratch.release(down)?;
+        Ok(sum)
     }
 
     fn mix(&mut self, index: usize, operand: usize, mixer: Mixer) -> Result<usize> {
@@ -524,6 +552,56 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
         Ok((residual, down))
     }
 
+    fn post_norm_add(
+        &mut self,
+        [residual, branch]: [usize; 2],
+        extent: Shape,
+        post: ModelWeightRole,
+    ) -> Result<usize> {
+        let weight = self.weights.buffer_for(post)?;
+        let epsilon = self.weights.config().block_norm_epsilon;
+        compute(self.backend, self.scratch, extent, |b, out, s| {
+            dispatch!(
+                self.verification,
+                b,
+                rms_norm_add,
+                out,
+                s.buffer(residual)?,
+                s.buffer(branch)?,
+                weight,
+                epsilon,
+            )
+        })
+    }
+
+    fn add_normalize(
+        &mut self,
+        [residual, branch]: [usize; 2],
+        extent: Shape,
+        next: ModelWeightRole,
+        epsilon: f32,
+    ) -> Result<(usize, usize)> {
+        let norm = self.weights.buffer_for(next)?;
+        compute_pair(
+            self.backend,
+            self.scratch,
+            [extent; 2],
+            |b, sum, normalized, s| {
+                dispatch!(
+                    self.verification,
+                    b,
+                    add_row_rms_norm,
+                    sum,
+                    normalized,
+                    s.buffer(residual)?,
+                    s.buffer(branch)?,
+                    norm,
+                    epsilon,
+                )
+            },
+        )
+    }
+
     fn residual_norm(
         &mut self,
         [residual, branch]: [usize; 2],
@@ -534,41 +612,9 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
     ) -> Result<(usize, usize)> {
         let config = self.weights.config();
         let outputs = match config.norm_style {
-            NormStyle::PreNorm => {
-                let norm = self.weights.buffer_for(next)?;
-                compute_pair(
-                    self.backend,
-                    self.scratch,
-                    [extent; 2],
-                    |b, sum, normalized, s| {
-                        dispatch!(
-                            self.verification,
-                            b,
-                            add_row_rms_norm,
-                            sum,
-                            normalized,
-                            s.buffer(residual)?,
-                            s.buffer(branch)?,
-                            norm,
-                            epsilon,
-                        )
-                    },
-                )?
-            }
+            NormStyle::PreNorm => self.add_normalize([residual, branch], extent, next, epsilon)?,
             NormStyle::SandwichNorm => {
-                let weight = self.weights.buffer_for(post)?;
-                let sum = compute(self.backend, self.scratch, extent, |b, out, s| {
-                    dispatch!(
-                        self.verification,
-                        b,
-                        rms_norm_add,
-                        out,
-                        s.buffer(residual)?,
-                        s.buffer(branch)?,
-                        weight,
-                        config.block_norm_epsilon,
-                    )
-                })?;
+                let sum = self.post_norm_add([residual, branch], extent, post)?;
                 (sum, self.normalize(sum, extent, next, epsilon)?)
             }
         };

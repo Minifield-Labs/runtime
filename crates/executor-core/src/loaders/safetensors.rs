@@ -19,7 +19,7 @@ use super::{
 use crate::WeightFormat;
 
 mod header;
-mod ranged;
+pub(crate) mod ranged;
 
 pub use header::parse_safetensors_header;
 pub use ranged::RangedWeightLoadTask;

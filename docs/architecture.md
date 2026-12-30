@@ -112,6 +112,22 @@ Rust callers with a checked `WeightPlan` can use `loaders::safetensors::RangedWe
 
 The window limits source payload bytes, not the asset, header or destination size. Budget separately for metadata, decoded F32 values and upload staging. The loader hashes the original bytes in file order and waits for each chunk before advancing. `RangedWeightOps` writes consecutive ranges into a private weight allocation. A failed digest or cancelled load publishes no weights. On CUDA, dropping a writer doesn't free a pending copy's destination or pinned source before completion is confirmed.
 
+### Paired causal execution
+
+`PlacedLoadTask` admits one SafeTensors inventory on two independent backend
+instances. The entry stage owns the token table, the continuation owns the
+independent score head, and each contiguous layer range keeps its own cache.
+A tied head can't cross the cut. The planner checks per-device allocations,
+peak demand and free-memory headroom separately. Both uploads and the
+whole-asset digest must succeed before a resident model becomes visible.
+
+A prefill or decode step transfers all live F32 residual rows at the cut,
+before the next layer's input normalization. Neither prefix publishes until
+both stages finish and pass their numerical checks. Cancellation leaves the
+previous pair intact. Fork and restore carry both histories together.
+Paired sessions use eager execution and F32 KV, without explicit local views,
+cross-session prefix lookup or independent decode batching.
+
 ### GGUF v3 bindings
 
 GGUF resolves complete, scoped metadata suffixes independently of the namespace spelling. Conflicting matches reject. Root lookup excludes nested `audio.`, `predictor.` and `codec.` keys. Dimensions must agree with the contiguous block inventory and reversed GGML tensor dimensions. Missing dimensions must be unambiguous; the loader never fills gaps from a named preset.

@@ -26,6 +26,7 @@ use crate::{
 pub use crate::loaders::safetensors::{detect_weight_format, parse_tensor_quantization};
 
 mod branches;
+mod stages;
 pub(crate) use branches::Branches;
 
 const CONFIG_NAME: &str = "sequence";
@@ -239,6 +240,8 @@ struct PlannedRole {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelWeightPlan {
     pub(crate) branches: Branches,
+    stage_start: usize,
+    global_layers: usize,
     config: SequenceModelConfig,
     format: WeightFormat,
     plan: WeightPlan,
@@ -534,6 +537,8 @@ impl ModelWeightPlan {
         }
         Ok(Self {
             branches,
+            stage_start: 0,
+            global_layers: config.layers.len(),
             config,
             format,
             plan: WeightPlan {
@@ -682,6 +687,8 @@ impl ModelWeightPlan {
         }
         Ok(ModelTypedWeights {
             branches: self.branches,
+            stage_start: self.stage_start,
+            global_layers: self.global_layers,
             config: self.config.clone(),
             format: self.format,
             has_packed: self.has_packed(),
@@ -1127,6 +1134,8 @@ struct BoundRole {
 #[derive(Debug)]
 pub struct ModelTypedWeights<Buffer> {
     pub(crate) branches: Branches,
+    stage_start: usize,
+    global_layers: usize,
     config: SequenceModelConfig,
     format: WeightFormat,
     has_packed: bool,
@@ -1268,7 +1277,7 @@ impl<Buffer> ModelTypedWeights<Buffer> {
         )))
     }
 
-    pub fn resolve(&self, role: ModelWeightRole) -> Result<ResolvedWeight<'_, Buffer>> {
+    fn canonical_role(&self, role: ModelWeightRole) -> Result<&BoundRole> {
         let binding = self
             .roles
             .get(&role)
@@ -1283,6 +1292,16 @@ impl<Buffer> ModelTypedWeights<Buffer> {
                 "prepared INT8 bytes are not canonical packed operands",
             ));
         }
+        Ok(binding)
+    }
+
+    pub(super) fn operand_format(&self, role: ModelWeightRole) -> Result<WeightFormat> {
+        Ok(self.canonical_role(role)?.format)
+    }
+
+    pub fn resolve(&self, role: ModelWeightRole) -> Result<ResolvedWeight<'_, Buffer>> {
+        let binding = self.canonical_role(role)?;
+        let tensors = self.inner.tensors();
         let first = tensors[binding.first].buffer();
         Ok(match binding.scales {
             None => ResolvedWeight::Dense(first),

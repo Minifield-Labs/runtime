@@ -797,6 +797,16 @@ pub trait InferenceOps {
         Err(ExecutorError::Unsupported("scaled addition is unsupported"))
     }
 
+    /// Upper bound in F32 elements for temporary storage in one [`Self::cross_gqa`]
+    /// call, excluding its operands. Supply positive query and memory row bounds
+    /// and a windowless spec. The default reserves the full score matrix.
+    /// Backends with other storage requirements should override this estimate.
+    fn cross_gqa_workspace(&self, rows: u64, memory: u64, spec: GqaSpec) -> Result<u64> {
+        rows.checked_mul(u64::from(spec.query_heads().heads()))
+            .and_then(|queries| queries.checked_mul(memory))
+            .ok_or(ExecutorError::Overflow("cross attention workspace"))
+    }
+
     /// Each query attends to every row of immutable, nonempty K/V memory.
     /// Query and memory lengths are independent. No rotary or window is applied.
     fn cross_gqa(

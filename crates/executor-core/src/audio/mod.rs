@@ -19,6 +19,7 @@ use minifield_engine_api::{
 };
 use projector::MlpProjector;
 use std::rc::Rc;
+pub(crate) use temporal::TILE_ROWS;
 use temporal::{Block, TemporalStem};
 
 const STRIDE: usize = 8;
@@ -56,6 +57,23 @@ impl<B: EncoderOps> AudioEncoder<B> {
         sequence: Option<SequenceExecutor<B>>,
         weights: Rc<MediaWeights<B>>,
     ) -> Result<Self> {
+        Self::bind(config, sequence, weights, false)
+    }
+
+    pub(crate) fn new_placed(
+        config: AudioConfig,
+        sequence: Option<SequenceExecutor<B>>,
+        weights: Rc<MediaWeights<B>>,
+    ) -> Result<Self> {
+        Self::bind(config, sequence, weights, true)
+    }
+
+    fn bind(
+        config: AudioConfig,
+        sequence: Option<SequenceExecutor<B>>,
+        weights: Rc<MediaWeights<B>>,
+        placed: bool,
+    ) -> Result<Self> {
         weights.validate_live()?;
         if let Some(plan) = config.sequence
             && sequence.as_ref().map(SequenceExecutor::config) != Some(plan.config())
@@ -71,7 +89,7 @@ impl<B: EncoderOps> AudioEncoder<B> {
             .transpose()?;
         let temporal = config
             .streamed
-            .map(|s| TemporalStem::new(&weights, config.mel_bins, s).map(Rc::new))
+            .map(|s| TemporalStem::new(&weights, config.mel_bins, s, placed).map(Rc::new))
             .transpose()?;
         Ok(Self {
             weights,

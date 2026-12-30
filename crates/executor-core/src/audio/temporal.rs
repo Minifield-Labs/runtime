@@ -13,7 +13,7 @@ use minifield_engine_api::{
 };
 use std::rc::Rc;
 
-const TILE_ROWS: u64 = 64;
+pub(crate) const TILE_ROWS: u64 = 64;
 const POSITIONS: &str = "audio.position.weight";
 
 struct Stage {
@@ -21,6 +21,7 @@ struct Stage {
     columns: u64,
     output: u64,
     tile_rows: u64,
+    max_rows: u64,
     weight: String,
     bias: String,
 }
@@ -38,6 +39,7 @@ impl TemporalStem {
         weights: &MediaWeights<B>,
         input_bins: u32,
         config: StreamedConfig,
+        placed: bool,
     ) -> Result<Self> {
         let caps = weights.capabilities()?;
         let max_elements = caps
@@ -72,12 +74,18 @@ impl TemporalStem {
                 columns,
                 output,
                 tile_rows,
+                max_rows: max_elements / output,
                 weight,
                 bias,
             });
             hidden = output;
         }
         let positions = u64::from(config.max_positions);
+        // Paired admission sizes every stage before cropping. A large trim
+        // can't be used to exceed the admitted input and tile storage.
+        if placed && let Some(last) = stages.last_mut() {
+            last.max_rows = last.max_rows.min(positions);
+        }
         if weights.matrix_shape(POSITIONS)? != [positions, hidden] {
             return Err(ExecutorError::InvalidShape("audio position table shape"));
         }
@@ -96,7 +104,7 @@ impl TemporalStem {
         }
         for stage in &self.stages {
             rows = stage.spec.output_rows(rows)?;
-            if rows > self.max_elements / stage.output {
+            if rows > stage.max_rows {
                 return Err(ExecutorError::ResourceLimit("temporal activation extent"));
             }
         }

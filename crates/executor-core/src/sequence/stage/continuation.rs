@@ -1,7 +1,10 @@
 //! One causal transaction over two independent local submissions. Only a
 //! confirmed, contiguous residual and its logical coordinates cross the cut.
 
-use super::{StageWeights, placement::StagePlan};
+use super::{
+    StageWeights,
+    placement::{Admission, StagePlan},
+};
 use crate::sequence::{
     ForwardTask, InferenceWork, SequenceModelConfig, SequenceOutput, SequencePrefix,
     executor::SessionInfo,
@@ -103,7 +106,7 @@ impl<B: InferenceOps> PairedSequence<B> {
                 || geometry != config_hash
                 || asset != asset_hash
                 || limit != plan.max_context_tokens
-                || bytes != plan.stages[i].weight_bytes
+                || bytes != plan.stages[i].root_weight_bytes
             {
                 return Err(MISMATCH);
             }
@@ -116,7 +119,7 @@ impl<B: InferenceOps> PairedSequence<B> {
         let max_rows = usize::try_from(plan.max_step_rows)
             .map_err(|_| ExecutorError::Overflow("step rows exceed usize"))?;
         let backends = stages.each_ref().map(StageWeights::backend_handle);
-        plan.admit(&backends)?;
+        plan.admit(&backends, Admission::Prepare)?;
         Ok(Self {
             stages: Rc::new(stages),
             placement: Rc::new(Placement {
@@ -183,17 +186,27 @@ impl<B: InferenceOps> PairedSequence<B> {
             .and(self.stages[1].validate_live())
     }
 
-    fn reserve(&self) -> Result<Option<StagePermit>> {
+    pub(crate) fn backends(&self) -> &[Rc<RefCell<B>>; 2] {
+        &self.placement.backends
+    }
+
+    // The endpoint holds one permit across all submissions. On the continuation
+    // reserve cumulative new pages beyond the private tails in the step bound.
+    pub(crate) fn reserve_endpoint(&self, private_growth: u64) -> Result<Option<StagePermit>> {
+        self.reserve_for(Admission::Operation { private_growth })
+    }
+
+    fn reserve_for(&self, admission: Admission) -> Result<Option<StagePermit>> {
         self.validate()?;
         let permit = StagePermit::acquire(self.stages[0].lease(), self.stages[1].lease());
         if permit.is_some() {
-            self.plan().admit(&self.placement.backends)?;
+            self.plan().admit(self.backends(), admission)?;
         }
         Ok(permit)
     }
 
     pub(crate) fn admit(&self) -> Result<()> {
-        self.reserve()?
+        self.reserve_endpoint(0)?
             .ok_or(ExecutorError::ResourceLimit("sequence placement is busy"))?;
         Ok(())
     }
@@ -329,7 +342,11 @@ impl<B: InferenceOps> Quantum<B> {
         if self.permit.is_some() {
             pair.validate()?;
         } else {
-            self.permit = pair.reserve()?;
+            let capture_bytes = self.selection.as_ref().map_or(0, |indices| {
+                // At most max_step_rows (u16), each row has u32 width.
+                indices.len() as u64 * u64::from(pair.placement.config.hidden_size) * 4
+            });
+            self.permit = pair.reserve_for(Admission::Root { capture_bytes })?;
             self.waiting = self.permit.is_none();
             if self.waiting {
                 return Ok(None);

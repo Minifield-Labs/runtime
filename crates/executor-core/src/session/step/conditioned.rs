@@ -2,12 +2,12 @@
 //! separate operation consumes the queue without changing the root cursor.
 
 use super::{
-    CAPACITY, GenerateParams, Graph, Input, Job, PARAMETERS, RootForward, RootPrefix,
-    SequenceOutput, SessionStep, Source, State, UNAVAILABLE, checked_end, generated, poll_once,
-    samples, take,
+    CAPACITY, Endpoint, GenerateParams, Graph, Input, Job, PARAMETERS, RootForward, RootPrefix,
+    SequenceOutput, SessionStep, Source, State, UNAVAILABLE, checked_end, generated, samples, take,
 };
 use crate::{
     codec::synthesis::{Mark, SynthesisTask},
+    sequence::executor::PAGE_ROWS,
     session::{Sampling, state::Marks},
 };
 use minifield_engine_api::{EncoderOps, ExecutorError, Result};
@@ -134,6 +134,34 @@ impl<B: EncoderOps> Selection<B> {
     }
 }
 
+// The fixed append allowance covers the active tail and its displaced copy.
+// Every earlier page touched by this unit can remain private until publication.
+fn private_growth(
+    position: u64,
+    selected: u64,
+    max_steps: u32,
+    finish: bool,
+    depth: u64,
+    kv: u64,
+) -> Result<u64> {
+    const OVERFLOW: ExecutorError = ExecutorError::Overflow("synthesis private cache growth");
+    if max_steps == 0 {
+        return Ok(0);
+    }
+    // One start row replaces the final draw, which is never fed back.
+    let span = (position % PAGE_ROWS)
+        .checked_add(selected)
+        .and_then(|n| n.checked_add(u64::from(max_steps) + u64::from(finish)))
+        .ok_or(OVERFLOW)?;
+    let pages = span.div_ceil(PAGE_ROWS) - 1;
+    pages
+        .checked_mul(PAGE_ROWS)
+        .and_then(|rows| rows.checked_mul(depth))
+        .and_then(|rows| rows.checked_mul(kv))
+        .and_then(|elements| elements.checked_mul(2 * size_of::<f32>() as u64))
+        .ok_or(OVERFLOW)
+}
+
 pub(super) fn admit<B: EncoderOps>(
     graph: &Graph<B>,
     state: &State<B>,
@@ -162,19 +190,44 @@ pub(super) fn admit<B: EncoderOps>(
         seed,
         request.finish,
     )?;
-    Ok(Job::Conditioned(Box::new(task)))
+    let growth = if graph.paired().is_some() {
+        let config = synthesis.sequence().config();
+        private_growth(
+            state.turn.as_ref().map_or(0, |turn| turn.position()),
+            state.marks.as_ref().map_or(0, |marks| marks.rows),
+            max_steps,
+            request.finish,
+            config.layers.len() as u64,
+            u64::from(config.head_dim) * u64::from(config.key_value_heads),
+        )?
+    } else {
+        0
+    };
+    Ok(Job::Conditioned(Box::new(Endpoint::new(task, growth))))
 }
 
 pub(super) fn step<B: EncoderOps>(
     graph: &Graph<B>,
     state: &mut State<B>,
-    task: &mut SynthesisTask<B>,
+    task: &mut Endpoint<SynthesisTask<B>>,
 ) -> Result<Option<SessionStep>> {
-    let Some((turn, pcm)) = poll_once(task)? else {
+    let Some((turn, pcm)) = task.poll(graph)? else {
         return Ok(None);
     };
     let rate = graph.capabilities().sample_rate.ok_or(UNAVAILABLE)?;
     state.marks = None;
     state.turn = turn;
     Ok(Some(generated(samples(pcm, rate), true)))
+}
+
+#[test]
+fn paired_synthesis_reserves_private_pages_across_a_unit() -> Result<()> {
+    let growth =
+        |start, selected, steps, finish| private_growth(start, selected, steps, finish, 3, 8);
+    let page = PAGE_ROWS * 3 * 2 * 8 * 4;
+    assert_eq!(growth(0, PAGE_ROWS - 2, 2, false)?, 0);
+    assert_eq!(growth(0, PAGE_ROWS - 2, 2, true)?, page);
+    assert_eq!(growth(PAGE_ROWS - 1, PAGE_ROWS * 2, 2, false)?, 3 * page);
+    assert_eq!(growth(PAGE_ROWS - 1, 0, 0, true)?, 0);
+    Ok(())
 }

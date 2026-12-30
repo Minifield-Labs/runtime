@@ -14,6 +14,7 @@ use crate::{
         pipeline::{AudioGenerationPipeline, Frame},
         synthesis::SynthesisTask,
     },
+    sequence::stage::continuation::StagePermit,
 };
 use minifield_engine_api::{
     CompletionPoll, EncoderOps, ExecutorError, InferenceCompletion, Result,
@@ -99,6 +100,39 @@ fn poll_once<C: InferenceCompletion>(task: &mut C) -> Result<Option<C::Output>> 
     }
 }
 
+// An endpoint can span many submissions, including polls with empty queues.
+// Drop its task before releasing the pair, so abandoned work retires first.
+struct Endpoint<T> {
+    task: T,
+    private_growth: u64,
+    permit: Option<StagePermit>,
+    waiting: bool,
+}
+
+impl<T: InferenceCompletion> Endpoint<T> {
+    fn new(task: T, private_growth: u64) -> Self {
+        Self {
+            task,
+            private_growth,
+            permit: None,
+            waiting: false,
+        }
+    }
+
+    fn poll<B: EncoderOps>(&mut self, graph: &Graph<B>) -> Result<Option<T::Output>> {
+        if self.permit.is_none()
+            && let Some(pair) = graph.paired()
+        {
+            self.permit = pair.reserve_endpoint(self.private_growth)?;
+            self.waiting = self.permit.is_none();
+            if self.waiting {
+                return Ok(None);
+            }
+        }
+        poll_once(&mut self.task)
+    }
+}
+
 enum Source<B: EncoderOps> {
     Tokens(IntoIter<u32>),
     Marked(Box<Selection<B>>),
@@ -117,7 +151,7 @@ enum Source<B: EncoderOps> {
         frames: Vec<Vec<f32>>,
         skip: usize,
     },
-    Encoding(Box<AudioTask<B>>),
+    Encoding(Box<Endpoint<AudioTask<B>>>),
 }
 
 struct Prefill<B: EncoderOps> {
@@ -256,14 +290,12 @@ impl<B: EncoderOps> Prefill<B> {
             Source::Mel { frames, skip } => {
                 let encoder = graph.audio.as_ref().ok_or(UNAVAILABLE)?;
                 let previous = self.mel.as_ref().and_then(|m| m.audio_edge.as_ref());
-                self.source = Source::Encoding(Box::new(encoder.begin(
-                    previous,
-                    std::mem::take(frames),
-                    *skip,
-                )?));
+                let task = encoder.begin(previous, std::mem::take(frames), *skip)?;
+                self.source = Source::Encoding(Box::new(Endpoint::new(task, 0)));
             }
             Source::Encoding(task) => {
-                if let Some(output) = poll_once(task.as_mut())? {
+                if let Some(output) = task.poll(graph)? {
+                    // Replacing the source releases the pair before the first root quantum.
                     self.projected(output)?;
                 }
             }
@@ -407,8 +439,8 @@ impl<B: EncoderOps> Prefill<B> {
     fn cancel(&mut self) -> Result<()> {
         if let Some(task) = &mut self.task {
             task.cancel()
-        } else if let Source::Encoding(task) = &mut self.source {
-            task.cancel()
+        } else if let Source::Encoding(endpoint) = &mut self.source {
+            endpoint.task.cancel()
         } else {
             Ok(())
         }
@@ -879,7 +911,7 @@ enum Job<B: EncoderOps> {
     Pointer(Box<PointerTask<B>>),
     Codes(Vec<Vec<u32>>),
     Generate(Generate<B>),
-    Conditioned(Box<SynthesisTask<B>>),
+    Conditioned(Box<Endpoint<SynthesisTask<B>>>),
 }
 
 pub(super) struct Operation<B: EncoderOps>(Job<B>);
@@ -890,7 +922,7 @@ impl<B: EncoderOps> Operation<B> {
             Job::Root(task) => task.cancel(),
             Job::Pointer(task) => task.cancel(),
             Job::Generate(task) => task.cancel(),
-            Job::Conditioned(task) => task.cancel(),
+            Job::Conditioned(endpoint) => endpoint.task.cancel(),
             Job::Codes(_) | Job::Hit { .. } => Ok(()),
         }
     }
@@ -1058,7 +1090,7 @@ impl<B: EncoderOps> Session<B> {
                 let end = checked_end(position, rows, max)?;
                 let task = encoder.begin_block(source, frames, trim_left, trim_right, start)?;
                 Job::Root(Box::new(Prefill::new(
-                    Source::Encoding(Box::new(task)),
+                    Source::Encoding(Box::new(Endpoint::new(task, 0))),
                     self.state.prefix.clone(),
                     end,
                 )))
@@ -1110,7 +1142,11 @@ impl<B: EncoderOps> Session<B> {
     #[must_use]
     pub fn waiting_for_stage(&self) -> bool {
         let task = match &self.pending {
-            Some(Operation(Job::Root(prefill))) => prefill.task.as_ref(),
+            Some(Operation(Job::Conditioned(endpoint))) => return endpoint.waiting,
+            Some(Operation(Job::Root(prefill))) => match &prefill.source {
+                Source::Encoding(endpoint) => return endpoint.waiting,
+                _ => prefill.task.as_ref(),
+            },
             Some(Operation(Job::Generate(Generate {
                 child: Child::Token(slot),
                 ..

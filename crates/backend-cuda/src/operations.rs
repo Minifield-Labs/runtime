@@ -2134,6 +2134,19 @@ impl InferenceOps for CudaBackend {
         )
     }
 
+    fn cross_gqa_workspace(&self, rows: u64, memory: u64, spec: GqaSpec) -> Result<u64> {
+        if Self::flash_attention_admitted(spec).is_some() {
+            if rows > u64::from(u16::MAX) {
+                return Err(ExecutorError::ResourceLimit("cross attention grid"));
+            }
+            return Ok(0);
+        }
+        let queries = product(rows, u64::from(spec.query_heads().heads()))?;
+        let scores = product(queries, memory)?;
+        p(scores)?;
+        Ok(scores)
+    }
+
     fn cross_gqa(
         &self,
         output: &mut CudaBuffer,

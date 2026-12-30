@@ -4,7 +4,9 @@ use super::{
     BundleInventory, BundleOptions, ModelCapabilities, PrefixSharing, Session, SessionLimits,
     StagePlan,
     media::MediaWeights,
-    schema::{BundlePlan, RootPlan, synthesis::SynthesisPlan},
+    schema::{
+        AudioConfig, BundlePlan, MediaPlan, RootPlan, placed::PlacedEnds, synthesis::SynthesisPlan,
+    },
     shared_prefix::Domains,
 };
 use crate::{
@@ -129,7 +131,8 @@ pub(crate) struct Graph<B: EncoderOps> {
     pub(crate) predictor: Option<MaskedCodePredictor<B>>,
     pub(super) decoder: Option<FsqWaveformDecoder<B>>,
     pub(super) synthesis: Option<Rc<Synthesis<B>>>,
-    media: Option<Rc<MediaWeights<B>>>,
+    // One set per participating backend, shared by all components on that lane.
+    media: [Option<Rc<MediaWeights<B>>>; 2],
     shared_decoder: bool,
     capabilities: Rc<ModelCapabilities>,
 }
@@ -143,7 +146,7 @@ impl<B: EncoderOps> Graph<B> {
             predictor: None,
             decoder: None,
             synthesis: None,
-            media: None,
+            media: [None, None],
             shared_decoder: false,
         }
     }
@@ -245,7 +248,7 @@ impl<B: EncoderOps> Graph<B> {
         for executor in self.sequences() {
             executor.validate_live()?;
         }
-        if let Some(weights) = &self.media {
+        for weights in self.media.iter().flatten() {
             weights.validate_live()?;
         }
         Ok(())
@@ -256,7 +259,11 @@ impl<B: EncoderOps> Graph<B> {
             Root::Sequence(_) => 0, // Counted in sequences() below.
             Root::Pointer(_) | Root::Paired(_) => self.primary.info().5,
         };
-        let media = self.media.as_ref().map_or(0, |w| w.owned_uploaded_bytes());
+        let media = self
+            .media
+            .iter()
+            .flatten()
+            .map(|w| w.owned_uploaded_bytes());
         let predictor_scale = self
             .predictor
             .as_ref()
@@ -264,7 +271,8 @@ impl<B: EncoderOps> Graph<B> {
         let base = self.synthesis.as_ref().map_or(Ok(0), |s| s.base_bytes())?;
         self.sequences()
             .map(|executor| executor.session_info().5)
-            .chain([media, predictor_scale, base])
+            .chain(media)
+            .chain([predictor_scale, base])
             .try_fold(primary, |sum, bytes| {
                 sum.checked_add(bytes)
                     .ok_or(ExecutorError::Overflow("resident weight bytes"))
@@ -316,6 +324,15 @@ fn sequence<B: EncoderOps>(
     SequenceExecutor::shared_with_kv(backend, plan.bind(part)?, limits, options, kv)
 }
 
+fn bind_media<B: EncoderOps>(
+    plan: MediaPlan,
+    weights: &mut TypedWeights<B::Buffer>,
+    backend: &Rc<RefCell<B>>,
+) -> Result<Rc<MediaWeights<B>>> {
+    let part = weights.take_plan(plan.generic_plan())?;
+    MediaWeights::bind(plan, part, Rc::clone(backend)).map(Rc::new)
+}
+
 impl<B: EncoderOps> Graph<B> {
     fn bind(
         backend: Rc<RefCell<B>>,
@@ -343,8 +360,17 @@ impl<B: EncoderOps> Graph<B> {
         let mut graph = Self::new(primary);
         if audio.is_some() || predictor.is_some() || codec.is_some() || synthesis.is_some() {
             let lane = graph.primary.backend()?;
-            let part = weights.take_plan(media.generic_plan())?;
-            let operands = Rc::new(MediaWeights::bind(media, part, Rc::clone(&lane))?);
+            let operands = bind_media(media, &mut weights, &lane)?;
+            if let Some(config) = audio {
+                graph.bind_audio(
+                    config,
+                    &operands,
+                    Rc::clone(&lane),
+                    &mut weights,
+                    options.execution,
+                    kv,
+                )?;
+            }
             let capabilities = Rc::make_mut(&mut graph.capabilities);
             let max_tokens = capabilities.max_tokens;
             let mut nested = |plan: &ModelWeightPlan, limit, causal| {
@@ -361,27 +387,6 @@ impl<B: EncoderOps> Graph<B> {
                     },
                 )
             };
-            if let Some(mut config) = audio {
-                // Block positions count unpooled rows. Neither the root cursor
-                // ceiling nor its causal cache precision applies to this stack.
-                let (limit, use_root_kv) = match &config.streamed {
-                    Some(streamed) => (u64::from(streamed.max_positions), false),
-                    None => (max_tokens, config.causal),
-                };
-                let executor = config
-                    .sequence
-                    .take()
-                    .map(|plan| nested(&plan, limit, use_root_kv))
-                    .transpose()?;
-                let encoder = AudioEncoder::new(config, executor, Rc::clone(&operands))?;
-                let input = if encoder.is_streamed() {
-                    "mel_block"
-                } else {
-                    "mel"
-                };
-                capabilities.inputs.push(input);
-                graph.audio = Some(encoder);
-            }
             if let Some(config) = predictor {
                 // The predictor processes all books in one complete segment regardless
                 // of the caller's limit on how many causal frames can be generated.
@@ -419,12 +424,52 @@ impl<B: EncoderOps> Graph<B> {
             if let Some(plan) = synthesis {
                 graph.bind_synthesis(plan, &operands, lane, &mut weights, options.execution)?;
             }
-            graph.media = Some(operands);
+            graph.media[0] = Some(operands);
         }
         if !weights.tensors().is_empty() {
             return Err(ExecutorError::UnexpectedTensor);
         }
         Ok(graph)
+    }
+
+    fn bind_audio(
+        &mut self,
+        mut config: AudioConfig,
+        operands: &Rc<MediaWeights<B>>,
+        backend: Rc<RefCell<B>>,
+        weights: &mut TypedWeights<B::Buffer>,
+        options: SequenceExecutionOptions,
+        kv: crate::KvOptions,
+    ) -> Result<()> {
+        // Block positions count unpooled rows. Neither the root cursor
+        // ceiling nor its causal cache precision applies to this stack.
+        let (limit, use_root_kv) = match &config.streamed {
+            Some(streamed) => (u64::from(streamed.max_positions), false),
+            None => (self.capabilities.max_tokens, config.causal),
+        };
+        let precision = if use_root_kv {
+            kv
+        } else {
+            crate::KvOptions::default()
+        };
+        let executor = config
+            .sequence
+            .take()
+            .map(|plan| sequence(backend, weights, &plan, limit, options, precision))
+            .transpose()?;
+        let encoder = if self.paired().is_some() {
+            AudioEncoder::new_placed(config, executor, Rc::clone(operands))?
+        } else {
+            AudioEncoder::new(config, executor, Rc::clone(operands))?
+        };
+        let input = if encoder.is_streamed() {
+            "mel_block"
+        } else {
+            "mel"
+        };
+        Rc::make_mut(&mut self.capabilities).inputs.push(input);
+        self.audio = Some(encoder);
+        Ok(())
     }
 
     fn bind_synthesis(
@@ -503,13 +548,53 @@ impl<B: EncoderOps> ResidentModel<B> {
     pub(super) fn bind_placed(
         sequence: PairedSequence<B>,
         inventory: BundleInventory,
-        tokenizer_hash: [u8; 32],
+        options: BundleOptions,
+        ends: PlacedEnds,
+        backends: &[Rc<RefCell<B>>; 2],
+        weights: [TypedWeights<B::Buffer>; 2],
     ) -> Result<Self> {
-        Self::publish(
-            Graph::new(Root::Paired(sequence)),
-            Some(inventory),
-            tokenizer_hash,
-        )
+        for (index, stage) in sequence.plan().stages.iter().enumerate() {
+            if !Rc::ptr_eq(&sequence.backends()[index], &backends[index]) {
+                return Err(ExecutorError::WrongBackend);
+            }
+            if stage.weight_bytes.checked_sub(stage.root_weight_bytes)
+                != Some(weights[index].owned_uploaded_bytes())
+            {
+                return Err(ExecutorError::InvalidLayout(
+                    "placed auxiliary weight bytes",
+                ));
+            }
+        }
+        let mut graph = Graph::new(Root::Paired(sequence));
+        let [mut entry, mut exit] = weights;
+        let [input, output] = ends.media;
+        if let Some(config) = ends.audio {
+            let operands = bind_media(input, &mut entry, &backends[0])?;
+            graph.bind_audio(
+                config,
+                &operands,
+                Rc::clone(&backends[0]),
+                &mut entry,
+                options.execution,
+                crate::KvOptions::default(),
+            )?;
+            graph.media[0] = Some(operands);
+        }
+        if let Some(plan) = ends.synthesis {
+            let operands = bind_media(output, &mut exit, &backends[1])?;
+            graph.bind_synthesis(
+                plan,
+                &operands,
+                Rc::clone(&backends[1]),
+                &mut exit,
+                options.execution,
+            )?;
+            graph.media[1] = Some(operands);
+        }
+        if !entry.tensors().is_empty() || !exit.tensors().is_empty() {
+            return Err(ExecutorError::UnexpectedTensor);
+        }
+        Self::publish(graph, Some(inventory), options.tokenizer_hash)
     }
 
     /// Admission report for both stages in execution order, including device
@@ -580,13 +665,15 @@ impl<B: EncoderOps> ResidentModel<B> {
     /// on every participating backend. Visit every resident on the lane, even if
     /// its last session closed while a submission was in flight.
     pub fn release_retired(&self) -> Result<()> {
-        if let Some(sequence) = self.graph.paired() {
-            sequence.release_retired()?;
-        }
+        let mut result = self
+            .graph
+            .paired()
+            .map_or(Ok(()), PairedSequence::release_retired);
+        // A stale lane must not prevent retirement on the other lane.
         for executor in self.graph.sequences() {
-            executor.release_retired()?;
+            result = result.and(executor.release_retired());
         }
-        Ok(())
+        result
     }
 
     /// Open an isolated cursor without consulting other sessions' prefills.

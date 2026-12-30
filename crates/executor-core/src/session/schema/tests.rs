@@ -191,7 +191,7 @@ fn streamed_encoder_rejects_conflicting_selectors_and_partial_loaders() {
             HashMap::new(),
             LIMITS,
         ),
-        Err(ExecutorError::Unsupported(_))
+        Err(ExecutorError::MissingRequiredTensor)
     ));
     let pointer = fixture.pointer().config.to_string();
     assert!(crate::parse_encoder_config(pointer.as_bytes()).is_err());
@@ -201,6 +201,76 @@ fn streamed_encoder_rejects_conflicting_selectors_and_partial_loaders() {
         root.gguf(false),
         Err(ExecutorError::Unsupported(_))
     ));
+}
+
+#[test]
+fn placed_inventory_routes_dense_streamed_input_with_a_mixed_root() -> Result<()> {
+    let mut fixture = fixtures::Fixture::text().streamed();
+    fixture.config["num_hidden_layers"] = json!(2);
+    fixture.config["layer_types"] = json!(["full_attention", "full_attention"]);
+    fixture.config["tie_word_embeddings"] = json!(false);
+    fixture.config["intermediate_size"] = json!(128);
+    fixture.tensors.insert(
+        "lm_head.weight".into(),
+        fixture.tensors["model.embed_tokens.weight"].clone(),
+    );
+    for (name, shape) in [("w1", [128, 4]), ("w2", [4, 128]), ("w3", [128, 4])] {
+        fixture.tensors.insert(
+            format!("model.layers.0.feed_forward.{name}.weight"),
+            (shape.to_vec(), vec![0.; shape.iter().product()]),
+        );
+    }
+    let second: Vec<_> = fixture
+        .tensors
+        .iter()
+        .filter_map(|(name, tensor)| {
+            let role = name.strip_prefix("model.layers.0.")?;
+            Some((format!("model.layers.1.{role}"), tensor.clone()))
+        })
+        .collect();
+    fixture.tensors.extend(second);
+    let packed = "model.layers.1.feed_forward.w2.weight";
+    let crate::session::BundleSource::Safetensors { config, weights } =
+        fixture.safe(&[(packed, "int8-v1")])
+    else {
+        unreachable!()
+    };
+    let limits = fixtures::options().loader;
+    let stored = crate::loaders::safetensors::inspect(config.len(), &weights, limits)?;
+    let admit = |overrides| {
+        BundlePlan::placed_safetensors(
+            &config,
+            &stored.header.parsed,
+            stored.format,
+            overrides,
+            limits,
+        )
+    };
+    for (name, format) in [
+        ("audio.projector.linear1.weight", WeightFormat::Int8V1),
+        ("audio.unclaimed.weight", WeightFormat::Dense),
+    ] {
+        let mut overrides = stored.quantization.clone();
+        overrides.insert(name.into(), format);
+        assert!(admit(overrides).is_err());
+    }
+    let (bundle, merged) = admit(stored.quantization)?;
+    let (root, ends) = bundle.split_placed()?;
+    let [entry, exit] = ends.routes(&root.stages(1)?)?;
+    let mut expected: HashSet<_> = merged.requirements.iter().map(|r| &r.tensor_name).collect();
+    for (lane, plan) in [entry, exit].iter().enumerate() {
+        for item in &plan.requirements {
+            assert!(expected.remove(&item.tensor_name));
+            if item.tensor_name.starts_with("audio.") {
+                assert_eq!(lane, 0);
+                assert_eq!(item.storage_dtype, StorageDType::F32);
+            } else if item.tensor_name.starts_with(packed) {
+                assert_eq!(lane, 1);
+            }
+        }
+    }
+    assert!(expected.is_empty());
+    Ok(())
 }
 
 // Express both physical layouts independently of the sequence and media planners.

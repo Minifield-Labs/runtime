@@ -3,7 +3,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use minifield_engine_api::{ExecutorError, MAX_TENSOR_REQUIREMENTS, Result, Shape};
+use minifield_engine_api::{
+    DType, ExecutorError, InferenceOps, MAX_TENSOR_REQUIREMENTS, OperationKind as Op, Result, Shape,
+};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -12,7 +14,7 @@ use crate::{
     SequenceModelConfig, StorageDType, WeightFormat, WeightLayout, WeightPlan, WeightRequirement,
     loaders::gguf::{Gguf, GgufOptions},
     sequence::{
-        config::{config_object, parse_append_object, parse_sequence_object},
+        config::{SYNTHESIS_COMPONENTS, config_object, parse_append_object, parse_sequence_object},
         encoder::{parse_encoder_object, parse_pointer_width},
         push, push_matmul,
         weights::Branches,
@@ -20,6 +22,8 @@ use crate::{
 };
 
 mod gguf;
+pub(super) mod placed;
+mod streamed_demand;
 pub(crate) mod synthesis;
 #[cfg(test)]
 mod tests;
@@ -61,6 +65,8 @@ pub(crate) struct StreamedConfig {
     pub(crate) temporal_stem: Vec<TemporalStage>,
     pub(crate) mean_pool: u32,
     pub(crate) max_positions: u32,
+    pub(crate) projector_hidden: u32,
+    pub(crate) projector_output: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -119,6 +125,29 @@ impl MediaPlan {
     }
 }
 
+impl AudioConfig {
+    pub(in crate::session) fn preflight_streamed(
+        &self,
+        device: &impl InferenceOps,
+    ) -> Result<&ModelWeightPlan> {
+        let streamed = self
+            .streamed
+            .as_ref()
+            .ok_or(ExecutorError::MissingRequiredTensor)?;
+        // Append kernels also cover dense projection, bias, GELU, add and copy.
+        let sequence = self
+            .sequence
+            .as_ref()
+            .ok_or(ExecutorError::MissingRequiredTensor)?;
+        sequence.validate_stage_kernels(device, u64::from(streamed.max_positions))?;
+        let caps = device.capabilities();
+        for op in [Op::TemporalWindows, Op::Relu, Op::MeanPoolRows] {
+            caps.validate(DType::F32, op, 2, 0, 0)?;
+        }
+        Ok(sequence)
+    }
+}
+
 impl BundlePlan {
     pub(crate) fn safetensors(
         config: &[u8],
@@ -135,18 +164,12 @@ impl BundlePlan {
                 "bundle metadata exceeds loader limits",
             ));
         }
-        Self::from_inventory(&config_object(config)?, parsed, format, overrides, limits)
+        let object = config_object(config)?;
+        Planner::safe(parsed, format, overrides, limits)?.build(&object)
     }
 
-    // The placed path admits only a causal vocabulary root. Don't silently
-    // discard declarations for components that aren't bound to either stage.
-    pub(super) fn placed_safetensors(
-        config: &[u8],
-        parsed: &ParsedAsset,
-        format: WeightFormat,
-        overrides: HashMap<String, WeightFormat>,
-        limits: LoaderLimits,
-    ) -> Result<Self> {
+    // Never discard declarations for components that aren't bound to either stage.
+    fn placed_config(config: &[u8]) -> Result<Object> {
         const ROOT_FIELDS: &[&str] = &[
             "architecture",
             "architectures",
@@ -199,34 +222,63 @@ impl BundlePlan {
             "sliding_attn_rotary_dim",
             "sliding_rope_theta",
             "sliding_rope_dim",
+            "streamed_encoder",
         ];
         let object = config_object(config)?;
-        if object
-            .keys()
-            .any(|key| !ROOT_FIELDS.contains(&key.as_str()))
-            || cache_mode(&object)? == Some(false)
+        if object.keys().any(|key| {
+            !ROOT_FIELDS.contains(&key.as_str()) && !SYNTHESIS_COMPONENTS.contains(&key.as_str())
+        }) || cache_mode(&object)? == Some(false)
+            || optional_object(&object, "rope_parameters")?.is_some_and(|fields| {
+                fields
+                    .keys()
+                    .any(|key| !matches!(key.as_str(), "rope_type" | "rope_theta"))
+            })
         {
             return Err(ExecutorError::Unsupported(
-                "placed loading requires a causal sequence without additional components",
+                "unsupported placed sequence declaration",
             ));
         }
-        Self::from_inventory(&object, parsed, format, overrides, limits)
+        Ok(object)
     }
 
-    fn from_inventory(
-        object: &Object,
+    pub(super) fn placed_safetensors(
+        config: &[u8],
         parsed: &ParsedAsset,
         format: WeightFormat,
         overrides: HashMap<String, WeightFormat>,
         limits: LoaderLimits,
-    ) -> Result<Self> {
-        let mut inventory = HashMap::with_capacity(parsed.tensors.len());
-        for tensor in &parsed.tensors {
-            if inventory.insert(tensor.name.as_str(), tensor).is_some() {
-                return Err(ExecutorError::DuplicateName);
+    ) -> Result<(Self, WeightPlan)> {
+        let object = Self::placed_config(config)?;
+        // Mixed encoding belongs to the root. The append stack and streamed
+        // projections remain dense even without a synthesis component.
+        let mut media_format = format;
+        if object.contains_key("streamed_encoder") {
+            if overrides
+                .iter()
+                .any(|(name, encoding)| name.starts_with("audio.") && encoding.is_packed())
+            {
+                return Err(ExecutorError::InvalidLayout("packed streamed encoder role"));
+            }
+            if format == WeightFormat::MixedV1 {
+                media_format = WeightFormat::Dense;
             }
         }
-        Planner::new(Source::Safe(inventory), format, overrides, limits).build(object)
+        let bundle = Planner::safe(parsed, format, overrides, limits)?
+            .build_with_media_format(&object, media_format)?;
+        let RootPlan::Sequence(root) = &bundle.root else {
+            return Err(ExecutorError::Unsupported("placed sequence root required"));
+        };
+        if root.classes().is_some()
+            || root.config().vocab_size == 0
+            || root.config().tie_embedding
+            || root.config().layers.len() < 2
+        {
+            return Err(ExecutorError::Unsupported(
+                "placement requires at least two layers and an independent vocabulary head",
+            ));
+        }
+        let merged = bundle.merged()?;
+        Ok((bundle, merged))
     }
 
     fn plans(&self) -> impl Iterator<Item = &WeightPlan> {
@@ -390,6 +442,26 @@ struct Planner<'a> {
 }
 
 impl<'a> Planner<'a> {
+    fn safe(
+        parsed: &'a ParsedAsset,
+        format: WeightFormat,
+        overrides: HashMap<String, WeightFormat>,
+        limits: LoaderLimits,
+    ) -> Result<Self> {
+        let mut inventory = HashMap::with_capacity(parsed.tensors.len());
+        for tensor in &parsed.tensors {
+            if inventory.insert(tensor.name.as_str(), tensor).is_some() {
+                return Err(ExecutorError::DuplicateName);
+            }
+        }
+        Ok(Self::new(
+            Source::Safe(inventory),
+            format,
+            overrides,
+            limits,
+        ))
+    }
+
     fn new(
         source: Source<'a>,
         format: WeightFormat,
@@ -411,7 +483,16 @@ impl<'a> Planner<'a> {
         }
     }
 
-    fn build(mut self, object: &Object) -> Result<BundlePlan> {
+    fn build(self, object: &Object) -> Result<BundlePlan> {
+        let format = self.format;
+        self.build_with_media_format(object, format)
+    }
+
+    fn build_with_media_format(
+        mut self,
+        object: &Object,
+        media_format: WeightFormat,
+    ) -> Result<BundlePlan> {
         let predictor = optional_object(object, "predictor")?;
         let codec = optional_object(object, "codec")?;
         let cross = object.contains_key("cross_attention");
@@ -457,6 +538,7 @@ impl<'a> Planner<'a> {
         } else {
             RootPlan::Sequence(self.root(object)?)
         };
+        self.format = media_format;
         let synthesis = synthesis::plan(&mut self, object, &root)?;
         let (audio, predictor, codec) = if let RootPlan::Sequence(plan) = &root {
             let config = plan.config();
@@ -755,14 +837,15 @@ impl<'a> Planner<'a> {
         })
     }
 
-    fn projector_layers(&mut self, fields: &Object, width: u32, root_width: u32) -> Result<()> {
+    fn projector_layers(&mut self, fields: &Object, width: u32, root_width: u32) -> Result<u32> {
         let hidden = positive(fields, "hidden_size")?;
         self.linear("audio.projector.linear1", hidden, width, true)?;
         self.linear("audio.projector.linear2", root_width, hidden, true)?;
         workspace(
             self.limits,
             &[(u64::from(hidden), 4), (u64::from(root_width), 4)],
-        )
+        )?;
+        Ok(hidden)
     }
 
     fn streamed_encoder(&mut self, fields: &Object, root_width: u32) -> Result<AudioConfig> {
@@ -800,7 +883,7 @@ impl<'a> Planner<'a> {
             &[(u64::from(mel_bins), 4), (u64::from(width), 4)],
         )?;
         self.dense("audio.position.weight", [max_positions, width])?;
-        self.projector_layers(projector, width, root_width)?;
+        let projector_hidden = self.projector_layers(projector, width, root_width)?;
         Ok(AudioConfig {
             mel_bins,
             downsampler: None,
@@ -808,6 +891,8 @@ impl<'a> Planner<'a> {
                 temporal_stem,
                 mean_pool,
                 max_positions,
+                projector_hidden,
+                projector_output: root_width,
             }),
             sequence: Some(sequence),
             causal: true,

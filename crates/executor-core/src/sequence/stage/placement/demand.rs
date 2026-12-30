@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use minifield_engine_api::{DeltaSpec, ExecutorError, Result, RouterSpec};
 
-use super::{add, product};
+use super::{StageExtras, add, product};
 use crate::{
     FeedForward, Mixer, ModelWeightPlan, SequenceModelConfig, WeightLayout, WeightRequirement,
     sequence::executor::{
@@ -31,6 +31,26 @@ pub(super) struct Demand {
 }
 
 impl Demand {
+    pub(super) fn auxiliary(extras: &StageExtras<'_>, window: u64) -> Result<Self> {
+        let mut cost = Self::default();
+        for plan in &extras.plans {
+            for item in &plan.requirements {
+                cost.weight(item, window)?;
+            }
+        }
+        // The endpoint validates its kernel ranks and element counts before
+        // placement. Its largest allocation can include scratch bucket padding.
+        cost.buffer(0, 0, extras.largest_allocation_bytes)?;
+        Ok(cost)
+    }
+
+    pub(super) fn include_weights(&mut self, group: Self) -> Result<()> {
+        self.weights = add(self.weights, group.weights)?;
+        self.resident = add(self.resident, group.resident)?;
+        self.upload = self.upload.max(group.upload);
+        self.buffer(group.rank, group.elements, group.largest)
+    }
+
     fn buffer(&mut self, rank: u8, count: u64, bytes: u64) -> Result<()> {
         isize::try_from(bytes).map_err(|_| ExecutorError::Overflow("stage address extent"))?;
         self.rank = self.rank.max(rank);
@@ -352,11 +372,7 @@ impl Stage<'_> {
                 }
             }
         }
-        self.cost.weights = add(self.cost.weights, group.weights)?;
-        self.cost.resident = add(self.cost.resident, group.resident)?;
-        self.cost.upload = self.cost.upload.max(group.upload);
-        self.cost
-            .buffer(group.rank, group.elements, group.largest)?;
+        self.cost.include_weights(group)?;
         let config = self.inventory.config;
         let block = config.block(index)?;
         let grows = self.device && self.slices.push(block.mixer);

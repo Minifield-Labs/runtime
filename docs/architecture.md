@@ -121,6 +121,23 @@ A tied head can't cross the cut. The planner checks per-device allocations,
 peak demand and free-memory headroom separately. Both uploads and the
 whole-asset digest must succeed before a resident model becomes visible.
 
+The optional streamed encoder and projector live on the entry device.
+The continuation device owns the optional conditioned synthesis sequence,
+prompt, flow and waveform decoder. Each may be present independently.
+Both endpoints belong to the same authenticated inventory as the root.
+The planner includes their weights, histories and workspace on the device
+that uses them. It distinguishes driver capacity from host staging. An
+impossible placement fails before any payload upload. With synthesis, the
+model stays private until prompt preparation finishes under the same
+two-device reservation.
+
+A paired mel block must fit the encoder's position table **before** trimming
+the stem output. Its retained rows must also fit alongside the active cache.
+Selected token rows stay on the continuation device. Endpoint tasks reserve
+the pair for the duration of their device work, releasing it before the
+next root operation. A waiting session yields instead of polling a busy
+device in a loop.
+
 A prefill or decode step transfers all live F32 residual rows at the cut,
 before the next layer's input normalization. Neither prefix publishes until
 both stages finish and pass their numerical checks. Cancellation leaves the

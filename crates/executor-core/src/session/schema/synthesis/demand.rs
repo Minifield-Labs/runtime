@@ -2,7 +2,8 @@
 //! the committed prefix, unreported work and its replacement through a fence.
 
 use minifield_engine_api::{
-    BackendCapabilities, DType, ExecutorError, OperationKind as Op, Result,
+    BackendCapabilities, BackendKind, DType, ExecutorError, GqaSpec, InferenceOps,
+    OperationKind as Op, Result,
 };
 
 use super::SynthesisPlan;
@@ -20,17 +21,27 @@ pub(crate) struct SynthesisDemand {
     prepare: Peak,
     run: Peak,
     increments: u64,
+    run_host: u64,
 }
 
-// Host admission and aggregate admission need not peak at the same stage.
+// Temporary F32 elements for one estimator attention call. Every block
+// fences before the next, including between the two guidance lanes.
+enum Workspace {
+    Host(u64),
+    Device(u64),
+}
+
+// Device, host and aggregate admission can peak at different stages.
 #[derive(Default)]
 struct Peak {
+    device: u64,
     host: u64,
     combined: u64,
 }
 
 impl Peak {
     fn include(&mut self, device: u64, host: u64) -> Result<()> {
+        self.device = self.device.max(device);
         self.host = self.host.max(host);
         self.combined = self.combined.max(sum(&[device, host])?);
         Ok(())
@@ -52,12 +63,22 @@ fn product(a: u64, b: u64) -> Result<u64> {
 
 impl SynthesisDemand {
     pub(crate) fn total_bytes(&self) -> Result<u64> {
-        let run = sum(&[self.history_bytes, self.append_bytes, self.run.combined])?;
+        let run = sum(&[
+            self.history_bytes,
+            self.append_bytes,
+            self.run_host,
+            self.run.combined,
+        ])?;
         sum(&[
             self.base_bytes,
             self.increments,
             self.prepare.combined.max(run),
         ])
+    }
+
+    pub(crate) fn device_bytes(&self) -> Result<u64> {
+        let run = sum(&[self.history_bytes, self.append_bytes, self.run.device])?;
+        sum(&[self.base_bytes, self.prepare.device.max(run)])
     }
 
     fn buffer(&mut self, elements: u64, dtype: DType, scratch: bool) -> Result<u64> {
@@ -114,18 +135,16 @@ impl SynthesisDemand {
         let kv = dim * u64::from(config.key_value_heads);
         let scores = self.retained(1, config.vocab_size.into())?;
         let captured = self.retained(context, plan.conditioning.input_width.into())?;
-        let ids = self.retained(context, 1)?;
+        let ids = product(context, 4)?;
         self.history_bytes = sum(&[
             product(2 * depth, self.retained(context, kv)?)?,
             captured,
-            ids,
             scores,
             4,
         ])?;
         self.append_bytes = sum(&[
             product(4 * depth, self.retained(rows, kv)?)?,
             captured,
-            ids,
             2 * scores,
             8,
         ])?;
@@ -254,7 +273,6 @@ impl SynthesisDemand {
         self.prepare.include(0, ids + 2 * positions)?;
         // A single time step records all blocks, sharing the pre-bias slot.
         let setup = sum(&[
-            4, // Current time during preparation.
             self.slot(1, estimator.time_size.into())?,
             5 * self.slot(1, hidden)?,
             product(depth + 1, self.slot(1, 9 * hidden)?)?,
@@ -264,10 +282,17 @@ impl SynthesisDemand {
             2 * self.slot(1, flow.speaker_size.into())? + self.slot(1, flow.feature_size.into())?;
         self.prepare.include(normalize, ids)?;
         self.prepare
-            .include(setup, ids + 8 * u64::from(estimator.time_size))
+            .include(setup, ids + 4 + 8 * u64::from(estimator.time_size))
     }
 
-    fn flow_call(&mut self, plan: &SynthesisPlan, codes: u64, past: u64) -> Result<u64> {
+    fn flow_call(
+        &mut self,
+        plan: &SynthesisPlan,
+        codes: u64,
+        past: u64,
+        aggregate: u64,
+        workspace: &impl Fn(u64, u64, GqaSpec) -> Result<Workspace>,
+    ) -> Result<()> {
         let flow = &plan.flow;
         let encoder = &flow.encoder;
         let estimator = &flow.estimator;
@@ -324,8 +349,13 @@ impl SynthesisDemand {
         let state = self.slot(frames, hidden)?;
         let packed = self.slot(frames, 4 * features)?;
         let cache = self.slot(memory, hidden)?;
-        let queries = product(frames, estimator.num_attention_heads.into())?;
-        let scores = self.slot(queries, memory)?;
+        let heads = estimator.num_attention_heads;
+        let spec = GqaSpec::new(heads, heads, estimator.head_dim)?;
+        let (scores, staging) = match workspace(frames, memory, spec)? {
+            Workspace::Host(n) => (0, self.buffer(n, DType::F32, false)?),
+            Workspace::Device(0) => (0, 0),
+            Workspace::Device(n) => (self.slot(1, n)?, 0),
+        };
         // Sealing a split suffix can briefly keep an extra fresh K/V pair.
         let seal = past > 0 && estimator.history_frames > plan.condition.prompt_frames;
         let attention = sum(&[7 * state, 2 * cache, scores, 2 * state * u64::from(seal)])?;
@@ -344,7 +374,19 @@ impl SynthesisDemand {
             .max(feed_forward)
             .max(packed + 2 * state);
         let work = sum(&[6 * mean, estimate])?;
-        Ok((feature_peak + 2 * mean).max(work))
+        // Prompt IDs include wraparound; later windows stage threshold IDs.
+        // The solver starts after the ID upload, but any aggregate PCM stays.
+        let (peak, ids) = if past == 0 {
+            (&mut self.prepare, codes + lookahead)
+        } else {
+            (&mut self.run, codes + 1)
+        };
+        peak.include(feature_peak + 2 * mean, sum(&[aggregate, 12 * ids])?)?;
+        peak.include(work, aggregate)?;
+        if staging != 0 {
+            peak.include(6 * mean + attention, sum(&[aggregate, staging])?)?;
+        }
+        Ok(())
     }
 
     fn waveform(&mut self, plan: &SynthesisPlan, frames: u64, pending_frames: u64) -> Result<u64> {
@@ -440,6 +482,34 @@ impl SynthesisDemand {
 
 impl SynthesisPlan {
     pub(crate) fn demand(&self) -> Result<SynthesisDemand> {
+        // Without a backend, allow for a materialized score matrix.
+        self.estimate(|rows, memory, spec| {
+            let queries = product(rows, spec.query_heads().heads().into())?;
+            Ok(Workspace::Device(product(queries, memory)?))
+        })
+    }
+
+    pub(in crate::session) fn device_demand(
+        &self,
+        device: &impl InferenceOps,
+    ) -> Result<SynthesisDemand> {
+        let host = device.identity().kind == BackendKind::Cpu;
+        let demand = self.estimate(|rows, memory, spec| {
+            let elements = device.cross_gqa_workspace(rows, memory, spec)?;
+            Ok(if host {
+                Workspace::Host(elements)
+            } else {
+                Workspace::Device(elements)
+            })
+        })?;
+        demand.validate_device(device.capabilities())?;
+        Ok(demand)
+    }
+
+    fn estimate(
+        &self,
+        workspace: impl Fn(u64, u64, GqaSpec) -> Result<Workspace>,
+    ) -> Result<SynthesisDemand> {
         let mut demand = SynthesisDemand::default();
         let chunk = u64::from(self.stream.chunk_codes);
         let residue = chunk + u64::from(self.flow.lookahead) - 1;
@@ -450,28 +520,22 @@ impl SynthesisPlan {
         let marks = demand.causal(self)?;
         // Draining a committed queue does not shrink its capacity. Its
         // replacement and the original marked IDs survive until publication.
-        demand.history_bytes = sum(&[demand.history_bytes, queue])?;
-        demand.append_bytes = sum(&[demand.append_bytes, queue])?;
+        demand.run_host = sum(&[2 * marks, 2 * queue])?;
         demand.flow_state(self, residue, pending)?;
         let prompt = u64::from(self.condition.prompt_codes);
-        let lookahead = u64::from(self.flow.lookahead);
-        let prime = demand.flow_call(self, prompt, 0)?;
-        // Covers the prompt readback and the subsequent staged ID gather.
-        demand.prepare.include(prime, 12 * (prompt + lookahead))?;
+        demand.flow_call(self, prompt, 0, 0, &workspace)?;
         let aggregate = demand.waveform(self, product(residue, rate)?, product(pending, rate)?)?;
         let past = prompt + u64::from(self.flow.encoder.history_codes);
-        let flow = demand.flow_call(self, residue, past)?;
-        // Full windows copy threshold IDs; the final residue moves the queue.
-        demand
-            .run
-            .include(flow, sum(&[aggregate, 12 * (residue + 1)])?)?;
+        demand.flow_call(self, residue, past, aggregate, &workspace)?;
         let run = sum(&[marks, 2 * queue, demand.run.host])?;
         demand.host_bytes = sum(&[demand.increments, demand.prepare.host.max(run)])?;
         demand.total_bytes()?;
         Ok(demand)
     }
+}
 
-    pub(crate) fn validate_device(&self, caps: BackendCapabilities) -> Result<()> {
+impl SynthesisDemand {
+    fn validate_device(&self, caps: BackendCapabilities) -> Result<()> {
         let precision = caps.precision;
         if !caps.supports_nonblocking_completion
             || [
@@ -490,13 +554,12 @@ impl SynthesisPlan {
         for &op in OPERATIONS {
             caps.validate(DType::F32, op, 2, 0, 0)?;
         }
-        let demand = self.demand()?;
         caps.validate(
             DType::U8,
             Op::PreciseTemporal,
             2,
-            demand.largest_elements,
-            demand.largest_allocation_bytes,
+            self.largest_elements,
+            self.largest_allocation_bytes,
         )
     }
 }
@@ -604,11 +667,43 @@ mod tests {
         let retained = demand.base_bytes + demand.history_bytes + demand.append_bytes;
         // A full prompt page keeps three FFN matrices during score readback.
         assert!(demand.total_bytes()? >= retained + 3 * 32 * 32_768 * 4 + 8 * 786_432);
+        assert!(demand.device_bytes()? >= retained + 3 * 32 * 32_768 * 4);
+        assert!(demand.total_bytes()? >= demand.device_bytes()? + 8 * 786_432);
 
         plan.flow.encoder.history_codes = 100_000;
         plan.flow.estimator.history_frames = 300_000;
         plan.condition.flow_noise_frames = 300_024;
         boundary(&plan, (2 * 300_024 - 1) * 4 * 8 + (3 + 2 + 2) * 4)
+    }
+
+    #[test]
+    fn synthesis_inventory_admits_staged_attention_below_score_matrix_budget() -> Result<()> {
+        let mut plan = fixtures::Fixture::text()
+            .synthesis()
+            .plan(fixtures::options().loader)?
+            .synthesis
+            .ok_or(ExecutorError::MissingRequiredTensor)?;
+        // A long prompt dominates the score matrix, not the later chunks.
+        plan.condition.prompt_codes = 128;
+        plan.condition.prompt_frames = 384;
+        plan.condition.flow_noise_frames = 423;
+        plan.flow.estimator.head_dim = 32;
+        plan.flow.estimator.hidden_size = 64;
+        let backend = fixtures::backend();
+        let device = backend.borrow();
+        let full = plan.demand()?;
+        let staged = plan.device_demand(&*device)?;
+        let mut caps = device.capabilities();
+        caps.max_allocation_bytes = staged.largest_allocation_bytes;
+        staged.validate_device(caps)?;
+        assert!(matches!(
+            full.validate_device(caps),
+            Err(ExecutorError::ResourceLimit(_))
+        ));
+        assert!(staged.device_bytes()? < full.device_bytes()?);
+        let staging = (384 * 64 + 384) * 4;
+        assert!(full.host_bytes < staging && staged.host_bytes >= staging);
+        Ok(())
     }
 
     #[test]
@@ -619,12 +714,15 @@ mod tests {
         let plan = bundle
             .synthesis
             .ok_or(ExecutorError::MissingRequiredTensor)?;
-        let mut caps = fixtures::backend().borrow().capabilities();
-        caps.max_allocation_bytes = plan.demand()?.largest_allocation_bytes;
-        plan.validate_device(caps)?;
+        let backend = fixtures::backend();
+        let device = backend.borrow();
+        let mut caps = device.capabilities();
+        let demand = plan.device_demand(&*device)?;
+        caps.max_allocation_bytes = demand.largest_allocation_bytes;
+        demand.validate_device(caps)?;
         caps.max_allocation_bytes -= 1;
         assert!(matches!(
-            plan.validate_device(caps),
+            demand.validate_device(caps),
             Err(ExecutorError::ResourceLimit(_))
         ));
         caps.max_allocation_bytes += 1;
@@ -636,14 +734,14 @@ mod tests {
                 .filter(|&op| op != missing)
                 .fold(OperationSet::empty(), OperationSet::with);
             assert!(matches!(
-                plan.validate_device(caps),
+                demand.validate_device(caps),
                 Err(ExecutorError::Unsupported(_))
             ));
         }
         caps.operations = supported;
         caps.precision.cache = DType::U8;
         assert!(matches!(
-            plan.validate_device(caps),
+            demand.validate_device(caps),
             Err(ExecutorError::Unsupported(_))
         ));
         Ok(())

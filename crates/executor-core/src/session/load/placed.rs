@@ -1,6 +1,6 @@
 //! Bind one authenticated inventory to two independent backend leases.
 
-use std::{cell::RefMut, mem};
+use std::cell::RefMut;
 
 use minifield_engine_api::{
     AssetProvider, BackendKind, BackendLease, MAX_TENSOR_REQUIREMENTS, RangedWeightOps,
@@ -8,7 +8,8 @@ use minifield_engine_api::{
 
 use super::{
     BundleInventory, BundleOptions, BundlePlan, CompletionPoll, EncoderOps, ExecutorError,
-    InferenceCompletion, Rc, RefCell, ResidentModel, Result, RootPlan, TypedWeights, safetensors,
+    InferenceCompletion, Rc, RefCell, ResidentModel, Result, TypedWeights, safetensors,
+    synthesis::Preparing,
 };
 use crate::{
     ModelWeightPlan, SequenceExecutionLimits, SequenceLut2Mode, SequenceModelConfig,
@@ -18,6 +19,7 @@ use crate::{
         continuation::{PairedSequence, StagePermit},
         placement::{PlacementPolicy, StagePlan},
     },
+    session::{Graph, schema::placed::PlacedEnds},
 };
 
 /// One bounded configuration and an independently identified `SafeTensors` source.
@@ -68,7 +70,7 @@ struct Candidate {
     config: SequenceModelConfig,
     plans: [ModelWeightPlan; 2],
     placement: StagePlan,
-    permit: StagePermit,
+    ends: PlacedEnds,
 }
 
 impl Candidate {
@@ -78,60 +80,64 @@ impl Candidate {
         request: &Request,
         stored: safetensors::StoredRepresentation,
         limits: crate::LoaderLimits,
-        permit: StagePermit,
     ) -> Result<Self> {
         let parsed = stored.header.parsed;
-        let bundle = BundlePlan::placed_safetensors(
+        let (bundle, merged) = BundlePlan::placed_safetensors(
             &request.config,
             &parsed,
             stored.format,
             stored.quantization,
             limits,
         )?;
-        let RootPlan::Sequence(root) = &bundle.root else {
-            return Err(ExecutorError::Unsupported("placed sequence root required"));
-        };
-        if root.classes().is_some() || root.config().vocab_size == 0 {
-            return Err(ExecutorError::Unsupported(
-                "placed vocabulary head required",
-            ));
-        }
-        let merged = bundle.merged()?;
         let inventory = BundleInventory::collect(&bundle, &merged)?;
-        let placement = StagePlan::select(root, backends, request.policy, request.window)?;
+        let (root, ends) = bundle.split_placed()?;
+        let placement = StagePlan::select(
+            &root,
+            backends,
+            request.policy,
+            request.window,
+            ends.extras(backends)?,
+        )?;
         let plans = root.stages(placement.cut)?;
         for (plan, backend) in plans.iter().zip(borrow(backends)?) {
             plan.validate_stage_kernels(&*backend, placement.max_context_tokens)?;
         }
-        reader.prepare(
-            parsed,
-            &merged,
-            plans.each_ref().map(ModelWeightPlan::generic_plan),
-        )?;
+        let routes = ends.routes(&plans)?;
+        reader.prepare(parsed, &merged, routes.each_ref())?;
         Ok(Self {
             inventory,
             config: root.config().clone(),
             plans,
             placement,
-            permit,
+            ends,
         })
     }
 
     fn bind<B: EncoderOps>(
         self,
         backends: &Lanes<B>,
-        [entry, exit]: [TypedWeights<B::Buffer>; 2],
-        tokenizer_hash: [u8; 32],
+        mut weights: [TypedWeights<B::Buffer>; 2],
+        options: BundleOptions,
+        permit: &StagePermit,
     ) -> Result<ResidentModel<B>> {
         let limits = SequenceExecutionLimits {
             max_logical_tokens: self.placement.max_context_tokens,
         };
-        let stages = [
-            StageWeights::new(Rc::clone(&backends[0]), self.plans[0].bind(entry)?, limits)?,
-            StageWeights::new(Rc::clone(&backends[1]), self.plans[1].bind(exit)?, limits)?,
-        ];
-        let sequence = PairedSequence::new(stages, self.config, &self.placement, &self.permit)?;
-        ResidentModel::bind_placed(sequence, self.inventory, tokenizer_hash)
+        let mut stage = |index: usize| {
+            let plan = &self.plans[index];
+            let root = weights[index].take_plan(plan.generic_plan())?;
+            StageWeights::new(Rc::clone(&backends[index]), plan.bind(root)?, limits)
+        };
+        let stages = [stage(0)?, stage(1)?];
+        let sequence = PairedSequence::new(stages, self.config, &self.placement, permit)?;
+        ResidentModel::bind_placed(
+            sequence,
+            self.inventory,
+            options,
+            self.ends,
+            backends,
+            weights,
+        )
     }
 }
 
@@ -140,7 +146,7 @@ struct Loading<B: RangedWeightOps, P: AssetProvider> {
     reader: PairedReader<B, P>,
     request: Request,
     header: Option<safetensors::StoredRepresentation>,
-    candidate: Option<Candidate>,
+    candidate: Option<(Candidate, StagePermit)>,
     waiting_for_stage: bool,
 }
 
@@ -167,24 +173,30 @@ impl<B: RangedWeightOps, P: AssetProvider> Loading<B, P> {
         };
         self.waiting_for_stage = false;
         drop((first, second));
-        self.candidate = Some(Candidate::prepare(
-            &mut self.reader,
-            backends,
-            &self.request,
-            stored,
-            limits,
-            permit,
-        )?);
+        let plan = Candidate::prepare(&mut self.reader, backends, &self.request, stored, limits)?;
+        self.candidate = Some((plan, permit));
         self.request.config = Vec::new();
         Ok(None)
     }
 }
 
+enum Phase<B: EncoderOps + RangedWeightOps, P: AssetProvider> {
+    Reading(Box<Loading<B, P>>),
+    Preparing {
+        // Retire prompt work and release the unpublished graph before either lane.
+        task: Box<Preparing<B>>,
+        graph: Rc<Graph<B>>,
+        _permit: StagePermit,
+    },
+    Cancelled,
+    Finished,
+}
+
 /// Cooperative load of a single causal vocabulary model across two lanes.
 /// Only a complete, jointly fenced resident can be returned. Cancellation and
-/// drop retire outstanding uploads on their originating lanes.
+/// drop retire outstanding uploads and prompt work on their originating lanes.
 pub struct PlacedLoadTask<B: EncoderOps + RangedWeightOps, P: AssetProvider> {
-    loading: Result<Box<Loading<B, P>>>,
+    phase: Phase<B, P>,
     backends: Lanes<B>,
     options: BundleOptions,
 }
@@ -225,7 +237,7 @@ impl<B: EncoderOps + RangedWeightOps, P: AssetProvider> PlacedLoadTask<B, P> {
             reader.bind([&*first, &*second])?;
         }
         Ok(Self {
-            loading: Ok(Box::new(Loading {
+            phase: Phase::Reading(Box::new(Loading {
                 reader,
                 request: Request {
                     config: source.config,
@@ -245,9 +257,46 @@ impl<B: EncoderOps + RangedWeightOps, P: AssetProvider> PlacedLoadTask<B, P> {
     /// Give that operation a turn before retrying this load.
     #[must_use]
     pub fn waiting_for_stage(&self) -> bool {
-        self.loading
-            .as_ref()
-            .is_ok_and(|load| load.waiting_for_stage)
+        matches!(&self.phase, Phase::Reading(load) if load.waiting_for_stage)
+    }
+
+    fn advance(&mut self) -> Result<Option<ResidentModel<B>>> {
+        let (plan, permit, weights) = match &mut self.phase {
+            Phase::Reading(load) => {
+                let Some(weights) = load.advance(&self.backends, self.options.loader)? else {
+                    return Ok(None);
+                };
+                let (plan, permit) = load
+                    .candidate
+                    .take()
+                    .ok_or(ExecutorError::CompletionConsumed)?;
+                (plan, permit, weights)
+            }
+            Phase::Preparing { task, graph, .. } => {
+                // The prompt runs only on the exit lane. Check the entry lease too,
+                // even on polls that yield before the final publication check.
+                graph.validate_live()?;
+                return match task.poll_step() {
+                    CompletionPoll::Pending => Ok(None),
+                    CompletionPoll::Ready(result) => result.map(Some),
+                };
+            }
+            Phase::Cancelled => return Err(ExecutorError::Cancelled),
+            Phase::Finished => return Err(ExecutorError::CompletionConsumed),
+        };
+        // Release the source before building device views, still under the joint permit.
+        self.phase = Phase::Finished;
+        let model = plan.bind(&self.backends, weights, self.options, &permit)?;
+        let Some(component) = &model.graph.synthesis else {
+            return Ok(Some(model));
+        };
+        let task = component.prepare()?;
+        self.phase = Phase::Preparing {
+            graph: Rc::clone(&model.graph),
+            task: Preparing::new(task, model),
+            _permit: permit,
+        };
+        Ok(None)
     }
 }
 
@@ -257,36 +306,28 @@ impl<B: EncoderOps + RangedWeightOps, P: AssetProvider> InferenceCompletion
     type Output = ResidentModel<B>;
 
     fn poll_step(&mut self) -> CompletionPoll<Self::Output> {
-        let mut loading =
-            match mem::replace(&mut self.loading, Err(ExecutorError::CompletionConsumed)) {
-                Ok(loading) => loading,
-                Err(error) => return CompletionPoll::Ready(Err(error)),
-            };
-        match loading.advance(&self.backends, self.options.loader) {
-            Ok(None) => {
-                self.loading = Ok(loading);
-                CompletionPoll::Pending
-            }
-            Err(error) => CompletionPoll::Ready(Err(error)),
-            Ok(Some(weights)) => {
-                let candidate = loading.candidate.take();
-                drop(loading);
-                CompletionPoll::Ready(candidate.ok_or(ExecutorError::CompletionConsumed).and_then(
-                    |plan| plan.bind(&self.backends, weights, self.options.tokenizer_hash),
-                ))
-            }
-        }
+        let result = match self.advance() {
+            Ok(None) => return CompletionPoll::Pending,
+            Ok(Some(model)) => Ok(model),
+            Err(error) => Err(error),
+        };
+        self.phase = Phase::Finished;
+        CompletionPoll::Ready(result)
     }
 
     fn cancel(&mut self) -> Result<()> {
-        let Ok(loading) = &mut self.loading else {
-            return Err(ExecutorError::CompletionConsumed);
+        let result = match &mut self.phase {
+            Phase::Reading(load) => load.reader.cancel(),
+            Phase::Preparing { task, .. } => task.cancel(),
+            Phase::Cancelled | Phase::Finished => return Err(ExecutorError::CompletionConsumed),
         };
-        let result = loading.reader.cancel();
-        self.loading = Err(ExecutorError::Cancelled);
+        self.phase = Phase::Cancelled;
         result
     }
 }
+
+#[cfg(test)]
+mod warmup;
 
 #[cfg(test)]
 mod tests {

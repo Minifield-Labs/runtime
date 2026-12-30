@@ -200,6 +200,13 @@ impl InferenceOps for CpuBackend {
         )
     }
 
+    fn cross_gqa_workspace(&self, rows: u64, memory: u64, spec: GqaSpec) -> Result<u64> {
+        // complete_attention stages the output and one reusable score row.
+        rows.checked_mul(spec.query_heads().packed_width()?)
+            .and_then(|output| output.checked_add(memory))
+            .ok_or(ExecutorError::Overflow("encoder GQA staging elements"))
+    }
+
     fn cross_gqa(
         &self,
         output: &mut CpuBuffer,

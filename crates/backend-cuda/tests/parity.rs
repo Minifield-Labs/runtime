@@ -828,6 +828,11 @@ fn short_conv_and_encoder_ops_match_cpu() {
         }};
     }
 
+    assert_eq!(cpu.cross_gqa_workspace(2, 6, gqa).expect("staging"), 262);
+    assert_eq!(gpu.cross_gqa_workspace(2, 6, gqa).expect("online"), 0);
+    let scalar = GqaSpec::new(4, 2, 4).expect("scalar GQA");
+    assert_eq!(gpu.cross_gqa_workspace(2, 6, scalar).expect("scores"), 48);
+    assert!(gpu.cross_gqa_workspace(65_536, 6, gqa).is_err());
     let expected = run_enc!(&mut cpu);
     let actual = run_enc!(&mut gpu);
     assert_eq!(&expected[2][192..256], &[0.0; 64]);

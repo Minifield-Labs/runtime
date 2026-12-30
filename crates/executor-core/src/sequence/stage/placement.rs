@@ -6,7 +6,7 @@ use minifield_engine_api::{
     BackendCapabilities, BackendIdentity, ExecutorError, InferenceOps, ResourceLimits, Result,
 };
 
-use crate::ModelWeightPlan;
+use crate::{ModelWeightPlan, WeightPlan};
 
 mod demand;
 use demand::{Demand, Inventory};
@@ -42,23 +42,50 @@ pub struct PlacementPolicy {
     pub cut: Option<usize>,
 }
 
+/// Assigned, disjoint physical inventories and work above their upload costs.
+#[derive(Default)]
+pub(crate) struct StageExtras<'a> {
+    pub plans: Vec<&'a WeightPlan>,
+    pub base_bytes: u64,
+    pub history_bytes: u64,
+    pub append_bytes: u64,
+    pub scratch_bytes: u64,
+    /// Increment over the device peak needed to cover simultaneous host use.
+    pub host_bytes: u64,
+    pub largest_allocation_bytes: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Admission {
+    Prepare,
+    Operation { private_growth: u64 },
+    Root { capture_bytes: u64 },
+}
+
 /// Incremental high-water estimates, excluding storage already live at selection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StageReport {
     pub identity: BackendIdentity,
-    /// Distinct uploaded tensor bytes, before any allocator padding.
+    /// All assigned physical weights, including nested sequences and media,
+    /// before allocator padding. Excludes immutable prepared state.
     pub weight_bytes: u64,
+    /// Peak including host staging, prepared state, histories and working storage.
     pub accounted_peak_bytes: u64,
     /// Device storage only; excludes host staging and completion results.
     pub device_peak_bytes: u64,
     pub largest_allocation_bytes: u64,
-    /// One complete history at the declared capacity, including shared pages.
+    /// Root and endpoint histories at their own capacities, including shared pages.
     pub history_bytes: u64,
-    /// Maximum new history allocation in one append, including private tails.
+    /// New root and endpoint history allocations, including private tails.
     pub step_history_bytes: u64,
+    /// Device working storage, excluding weights, prepared state and histories.
     pub scratch_bytes: u64,
     pub budget: StageBudget,
+    pub(crate) root_weight_bytes: u64,
+    base_bytes: u64,
     transfer_bytes: u64,
+    root_step_bytes: u64,
+    root_transfer_bytes: u64,
 }
 
 /// One logical graph with ranges `0..cut` and `cut..layer_count`.
@@ -162,7 +189,14 @@ impl Available {
         Some(load)
     }
 
-    fn evaluate(&self, cost: Demand) -> Result<Option<StageReport>> {
+    fn evaluate(
+        &self,
+        mut cost: Demand,
+        auxiliary: Demand,
+        extras: &StageExtras<'_>,
+    ) -> Result<Option<StageReport>> {
+        let root_weight_bytes = cost.weights;
+        cost.include_weights(auxiliary)?;
         if cost.largest
             > self
                 .budget
@@ -178,9 +212,16 @@ impl Available {
         // the previous private quantum and its successor through one fence.
         let private = product(cost.history, 3)?;
         let pages = add(cost.kv, cost.kv_overlap)?;
-        let working = add(add(private, pages)?, cost.scratch)?;
+        // Endpoint demand already accounts for overlapping generations. Only
+        // the root's recurrent state needs the three-generation multiplier.
+        let root_step = add(cost.history, cost.kv_step)?;
+        let endpoint = add(extras.history_bytes, extras.append_bytes)?;
+        let scratch = add(cost.scratch, extras.scratch_bytes)?;
+        let transfer = add(cost.transfer, extras.host_bytes)?;
+        let state = add(add(private, pages)?, add(extras.base_bytes, endpoint)?)?;
+        let working = add(state, scratch)?;
         let device = add(cost.resident, working)?;
-        let accounted = add(cost.resident, cost.upload.max(add(working, cost.transfer)?))?;
+        let accounted = add(cost.resident, cost.upload.max(add(working, transfer)?))?;
         if accounted > self.accounted {
             return Ok(None);
         }
@@ -190,11 +231,15 @@ impl Available {
             accounted_peak_bytes: accounted,
             device_peak_bytes: device,
             largest_allocation_bytes: cost.largest,
-            history_bytes: add(cost.history, cost.kv)?,
-            step_history_bytes: add(cost.history, cost.kv_step)?,
-            scratch_bytes: cost.scratch,
+            history_bytes: add(add(cost.history, cost.kv)?, extras.history_bytes)?,
+            step_history_bytes: add(root_step, extras.append_bytes)?,
+            scratch_bytes: scratch,
             budget: self.budget,
-            transfer_bytes: cost.transfer,
+            root_weight_bytes,
+            base_bytes: extras.base_bytes,
+            transfer_bytes: transfer,
+            root_step_bytes: add(root_step, cost.scratch)?,
+            root_transfer_bytes: cost.transfer,
         }))
     }
 }
@@ -205,6 +250,7 @@ impl StagePlan {
         backends: &[Rc<RefCell<B>>; 2],
         policy: PlacementPolicy,
         window_bytes: u64,
+        extras: [StageExtras<'_>; 2],
     ) -> Result<Self> {
         let config = model.config();
         let layer_count = config.layers.len();
@@ -223,6 +269,9 @@ impl StagePlan {
         let mut entry = Available::read(&backends[0], policy.budgets[0])?;
         let mut exit = Available::read(&backends[1], policy.budgets[1])?;
         let inventory = Inventory::new(model, window_bytes, max_context_tokens, max_step_rows)?;
+        let [entry_extra, exit_extra] = extras;
+        let first_weights = Demand::auxiliary(&entry_extra, window_bytes)?;
+        let last_weights = Demand::auxiliary(&exit_extra, window_bytes)?;
         let mut suffix = inventory.stage(true, exit.device.is_some())?;
         let mut tails = Vec::with_capacity(layer_count - 1);
         for index in (1..layer_count).rev() {
@@ -239,8 +288,10 @@ impl StagePlan {
                 if policy.cut.is_some_and(|required| cut != required) {
                     continue;
                 }
-                let (Some(first), Some(last)) = (entry.evaluate(head)?, exit.evaluate(tail)?)
-                else {
+                let (Some(first), Some(last)) = (
+                    entry.evaluate(head, first_weights, &entry_extra)?,
+                    exit.evaluate(tail, last_weights, &exit_extra)?,
+                ) else {
                     continue;
                 };
                 let loads = (entry.load(&first), exit.load(&last));
@@ -284,14 +335,37 @@ impl StagePlan {
 
     // The paired lane serializes staging. Already published histories, snapshots,
     // weights and abandoned work are live charges, not new reservations.
-    pub(crate) fn admit<B: InferenceOps>(&self, backends: &[Rc<RefCell<B>>; 2]) -> Result<()> {
-        for (stage, lane) in self.stages.iter().zip(backends) {
+    pub(super) fn admit<B: InferenceOps>(
+        &self,
+        backends: &[Rc<RefCell<B>>; 2],
+        admission: Admission,
+    ) -> Result<()> {
+        for (index, (stage, lane)) in self.stages.iter().zip(backends).enumerate() {
             let mut available = Available::read(lane, stage.budget)?;
             if available.identity != stage.identity {
                 return Err(ExecutorError::StaleBuffer);
             }
-            let device = add(stage.step_history_bytes, stage.scratch_bytes)?;
-            let accounted = add(device, stage.transfer_bytes)?;
+            let (device, host) = match admission {
+                // A completed encoder append or earlier captured rows can
+                // already be live when the next root quantum gets its permit.
+                Admission::Root { capture_bytes } => {
+                    let capture = if index == 1 { capture_bytes } else { 0 };
+                    (
+                        add(stage.root_step_bytes, capture)?,
+                        stage.root_transfer_bytes,
+                    )
+                }
+                Admission::Prepare | Admission::Operation { .. } => {
+                    let step = add(stage.step_history_bytes, stage.scratch_bytes)?;
+                    let extra = match admission {
+                        Admission::Prepare => stage.base_bytes,
+                        Admission::Operation { private_growth } if index == 1 => private_growth,
+                        _ => 0,
+                    };
+                    (add(step, extra)?, stage.transfer_bytes)
+                }
+            };
+            let accounted = add(device, host)?;
             if accounted <= available.accounted
                 && available.device.is_some_and(|free| device > free)
             {

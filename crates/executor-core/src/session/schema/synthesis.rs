@@ -494,8 +494,7 @@ impl BundlePlan {
             .ok_or(ExecutorError::InvalidArgument("missing code context"))?;
         plan.sequence.validate_stage_kernels(device, positions)?;
         let caps = device.capabilities();
-        plan.validate_device(caps)?;
-        let mut bytes = plan.demand()?.total_bytes()?;
+        let mut bytes = plan.device_demand(device)?.total_bytes()?;
         for weight in self.plans().flat_map(|p| &p.requirements) {
             if weight.tied_to_role.is_some() {
                 continue;

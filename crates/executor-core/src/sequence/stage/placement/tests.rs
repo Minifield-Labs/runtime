@@ -1,12 +1,12 @@
 use std::{cell::RefCell, rc::Rc};
 
 use minifield_backend_cpu::CpuBackend;
-use minifield_engine_api::{ResourceLimits, Result, RouterSpec};
+use minifield_engine_api::{ResourceLimits, Result, RouterSpec, Shape};
 
-use super::{PlacementPolicy, StageBudget, StagePlan};
+use super::{Admission, PlacementPolicy, StageBudget, StageExtras, StagePlan};
 use crate::{
-    BlockSpec, FeedForward, LayerKind, ModelWeightPlan, StorageDType, WeightFormat,
-    parse_sequence_config, sequence::executor::stage::PAGE_ROWS,
+    BlockSpec, FeedForward, LayerKind, ModelWeightPlan, StorageDType, WeightFormat, WeightLayout,
+    WeightPlan, WeightRequirement, parse_sequence_config, sequence::executor::stage::PAGE_ROWS,
 };
 
 const LIMITS: ResourceLimits = ResourceLimits {
@@ -44,7 +44,7 @@ fn place(model: &ModelWeightPlan, budgets: [StageBudget; 2], context: u64) -> Re
         max_step_rows: 2,
         cut: None,
     };
-    StagePlan::select(model, &lanes, policy, 512)
+    StagePlan::select(model, &lanes, policy, 512, <[StageExtras; 2]>::default())
 }
 
 #[test]
@@ -82,6 +82,120 @@ fn stage_placement_balances_whole_layers_and_admits_exact_peaks() -> Result<()> 
         assert!(place(&model, small, 16).is_err());
     }
     Ok(())
+}
+
+#[test]
+fn stage_placement_moves_cut_for_auxiliary_weights_and_separates_live_work() -> Result<()> {
+    let model = model()?;
+    let lanes = [1, 2].map(|owner| Rc::new(RefCell::new(CpuBackend::new(owner, LIMITS))));
+    let table = WeightPlan {
+        config_name: "entry".into(),
+        requirements: vec![WeightRequirement {
+            role: "table".into(),
+            tensor_name: "table".into(),
+            storage_dtype: StorageDType::F16,
+            source_shape: Shape::new(&[1024, 512])?,
+            layout: WeightLayout::Identity,
+            tied_to_role: None,
+        }],
+    };
+    let mut policy = PlacementPolicy {
+        budgets: [StageBudget::new(LIMITS); 2],
+        max_context_tokens: 16,
+        max_step_rows: 2,
+        cut: None,
+    };
+    let select = |policy| {
+        let entry = StageExtras {
+            plans: vec![&table],
+            history_bytes: 128 << 10,
+            append_bytes: 64 << 10,
+            scratch_bytes: 32 << 10,
+            host_bytes: 16 << 10,
+            ..StageExtras::default()
+        };
+        StagePlan::select(&model, &lanes, policy, 512, [entry, StageExtras::default()])
+    };
+    let plan = select(policy)?;
+    assert!(plan.cut < place(&model, policy.budgets, 16)?.cut);
+    policy.cut = Some(plan.cut);
+    let bare = StagePlan::select(&model, &lanes, policy, 512, <[StageExtras; 2]>::default())?;
+    let (entry, root) = (plan.stages[0], bare.stages[0]);
+    assert_eq!(entry.weight_bytes - root.weight_bytes, 2 << 20);
+    assert_eq!(
+        entry.device_peak_bytes - root.device_peak_bytes,
+        (2048 + 128 + 64 + 32) << 10
+    );
+    assert_eq!(
+        entry.accounted_peak_bytes - entry.device_peak_bytes,
+        root.accounted_peak_bytes - root.device_peak_bytes + (16 << 10)
+    );
+    policy.budgets[0].limits.max_total_bytes = entry.accounted_peak_bytes - 1;
+    assert!(select(policy).is_err());
+    policy.budgets[0].limits.max_total_bytes += 1;
+    policy.budgets[0].limits.max_allocation_bytes = (2 << 20) - 1;
+    assert!(select(policy).is_err());
+    for lane in &lanes {
+        assert_eq!(lane.borrow().peak_accounted_bytes(), 0);
+    }
+
+    // After an encoder append only a root step needs fresh capacity.
+    policy.budgets[0].limits.max_allocation_bytes += 1;
+    let exact = select(policy)?;
+    let occupied = entry.device_peak_bytes - root.scratch_bytes - root.step_history_bytes;
+    let live = lanes[0]
+        .borrow_mut()
+        .allocate_f32(Shape::new(&[occupied / 4])?)?;
+    exact.admit(&lanes, Admission::Root { capture_bytes: 0 })?;
+    let operation = Admission::Operation { private_growth: 0 };
+    assert!(exact.admit(&lanes, operation).is_err());
+    drop(live);
+    exact.admit(&lanes, operation)?;
+    assert_eq!(lanes[0].borrow().resource_report().total_owned_bytes()?, 0);
+    Ok(())
+}
+
+#[test]
+fn stage_placement_reserves_cumulative_private_pages_before_endpoint_writes() -> Result<()> {
+    let model = model()?;
+    let lanes = [1, 2].map(|owner| Rc::new(RefCell::new(CpuBackend::new(owner, LIMITS))));
+    let mut policy = PlacementPolicy {
+        budgets: [StageBudget::new(LIMITS); 2],
+        max_context_tokens: 16,
+        max_step_rows: 2,
+        cut: Some(3),
+    };
+    let page = PAGE_ROWS * 8 * 64;
+    let select = |policy| {
+        let exit = StageExtras {
+            base_bytes: 4 * page,
+            history_bytes: 8 * page,
+            append_bytes: 2 * page,
+            ..StageExtras::default()
+        };
+        StagePlan::select(&model, &lanes, policy, 512, [StageExtras::default(), exit])
+    };
+    let bound = select(policy)?.stages[1];
+    policy.budgets[1].limits.max_total_bytes = bound.accounted_peak_bytes;
+    let plan = select(policy)?;
+    // Existing state and a sibling leave the two reserved tails and exactly
+    // one more page. A second page must fail before any endpoint allocation.
+    let host = bound.accounted_peak_bytes - bound.device_peak_bytes;
+    let step = bound.step_history_bytes + bound.scratch_bytes + host;
+    let live = bound.accounted_peak_bytes - step - page;
+    let held = lanes[1]
+        .borrow_mut()
+        .allocate_f32(Shape::new(&[live / 4])?)?;
+    let admit = |private_growth| plan.admit(&lanes, Admission::Operation { private_growth });
+    admit(page)?;
+    assert!(matches!(
+        admit(2 * page),
+        Err(minifield_engine_api::ExecutorError::ResourceLimit(_))
+    ));
+    assert_eq!(lanes[1].borrow().peak_accounted_bytes(), live);
+    assert_eq!(lanes[0].borrow().peak_accounted_bytes(), 0);
+    drop(held);
+    admit(2 * page)
 }
 
 #[test]

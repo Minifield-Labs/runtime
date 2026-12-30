@@ -12,6 +12,8 @@ use minifield_engine_api::{AssetProvider, CallbackAssetProvider, ResourceLimits,
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 
+mod endpoints;
+
 type Lanes = [Rc<RefCell<CpuBackend>>; 2];
 const LIMITS: ResourceLimits = ResourceLimits {
     max_allocation_bytes: 32 << 20,

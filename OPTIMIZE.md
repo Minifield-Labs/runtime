@@ -45,6 +45,7 @@ Inspect the innermost loop for the heaviest instruction and either run it less o
 - **Coarsen rescaling**: unrolling 4 K/V steps in online-softmax attention cuts `exp` and accumulator rescaling by 4x.
 - **Use IEEE-754 bit representations for branchless reductions and dequant**:
   - Mapping floats to monotonic `uint` keys turns `NaN`/`±Inf` poisoning, `-0.0`/`+0.0` canonicalization, and lowest-index tie-breaking into branchless `simd_max` + `simd_min`.
+  - For CPU finite checks, reduce unsigned magnitude bits over fixed-size blocks and branch between blocks. Count bytes checked separately from bytes copied when timing partial transfers.
   - `0x6400` FP16 bit-casting can decode signed INT8 without int-to-float casts (FP16 represents every integer up to 2048 exactly).
 - **Guard the register file**: aggressive outer-loop unrolling causes silent register spills to device memory that destroy bandwidth-bound kernels. Use `#pragma clang loop unroll(disable)` (or `#pragma unroll 1`) on outer K-loops when registers are tight.
 

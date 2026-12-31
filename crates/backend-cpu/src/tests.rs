@@ -426,6 +426,61 @@ fn argmax_picks_first_strict_max_and_feeds_device_gather() {
 }
 
 #[test]
+fn rectangle_rejects_nonfinite_rows_outside_the_copy() -> minifield_engine_api::Result<()> {
+    use minifield_engine_api::RectCopy2d;
+
+    let mut cpu = CpuBackend::new(1, limits());
+    let table = cpu.upload_f32(Shape::new(&[1, 1])?, &[7.0])?;
+    let shape = Shape::new(&[129, 1])?;
+    let rect = RectCopy2d::new(0, 0, 0, 0, 1, 1);
+    for row in [63, 64, 127, 128] {
+        let mut selectors = [0.0; 129];
+        selectors[row] = 0.5;
+        let ids = cpu.upload_f32(Shape::new(&[129])?, &selectors)?;
+        let mut gathered = cpu.allocate_f32(shape)?;
+        cpu.gather_rows(&mut gathered, &table, TokenIds::Device(&ids))?;
+        assert!(gathered.as_slice()[row].is_nan());
+
+        let mut clean = cpu.upload_f32(shape, &[-1.0; 129])?;
+        assert!(matches!(
+            cpu.copy_rect_2d(&mut clean, &gathered, rect),
+            Err(ExecutorError::BackendFailure(_))
+        ));
+        assert_eq!(clean.as_slice(), &[-1.0; 129]);
+        assert!(matches!(
+            cpu.copy_rect_2d(&mut gathered, &clean, rect),
+            Err(ExecutorError::BackendFailure(_))
+        ));
+        assert_eq!(gathered.as_slice()[0].to_bits(), 7_f32.to_bits());
+    }
+    Ok(())
+}
+
+#[test]
+fn copy_rejects_nonfinite_values_but_accepts_finite_extremes() -> minifield_engine_api::Result<()> {
+    let mut cpu = CpuBackend::new(1, limits());
+    let shape = Shape::new(&[64])?;
+    let mut input = cpu.upload_f32(shape, &[f32::MIN; 64])?;
+    let mut output = cpu.allocate_f32(shape)?;
+    for bad in [
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::from_bits(0xff80_0001),
+    ] {
+        input.values[31] = bad;
+        assert!(matches!(
+            cpu.copy(&mut output, &input),
+            Err(ExecutorError::BackendFailure(_))
+        ));
+        assert_eq!(output.as_slice(), &[0.0; 64]);
+    }
+    input.values[31] = f32::MAX;
+    cpu.copy(&mut output, &input)?;
+    assert_eq!(output.as_slice(), input.as_slice());
+    Ok(())
+}
+
+#[test]
 fn gather_columns_preserves_caller_order_duplicates_and_rows() {
     let mut backend = CpuBackend::new(12, limits());
     let input = backend

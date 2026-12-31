@@ -331,6 +331,25 @@ impl CpuBackend {
         weight: &CpuBuffer,
         errors: &mut RowErrors<'_>,
     ) -> Result<()> {
+        const COLUMNS: usize = 8;
+
+        // Keep the eight weight streams and accumulators off the narrow projection path.
+        #[inline(never)]
+        fn dot_block(input: &[f32], mut weights: &[f32]) -> [f32; COLUMNS] {
+            let columns: [&[f32]; COLUMNS] = std::array::from_fn(|_| {
+                let (column, rest) = weights.split_at(input.len());
+                weights = rest;
+                column
+            });
+            let mut sums = [0.0_f32; COLUMNS];
+            for (k, &value) in input.iter().enumerate() {
+                for j in 0..COLUMNS {
+                    sums[j] += value * columns[j][k];
+                }
+            }
+            sums
+        }
+
         self.check_operation(OperationKind::Linear)?;
         self.check_f32_buffer(input)?;
         self.check_f32_buffer(weight)?;
@@ -360,35 +379,44 @@ impl CpuBackend {
                 .map_err(|_| ExecutorError::Overflow("linear width overflows u64"))?,
         ])?;
         self.check_output_shape(output, output_shape)?;
+        if output.values.is_empty() || inner == 0 {
+            output.values.fill(0.0);
+            return Ok(());
+        }
+
+        // Validation bounds each whole row by its contiguous buffer.
         for row in 0..rows {
-            for column in 0..output_width {
-                let mut accumulator = 0.0_f32;
-                for index in 0..inner {
-                    let input_offset = row
-                        .checked_mul(inner)
-                        .and_then(|value| value.checked_add(index))
-                        .ok_or(ExecutorError::Overflow(
-                            "linear input offset overflows usize",
-                        ))?;
-                    let weight_offset = column
-                        .checked_mul(inner)
-                        .and_then(|value| value.checked_add(index))
-                        .ok_or(ExecutorError::Overflow(
-                            "linear weight offset overflows usize",
-                        ))?;
-                    accumulator += input.values[input_offset] * weight.values[weight_offset];
-                }
-                if !accumulator.is_finite() {
+            let input_row = &input.values[row * inner..(row + 1) * inner];
+            let output_row = &mut output.values[row * output_width..(row + 1) * output_width];
+            // Publish in column order so eager errors leave the failing cell and suffix intact.
+            let mut publish = |slot: &mut f32, sum: f32| -> Result<()> {
+                *slot = if sum.is_finite() {
+                    sum
+                } else {
                     errors.reject(row, "linear projection produced a non-finite value")?;
-                    accumulator = 0.;
+                    0.0
+                };
+                Ok(())
+            };
+
+            let mut weights = weight.values.as_slice();
+            let (blocks, tail) = output_row.as_chunks_mut::<COLUMNS>();
+            for block in blocks {
+                // Only form this product when the weight matrix has a full block.
+                let (tile, rest) = weights.split_at(COLUMNS * inner);
+                weights = rest;
+                for (slot, sum) in block.iter_mut().zip(dot_block(input_row, tile)) {
+                    publish(slot, sum)?;
                 }
-                let output_offset = row
-                    .checked_mul(output_width)
-                    .and_then(|value| value.checked_add(column))
-                    .ok_or(ExecutorError::Overflow(
-                        "linear output offset overflows usize",
-                    ))?;
-                output.values[output_offset] = accumulator;
+            }
+            for slot in tail {
+                let (column, rest) = weights.split_at(inner);
+                weights = rest;
+                let sum = input_row
+                    .iter()
+                    .zip(column)
+                    .fold(0.0_f32, |sum, (&x, &w)| sum + x * w);
+                publish(slot, sum)?;
             }
         }
         Ok(())

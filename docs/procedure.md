@@ -58,6 +58,10 @@ Run `cargo +1.89.0 test --locked -p minifield-backend-cpu --lib prefix_rotary` a
 
 Run `cargo +1.89.0 test --locked -p minifield-backend-cpu --lib rejects_nonfinite`. Compare F32 admission with `is_finite` across 64-value boundaries and in the tail. Include signed zeros, subnormals, finite extremes, both infinities and NaNs of either sign. For rectangular copies, verify that a nonfinite value outside the rectangle in either buffer prevents any write.
 
+## CPU dense projection checks
+
+Run `cargo +1.89.0 test --locked -p minifield-backend-cpu --lib -- linear verification_dense independent_rows`. Compare output bits with sequential F32 dot products below, at and above eight columns, including multiple rows and empty dimensions. Check that eager failure leaves the first nonfinite cell and all later destinations untouched. Verification must flag the affected rows and zero only nonfinite results.
+
 ## CPU causal attention checks
 
 Run `cargo +1.89.0 test --locked -p minifield-backend-cpu --lib -- gqa verification_attention`. For [dense F32 attention](architecture.md#attention-and-cache-storage), compare output and cache bits against a scalar reference across a cached prefix, a multi-row append and a sliding window. Check that eager failures publish nothing and that verification isolates nonfinite results without dropping valid rows.

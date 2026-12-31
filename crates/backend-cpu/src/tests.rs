@@ -1826,6 +1826,68 @@ fn rms_norm_add_layer_norm_bias_gate_gelu_silu_and_conv2d() {
 }
 
 #[test]
+fn dense_linear_preserves_rounding_and_error_boundaries() -> minifield_engine_api::Result<()> {
+    let mut cpu = CpuBackend::new(1, limits());
+    let x = 1. + f32::EPSILON;
+    let inputs = [[1., 1., x, 1.], [1., 1., x, 2.], [1., 1., x, -1.]];
+    let input = cpu.upload_f32(Shape::new(&[3, 4])?, inputs.as_flattened())?;
+    // Cancellation must precede the last add; (1 + eps) * (1 - eps) must round before adding -1.
+    let cancel = [1e20, -1e20, 0., 1.];
+    let product = [0., -1., 1. - f32::EPSILON, 0.];
+    let scale = |s| [0., 0., 0., s];
+    let weights = [
+        cancel,
+        product,
+        scale(3.),
+        scale(f32::MAX),
+        scale(5.),
+        scale(6.),
+        scale(7.),
+        scale(8.),
+        cancel,
+        product,
+        scale(11.),
+    ];
+    let weight = cpu.upload_f32(Shape::new(&[11, 4])?, weights.as_flattened())?;
+    let mut out = cpu.upload_f32(Shape::new(&[3, 11])?, &[-9.; 33])?;
+    let error = cpu.linear(&mut out, &input, &weight).expect_err("overflow");
+    let first = [1., 0., 3., f32::MAX, 5., 6., 7., 8., 1., 0., 11.];
+    assert_eq!(&out.as_slice()[..11], &first);
+    assert_eq!(&out.as_slice()[11..14], &[2., 0., 6.]);
+    assert_eq!(&out.as_slice()[14..], &[-9.; 19]);
+
+    let mut rows = VerificationStatus::independent(3);
+    cpu.verify_linear(&mut out, &input, &weight, &mut rows)?;
+    rows.check(0)?;
+    assert_eq!(rows.check(1), Err(error));
+    rows.check(2)?;
+    let second = [2., 0., 6., 0., 10., 12., 14., 16., 2., 0., 22.];
+    assert_eq!(&out.as_slice()[..11], &first);
+    assert_eq!(&out.as_slice()[11..22], &second);
+    assert_eq!(&out.as_slice()[22..], &first.map(|v| -v));
+    Ok(())
+}
+
+#[test]
+fn dense_linear_validates_empty_shapes_and_zeroes_empty_dots() -> minifield_engine_api::Result<()> {
+    let mut cpu = CpuBackend::new(1, limits());
+    for (rows, inner, columns) in [(0, 3, 9), (2, 3, 0), (2, 0, 9)] {
+        let input = cpu.allocate_f32(Shape::new(&[rows, inner])?)?;
+        let weight = cpu.allocate_f32(Shape::new(&[columns, inner])?)?;
+        let mut wrong = cpu.allocate_f32(Shape::new(&[columns, rows])?)?;
+        assert!(matches!(
+            cpu.linear(&mut wrong, &input, &weight),
+            Err(ExecutorError::InvalidShape(_))
+        ));
+        let values = if inner == 0 { &[7.; 18][..] } else { &[] };
+        let mut out = cpu.upload_f32(Shape::new(&[rows, columns])?, values)?;
+        cpu.linear(&mut out, &input, &weight)?;
+        assert!(out.as_slice().iter().all(|v| v.to_bits() == 0));
+    }
+    Ok(())
+}
+
+#[test]
 fn verification_dense_and_norm_preserve_first_error_per_token() -> minifield_engine_api::Result<()>
 {
     let mut cpu = CpuBackend::new(1, limits());

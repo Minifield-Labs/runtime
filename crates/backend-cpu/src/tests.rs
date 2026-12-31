@@ -1549,6 +1549,40 @@ fn sliding_window_causal_gqa_excludes_tokens_outside_window() {
 }
 
 #[test]
+fn causal_gqa_window_straddles_cached_and_appended_heads() -> minifield_engine_api::Result<()> {
+    let mut cpu = CpuBackend::new(1, limits());
+    let spec = GqaSpec::new(4, 2, 5)?.with_window(2)?;
+    let mut len = 2;
+    let mut key_rows = [0.; 30];
+    key_rows[..10].fill(f32::MAX); // A dot product with the masked row would overflow.
+    let mut value_rows = [0.; 30];
+    value_rows[10..20].copy_from_slice(&[1., 2., 3., 4., 5., 6., 7., 8., 9., 10.]);
+    let mut keys = cpu.upload_f32(Shape::new(&[3, 10])?, &key_rows)?;
+    let mut values = cpu.upload_f32(Shape::new(&[3, 10])?, &value_rows)?;
+    let mut query = [0.; 20];
+    query[0] = 2.;
+    query[10] = -2.;
+    let q = cpu.upload_f32(Shape::new(&[1, 20])?, &query)?;
+    let k = cpu.upload_f32(Shape::new(&[1, 10])?, &[1000.; 10])?;
+    let appended = [21., 22., 23., 24., 25., 26., 27., 28., 29., 30.];
+    let v = cpu.upload_f32(Shape::new(&[1, 10])?, &appended)?;
+    let mut out = cpu.allocate_f32(Shape::new(&[1, 20])?)?;
+    cpu.causal_gqa(&mut out, &q, &k, &v, &mut keys, &mut values, &mut len, spec)?;
+
+    // Score gaps underflow the smaller weight to zero; zero queries split it evenly.
+    assert_eq!(&out.as_slice()[..5], &[21., 22., 23., 24., 25.]);
+    assert_eq!(&out.as_slice()[5..10], &[11., 12., 13., 14., 15.]);
+    assert_eq!(&out.as_slice()[10..15], &[6., 7., 8., 9., 10.]);
+    assert_eq!(&out.as_slice()[15..], &[16., 17., 18., 19., 20.]);
+    key_rows[20..].fill(1000.);
+    value_rows[20..].copy_from_slice(&appended);
+    assert_eq!(len, 3);
+    assert_eq!(keys.as_slice(), &key_rows);
+    assert_eq!(values.as_slice(), &value_rows);
+    Ok(())
+}
+
+#[test]
 #[allow(clippy::similar_names, clippy::too_many_lines)]
 fn rms_norm_add_layer_norm_bias_gate_gelu_silu_and_conv2d() {
     let mut backend = CpuBackend::new(15, limits());

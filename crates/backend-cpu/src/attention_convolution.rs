@@ -309,37 +309,37 @@ impl CpuBackend {
                     errors.reject(token, "GQA softmax denominator is invalid")?;
                     continue 'heads;
                 }
-                for dimension in 0..head_dim {
-                    let mut weighted = 0.0_f32;
-                    for key_index in start..visible {
-                        let score = Self::gqa_score(
-                            query,
-                            key,
-                            key_cache,
-                            initial_len,
-                            key_index,
-                            query_start,
-                            kv_head,
-                            kv_width,
-                            head_dim,
-                            scale,
-                        );
-                        let probability = (score - maximum).exp() / denominator;
-                        let value_at_key = if key_index < initial_len {
-                            value_cache.values
-                                [key_index * kv_width + kv_head * head_dim + dimension]
-                        } else {
-                            value.values[(key_index - initial_len) * kv_width
-                                + kv_head * head_dim
-                                + dimension]
-                        };
-                        weighted += probability * value_at_key;
+                let row = &mut staged[query_start..query_start + head_dim];
+                for key_index in start..visible {
+                    let score = Self::gqa_score(
+                        query,
+                        key,
+                        key_cache,
+                        initial_len,
+                        key_index,
+                        query_start,
+                        kv_head,
+                        kv_width,
+                        head_dim,
+                        scale,
+                    );
+                    let probability = (score - maximum).exp() / denominator;
+                    let (values, index) = if key_index < initial_len {
+                        (&value_cache.values, key_index)
+                    } else {
+                        (&value.values, key_index - initial_len)
+                    };
+                    let offset = index * kv_width + kv_head * head_dim;
+                    let value_row = &values[offset..offset + head_dim];
+                    for (weighted, &value_at_key) in row.iter_mut().zip(value_row) {
+                        *weighted += probability * value_at_key;
                     }
+                }
+                for weighted in row {
                     if !weighted.is_finite() {
                         errors.reject(token, "GQA output is non-finite")?;
-                        weighted = 0.;
+                        *weighted = 0.0;
                     }
-                    staged[token * query_width + query_head * head_dim + dimension] = weighted;
                 }
             }
         }

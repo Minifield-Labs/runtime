@@ -571,7 +571,7 @@ One zero-initialized F32 `[1]` fault flag covers all routing calls in a submissi
 
 ### Attention and cache storage
 
-Dense CPU F32 causal attention makes separate passes for the maximum, softmax denominator and weighted sum. In the last pass, each query head applies one probability per visible key to the whole value head. Each output dimension accumulates in key order without a score buffer.
+Dense CPU F32 causal attention makes separate passes for the maximum, softmax denominator and weighted sum. One 2 KiB stack buffer per call holds scores for the first 512 visible keys of each query head, starting at the sliding window's left edge. After finding the maximum over all visible keys, the denominator pass replaces those scores with exponentials. Later keys are recomputed on each pass, so longer contexts don't need more score storage. Each head divides by the full denominator and applies each probability to the whole value head in key order.
 
 Dense CUDA attention uses online softmax for head widths of one through five warp strides and up to eight query heads per key/value head. The warp keeps the running sum and output in registers without a score matrix. Long causal rows can use split-K with bounded partials. Eager dispatch and graph topology share the same shape check.
 

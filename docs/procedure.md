@@ -64,7 +64,7 @@ Run `cargo +1.89.0 test --locked -p minifield-backend-cpu --lib -- linear verifi
 
 ## CPU causal attention checks
 
-Run `cargo +1.89.0 test --locked -p minifield-backend-cpu --lib -- gqa verification_attention`. For [dense F32 attention](architecture.md#attention-and-cache-storage), compare output and cache bits against a scalar reference across a cached prefix, a multi-row append and a sliding window. Check that eager failures publish nothing and that verification isolates nonfinite results without dropping valid rows.
+Run `cargo +1.89.0 test --locked -p minifield-backend-cpu --lib -- gqa verification_attention`. For [dense F32 attention](architecture.md#attention-and-cache-storage), compare output and cache bits against a scalar reference across a cached prefix, a multi-row append and a sliding window. Include 511, 512 and 513 visible keys and a longer context with the maximum beyond the first 512 keys. Check that a late nonfinite score prevents any eager publication and that verification isolates failures without dropping valid rows.
 
 ## Causal filter and delta checks
 

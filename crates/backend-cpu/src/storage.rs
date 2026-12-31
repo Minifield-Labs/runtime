@@ -131,11 +131,24 @@ impl CpuBuffer {
     }
 }
 
-pub(super) fn check_finite(values: &[f32]) -> Result<()> {
+pub(super) fn check_finite(mut values: &[f32]) -> Result<()> {
+    const NON_FINITE: ExecutorError =
+        ExecutorError::BackendFailure("CPU buffer contains a non-finite value");
+
+    while let Some((block, tail)) = values.split_first_chunk::<64>() {
+        // Unsigned magnitude bits put every NaN above infinity, whereas a
+        // floating-point maximum can ignore NaNs.
+        let mut max_bits = 0;
+        for value in block {
+            max_bits = max_bits.max(value.abs().to_bits());
+        }
+        if max_bits >= f32::INFINITY.to_bits() {
+            return Err(NON_FINITE);
+        }
+        values = tail;
+    }
     if !values.iter().all(|value| value.is_finite()) {
-        return Err(ExecutorError::BackendFailure(
-            "CPU buffer contains a non-finite value",
-        ));
+        return Err(NON_FINITE);
     }
     Ok(())
 }

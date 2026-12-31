@@ -54,6 +54,10 @@ Use a read cap smaller than a tensor and check exact dense values, packed bytes 
 
 Run `cargo +1.89.0 test --locked -p minifield-backend-cpu --lib prefix_rotary` and, on Linux with CUDA, `MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-backend-cuda --test parity prefix_rotary -- --ignored --test-threads=1`. Require nonzero case counts, finite rotated pairs at distinct nonzero positions, bit-identical tails in every head and actual CUDA prefix dispatch. Compare the [two pairing rules](architecture.md#rotary-operations) at a partial width, where they differ.
 
+## CPU buffer checks
+
+Run `cargo +1.89.0 test --locked -p minifield-backend-cpu --lib rejects_nonfinite`. Compare F32 admission with `is_finite` across 64-value boundaries and in the tail. Include signed zeros, subnormals, finite extremes, both infinities and NaNs of either sign. For rectangular copies, verify that a nonfinite value outside the rectangle in either buffer prevents any write.
+
 ## CPU causal attention checks
 
 Run `cargo +1.89.0 test --locked -p minifield-backend-cpu --lib -- gqa verification_attention`. For [dense F32 attention](architecture.md#attention-and-cache-storage), compare output and cache bits against a scalar reference across a cached prefix, a multi-row append and a sliding window. Check that eager failures publish nothing and that verification isolates nonfinite results without dropping valid rows.

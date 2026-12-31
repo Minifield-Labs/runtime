@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::sequence::WeightFormat;
-use crate::{LoaderLimits, LoaderPoll};
+use crate::{LoaderLimits, LoaderPoll, StorageDType, WeightLayout};
 use minifield_backend_cpu::CpuBackend;
 use minifield_engine_api::{
     CompletionPoll, InferenceCompletion, InferenceOps, MemoryAssetProvider,
@@ -398,26 +398,17 @@ fn tiny_weights_with_config(
 
 fn tiny_weights_on_backend(
     config: Vec<u8>,
-    mut backend: CpuBackend,
+    backend: CpuBackend,
 ) -> (
     Rc<RefCell<CpuBackend>>,
     Rc<EncoderTypedWeights<minifield_backend_cpu::CpuBuffer>>,
 ) {
-    let plan = EncoderWeightPlan::from_config_with_quantization(
-        parse_encoder_config(&config).expect("config"),
-        WeightFormat::Dense,
-        &HashMap::new(),
-    )
-    .expect("plan");
-    assert!(
-        !plan
-            .generic_plan()
-            .requirements
-            .iter()
-            .any(|item| item.role.starts_with("tied_lm_head")
-                || item.tensor_name == "lm_head.weight")
-    );
+    tiny_weights_with_storage(config, backend, false)
+}
+
+fn tiny_pointer_asset(plan: &EncoderWeightPlan, mixed_pointer: bool) -> Vec<u8> {
     let mut header = serde_json::Map::new();
+    let mut declarations = serde_json::Map::new();
     let mut payload = Vec::new();
     for requirement in &plan.generic_plan().requirements {
         let shape = requirement.source_shape;
@@ -441,13 +432,41 @@ fn tiny_weights_on_backend(
             }
         }
         let start = payload.len();
-        for value in values {
-            payload.extend(value.to_le_bytes());
-        }
+        let half = match (mixed_pointer, requirement.role.as_str()) {
+            (true, "pointer.start_query") => Some(("F16", "f16", 0x3c00_u16)),
+            (true, "pointer.start_key") => Some(("BF16", "bf16", 0x3f80_u16)),
+            _ => None,
+        };
+        let dtype = if let Some((dtype, declared, one)) = half {
+            declarations.insert(requirement.tensor_name.clone(), serde_json::json!(declared));
+            for value in values {
+                // These two projection fixtures are identity slices, with only zeros and ones.
+                assert!(value == 0.0 || value == 1.0);
+                payload.extend((if value == 0.0 { 0 } else { one }).to_le_bytes());
+            }
+            dtype
+        } else {
+            for value in values {
+                payload.extend(value.to_le_bytes());
+            }
+            "F32"
+        };
         let dimensions: Vec<u64> = (0..shape.rank())
             .map(|axis| shape.dim(usize::from(axis)).expect("dimension"))
             .collect();
-        header.insert(requirement.tensor_name.clone(),serde_json::json!({"dtype":"F32","shape":dimensions,"data_offsets":[start,payload.len()]}));
+        header.insert(
+            requirement.tensor_name.clone(),
+            serde_json::json!({"dtype":dtype,"shape":dimensions,"data_offsets":[start,payload.len()]}),
+        );
+    }
+    if mixed_pointer {
+        header.insert(
+            "__metadata__".into(),
+            serde_json::json!({
+                "format": "minifield.mixed.v1",
+                "tensor_quantization": serde_json::to_string(&declarations).expect("declarations"),
+            }),
+        );
     }
     let header = serde_json::to_vec(&header).expect("header");
     let mut bytes = u64::try_from(header.len())
@@ -456,6 +475,32 @@ fn tiny_weights_on_backend(
         .to_vec();
     bytes.extend(header);
     bytes.extend(payload);
+    bytes
+}
+
+fn tiny_weights_with_storage(
+    config: Vec<u8>,
+    mut backend: CpuBackend,
+    mixed_pointer: bool,
+) -> (
+    Rc<RefCell<CpuBackend>>,
+    Rc<EncoderTypedWeights<minifield_backend_cpu::CpuBuffer>>,
+) {
+    let plan = EncoderWeightPlan::from_config_with_quantization(
+        parse_encoder_config(&config).expect("config"),
+        WeightFormat::Dense,
+        &HashMap::new(),
+    )
+    .expect("plan");
+    assert!(
+        !plan
+            .generic_plan()
+            .requirements
+            .iter()
+            .any(|item| item.role.starts_with("tied_lm_head")
+                || item.tensor_name == "lm_head.weight")
+    );
+    let bytes = tiny_pointer_asset(&plan, mixed_pointer);
     let size = u64::try_from(bytes.len()).expect("size");
     let limits = LoaderLimits {
         max_asset_bytes: size,
@@ -475,6 +520,24 @@ fn tiny_weights_on_backend(
         limits,
     )
     .expect("request");
+    if mixed_pointer {
+        for (role, dtype) in [
+            (PointerWeightRole::StartQuery, StorageDType::F16),
+            (PointerWeightRole::StartKey, StorageDType::BF16),
+        ] {
+            let item = request
+                .plan()
+                .generic_plan()
+                .requirements
+                .iter()
+                .find(|item| item.role == role.name())
+                .expect("pointer projection");
+            assert_eq!(
+                (item.storage_dtype, item.layout),
+                (dtype, WeightLayout::Dense16)
+            );
+        }
+    }
     let mut task = EncoderWeightLoadTask::begin(request).expect("load task");
     let mut provider = MemoryAssetProvider::new(bytes, size);
     for _ in 0..1000 {
@@ -543,6 +606,41 @@ fn reference_hidden_with_layers(
         }
     }
     normalize(hidden, final_epsilon)
+}
+
+#[test]
+fn encoder_discover_mixed_pointer_matches_f32_scores() {
+    let (mixed_backend, mixed_weights) = tiny_weights_with_storage(tiny_config(), backend(), true);
+    for (name, source) in [
+        ("pointer.start_query.weight", StorageDType::F16),
+        ("pointer.start_key.weight", StorageDType::BF16),
+    ] {
+        let tensor = mixed_weights
+            .inner()
+            .tensors()
+            .iter()
+            .find(|tensor| tensor.name == name)
+            .expect("loaded pointer projection");
+        assert_eq!(tensor.source_dtype, source);
+        assert_eq!(tensor.upload_dtype(), StorageDType::F32);
+    }
+
+    let predict = |(backend, weights)| {
+        let encoder = SequencePointerEncoder::new(
+            backend,
+            weights,
+            EncoderLimits {
+                max_tokens: 8,
+                max_questions: 4,
+            },
+        )
+        .expect("encoder");
+        ready(encoder.begin_predict(tiny_input()).expect("task"))
+    };
+    assert_eq!(
+        predict((mixed_backend, mixed_weights)),
+        predict(tiny_weights())
+    );
 }
 
 #[test]
@@ -795,6 +893,29 @@ fn encoder_layer_slices_keep_one_fence_and_preserve_results_and_retirement() {
         CompletionPoll::Ready(Err(minifield_engine_api::ExecutorError::StaleBuffer))
     ));
     assert_eq!(backend.borrow().resource_report(), before);
+}
+
+#[test]
+fn standalone_parsers_reject_partial_synthesis_declarations() {
+    let mut root: serde_json::Value = serde_json::from_slice(&tiny_config()).expect("json");
+    root["model_type"] = "condition".into();
+    let bytes = root.to_string();
+    assert!(crate::parse_sequence_config(bytes.as_bytes()).is_ok());
+    assert!(parse_encoder_config(bytes.as_bytes()).is_ok());
+    for name in [
+        "causal_synthesis",
+        "flow",
+        "harmonic",
+        "condition",
+        "flow.encoder",
+        "condition.prompt_codes",
+    ] {
+        let mut partial = root.clone();
+        partial[name] = serde_json::Value::Null;
+        let bytes = partial.to_string();
+        assert!(crate::parse_sequence_config(bytes.as_bytes()).is_err());
+        assert!(parse_encoder_config(bytes.as_bytes()).is_err());
+    }
 }
 
 #[test]

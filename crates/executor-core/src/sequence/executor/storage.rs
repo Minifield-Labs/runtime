@@ -1,9 +1,11 @@
 //! Immutable prefix publication and independent branch storage.
 
 use super::{
-    AllocationClass, ExecutorError, InferenceOps, LayerCache, LayerKind, ModelContext,
+    AllocationClass, DeltaCache, ExecutorError, InferenceOps, LayerCache, LayerKind, ModelContext,
     PrefixStorage, Rc, Result, SequencePrefix, Shape, Tensor, TokenId, pages::Pages, shape,
 };
+use crate::sequence::Mixer;
+use minifield_engine_api::DeltaSpec;
 
 pub(super) fn allocate<B: InferenceOps>(
     backend: &mut B,
@@ -23,6 +25,31 @@ pub(super) fn overwrite_cache<B: InferenceOps>(backend: &mut B, shape: Shape) ->
         buffer: backend.allocate_f32_uninit(shape, AllocationClass::Cache)?,
         shape,
     })
+}
+
+pub(super) fn delta_shapes(spec: DeltaSpec) -> Result<[Shape; 2]> {
+    let rows = u64::from(spec.value().heads()) * u64::from(spec.key().head_dim());
+    Ok([
+        shape(u64::from(spec.taps() - 1), spec.channels())?,
+        shape(rows, u64::from(spec.value().head_dim()))?,
+    ])
+}
+
+pub(super) fn allocate_delta<B: InferenceOps>(
+    backend: &mut B,
+    spec: DeltaSpec,
+) -> Result<Rc<DeltaCache<B>>> {
+    overwrite_delta(backend, delta_shapes(spec)?)
+}
+
+fn overwrite_delta<B: InferenceOps>(
+    backend: &mut B,
+    [history, matrix]: [Shape; 2],
+) -> Result<Rc<DeltaCache<B>>> {
+    Ok(Rc::new(DeltaCache {
+        history: overwrite_cache(backend, history)?,
+        matrix: overwrite_cache(backend, matrix)?,
+    }))
 }
 
 pub(super) fn validate_storage<B: InferenceOps>(
@@ -72,13 +99,16 @@ pub(super) fn validate_storage<B: InferenceOps>(
         ));
     }
     let width = u64::from(config.key_value_heads) * u64::from(config.head_dim);
-    for (layer, kind) in state.layers.iter().zip(&config.layers) {
-        let valid = match (layer, kind) {
-            (LayerCache::Packed(layer), LayerKind::FullAttention | LayerKind::SlidingAttention) => {
-                context.kv.precision == crate::KvPrecision::Int8G64
-                    && layer.valid(*kind, state.length)
+    for (index, (layer, &kind)) in state.layers.iter().zip(&config.layers).enumerate() {
+        let valid = match (layer, config.block(index)?.mixer) {
+            (LayerCache::Delta(delta), Mixer::GatedDelta(spec)) => {
+                [delta.history.shape, delta.matrix.shape] == delta_shapes(spec)?
             }
-            (LayerCache::Conv { history }, LayerKind::ShortConv) => {
+            (LayerCache::Packed(layer), Mixer::Full { .. } | Mixer::Sliding { .. }) => {
+                context.kv.precision == crate::KvPrecision::Int8G64
+                    && layer.valid(kind, state.length)
+            }
+            (LayerCache::Conv { history }, Mixer::ShortConv) => {
                 history.shape
                     == shape(
                         u64::from(config.conv_width.unwrap_or_default().saturating_sub(1)),
@@ -87,10 +117,10 @@ pub(super) fn validate_storage<B: InferenceOps>(
             }
             (
                 LayerCache::Attention { pages, length },
-                LayerKind::FullAttention | LayerKind::SlidingAttention,
+                Mixer::Full { .. } | Mixer::Sliding { .. },
             ) => {
-                let cap = attention_capacity(context, *kind);
-                let active = if *kind == LayerKind::SlidingAttention {
+                let cap = attention_capacity(context, kind);
+                let active = if kind.is_sliding() {
                     state.length.min(u64::from(
                         config.sliding_window.unwrap_or_default().saturating_sub(1),
                     ))
@@ -114,7 +144,7 @@ pub(super) fn validate_storage<B: InferenceOps>(
 
 fn attention_capacity<B: InferenceOps>(context: &ModelContext<B>, kind: LayerKind) -> u64 {
     let cap = context.limits.max_logical_tokens;
-    if kind == LayerKind::SlidingAttention {
+    if kind.is_sliding() {
         cap.min(u64::from(
             context.config().sliding_window.unwrap_or_default(),
         ))
@@ -161,9 +191,23 @@ pub(super) fn allocate_empty<B: InferenceOps>(
         .map_err(|_| ExecutorError::ResourceLimit("prefix layer-state allocation failed"))?;
     let kv_width = u64::from(config.key_value_heads) * u64::from(config.head_dim);
     let mut groups = super::kv::Groups::new();
-    for &kind in &config.layers {
-        match kind {
-            LayerKind::ShortConv => {
+    for (index, &kind) in config.layers.iter().enumerate() {
+        match config.block(index)?.mixer {
+            Mixer::GatedDelta(spec) => {
+                // Empty prefills publish without recording a mixer. Only that
+                // path needs zero-filled destinations rather than overwrites.
+                let delta = if rows == 0 {
+                    let [history, matrix] = delta_shapes(spec)?;
+                    Rc::new(DeltaCache {
+                        history: allocate(backend, history, AllocationClass::Cache)?,
+                        matrix: allocate(backend, matrix, AllocationClass::Cache)?,
+                    })
+                } else {
+                    allocate_delta(backend, spec)?
+                };
+                layers.push(LayerCache::Delta(delta));
+            }
+            Mixer::ShortConv => {
                 let width = config
                     .conv_width
                     .ok_or(ExecutorError::InvalidShape("missing convolution width"))?;
@@ -180,7 +224,7 @@ pub(super) fn allocate_empty<B: InferenceOps>(
                     groups.stage(context, backend, kind, None, rows)?,
                 ));
             }
-            LayerKind::FullAttention | LayerKind::SlidingAttention => {
+            Mixer::Full { .. } | Mixer::Sliding { .. } => {
                 layers.push(LayerCache::Attention {
                     pages: Pages::new(attention_capacity(context, kind), kv_width),
                     length: 0,
@@ -200,7 +244,7 @@ pub(super) fn allocate_empty<B: InferenceOps>(
     })
 }
 
-/// Stage private convolution history and reserve packed writes. F32 page
+/// Stage private recurrent state and reserve packed writes. F32 page
 /// tables detach on demand; resampling keeps logits and token history shared.
 pub(super) fn allocate_branch_storage<B: InferenceOps>(
     context: &ModelContext<B>,
@@ -216,6 +260,11 @@ pub(super) fn allocate_branch_storage<B: InferenceOps>(
     let mut groups = super::kv::Groups::new();
     for (layer, &kind) in source.layers.iter().zip(&context.config().layers) {
         layers.push(match layer {
+            LayerCache::Delta(delta) => LayerCache::Delta(if resample {
+                Rc::clone(delta)
+            } else {
+                overwrite_delta(backend, [delta.history.shape, delta.matrix.shape])?
+            }),
             LayerCache::Packed(prior) => {
                 LayerCache::Packed(groups.stage(context, backend, kind, Some(prior), rows)?)
             }

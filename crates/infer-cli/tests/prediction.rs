@@ -1,5 +1,12 @@
 #![allow(clippy::expect_used)]
 
+#[path = "../../serve/tests/support/bundle.rs"]
+mod bundle;
+#[path = "../../serve/tests/support/conditioned.rs"]
+mod conditioned;
+#[path = "prediction/ordered.rs"]
+mod ordered;
+
 use std::{
     ffi::OsString,
     fs,
@@ -7,7 +14,9 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use minifield_infer::{CliOptions, Prediction, parse_args, run_with_io, run_with_reporter};
+use minifield_infer::{
+    CliError, CliOptions, Prediction, parse_args, run_with_io, run_with_reporter,
+};
 use serde_json::{Value, json};
 
 const CONFIG: &[u8] =
@@ -194,6 +203,78 @@ fn close(actual: &[f32], expected: &[f32]) {
 }
 
 #[test]
+fn placement_requires_explicit_distinct_devices_context_and_independent_limits() {
+    let parse = |flags: &str| {
+        parse_args(
+            "--input tokens --output logits"
+                .split_whitespace()
+                .chain(flags.split_whitespace())
+                .map(OsString::from),
+        )
+    };
+    let pair = "--model-dir bundle --backend cuda:0 --continuation-device cuda:1";
+    let limits = "--max-asset-bytes 4096 --max-runtime-bytes 2048";
+    let options = parse(&format!("{pair} --max-context-tokens 3 {limits}")).expect("pair");
+    assert_eq!(options.backend, minifield_infer::Backend::CudaPair([0, 1]));
+    assert_eq!(options.max_context_tokens, 3);
+    let zero = parse(&format!(
+        "{pair} --max-context-tokens 3 {limits} --max-output-tokens 0"
+    ))
+    .expect("explicit current scores");
+    assert_eq!(zero, options);
+    assert!(parse(&format!("--model-dir bundle {limits}")).is_err());
+    assert!(parse(pair).is_err());
+    for invalid in [
+        "--model-dir bundle --continuation-device cuda:1",
+        "--model-dir bundle --backend cpu --continuation-device cuda:1",
+        "--model-dir bundle --backend cuda --continuation-device cuda:1",
+        "--model-dir bundle --backend cuda:0 --continuation-device cuda",
+        "--model-dir bundle --backend cuda:0 --continuation-device cuda:00",
+        "--model-dir bundle --backend cuda:0 --continuation-device cpu",
+        "--model-dir bundle --backend cuda:0 --continuation-max-runtime-bytes 4096",
+        "--gguf bundle --backend cuda:0 --continuation-device cuda:1",
+    ] {
+        assert!(parse(&format!("{invalid} --max-context-tokens 3")).is_err());
+    }
+    for invalid in [
+        "--continuation-device cuda:2",
+        "--continuation-max-runtime-bytes 0",
+        "--max-runtime-bytes 9223372036854775808",
+        "--max-output-tokens 1",
+        "--repack-int8 false",
+    ] {
+        assert!(parse(&format!("{pair} --max-context-tokens 3 {invalid}")).is_err());
+    }
+}
+
+#[test]
+fn placement_checks_the_whole_numeric_request_before_opening_assets() {
+    // The empty directory would cause an I/O error if admission reached the loader.
+    let fixture = Bundle::new();
+    let options = fixture.options("--input chunks --output tokens --max-context-tokens 2");
+    for input in [
+        "[]",
+        r#"[{"tokens":[1]},{"embeddings":[]}]"#,
+        r#"[{"embeddings":[[1.0],[1.0,2.0]]}]"#,
+        r#"[{"tokens":[1]}] []"#,
+    ] {
+        let mut output = Vec::new();
+        assert!(matches!(
+            run_with_io(&options, input.as_bytes(), &mut output),
+            Err(CliError::Prediction(_))
+        ));
+        assert!(output.is_empty());
+    }
+    let input = br#"[{"tokens":[1]},{"tokens":[3]}]"#;
+    let mut output = Vec::new();
+    assert!(matches!(
+        run_with_io(&options, input.as_slice(), &mut output),
+        Err(CliError::Limit(_))
+    ));
+    assert!(output.is_empty());
+}
+
+#[test]
 fn raw_classifier_matches_three_lm_rows_and_text_encoding_honors_bos() {
     let mut fixture = Bundle::new();
     fixture.save();
@@ -254,6 +335,22 @@ fn direct_mel_takes_time_major_features_and_never_counts_them_as_tokens() {
         })
         .collect();
     let (_, reference, _) = run(&tokens, TOKENS);
+    let chunks = fixture.options("--input chunks --output logits --max-context-tokens 3");
+    let ordered = json!([{"tokens":[1]}, {"embeddings":[rows[1]]}, {"tokens":[4]}]);
+    let (_, result, record) = run(&chunks, ordered.to_string().as_bytes());
+    close(&scores(&result), &scores(&reference));
+    assert_eq!(record["execution"]["tokens"]["input"], 2);
+    reject(&chunks, br#"[{"tokens":[1]},{"tokens":[2],"tokens":[3]}]"#);
+    for invalid in [
+        r#"[{"tokens":[1]},{"embeddings":[[1.0]]}]"#,
+        r#"[{"tokens":[1]},{"tokens":[4294967295]}]"#,
+    ] {
+        let mut report = Value::Null;
+        let mut output = Vec::new();
+        let result = run_with_reporter(&chunks, invalid.as_bytes(), &mut output, |r| report = r);
+        assert!(result.is_err() && output.is_empty());
+        assert_eq!(report["execution"]["prefill"]["forward_passes"], 0);
+    }
     let (_, bytes, record) = run(&mel, &serde_json::to_vec(&rows).expect("feature rows"));
     close(&scores(&bytes), &scores(&reference));
     assert!(record["execution"]["tokens"]["input"].is_null());
@@ -276,6 +373,101 @@ fn direct_mel_takes_time_major_features_and_never_counts_them_as_tokens() {
     reject(&mel, b"[[1e100,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]]");
     for bad in ["[]", "[[]]", "[[NaN]]", "[[0]]", "[1]"] {
         reject(&mel, bad.as_bytes());
+    }
+}
+
+#[test]
+fn ordered_inputs_preserve_scores_and_finish_one_conditioned_unit() {
+    let legacy = Bundle::new();
+    legacy.save();
+    let dir = legacy.dir.join("stream");
+    conditioned::fixture().save(&dir).expect("stream bundle");
+    let options = |flags: &str| ordered::options(&dir, flags).expect("valid ordered input");
+    let chunks = ordered::chunks();
+    let input = chunks.to_string();
+    // The eleven frames consume five encoder positions but only two root rows.
+    let logits = options("--output logits --max-context-tokens 8");
+    let (_, output, _) = run(&logits, input.as_bytes());
+    let expected = scores(&output);
+    assert_eq!(expected.len(), bundle::VOCAB);
+    let plain = json!([chunks[0], chunks[1], {"tokens":[2,1,0,1,2]}]);
+    let plain = plain.to_string();
+    close(&scores(&run(&logits, plain.as_bytes()).1), &expected);
+    let skipped = br#"[{"tokens":[5,2,1,0,1,2]}]"#;
+    assert_ne!(run(&logits, skipped).1, output);
+    reject(
+        &options("--output logits --max-context-tokens 7"),
+        input.as_bytes(),
+    );
+
+    let audio = |format| {
+        let flags =
+            format!("--output {format} --seed 817 --max-output-tokens 1 --max-context-tokens 8");
+        run(&options(&flags), input.as_bytes())
+    };
+    let (prediction, pcm, _) = audio("pcm");
+    let (wrapped, wav, _) = audio("wav");
+    assert_eq!(wrapped, prediction);
+    let Prediction::Pcm {
+        samples,
+        sample_rate,
+    } = prediction
+    else {
+        panic!("expected conditioned PCM");
+    };
+    // The only draw is discarded. Finishing releases both prefix codes with no pad.
+    assert_eq!(sample_rate, 7200);
+    assert_eq!(samples.len(), 2 * 3 * 12);
+    assert!(samples.iter().any(|&x| x != 0));
+    assert_eq!(samples[36], 0);
+    assert!(
+        pcm.iter()
+            .copied()
+            .eq(samples.iter().flat_map(|x| x.to_le_bytes()))
+    );
+    assert_eq!(&wav[24..28], &sample_rate.to_le_bytes());
+    assert_eq!(&wav[44..], pcm);
+
+    let flags = "--output pcm --seed 817 --max-output-tokens 3";
+    let pcm = options(flags);
+    reject(&pcm, plain.as_bytes());
+    reject(
+        &options("--output pcm --seed 817 --max-output-tokens 6"),
+        input.as_bytes(),
+    );
+    let marked = format!("[{}]", chunks[2]);
+    reject(
+        &ordered::options(&legacy.dir, flags).expect("audio options"),
+        marked.as_bytes(),
+    );
+    let legacy_scores = legacy.options("--input chunks --output logits");
+    reject(&legacy_scores, marked.as_bytes());
+    reject(&legacy_scores, plain.as_bytes());
+    for flags in [
+        "--output pcm --max-output-tokens 1",
+        "--output wav --seed 0",
+        "--output pcm --seed 0 --max-output-tokens 0",
+        "--output logits --seed 817",
+    ] {
+        assert!(ordered::options(&dir, flags).is_err(), "{flags}");
+    }
+    for bad in [
+        r#"[{"conditioned_tokens":{"tokens":[1,2],"indices":[1,0]}}]"#,
+        r#"[{"conditioned_tokens":{"tokens":[1],"indices":[],"indices":[0]}}]"#,
+        r#"[{"conditioned_tokens":[[1],[0]]}]"#,
+        r#"[{"conditioned_tokens":{"tokens":[5],"indices":[0]}}]"#,
+    ] {
+        reject(&pcm, bad.as_bytes());
+    }
+    let mut block = chunks[1].clone();
+    block["mel_block"]["reset"] = false.into();
+    block["mel_block"]["position"] = 5.into();
+    let logits = options("--output logits --max-context-tokens 10");
+    let mut extended = json!([chunks[0], chunks[1], chunks[2], block]);
+    scores(&run(&logits, extended.to_string().as_bytes()).1);
+    for bad in [json!(4), Value::Null] {
+        extended[3]["mel_block"]["position"] = bad;
+        reject(&logits, extended.to_string().as_bytes());
     }
 }
 

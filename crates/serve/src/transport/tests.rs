@@ -1,7 +1,13 @@
 use super::*;
-use crate::wire::Header;
+use crate::{
+    api::Config,
+    wire::{Device, Header},
+};
+use minifield_executor_core::session::PrefixSharing;
 use std::{
+    collections::BTreeMap,
     error::Error,
+    ffi::OsString,
     os::unix::fs::DirBuilderExt,
     sync::{atomic::AtomicUsize, mpsc::RecvTimeoutError},
 };
@@ -286,7 +292,7 @@ fn shutdown_joins_partial_reads_unregistered_peers_and_stalled_fatal_replies() -
     // writer can send the final error. Keep its peer's receive buffer full.
     let mut fatal = connect(&mut clients, &rx, true)?;
     let mut invalid = INSPECT.to_vec();
-    invalid[4] = 2;
+    invalid[4] = 3;
     fatal.client.write_all(&invalid)?;
     let Event::Rejected { rejection, .. } = rx.recv_timeout(DEADLINE)? else {
         return Err("expected fatal rejection".into());
@@ -424,7 +430,7 @@ fn unsupported_version(request: &[u8]) -> TestResult {
     let mut clients = Clients::new(tx);
     let mut link = connect(&mut clients, &rx, false)?;
     let mut invalid = request.to_vec();
-    invalid[4] = 2;
+    invalid[4] = 3;
     link.client.write_all(&invalid)?;
     let Event::Rejected { client, rejection } = rx.recv_timeout(DEADLINE)? else {
         return Err("version did not reach coordinator".into());

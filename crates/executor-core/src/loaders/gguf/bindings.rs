@@ -362,10 +362,8 @@ impl Gguf {
         let mut uploads = reserved(self.tensors.len())?;
         for (name, tensor) in self.tensors {
             let elements = tensor.shape.element_count()?;
-            let (mut target, scales, decoded) = if tensor.packed(&name, options)? {
-                let (mut codes, mut scales) = remaining.split(&name, tensor.shape)?;
-                codes.upload = publication.upload_dtype(codes.index)?;
-                scales.upload = publication.upload_dtype(scales.index)?;
+            let (target, scales, decoded) = if tensor.packed(&name, options)? {
+                let (codes, scales) = remaining.split(&name, tensor.shape)?;
                 let bytes = elements.checked_add((elements / GROUP as u64) * 4);
                 (codes, Some(scales), bytes)
             } else {
@@ -401,7 +399,6 @@ impl Gguf {
                     "GGUF source and decoded staging exceed limit",
                 ));
             }
-            target.upload = publication.upload_dtype(target.index)?;
             uploads.push(Upload {
                 tensor,
                 target,
@@ -447,7 +444,7 @@ impl Targets {
                 index,
                 name,
                 storage,
-                upload: StorageDType::F32,
+                upload: storage.promoted_upload(),
                 source,
                 operator,
             },

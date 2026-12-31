@@ -10,16 +10,21 @@
 
 mod attention_convolution;
 mod completion;
+mod delta;
 mod dense;
 mod dispatch;
 mod encoder;
 mod kv;
 mod normalization_rotary;
 mod packed;
+mod precise;
+mod routing;
+mod signal;
+mod spectrum;
 mod storage;
 
 pub use completion::{CpuCompletion, CpuFenceRetirement};
-pub use storage::{CpuBackend, CpuBuffer};
+pub use storage::{CpuBackend, CpuBuffer, CpuWeightWriter};
 
 #[cfg(test)]
 #[allow(clippy::expect_used)]

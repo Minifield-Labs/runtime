@@ -56,13 +56,61 @@ removed. Under pressure the cache evicts toward half the cap and skips writes th
 Cache failures fall back to live compilation. To [clear the cache](../../README.md#native-kernel-disk-cache)
 without reading stdin or sending telemetry, run `minifield-infer --clear-kernel-cache DIR` alone.
 
+## Two CUDA devices
+
+For a supported causal vocabulary model with at least two layers, give both CUDA ordinals
+explicitly in execution order. They must be distinct; `cuda` alone isn't an ordinal here.
+Use a SafeTensors directory, an explicit positive context that fits the model, and numeric
+input and output. For example, with byte limits chosen for the bundle and **each** device:
+
+```sh
+printf '[1,3]' | minifield-infer --model-dir "$BUNDLE" \
+  --backend cuda:0 --continuation-device cuda:1 --max-context-tokens 4096 \
+  --max-asset-bytes "$ASSET_LIMIT" --max-runtime-bytes "$DEVICE_LIMIT" \
+  --input tokens --output logits
+```
+
+`--max-runtime-bytes` applies separately to each device. To give the second device a
+different positive byte limit, add `--continuation-max-runtime-bytes N`. Neither device
+can borrow from the other. Only in this mode may a device limit be smaller than
+`--max-asset-bytes`. The weights file including its header
+must fit both the asset limit and twice the combined runtime budgets plus 16 MiB. The
+configuration and weights header are each limited to 16 MiB. The loader hashes and reads
+the weights in bounded ranges instead of retaining the whole file. Admission leaves
+384 MiB free on each card and uses F32 caches and eager execution. With `--kernel-cache`,
+both devices share [one directory and cap](../../README.md#native-kernel-disk-cache).
+
+Use `tokens`, `embeddings` or `chunks` input with `logits` or `tokens` output.
+[Conditioned audio](#numeric-chunks) also accepts `chunks` with `pcm` or `wav`.
+The streamed encoder runs on the first device, synthesis on the second. Omit
+`--bos`. For current logits, omit `--max-output-tokens` or set it to `0`; positive
+steps are rejected. The CLI checks the numeric input structure before opening
+either device. It checks model-dependent widths, root IDs and root context
+(including projected input rows and generated token budget) before any prefill.
+Paired placement requires an independent vocabulary head and doesn't accept GGUF,
+repacking, text, a classifier or a single-device fallback.
+Only the finished result goes to stdout. On success, stderr identifies each stage's
+actual device, half-open layer range, local weights, budget, post-session accounting
+while the model remains loaded, peak accounted bytes, free device bytes and dispatches.
+`source_staging_peak_bytes` is the largest individual weights read, not total host memory.
+`transfers` and `transfer_bytes` count logical inter-stage handoffs and their F32 payload
+once per root forward pass, excluding local encoder and synthesis work. They don't
+measure bus traffic. Device peaks need not be simultaneous.
+
 ## Input and output
 
-`--input text|tokens|mel|mel-tokens|codes` and `--output text|tokens|logits|classes|pcm|wav` both default to
+`--input text|tokens|embeddings|chunks|mel|mel-tokens|codes` and `--output text|tokens|logits|classes|pcm|wav` both default to
 `text`. Text input is strict UTF-8 with whitespace preserved. Numeric input is exactly one
 nonempty JSON array, with no surrounding object:
 
 - `tokens`: `[id, ...]`, unsigned IDs in the model vocabulary.
+- `embeddings`: time-major finite F32 rows matching the model's hidden width.
+- `chunks`: one ordered sequence of nonempty [numeric prefills](#numeric-chunks).
+  For a hidden width of two, for example,
+  `[{"tokens":[1,3]},{"embeddings":[[0.25,-0.5]]},{"tokens":[4]}]` commits three
+  prefills, then generates once. No intermediate output is written. `chunks` and
+  `embeddings` accept `logits` or a positive token generation bound. With selected
+  token rows, `chunks` can also produce conditioned audio.
 - `mel`: `[[feature, ...], ...]`, one time-ordered row of finite numbers per frame, with the
   declared mel width. Supply model features, not waveform samples.
 - `mel-tokens` takes a pair `[frames, ids]`. For example, `[[[0.2, 0.3], [0.1, 0.4]], [1, 4]]`
@@ -72,7 +120,7 @@ nonempty JSON array, with no surrounding object:
   codebook in book order, each below the codec's codebook size. Choose `pcm` or `wav`.
 
 `--output tokens` writes a JSON array of newly generated greedy IDs, including any emitted
-EOS. When both sides are numeric the host handles the tokenizer. Set `--max-output-tokens`
+EOS. Numeric input to numeric output needs no tokenizer. Set `--max-output-tokens`
 for the desired generation bound.
 
 `text` uses greedy generation, stops on the configured EOS if present and skips special
@@ -82,21 +130,67 @@ or appends a token. `pcm` emits signed 16-bit little-endian mono samples at the 
 rate. `wav` wraps those same bytes in a RIFF/WAVE header. Code input drains every frame,
 including the final overlap tail. Audio from text, tokens or mel requires a predictor and codec.
 
+### Numeric chunks
+
+Each element of the `chunks` array is an object with exactly one key: `tokens` or
+`embeddings` as above, or one of the two objects below. Supply every field once,
+without extra fields or nulls. Use only inputs the bundle supports. For example:
+
+```json
+[
+  {"tokens":[1]},
+  {"mel_block":{"frames":[[0.2,0.3],[0.1,0.4]],"trim_left":0,"trim_right":0,"position":0,"reset":true}},
+  {"conditioned_tokens":{"tokens":[3,4,2],"indices":[0,2]}}
+]
+```
+
+- `mel_block` takes time-major finite F32 `frames` at the streamed encoder's
+  input width. Choose enough frames for the bundle's stem and pooling window.
+  `trim_left` and `trim_right` remove rows from the final stem output. `position`
+  counts prior retained stem rows, starting at zero. `reset: true` requires
+  position zero and restarts only the encoder. All three counts are unsigned
+  64-bit integers. Intervening tokens don't advance this position. Each block
+  contributes at least one complete pool group to the root, one row per group.
+  [Block boundaries affect visibility](../../docs/architecture.md#streamed-feature-blocks).
+- `conditioned_tokens` advances the root with every ID in `tokens` and saves the
+  normalized hidden rows selected by `indices` for synthesis. Both arrays contain
+  unsigned 32-bit integers. Indices are strictly increasing, zero-based and local
+  to this nonempty token array. Use `[]` to select none. Selected IDs must also fit
+  the conditioning table. Selections accumulate in order across chunks.
+
+To synthesize, select at least one row and supply both a decimal unsigned 64-bit
+`--seed` (zero is valid) and a positive 32-bit `--max-output-tokens`. Omit `--bos`,
+even `false`. The seed isn't accepted in any other mode.
+
+```sh
+minifield-infer --model-dir "$BUNDLE" --input chunks --output wav \
+  --seed 0 --max-output-tokens 8 < chunks.json > output.wav
+```
+
+This runs one [conditioned synthesis unit](../../docs/architecture.md#generating-from-selected-token-rows)
+and finishes the turn. The limit counts acoustic draws, including the discarded
+last draw, not root tokens, frames or samples. Synthesis has a separate context.
+An empty result means zero PCM bytes or a WAV header with an empty data section.
+For current root scores instead, use `--output logits` without a seed or draw limit.
+
 ## Limits
 
 For text to text specify all of `--bos true|false`, `--max-output-tokens N` and
 `--max-context-tokens N`. Otherwise BOS defaults to false, the generated step limit to 1 and
-context to 512 positions. BOS insertion is only valid on text input. The admitted context is
+context to 512 positions, except for the explicit conditioned draw limit, paired
+context and paired logits rules above. BOS insertion
+is only valid on text input. The single-device admitted context is
 the smaller of the host limit and the model's declared context. The output limit counts
-text tokens or predicted audio frames; zero requests no generation. It does not truncate
+text tokens, predicted audio frames or conditioned draws. Where allowed, zero
+requests no generation. The limit doesn't truncate
 one-shot scores or directly supplied code frames.
 
 `--max-prompt-bytes N` bounds stdin (default 4 MiB). `--max-asset-bytes N` bounds the weights
 or the combined GGUF inputs (default 512 MiB), including headers, embedded tokenizer metadata
-and any companion JSON. That JSON is also limited to 1 MiB. For larger bundles, raise both
-the asset and runtime limits, allowing for expanded weights, caches and working storage.
-`--max-runtime-bytes N` bounds backend allocations and prediction storage (2 GiB) and must
-be at least the asset limit. Separate `config.json` and `tokenizer.json` files are limited
+and any companion JSON. That JSON is also limited to 1 MiB. For larger bundles, raise
+the limits as needed, allowing for expanded weights, caches and working storage.
+`--max-runtime-bytes N` bounds backend allocations and prediction storage (2 GiB). On one
+device it must be at least the asset limit, and `config.json` and `tokenizer.json` are limited
 to 1 MiB and 8 MiB respectively. Limits are unsigned decimal integers; only the generated
 step limit may be zero. Options may not be repeated.
 
@@ -112,7 +206,12 @@ handling. Set `MINIFIELD_TELEMETRY=0` to disable delivery. See
 [runtime telemetry](../../docs/runtime-telemetry.md) for configuration and fields.
 
 Library callers can pass a typed `KernelCacheConfig` to `run_with_reporter_and_kernel_cache`.
-The original entry points leave disk caching disabled.
+The original entry points leave disk caching disabled. When constructing `CliOptions`
+directly, use `seed: None` outside conditioned audio and `continuation_max_runtime_bytes: None`
+unless overriding the second device's limit.
+`run_with_diagnostics` additionally accepts a separate writer for paired stage records.
+Only the common `cuda` backend and coarse GPU description enter hardware telemetry;
+the device ordinals and placement report stay local.
 
 Run the self-contained checks with `cargo +1.89.0 test --locked -p minifield-infer`.
 On a Linux CUDA host, also run:
@@ -121,3 +220,14 @@ On a Linux CUDA host, also run:
 cargo +1.89.0 test --locked -p minifield-infer --features cuda --test prediction -- \
   --ignored --exact cuda_classifier_matches_cpu
 ```
+
+On a separate Linux host with two CUDA devices available, also run:
+
+```sh
+MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-infer --features cuda \
+  --test placement -- --ignored --test-threads=1
+```
+
+Compare full scores and continuation IDs with the same weights on one device, verify
+nonzero work on both ordinals, and measure process memory separately. Wait for the
+CLI to exit and release both devices before comparing with the resident server.

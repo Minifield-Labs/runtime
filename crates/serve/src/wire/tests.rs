@@ -1,6 +1,7 @@
 use super::{
     Adapter, AdapterType, Device, DeviceSummary, Fault, Frame, Header, Inspection, MAX_PAYLOAD,
-    ModelSummary, Op, Priority, Rejection, Request, chunk, encoded_len, error, read, success,
+    ModelPlacement, ModelSummary, Op, Priority, Rejection, Request, StageSummary, Version, chunk,
+    encoded_len, error, read, success,
 };
 use minifield_executor_core::{
     PointerAnswer, PointerOutput,
@@ -13,6 +14,7 @@ use std::{
 };
 
 const HEADER: Header = Header {
+    version: Version::V1,
     op: 6,
     flags: 0,
     request_id: 0x0807_0605_0403_0201,
@@ -35,7 +37,13 @@ fn request(op: u8, body: &[u8]) -> Vec<u8> {
 }
 
 fn decode(op: u8, body: &[u8]) -> Result<Op, Fault> {
-    match read(&mut &request(op, body)[..]) {
+    decode_version(Version::V1, op, body)
+}
+
+fn decode_version(version: Version, op: u8, body: &[u8]) -> Result<Op, Fault> {
+    let mut bytes = request(op, body);
+    bytes[4] = version as u8;
+    match read(&mut bytes.as_slice(), &mut None) {
         Ok(Some(Ok(request))) => Ok(request.body),
         Ok(Some(Err(rejection))) if !rejection.fatal => Err(rejection.code),
         other => panic!("expected recoverable request: {other:?}"),
@@ -77,10 +85,11 @@ fn hand_encoded_requests_survive_short_reads_and_preserve_boundaries() -> io::Re
         "MFRT\x01\x07\0\0\x01\x02\x03\x04\x05\x06\x07\x08\x10\x20\x30\x40\x50\x60\x70\x7f\x02\0\0\0{}",
         "MFRT\x01\x03\0\0\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x04\x01\0\0{}"
     ).as_bytes().chain(io::repeat(b' ').take(258)));
+    let mut bound = None;
     let Some(Ok(Request {
         header,
         body: Op::Snapshot,
-    })) = read(&mut input)?
+    })) = read(&mut input, &mut bound)?
     else {
         panic!("missing Snapshot")
     };
@@ -94,7 +103,7 @@ fn hand_encoded_requests_survive_short_reads_and_preserve_boundaries() -> io::Re
         }
     );
     assert!(matches!(
-        read(&mut input)?,
+        read(&mut input, &mut bound)?,
         Some(Ok(Request {
             header: Header {
                 request_id: 1,
@@ -104,7 +113,7 @@ fn hand_encoded_requests_survive_short_reads_and_preserve_boundaries() -> io::Re
             body: Op::Inspect
         }))
     ));
-    assert!(read(&mut input)?.is_none());
+    assert!(read(&mut input, &mut bound)?.is_none());
     Ok(())
 }
 
@@ -128,11 +137,11 @@ fn golden_chunk_error_and_terminal_survive_short_writes() -> io::Result<()> {
 
 #[test]
 fn only_eof_before_the_first_byte_is_clean() -> io::Result<()> {
-    assert!(read(&mut io::empty())?.is_none());
+    assert!(read(&mut io::empty(), &mut None)?.is_none());
     let full = request(3, b"{}");
     for end in 1..full.len() {
         assert!(
-            matches!(read(&mut &full[..end]), Err(e) if e.kind() == io::ErrorKind::UnexpectedEof)
+            matches!(read(&mut &full[..end], &mut None), Err(e) if e.kind() == io::ErrorKind::UnexpectedEof)
         );
     }
     Ok(())
@@ -142,14 +151,14 @@ fn only_eof_before_the_first_byte_is_clean() -> io::Result<()> {
 fn fatal_header_errors_do_not_require_a_body() -> io::Result<()> {
     for (index, replacement, code) in [
         (0, b'?', Fault::InvalidRequest),
-        (4, 2, Fault::UnsupportedVersion),
+        (4, 3, Fault::UnsupportedVersion),
         (24, 0, Fault::InvalidRequest),
         (27, 1, Fault::ResourceLimit),
     ] {
         let mut bad = request(3, b"{}");
         bad[index] = replacement;
         let mut input = bad.as_slice();
-        let Some(Err(rejection)) = read(&mut input)? else {
+        let Some(Err(rejection)) = read(&mut input, &mut None)? else {
             panic!("bad header")
         };
         assert!(rejection.fatal);
@@ -169,7 +178,7 @@ fn largest_payload_is_read_exactly() -> io::Result<()> {
         .chain(io::repeat(b' ').take(16_777_214))
         .chain(&b"{}"[..]);
     assert!(matches!(
-        read(&mut input)?,
+        read(&mut input, &mut None)?,
         Some(Ok(Request {
             body: Op::Inspect,
             ..
@@ -194,11 +203,12 @@ fn recovery_consumes_one_bounded_payload() -> io::Result<()> {
         next[8] = 42;
         bad.extend(next);
         let mut input = bad.as_slice();
+        let mut bound = None;
         assert!(
-            matches!(read(&mut input)?, Some(Err(Rejection {code:c,fatal:false,..})) if c==code)
+            matches!(read(&mut input, &mut bound)?, Some(Err(Rejection {code:c,fatal:false,..})) if c==code)
         );
         assert!(matches!(
-            read(&mut input)?,
+            read(&mut input, &mut bound)?,
             Some(Ok(Request {
                 header: Header { request_id: 42, .. },
                 body: Op::Inspect
@@ -250,8 +260,9 @@ fn fork_rejections_consume_exactly_one_frame() -> io::Result<()> {
         bad[offset] = value;
         bad.extend(request(12, b"{}"));
         let mut input = bad.as_slice();
+        let mut bound = None;
         assert!(matches!(
-            read(&mut input)?,
+            read(&mut input, &mut bound)?,
             Some(Err(Rejection {
                 code: Fault::InvalidRequest,
                 fatal: false,
@@ -259,7 +270,7 @@ fn fork_rejections_consume_exactly_one_frame() -> io::Result<()> {
             }))
         ));
         assert!(matches!(
-            read(&mut input)?,
+            read(&mut input, &mut bound)?,
             Some(Ok(Request {
                 body: Op::Fork { snapshot_id: None },
                 ..
@@ -336,6 +347,31 @@ fn load_preserves_explicit_gguf_options_and_omissions() {
         assert_eq!(source.companion_config.as_deref(), config.map(Path::new));
         assert_eq!(source.repack_int8, repack);
     }
+}
+
+#[test]
+fn placement_normalizes_both_ordinals_without_losing_limits() -> io::Result<()> {
+    let body = br#"{"model_id":"p","path":"dir","device":"cuda:04","continuation_device":"cuda:02","max_tokens":131072,"free_vram_reserve_bytes":0}"#;
+    assert!(matches!(decode(1, body), Err(Fault::InvalidRequest)));
+    let mut bytes = request(1, body);
+    bytes[4] = 2;
+    let Some(Ok(Request {
+        body: Op::Load { device, source, .. },
+        ..
+    })) = read(&mut bytes.as_slice(), &mut None)?
+    else {
+        panic!("expected paired Load")
+    };
+    assert_eq!(device, Device::Cuda(4));
+    assert_eq!(
+        source.placement,
+        Some(super::Placement {
+            continuation_device: Device::Cuda(2),
+            max_tokens: 131_072,
+        })
+    );
+    assert_eq!(source.free_vram_reserve_bytes, Some(0));
+    Ok(())
 }
 
 #[test]
@@ -472,6 +508,127 @@ fn generation_validates_output_specific_parameters_before_dispatch() {
                 advance,
                 finish
             }
+        );
+    }
+}
+
+#[test]
+fn v2_prefill_bounds_feature_blocks_and_relative_selections() {
+    let block = r#"{"mel_block":{"frames":[[-0.5],[1]],"trim_left":2,"trim_right":1,"position":3,"reset":false}}"#;
+    let marked = r#"{"conditioned_tokens":{"tokens":[8,1,4],"indices":[0,2]}}"#;
+    let prefill = |body: &str| decode_version(Version::V2, 5, body.as_bytes());
+    for body in [block, marked] {
+        assert!(matches!(
+            decode(5, body.as_bytes()),
+            Err(Fault::InvalidRequest)
+        ));
+    }
+    assert!(matches!(
+        prefill(block),
+        Ok(Op::Prefill(InputChunk::MelBlock {
+            frames, trim_left: 2, trim_right: 1, position: 3, reset: false,
+        })) if frames == [vec![-0.5], vec![1.0]]
+    ));
+    for indices in [vec![0, 2], vec![]] {
+        let body = marked.replace("[0,2]", &json!(indices).to_string());
+        assert!(matches!(
+            prefill(&body),
+            Ok(Op::Prefill(InputChunk::ConditionedTokens {tokens, indices: selected}))
+                if tokens == [8, 1, 4] && selected == indices
+        ));
+    }
+    for body in [
+        block.replace("false", "true"),
+        block.replace("[-0.5]", "[1,2]"),
+        block.replace("-0.5", "1e39"),
+        block.replace(":2,", ":18446744073709551615,"),
+        block.replace(r#","reset":false"#, ""),
+        r#"{"mel_block":[[[1]],0,0,0,true]}"#.into(),
+        r#"{"conditioned_tokens":[[1],[0]]}"#.into(),
+        marked.replace("[8,1,4]", "[4294967296,1,4]"),
+        marked.replace("[0,2]", "[2,1]"),
+        marked.replace("[0,2]", "[1,1]"),
+        marked.replace("[0,2]", "[3]"),
+        marked.replace("[0,2]", "null"),
+        marked.replace("[0,2]", r#"[],"indices":[]"#),
+        marked.replace("[0,2]", r#"[],"extra":0"#),
+    ] {
+        assert!(
+            matches!(prefill(&body), Err(Fault::InvalidRequest)),
+            "{body}"
+        );
+    }
+    let oversized = marked.replace("[8,1,4]", &format!("[{}1]", "1,".repeat(131_072)));
+    assert!(matches!(prefill(&oversized), Err(Fault::ResourceLimit)));
+}
+
+#[test]
+fn v2_conditioned_pcm_distinguishes_draws_drain_and_current_scores() {
+    let generate = |body: &str| decode_version(Version::V2, 6, body.as_bytes());
+    let scores = r#"{"output":"logits","credits":1,"priority":"Live"}"#;
+    assert!(matches!(
+        decode(6, scores.as_bytes()),
+        Err(Fault::InvalidRequest)
+    ));
+    assert!(matches!(
+        generate(scores),
+        Ok(Op::Generate {
+            params: GenerateParams {
+                output: OutputKind::Logits,
+                advance: false,
+                max_steps: Some(1),
+                ..
+            },
+            ..
+        })
+    ));
+    let pcm = r#"{"output":"conditioned_pcm","priority":"Live","credits":8,"max_steps":5,"min_steps":0,"seed":18446744073709551615,"finish":false}"#;
+    assert!(matches!(
+        decode(6, pcm.as_bytes()),
+        Err(Fault::InvalidRequest)
+    ));
+    for (max, min_steps, finish) in [(5, 0, false), (5, 5, false), (5, 0, true), (0, 0, true)] {
+        let body = pcm
+            .replace(":5,", &format!(":{max},"))
+            .replace(":0,", &format!(":{min_steps},"))
+            .replace("false", &finish.to_string());
+        let Ok(Op::Generate {
+            params,
+            priority: Priority::Live,
+            credits: 8,
+        }) = generate(&body)
+        else {
+            panic!("rejected {body}")
+        };
+        assert_eq!(
+            params,
+            GenerateParams {
+                output: OutputKind::ConditionedPcm { min_steps },
+                max_steps: Some(max),
+                sampling: Sampling {
+                    seed: Some(u64::MAX),
+                    ..Sampling::default()
+                },
+                advance: true,
+                finish,
+            }
+        );
+    }
+    for body in [
+        pcm.replace(":5,", ":0,"),
+        pcm.replace(":5,", ":4294967296,"),
+        pcm.replace(":0,", ":1,"),
+        pcm.replace(":0,", ":5,").replace("false", "true"),
+        pcm.replace(r#""min_steps":0,"#, ""),
+        pcm.replace("18446744073709551615", "null"),
+        pcm.replace("false", r#"false,"sampling":{}"#),
+        pcm.replace("false", r#"false,"seed":0"#),
+        pcm.replace("conditioned_pcm", "pcm"),
+        scores.replace('}', r#","max_steps":0}"#),
+    ] {
+        assert!(
+            matches!(generate(&body), Err(Fault::InvalidRequest)),
+            "{body}"
         );
     }
 }
@@ -660,12 +817,32 @@ fn inspection_count_includes_escaping_metadata_and_maximal_counters() -> serde_j
         active_sessions: usize::MAX,
         max_tokens: u64::MAX,
         sample_rate: None,
+        placement: None,
     };
     let models = [
         ModelSummary {
             model_id: "λ\t",
             device: Device::Cuda(u32::MAX),
             sample_rate: Some(u32::MAX),
+            placement: Some(ModelPlacement {
+                continuation_device: Device::Cuda(0),
+                stages: [
+                    StageSummary {
+                        device: Device::Cuda(u32::MAX),
+                        start: 0,
+                        end: 1,
+                        weight_bytes: 1,
+                    },
+                    StageSummary {
+                        device: Device::Cuda(0),
+                        start: 1,
+                        end: usize::MAX,
+                        weight_bytes: u64::MAX - 1,
+                    },
+                ],
+                config_sha256: [0x0b; 32],
+                asset_sha256: [0xaf; 32],
+            }),
             ..first
         },
         first,
@@ -688,6 +865,9 @@ fn inspection_count_includes_escaping_metadata_and_maximal_counters() -> serde_j
         assert_eq!(actual["devices"][1]["device"], "cuda:4294967295");
         if models.len() == 2 {
             assert_eq!(actual["models"][0]["sample_rate"], u32::MAX);
+            assert_eq!(actual["models"][0]["config_sha256"], "0b".repeat(32));
+            assert_eq!(actual["models"][0]["asset_sha256"], "af".repeat(32));
+            assert!(actual["models"][1].get("stages").is_none());
             assert!(actual["models"][1].get("sample_rate").is_none());
         }
     }
@@ -702,6 +882,7 @@ fn inspection_reserves_selected_adapter_before_initialization() -> serde_json::R
         resident_bytes: 0,
         peak_bytes: 0,
         adapter: None,
+        telemetry: None,
     };
     assert_eq!(
         serde_json::to_value(idle)?,
@@ -716,6 +897,7 @@ fn inspection_reserves_selected_adapter_before_initialization() -> serde_json::R
             device,
             resident_bytes: u64::MAX,
             peak_bytes: u64::MAX,
+            telemetry: DeviceSummary::maximum(device).telemetry,
             adapter: Some(Adapter {
                 device_type,
                 vendor: u32::MAX,

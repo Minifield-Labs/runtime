@@ -114,6 +114,33 @@ impl Shape {
     }
 }
 
+/// Check the independent shapes and element range for [`crate::InferenceOps::copy_f32_span`].
+/// Backends also validate contiguous F32 storage, ownership, access and limits.
+pub fn validate_f32_span(
+    output: Shape,
+    input: Shape,
+    source_offset: u64,
+    elements: u64,
+) -> Result<()> {
+    if input.rank() == 0 || output.rank() == 0 || elements == 0 {
+        return Err(ExecutorError::InvalidShape(
+            "F32 span requires positive ranks and length",
+        ));
+    }
+    let end = source_offset
+        .checked_add(elements)
+        .ok_or(ExecutorError::Overflow("F32 span end overflows u64"))?;
+    if end > input.element_count()? {
+        return Err(ExecutorError::OutOfBounds("F32 span exceeds input"));
+    }
+    if output.element_count()? != elements {
+        return Err(ExecutorError::InvalidShape(
+            "F32 span must fill the entire output",
+        ));
+    }
+    Ok(())
+}
+
 /// Checked byte range within a caller-provided asset or storage object.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ByteRange {

@@ -1,5 +1,3 @@
-use minifield_engine_api::KernelCacheConfig;
-use minifield_executor_core::session::PrefixSharing;
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     io::Errno,
@@ -11,8 +9,7 @@ use signal_hook::{
     low_level::{pipe, unregister},
 };
 use std::{
-    collections::{BTreeMap, HashSet},
-    ffi::OsString,
+    collections::HashSet,
     fs,
     io::{self, Read, Write},
     net::Shutdown,
@@ -31,9 +28,10 @@ use std::{
 };
 
 use crate::{
-    api::{Config, Event, WRITER_CAPACITY},
+    api::{Event, WRITER_CAPACITY},
+    config::{cache_directory, invalid, parse_args},
     coordinator,
-    wire::{self, Device, Fault, Frame, Rejection, Request},
+    wire::{self, Fault, Frame, Rejection, Request},
 };
 
 #[cfg(test)]
@@ -42,150 +40,6 @@ mod tests;
 const MAX_CONNECTIONS: usize = 64;
 const EVENT_CAPACITY: usize = 64;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
-
-fn invalid(reason: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, reason)
-}
-
-fn positive(value: &str) -> io::Result<u64> {
-    value
-        .parse::<u64>()
-        .ok()
-        .filter(|&n| n != 0 && value.bytes().all(|b| b.is_ascii_digit()))
-        .ok_or_else(|| invalid("limits must be positive decimal integers in range"))
-}
-
-fn cache_directory(path: OsString) -> io::Result<PathBuf> {
-    if path.is_empty() || path.as_encoded_bytes().starts_with(b"-") {
-        return Err(invalid("expected a kernel cache directory"));
-    }
-    Ok(path.into())
-}
-
-fn cache_bytes(value: &std::ffi::OsStr) -> io::Result<u64> {
-    positive(
-        value
-            .to_str()
-            .ok_or_else(|| invalid("invalid kernel cache limit"))?,
-    )?
-    .checked_mul(1 << 20)
-    .ok_or_else(|| invalid("kernel cache limit out of range"))
-}
-
-fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
-    let mut socket = None;
-    let mut limits = BTreeMap::new();
-    let mut max_sessions = None;
-    let mut max_sessions_per_model = None;
-    let mut prefix_sharing = None;
-    let mut kernel_cache = KernelCacheConfig::default();
-    let mut cache_limit = None;
-    let mut args = args.into_iter();
-    while let Some(option) = args.next() {
-        let value = args
-            .next()
-            .filter(|v| !v.is_empty() && !v.as_encoded_bytes().starts_with(b"--"))
-            .ok_or_else(|| invalid("missing option value"))?;
-        match option.to_str() {
-            Some("--socket") => {
-                if socket.replace(PathBuf::from(value)).is_some() {
-                    return Err(invalid("duplicate --socket"));
-                }
-            }
-            Some("--kernel-cache") => {
-                if kernel_cache.enabled {
-                    return Err(invalid("duplicate --kernel-cache"));
-                }
-                kernel_cache.directory = cache_directory(value)?;
-                kernel_cache.enabled = true;
-            }
-            Some("--kernel-cache-max-mb") => {
-                if cache_limit.replace(cache_bytes(&value)?).is_some() {
-                    return Err(invalid("duplicate --kernel-cache-max-mb"));
-                }
-            }
-            Some("--memory-limit") => {
-                let (name, bytes) = value
-                    .to_str()
-                    .and_then(|s| s.split_once('='))
-                    .ok_or_else(|| invalid("expected --memory-limit DEVICE=BYTES"))?;
-                let device = name
-                    .parse::<Device>()
-                    .map_err(|_| invalid("invalid device"))?;
-                if limits.insert(device, positive(bytes)?).is_some() {
-                    return Err(invalid("duplicate device memory limit"));
-                }
-            }
-            Some("--prefix-sharing") => {
-                let policy = match value.to_str() {
-                    Some("isolated") => PrefixSharing::Isolated,
-                    Some("resident") => PrefixSharing::Resident,
-                    _ => return Err(invalid("expected --prefix-sharing isolated|resident")),
-                };
-                if prefix_sharing.replace(policy).is_some() {
-                    return Err(invalid("duplicate --prefix-sharing"));
-                }
-            }
-            Some("--max-sessions" | "--max-sessions-per-model") => {
-                let slot = if option == "--max-sessions" {
-                    &mut max_sessions
-                } else {
-                    &mut max_sessions_per_model
-                };
-                let n = positive(
-                    value
-                        .to_str()
-                        .ok_or_else(|| invalid("invalid session limit"))?,
-                )?;
-                let n = usize::try_from(n).map_err(|_| invalid("session limit out of range"))?;
-                if slot.replace(n).is_some() {
-                    return Err(invalid("duplicate session limit"));
-                }
-            }
-            _ => return Err(invalid("unknown host option")),
-        }
-    }
-    if let Some(bytes) = cache_limit {
-        if !kernel_cache.enabled {
-            return Err(invalid("--kernel-cache-max-mb requires --kernel-cache"));
-        }
-        kernel_cache.max_bytes = bytes;
-        kernel_cache.target_bytes_after_evict = bytes / 2;
-    }
-    validate_limits(&limits)?;
-    Ok(Config {
-        socket: socket.ok_or_else(|| invalid("missing --socket"))?,
-        kernel_cache: Arc::new(kernel_cache),
-        limits,
-        max_sessions: max_sessions.ok_or_else(|| invalid("missing --max-sessions"))?,
-        max_sessions_per_model: max_sessions_per_model
-            .ok_or_else(|| invalid("missing --max-sessions-per-model"))?,
-        prefix_sharing: prefix_sharing.unwrap_or_default(),
-    })
-}
-
-fn validate_limits(limits: &BTreeMap<Device, u64>) -> io::Result<()> {
-    if limits.is_empty() {
-        return Err(invalid("at least one --memory-limit is required"));
-    }
-    for (device, &bytes) in limits {
-        let enabled = match device {
-            Device::Cpu => true,
-            Device::Cuda(_) => cfg!(all(feature = "cuda", target_os = "linux")),
-            Device::Metal => cfg!(all(feature = "metal", target_os = "macos")),
-            Device::Wgpu => cfg!(feature = "wgpu"),
-        };
-        if !enabled {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!("device {device} is disabled in this build"),
-            ));
-        }
-        crate::lane::validate_budget(bytes)
-            .map_err(|_| invalid("device memory limit exceeds loader range"))?;
-    }
-    Ok(())
-}
 
 struct SocketFile {
     path: PathBuf,
@@ -456,7 +310,8 @@ impl Connection {
     fn read(&self) {
         let mut stream = self;
         let client = self.client;
-        while let Ok(Some(item)) = wire::read(&mut stream) {
+        let mut version = None;
+        while let Ok(Some(item)) = wire::read(&mut stream, &mut version) {
             let Ok(mut ids) = self.ids.lock() else {
                 break;
             };

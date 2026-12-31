@@ -60,6 +60,7 @@ struct Mapping {
 
 impl Mapping {
     fn reserve(gpu: &CudaBackend, capacity: u64, enable: bool) -> Result<Owner> {
+        gpu.device.raw.require_allocation_context()?;
         let memory = gpu.device.raw.reserve_memory(capacity, enable)?;
         Ok(Rc::new(RefCell::new(Self {
             memory,
@@ -95,6 +96,7 @@ impl Mapping {
         if target <= self.physical {
             return Ok(());
         }
+        device.raw.require_allocation_context()?;
         let growth = target - self.physical;
         self.accounting.borrow_mut().reserve_buffers(
             CACHE,
@@ -363,6 +365,7 @@ impl State {
     fn resize_mapping(&mut self, gpu: &CudaBackend, target: u64, pages: u64) -> Result<()> {
         let table = pages * 8;
         let device = &gpu.device;
+        device.raw.require_allocation_context()?;
         let stride = self.layout.page_bytes();
         let physical = self.local_bytes();
         let extra = if self.branched && !self.virtual_memory {
@@ -388,6 +391,10 @@ impl State {
             .lock()
             .map_err(|_| ExecutorError::BackendFailure("CUDA admission lock poisoned"))?;
         admit(device.raw.memory_info()?.0, growth, table, self.floor)?;
+        // Eviction can quarantine the context. Complete it before growing
+        // backing or a replacement table that could no longer be rolled back.
+        let available = device.limits.max_total_bytes - live - growth - table;
+        device.pool.borrow_mut().evict_to_fit(available)?;
         if let Some(owner) = &self.local {
             owner.borrow_mut().grow(device, target)?;
         }
@@ -477,6 +484,7 @@ impl CudaBackend {
     ) -> Result<KvSlot> {
         options.validate_packed()?;
         self.device.reap();
+        self.device.raw.require_allocation_context()?;
         let source = self.kv_storage(src)?.state.borrow();
         let shared = src.validate_branch(base)?;
         let runs = source.export(u64::from(shared / KV_PAGE_ROWS))?;

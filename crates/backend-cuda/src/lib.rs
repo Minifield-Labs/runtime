@@ -162,8 +162,8 @@ impl Accounting {
         pool: &mut ScratchPool,
         limits: ResourceLimits,
     ) -> Result<u64> {
-        // Check the entire request against non-evictable storage first. A
-        // rejected multi-buffer reservation must not even disturb idle scratch.
+        // Check the entire request against non-evictable storage before
+        // evicting idle scratch. A failed eviction does not reserve new bytes.
         let live = self.report.total_owned_bytes()?;
         let mut total = live;
         for &bytes in sizes {
@@ -173,7 +173,7 @@ impl Accounting {
                 .ok_or(ExecutorError::Overflow("CUDA resource total overflows"))?;
         }
         let reserved = total - live;
-        pool.evict_to_fit(limits.max_total_bytes - total);
+        pool.evict_to_fit(limits.max_total_bytes - total)?;
         let physical = total
             .checked_add(pool.total_bytes)
             .ok_or(ExecutorError::Overflow("CUDA resource total overflows"))?;
@@ -252,16 +252,42 @@ impl ScratchPool {
         }
     }
 
-    fn evict_to_fit(&mut self, available: u64) {
+    fn release_device_block(&mut self) -> Result<bool> {
+        let Some(mut entry) = self.buckets.last_entry() else {
+            return Ok(false);
+        };
+        let bytes = *entry.key();
+        let blocks = entry.get_mut();
+        let last = blocks.len() - 1;
+        // Leave the failed block charged and owned by the now-quarantined
+        // context. Once a free succeeds, Buffer::drop won't free it again.
+        blocks[last].free_idle_scratch()?;
+        blocks.pop();
+        self.total_bytes -= bytes;
+        if blocks.is_empty() {
+            entry.remove();
+        }
+        Ok(true)
+    }
+
+    fn release_idle_device_blocks(&mut self) -> Result<bool> {
+        let mut released = false;
+        while self.release_device_block()? {
+            released = true;
+        }
+        Ok(released)
+    }
+
+    fn evict_to_fit(&mut self, available: u64) -> Result<()> {
         if self.total_bytes > available {
             self.take_readback();
         }
         while self.total_bytes > available {
-            let Some((&size, _)) = self.buckets.last_key_value() else {
+            if !self.release_device_block()? {
                 break;
-            };
-            drop(self.take(size));
+            }
         }
+        Ok(())
     }
 }
 
@@ -308,9 +334,9 @@ impl Drop for Allocation {
     }
 }
 
-// The submission owns the destination until the stream completes. A live
-// reader independently owns it until it copies out the result or is dropped.
-struct ReadbackStaging {
+// The submission owns the pin until the stream completes. A live reader
+// independently owns it until it copies out the result or is dropped.
+struct TransferStaging {
     pinned: bridge::PinnedHost,
     bytes: usize,
     charge: PendingCharge,
@@ -339,7 +365,7 @@ struct Submission {
     retained: Vec<Rc<Allocation>>,
     kv_pins: Vec<vmm::Pin>,
     graphs: Vec<Rc<graph::Executable>>,
-    readback: Option<(Rc<Allocation>, Rc<ReadbackStaging>)>,
+    transfer: Option<(Rc<Allocation>, Rc<TransferStaging>)>,
 }
 
 struct Device {
@@ -411,7 +437,7 @@ impl Device {
                 return !submission.retained.is_empty()
                     || !submission.kv_pins.is_empty()
                     || !submission.graphs.is_empty()
-                    || submission.readback.is_some();
+                    || submission.transfer.is_some();
             }
             active += 1;
             true
@@ -426,6 +452,7 @@ impl Device {
         initial: Option<&[u8]>,
         zero_init: bool,
     ) -> Result<Rc<Allocation>> {
+        self.raw.require_allocation_context()?;
         if initial.is_some() && !self.graphs.building_table.get() {
             self.reject_trace()?;
         }
@@ -434,8 +461,9 @@ impl Device {
             .map_err(|_| ExecutorError::ResourceLimit("CUDA allocation exceeds address space"))?;
         let length = usize::try_from(bytes.max(4))
             .map_err(|_| ExecutorError::ResourceLimit("CUDA allocation exceeds address space"))?;
+        let mut pool = self.pool.borrow_mut();
         let pooled = if bucket == Bucket::Classified(AllocationClass::Scratch) {
-            self.pool.borrow_mut().take(requested)
+            pool.take(requested)
         } else {
             None
         };
@@ -445,12 +473,19 @@ impl Device {
         } else {
             requested
         };
-        self.accounting.borrow_mut().reserve_buffers(
+        let reservation = self.accounting.borrow_mut().reserve_buffers(
             bucket,
             &[physical],
-            &mut self.pool.borrow_mut(),
+            &mut pool,
             self.limits,
-        )?;
+        );
+        if let Err(error) = reservation {
+            if let Some(buf) = pooled {
+                pool.put(buf, physical);
+            }
+            return Err(error);
+        }
+        drop(pool);
 
         let reused = pooled.is_some();
         let raw = if let Some(buf) = pooled {
@@ -505,8 +540,9 @@ impl Device {
     }
 
     // A readback reserves both the pinned destination and the returned Vec.
-    // Graph control uploads have no result and always own a private pin.
-    fn pinned_staging(&self, bytes: usize, result_bytes: u64) -> Result<ReadbackStaging> {
+    // Uploads have no result and always own a private pin.
+    fn pinned_staging(&self, bytes: usize, result_bytes: u64) -> Result<TransferStaging> {
+        self.raw.require_allocation_context()?;
         let mut pool = self.pool.borrow_mut();
         let mut accounting = self.accounting.borrow_mut();
         let live = accounting.report.total_owned_bytes()?;
@@ -523,12 +559,22 @@ impl Device {
             None
         };
         let capacity = cached.as_ref().map_or(required, |(n, _)| *n);
-        let reserved = accounting.reserve_buffers(
+        let reservation = accounting.reserve_buffers(
             Bucket::Pending,
             &[capacity, result_bytes],
             &mut pool,
             self.limits,
-        )?;
+        );
+        let reserved = match reservation {
+            Ok(reserved) => reserved,
+            Err(error) => {
+                if let Some((capacity, pinned)) = cached {
+                    let epoch = pool.readback_epoch;
+                    pool.put_readback(epoch, capacity, pinned);
+                }
+                return Err(error);
+            }
+        };
         drop(accounting);
         let charge = PendingCharge {
             reserved,
@@ -538,7 +584,7 @@ impl Device {
             Some((_, pinned)) => pinned,
             None => self.raw.alloc_pinned(bytes.max(4))?,
         };
-        Ok(ReadbackStaging {
+        Ok(TransferStaging {
             pinned,
             bytes,
             charge,
@@ -566,7 +612,7 @@ impl Device {
             retained: Vec::new(),
             kv_pins: Vec::new(),
             graphs: Vec::new(),
-            readback: None,
+            transfer: None,
         })
     }
 
@@ -692,6 +738,24 @@ impl CudaBuffer {
     }
 }
 
+/// Private destination for ordered weight uploads on one CUDA generation.
+pub struct CudaWeightWriter {
+    buffer: CudaBuffer,
+    written: Option<u64>,
+    last: Option<SubmissionResult>,
+}
+
+impl CudaWeightWriter {
+    fn require_completed(&self) -> Result<()> {
+        if let Some(last) = &self.last {
+            last.get()
+                .ok_or(ExecutorError::InvalidArgument("CUDA weight upload pending"))?
+                .clone()?;
+        }
+        Ok(())
+    }
+}
+
 /// Independent native CUDA backend.
 pub struct CudaBackend {
     options: CudaOptions,
@@ -802,9 +866,22 @@ impl CudaBackend {
             pending: RefCell::new(Vec::new()),
             counts: RefCell::new(BTreeMap::new()),
         });
+        let retirement = Rc::new(CudaFenceRetirement::new(Rc::clone(&device)));
+        Ok(Self {
+            options,
+            device,
+            retirement,
+            capabilities: Self::capabilities_for(limits),
+            cache_report,
+        })
+    }
+
+    fn capabilities_for(limits: ResourceLimits) -> BackendCapabilities {
         let operations = OperationSet::empty()
             .with(OperationKind::Copy)
             .with(OperationKind::RectCopy2d)
+            .with(OperationKind::CopyF32Span)
+            .with(OperationKind::PrefixMinRows)
             .with(OperationKind::GatherRows)
             .with(OperationKind::GatherColumns)
             .with(OperationKind::Add)
@@ -812,11 +889,18 @@ impl CudaBackend {
             .with(OperationKind::Linear)
             .with(OperationKind::RowRmsNorm)
             .with(OperationKind::Rotary)
+            .with(OperationKind::PrefixRotary)
             .with(OperationKind::GroupedQueryAttention)
+            .with(OperationKind::RelativeAttention)
             .with(OperationKind::ScaledAdd)
             .with(OperationKind::CrossAttention)
             .with(OperationKind::CenteredGluConvolution)
             .with(OperationKind::GatedShortConvolution)
+            .with(OperationKind::CausalDepthwiseSilu)
+            .with(OperationKind::GatedDelta)
+            .with(OperationKind::SoftmaxTopk)
+            .with(OperationKind::IndexedLinear)
+            .with(OperationKind::WeightedRows)
             .with(OperationKind::SwiGlu)
             .with(OperationKind::PackedGatherRows)
             .with(OperationKind::PackedLinear)
@@ -832,8 +916,18 @@ impl CudaBackend {
             .with(OperationKind::AddBias)
             .with(OperationKind::Gelu)
             .with(OperationKind::Silu)
-            .with(OperationKind::Conv2dStride2);
-        let capabilities = BackendCapabilities {
+            .with(OperationKind::Conv2dStride2)
+            .with(OperationKind::TemporalWindows)
+            .with(OperationKind::PreciseTemporal)
+            .with(OperationKind::HarmonicSource)
+            .with(OperationKind::CenteredSpectrum)
+            .with(OperationKind::CenteredWaveform)
+            .with(OperationKind::Relu)
+            .with(OperationKind::MeanPoolRows)
+            .with(OperationKind::SignalRows)
+            .with(OperationKind::NormalizeRows)
+            .with(OperationKind::ModulateRows);
+        BackendCapabilities {
             dtypes: DTypeSet::only(DType::F32).with(DType::U8),
             operations,
             precision: PrecisionPolicy {
@@ -846,15 +940,7 @@ impl CudaBackend {
             max_elements: limits.max_total_bytes / DType::F32.byte_width(),
             max_allocation_bytes: limits.max_allocation_bytes,
             supports_nonblocking_completion: true,
-        };
-        let retirement = Rc::new(CudaFenceRetirement::new(Rc::clone(&device)));
-        Ok(Self {
-            options,
-            device,
-            retirement,
-            capabilities,
-            cache_report,
-        })
+        }
     }
 
     #[must_use]
@@ -865,6 +951,20 @@ impl CudaBackend {
     #[must_use]
     pub fn dispatch_counts(&self) -> BTreeMap<&'static str, u64> {
         self.device.counts.borrow().clone()
+    }
+
+    /// Total recorded dispatches on this device since the last reset, saturating
+    /// at `u64::MAX`. Counts direct kernel launches, kernels in launched graphs,
+    /// checked F32 span copies and successful library calls, not individual
+    /// kernels inside library calls.
+    #[must_use]
+    pub fn dispatch_total(&self) -> u64 {
+        self.device
+            .counts
+            .borrow()
+            .values()
+            .copied()
+            .fold(0, u64::saturating_add)
     }
 
     pub fn reset_dispatch_counts(&self) {
@@ -880,6 +980,7 @@ impl CudaBackend {
         let layout = TensorLayout::contiguous(dtype, shape)?;
         let physical = Bucket::Classified(class).allocation_bytes(layout.byte_extent())?;
         self.device.reap();
+        self.device.raw.require_allocation_context()?;
         // Idle storage can be reused or evicted at admission, after encoding.
         let live = self.device.accounting.borrow().report.total_owned_bytes()?;
         self.device.limits.validate_allocation(physical, live)
@@ -966,13 +1067,18 @@ impl CudaBackend {
         Ok(())
     }
 
-    fn output(&self, buffer: &CudaBuffer, expected: Shape) -> Result<()> {
-        self.check(buffer, DType::F32)?;
+    fn writable(&self, buffer: &CudaBuffer, dtype: DType) -> Result<()> {
+        self.check(buffer, dtype)?;
         if buffer.descriptor.access != BufferAccess::ReadWrite {
             return Err(ExecutorError::InvalidArgument(
                 "CUDA destination buffer is read-only",
             ));
         }
+        Ok(())
+    }
+
+    fn output(&self, buffer: &CudaBuffer, expected: Shape) -> Result<()> {
+        self.writable(buffer, DType::F32)?;
         if buffer.descriptor.layout.shape() != expected {
             return Err(ExecutorError::InvalidShape(
                 "CUDA destination shape differs",
@@ -1154,10 +1260,11 @@ mod accounting_tests {
 
 #[cfg(all(test, target_os = "linux"))]
 mod readback_tests {
-    use super::CudaBackend;
+    use super::{CudaBackend, bridge::BufferReleaseFault};
     use minifield_engine_api::{
-        AllocationClass, CompletionPoll, ExecutorError, InferenceCompletion, InferenceOps,
-        ResourceLimits, ResourceReport, Result, Shape,
+        AllocationClass, CompletionPoll, DType, ExecutorError, InferenceCompletion, InferenceOps,
+        KvLayout, KvOptions, KvPrecision, RangedWeightOps, ResourceLimits, ResourceReport, Result,
+        Shape, WeightChunk,
     };
 
     fn reap_all(backend: &CudaBackend) -> ResourceReport {
@@ -1170,6 +1277,326 @@ mod readback_tests {
             std::thread::yield_now();
         }
         panic!("CUDA submissions did not retire");
+    }
+
+    #[test]
+    #[ignore = "requires real native CUDA device"]
+    fn stage_placement_reclaims_only_idle_device_scratch() -> Result<()> {
+        use super::graph::Fault;
+
+        let limits = ResourceLimits {
+            max_allocation_bytes: 4096,
+            max_total_bytes: 16384,
+            max_pending_operations: 1,
+        };
+        let mut backend = CudaBackend::new(1, limits)?;
+        let shape = Shape::new(&[4])?;
+        let source = backend.upload_f32(shape, &[2.0; 4])?;
+        drop(backend.allocate_f32(shape)?);
+        backend.device.graphs.fault.set(Fault::HoldEvent);
+        let mut reader = backend.read_f32_async(&source)?;
+        drop(source);
+        let held = backend.admission_report()?;
+        assert!(backend.resource_report().scratch_bytes > held.scratch_bytes);
+        assert!(backend.release_idle_device_scratch()?);
+        assert_eq!(backend.resource_report(), held);
+        assert!(!backend.release_idle_device_scratch()?);
+        backend.device.graphs.fault.set(Fault::None);
+        reap_all(&backend);
+        assert_eq!(reader.poll_step(), CompletionPoll::Ready(Ok(vec![2.0; 4])));
+        Ok(())
+    }
+
+    const RECLAIM_LIMITS: ResourceLimits = ResourceLimits {
+        max_allocation_bytes: 32 << 10,
+        max_total_bytes: 64 << 10,
+        max_pending_operations: 2,
+    };
+
+    fn assert_reclaim_quarantine(backend: &mut CudaBackend, shape: Shape, held: ResourceReport) {
+        let failure = ExecutorError::BackendFailure("CUDA context has unconfirmed frees");
+        assert_eq!(backend.release_idle_device_scratch(), Err(failure.clone()));
+        assert_eq!(backend.admission_report(), Err(failure.clone()));
+        // Neither the reusable scratch block nor a new allocation can be admitted.
+        assert_eq!(
+            backend
+                .allocate_f32_uninit(shape, AllocationClass::Scratch)
+                .err(),
+            Some(failure.clone())
+        );
+        assert_eq!(backend.begin_weight(shape, DType::F32).err(), Some(failure));
+        assert_eq!(backend.resource_report(), held);
+    }
+
+    #[test]
+    #[ignore = "requires real native CUDA device"]
+    fn stage_placement_partial_reclaim_refunds_only_confirmed_frees() -> Result<()> {
+        let shape = Shape::new(&[1])?;
+        for (fault, message) in [
+            (
+                BufferReleaseFault::Activate,
+                "CUDA context activation failed",
+            ),
+            (BufferReleaseFault::Free, "CUDA idle scratch free failed"),
+        ] {
+            let mut backend = CudaBackend::new(1, RECLAIM_LIMITS)?;
+            let first = backend.allocate_f32_uninit(shape, AllocationClass::Scratch)?;
+            let second = backend.allocate_f32_uninit(shape, AllocationClass::Scratch)?;
+            let _live = backend.allocate_f32_uninit(shape, AllocationClass::Scratch)?;
+            let bucket_bytes = backend.resource_report().scratch_bytes / 3;
+            drop(first);
+            drop(second);
+            let mut held = backend.resource_report();
+            let peak = backend.peak_accounted_bytes()?;
+            backend.device.raw.fail_buffer_release_after(1, fault);
+            assert_eq!(
+                backend.release_idle_device_scratch(),
+                Err(ExecutorError::BackendFailure(message))
+            );
+            held.scratch_bytes -= bucket_bytes;
+            assert_eq!(backend.resource_report(), held);
+            assert_reclaim_quarantine(&mut backend, shape, held);
+            assert_eq!(backend.peak_accounted_bytes()?, peak);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires real native CUDA device"]
+    fn stage_placement_cannot_reclaim_after_unconfirmed_kv_table_free() -> Result<()> {
+        let mut backend = CudaBackend::new(1, RECLAIM_LIMITS)?;
+        let shape = Shape::new(&[1])?;
+        drop(backend.allocate_f32_uninit(shape, AllocationClass::Scratch)?);
+        let mut held = backend.resource_report();
+        let slot = backend.reserve_static_kv(
+            KvLayout::new(64, 1, 1, 64)?,
+            KvOptions {
+                precision: KvPrecision::Int8G64,
+                free_vram_reserve_bytes: 0,
+            },
+        )?;
+        backend.resize_kv(&slot, 1)?;
+        held.cache_bytes = backend.kv_stats(&slot)?.table_bytes;
+        assert!(held.cache_bytes > 0);
+        backend
+            .device
+            .raw
+            .fail_buffer_release_after(0, BufferReleaseFault::Free);
+        drop(slot);
+        assert_eq!(backend.resource_report(), held);
+        assert_reclaim_quarantine(&mut backend, shape, held);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires real native CUDA device"]
+    fn implicit_eviction_refunds_only_confirmed_device_blocks() -> Result<()> {
+        let limits = ResourceLimits {
+            max_allocation_bytes: 4096,
+            max_total_bytes: 4096,
+            max_pending_operations: 1,
+        };
+        let shape = Shape::new(&[1])?;
+        for fault in [None, Some(BufferReleaseFault::Free)] {
+            let mut backend = CudaBackend::new(1, limits)?;
+            let _kept = backend.upload_f32_classified(shape, &[2.0], AllocationClass::Weight)?;
+            let first = backend.allocate_f32_uninit(shape, AllocationClass::Scratch)?;
+            let second = backend.allocate_f32_uninit(shape, AllocationClass::Scratch)?;
+            let third = backend.allocate_f32_uninit(shape, AllocationClass::Scratch)?;
+            drop((first, second, third));
+            let mut held = backend.resource_report();
+            let bucket_bytes = held.scratch_bytes / 3;
+            let bytes = limits.max_total_bytes - held.resident_weight_bytes - bucket_bytes;
+            let sized = Shape::new(&[bytes])?;
+            if let Some(fault) = fault {
+                let peak = backend.peak_accounted_bytes()?;
+                backend.device.raw.fail_buffer_release_after(1, fault);
+                assert_eq!(
+                    backend.begin_weight(sized, DType::U8).err(),
+                    Some(ExecutorError::BackendFailure(
+                        "CUDA idle scratch free failed"
+                    ))
+                );
+                held.scratch_bytes -= bucket_bytes;
+                assert_reclaim_quarantine(&mut backend, shape, held);
+                assert_eq!(backend.peak_accounted_bytes()?, peak);
+            } else {
+                let writer = backend.begin_weight(sized, DType::U8)?;
+                held.scratch_bytes = bucket_bytes;
+                held.resident_weight_bytes += bytes;
+                assert_eq!(backend.resource_report(), held);
+                let reused = backend.allocate_f32_uninit(shape, AllocationClass::Scratch)?;
+                assert_eq!(backend.resource_report(), held);
+                drop((writer, reused));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires real native CUDA device"]
+    fn implicit_eviction_failure_preserves_cached_readback_pin() -> Result<()> {
+        let mut backend = CudaBackend::new(1, RECLAIM_LIMITS)?;
+        let shape = Shape::new(&[4])?;
+        let source = backend.upload_f32_classified(shape, &[2.0; 4], AllocationClass::Weight)?;
+        let mut read = backend.read_f32_async(&source)?;
+        reap_all(&backend);
+        assert_eq!(read.poll_step(), CompletionPoll::Ready(Ok(vec![2.0; 4])));
+        assert_eq!(backend.resource_report().scratch_bytes, 16);
+        drop(backend.allocate_f32_uninit(shape, AllocationClass::Scratch)?);
+        let budget =
+            RECLAIM_LIMITS.max_total_bytes - backend.resource_report().total_owned_bytes()?;
+        let first = backend.begin_weight(Shape::new(&[budget / 2])?, DType::U8)?;
+        let second = backend.begin_weight(Shape::new(&[budget - budget / 2])?, DType::U8)?;
+        let held = backend.resource_report();
+        assert_eq!(held.total_owned_bytes()?, RECLAIM_LIMITS.max_total_bytes);
+        backend
+            .device
+            .raw
+            .fail_buffer_release_after(0, BufferReleaseFault::Free);
+        assert_eq!(
+            backend.read_f32_async(&source).err(),
+            Some(ExecutorError::BackendFailure(
+                "CUDA idle scratch free failed"
+            ))
+        );
+        assert_reclaim_quarantine(&mut backend, shape, held);
+        drop((first, second));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires real native CUDA device"]
+    fn implicit_eviction_failure_precedes_kv_growth() -> Result<()> {
+        let layout = KvLayout::new(64, 1, 1, 64)?;
+        let mut backend = CudaBackend::new(
+            1,
+            ResourceLimits {
+                max_total_bytes: layout.capacity_bytes() + 8,
+                ..RECLAIM_LIMITS
+            },
+        )?;
+        let shape = Shape::new(&[1])?;
+        drop(backend.allocate_f32_uninit(shape, AllocationClass::Scratch)?);
+        let slot = backend.reserve_static_kv(
+            layout,
+            KvOptions {
+                precision: KvPrecision::Int8G64,
+                free_vram_reserve_bytes: 0,
+            },
+        )?;
+        let held = backend.resource_report();
+        backend
+            .device
+            .raw
+            .fail_buffer_release_after(0, BufferReleaseFault::Free);
+        assert_eq!(
+            backend.resize_kv(&slot, 1),
+            Err(ExecutorError::BackendFailure(
+                "CUDA idle scratch free failed"
+            ))
+        );
+        assert_eq!(slot.backed_rows(), 0);
+        assert_reclaim_quarantine(&mut backend, shape, held);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires real native CUDA device"]
+    fn ranged_weight_requires_ordered_complete_immutable_storage() -> Result<()> {
+        let limits = ResourceLimits {
+            max_allocation_bytes: 4096,
+            max_total_bytes: 4096,
+            max_pending_operations: 1,
+        };
+        let mut backend = CudaBackend::new(1, limits)?;
+        let foreign = CudaBackend::new(1, limits)?;
+        let shape = Shape::new(&[3])?;
+        let mut writer = backend.begin_weight(shape, DType::F32)?;
+        let mut first = backend.append_weight(&mut writer, 0, WeightChunk::F32(&[1.0, -2.5]))?;
+        reap_all(&backend);
+        assert_eq!(first.poll_step(), CompletionPoll::Ready(Ok(())));
+        let mut last = backend.append_weight(&mut writer, 8, WeightChunk::F32(&[3.5]))?;
+        reap_all(&backend);
+        assert_eq!(last.poll_step(), CompletionPoll::Ready(Ok(())));
+        let mut weight = backend.finish_weight(writer)?;
+        let blank = backend.allocate_f32_classified(shape, AllocationClass::Cache)?;
+        assert!(backend.copy(&mut weight, &blank).is_err());
+        drop(blank);
+        let mut read = backend.read_f32_async(&weight)?;
+        reap_all(&backend);
+        assert_eq!(
+            read.poll_step(),
+            CompletionPoll::Ready(Ok(vec![1.0, -2.5, 3.5]))
+        );
+        drop(weight);
+
+        let bytes = WeightChunk::U8(&[7, 8]);
+        let mut writer = backend.begin_weight(shape, DType::U8)?;
+        assert!(matches!(
+            foreign.append_weight(&mut writer, 0, bytes),
+            Err(ExecutorError::WrongBackend)
+        ));
+        assert!(backend.append_weight(&mut writer, 0, bytes).is_err());
+        drop(writer);
+        let mut writer = backend.begin_weight(shape, DType::U8)?;
+        drop(backend.append_weight(&mut writer, 0, bytes)?);
+        reap_all(&backend);
+        assert!(backend.append_weight(&mut writer, 1, bytes).is_err());
+        assert!(backend.finish_weight(writer).is_err());
+        let mut writer = backend.begin_weight(shape, DType::U8)?;
+        backend.advance_generation()?;
+        assert!(matches!(
+            backend.append_weight(&mut writer, 0, bytes),
+            Err(ExecutorError::StaleBuffer)
+        ));
+        drop(writer);
+        assert_eq!(backend.resource_report(), ResourceReport::default());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires real native CUDA device"]
+    fn ranged_weight_retains_both_sides_until_confirmed_retirement() -> Result<()> {
+        use super::graph::Fault;
+
+        let backend = CudaBackend::new(
+            1,
+            ResourceLimits {
+                max_allocation_bytes: 32,
+                max_total_bytes: 32,
+                max_pending_operations: 1,
+            },
+        )?;
+        let shape = Shape::new(&[16])?;
+        for fault in [Fault::HoldEvent, Fault::Upload, Fault::Query] {
+            let mut writer = backend.begin_weight(shape, DType::U8)?;
+            backend.device.graphs.fault.set(fault);
+            let upload = backend.append_weight(&mut writer, 0, WeightChunk::U8(&[7; 16]));
+            if fault == Fault::Upload {
+                assert!(upload.is_err());
+                backend.device.graphs.fault.set(Fault::HoldEvent);
+                drop(writer);
+            } else {
+                let mut fence = upload?;
+                if fault == Fault::Query {
+                    assert!(matches!(fence.poll_step(), CompletionPoll::Ready(Err(_))));
+                } else {
+                    assert_eq!(fence.poll_step(), CompletionPoll::Pending);
+                }
+                assert!(backend.finish_weight(writer).is_err());
+            }
+            let held = backend.resource_report();
+            assert_eq!(held.resident_weight_bytes, 16);
+            assert_eq!(held.pending_operation_bytes, 16);
+            assert!(backend.begin_weight(shape, DType::U8).is_err());
+            backend.device.graphs.fault.set(Fault::None);
+            if fault == Fault::Query {
+                drop(backend.fence()?);
+            }
+            assert_eq!(reap_all(&backend), ResourceReport::default());
+        }
+        Ok(())
     }
 
     #[test]

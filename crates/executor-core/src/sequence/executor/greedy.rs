@@ -4,7 +4,7 @@ use minifield_engine_api::{GreedyDecision, GreedyStep};
 
 use super::{
     ExecutorError, InferenceOps, LayerCache, ModelContext, PrefixStorage, Result, TokenId,
-    TokenIds, append_tokens, execution::finish_append, scratch::Scratch,
+    TokenIds, append_tokens, execution::finish_append, prefix_task::CausalState, scratch::Scratch,
 };
 
 pub(super) fn try_step<B: InferenceOps>(
@@ -13,9 +13,12 @@ pub(super) fn try_step<B: InferenceOps>(
     state: &mut PrefixStorage<B>,
     scratch: &mut Scratch<B::Buffer>,
 ) -> Result<GreedyDecision> {
-    // Split projections and tied gathers don't support graph recording,
-    // including after a verified commit that materialized full logits.
-    if context.weights.has_prepared_head() || state.next_logits.as_ref().is_none() {
+    // Composed blocks require eager recording. Split projections and tied
+    // gathers also stay eager, even after verification materialized logits.
+    if context.composed
+        || context.weights.has_prepared_head()
+        || state.next_logits.as_ref().is_none()
+    {
         return Ok(GreedyDecision::Declined);
     }
     let length = context.checked_length(state.length, 1)?;
@@ -29,7 +32,7 @@ pub(super) fn try_step<B: InferenceOps>(
                 let slot = layer.slot();
                 slots[usize::from(slot.layout().circular())].get_or_insert_with(|| slot.clone());
             }
-            LayerCache::Attention { .. } | LayerCache::Packed(_) => {
+            LayerCache::Attention { .. } | LayerCache::Packed(_) | LayerCache::Delta(_) => {
                 return Ok(GreedyDecision::Declined);
             }
         }
@@ -94,7 +97,11 @@ fn record<B: InferenceOps>(
     append_tokens(
         context,
         backend,
-        state,
+        CausalState {
+            state,
+            prior: None,
+            fault: None,
+        },
         &[token],
         TokenIds::Device(sampled),
         super::bitplane::TokenOutput::Greedy,

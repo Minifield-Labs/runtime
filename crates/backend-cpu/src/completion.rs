@@ -6,7 +6,10 @@ use minifield_engine_api::{
     AllocationClass, CompletionPoll, ExecutorError, FenceRetirement, InferenceCompletion, Result,
     RetirementRejection,
 };
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 #[derive(Clone, Copy, Debug)]
 struct RetirementAccounting {
@@ -220,6 +223,13 @@ impl CpuBackend {
         self.submit_ready(Ok(()), Vec::new())
     }
 
+    pub(super) fn weight_fence(&self, ready: &Rc<Cell<bool>>) -> Result<CpuCompletion<()>> {
+        let mut fence = self.fence()?;
+        ready.set(false);
+        fence.weight_ready = Some(Rc::clone(ready));
+        Ok(fence)
+    }
+
     /// Submit f32 readback without exposing a blocking requirement through the shared trait.
     /// CPU preflights and accounts the completion-owned host result before it fallibly copies.
     /// A successful poll transfers that Vec to the caller and removes it from backend accounting.
@@ -287,6 +297,7 @@ pub struct CpuCompletion<T> {
     retained_by_class: ClassBytes,
     result_bytes: u64,
     remaining_pending_steps: u8,
+    weight_ready: Option<Rc<Cell<bool>>>,
 }
 
 impl<T> CpuCompletion<T> {
@@ -357,6 +368,7 @@ impl<T> CpuCompletion<T> {
             retained_by_class,
             result_bytes,
             remaining_pending_steps,
+            weight_ready: None,
         })
     }
 
@@ -421,10 +433,14 @@ impl<T> InferenceCompletion for CpuCompletion<T> {
             return CompletionPoll::Pending;
         }
         self.release_retained();
-        match self.result.take() {
-            Some(result) => CompletionPoll::Ready(result),
-            None => CompletionPoll::Ready(Err(ExecutorError::CompletionConsumed)),
+        let result = self
+            .result
+            .take()
+            .unwrap_or(Err(ExecutorError::CompletionConsumed));
+        if let Some(ready) = self.weight_ready.take() {
+            ready.set(result.is_ok());
         }
+        CompletionPoll::Ready(result)
     }
 
     fn cancel(&mut self) -> Result<()> {

@@ -2,8 +2,144 @@
 
 use super::{CpuBackend, CpuBuffer, dispatch::RowErrors};
 use minifield_engine_api::{
-    Conv2dStride2Spec, ExecutorError, GatedShortConvSpec, GqaSpec, OperationKind, Result, Shape,
+    Conv2dStride2Spec, ExecutorError, GatedShortConvSpec, GqaSpec, OperationKind,
+    RelativeAttention, Result, Shape, TemporalWindowSpec,
 };
+
+pub(super) fn temporal_windows(
+    cpu: &CpuBackend,
+    output: &mut CpuBuffer,
+    input: &CpuBuffer,
+    spec: TemporalWindowSpec,
+    first_row: u64,
+) -> Result<()> {
+    cpu.check_operation(OperationKind::TemporalWindows)?;
+    let shape = input.descriptor.layout.shape();
+    let rows = shape.dim(0)?;
+    let channels = shape.dim(1)?;
+    let available = spec.output_rows(rows)?;
+    let columns = spec.output_columns(channels)?;
+    let count = output.descriptor.layout.shape().dim(0)?;
+    let end = first_row
+        .checked_add(count)
+        .ok_or(ExecutorError::Overflow("temporal row range overflows"))?;
+    if shape.rank() != 2 || end > available {
+        return Err(ExecutorError::InvalidShape("invalid temporal window range"));
+    }
+    cpu.check_unary_output(output, input, Shape::new(&[count, columns])?)?;
+    let channels = usize::try_from(channels)
+        .map_err(|_| ExecutorError::Overflow("temporal channels exceed usize"))?;
+    let columns = usize::try_from(columns)
+        .map_err(|_| ExecutorError::Overflow("temporal columns exceed usize"))?;
+
+    // The checked final window bounds every tap within the padded extent.
+    for (index, row) in (first_row..end).zip(output.values.chunks_exact_mut(columns)) {
+        let start = index * spec.stride;
+        for (tap, dst) in (0..spec.kernel).zip(row.chunks_exact_mut(channels)) {
+            let position = start + tap * spec.dilation;
+            if let Some(offset) = position.checked_sub(spec.pad_left)
+                && offset / spec.repeat < rows
+            {
+                let source = usize::try_from(offset / spec.repeat)
+                    .map_err(|_| ExecutorError::Overflow("temporal row exceeds usize"))?
+                    * channels;
+                dst.copy_from_slice(&input.values[source..source + channels]);
+            } else {
+                dst.fill(0.0);
+            }
+        }
+    }
+    super::storage::check_finite(&output.values)
+}
+
+fn attention_scale(head_dim: usize) -> f32 {
+    #[expect(clippy::cast_precision_loss, reason = "attention uses an F32 scale")]
+    let dim = head_dim as f32;
+    1.0 / dim.sqrt()
+}
+
+pub(super) fn relative_attention(
+    cpu: &CpuBackend,
+    output: &mut CpuBuffer,
+    input: &RelativeAttention<'_, CpuBuffer>,
+) -> Result<()> {
+    cpu.check_operation(OperationKind::RelativeAttention)?;
+    cpu.check_output_layout(output, input.query.descriptor.layout.shape())?;
+    for operand in [
+        input.query,
+        input.key,
+        input.value,
+        input.positions,
+        input.content_bias,
+        input.position_bias,
+    ] {
+        cpu.check_f32_layout(operand)?;
+        if operand.descriptor.allocation == output.descriptor.allocation {
+            return Err(ExecutorError::InvalidArgument(
+                "relative attention input aliases output",
+            ));
+        }
+    }
+    let spec = input.validate_shapes(output, |b| b.descriptor.layout.shape())?;
+    let dim = usize::try_from(spec.head_dim)
+        .map_err(|_| ExecutorError::Overflow("attention head dimension exceeds usize"))?;
+    let width = input.content_bias.len();
+    let rows = output.len() / width;
+    let scale = attention_scale(dim);
+
+    // Stage only the result for atomic publication. Each head streams all keys
+    // with a running softmax maximum and rescales its partial sum as needed.
+    let mut staged = cpu.stage_f32(output.len())?;
+    staged.resize(output.len(), 0.0);
+    for (i, row) in staged.chunks_exact_mut(width).enumerate() {
+        // The left-padded shift is relative to the query count, not memory length.
+        let start = (rows - 1 - i) * width;
+        for (head, dst) in row.chunks_exact_mut(dim).enumerate() {
+            let bias = head * dim;
+            let query = i * width + bias;
+            let mut maximum = f32::NEG_INFINITY;
+            let mut denominator = 0.0;
+            for key in (bias..input.key.len()).step_by(width) {
+                let mut content = 0.0;
+                let mut position = 0.0;
+                for c in 0..dim {
+                    let q = input.query.values[query + c];
+                    content +=
+                        (q + input.content_bias.values[bias + c]) * input.key.values[key + c];
+                    position += (q + input.position_bias.values[bias + c])
+                        * input.positions.values[start + key + c];
+                }
+                let score = (content + position) * scale;
+                if !score.is_finite() {
+                    return Err(ExecutorError::BackendFailure(
+                        "relative attention score is non-finite",
+                    ));
+                }
+                let weight = if score > maximum {
+                    let factor = (maximum - score).exp();
+                    denominator *= factor;
+                    for x in &mut *dst {
+                        *x *= factor;
+                    }
+                    maximum = score;
+                    1.0
+                } else {
+                    (score - maximum).exp()
+                };
+                denominator += weight;
+                for (x, v) in dst.iter_mut().zip(&input.value.values[key..key + dim]) {
+                    *x += weight * v;
+                }
+            }
+            for x in dst {
+                *x /= denominator;
+            }
+        }
+    }
+    super::storage::check_finite(&staged)?;
+    output.values = staged;
+    Ok(())
+}
 
 impl CpuBackend {
     /// Causal grouped-query attention over packed rows and explicit non-repeated KV caches.
@@ -49,8 +185,8 @@ impl CpuBackend {
         self.check_f32_buffer(query)?;
         self.check_f32_buffer(key)?;
         self.check_f32_buffer(value)?;
-        self.check_f32_buffer(key_cache)?;
-        self.check_f32_buffer(value_cache)?;
+        self.check_writable_f32(key_cache)?;
+        self.check_writable_f32(value_cache)?;
         if key_cache.descriptor.allocation == value_cache.descriptor.allocation {
             return Err(ExecutorError::InvalidArgument(
                 "key and value caches must have distinct storage",
@@ -108,8 +244,7 @@ impl CpuBackend {
                 ))?;
         let mut staged = self.stage_f32(staged_elements)?;
         staged.resize(staged_elements, 0.0);
-        #[allow(clippy::cast_precision_loss)]
-        let scale = 1.0_f32 / (head_dim as f32).sqrt();
+        let scale = attention_scale(head_dim);
         if !scale.is_finite() {
             return Err(ExecutorError::BackendFailure("GQA scale is non-finite"));
         }
@@ -283,7 +418,7 @@ impl CpuBackend {
         self.check_operation(OperationKind::GatedShortConvolution)?;
         self.check_f32_buffer(projection)?;
         self.check_f32_buffer(kernel)?;
-        self.check_f32_buffer(history)?;
+        self.check_writable_f32(history)?;
         let hidden_u64 = u64::from(spec.hidden());
         let projection_shape = projection.descriptor.layout.shape();
         if projection_shape.rank() != 2

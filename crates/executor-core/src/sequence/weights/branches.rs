@@ -1,14 +1,16 @@
-//! Additional pre-normalized residual branches for complete encoders and conditioned decoders.
+//! Additional pre-normalized residual branches for continuous encoders and conditioned decoders.
 
 use super::{
-    ExecutorError, Inventory, LayerKind, LayerWeightRole as Role, ModelWeightRole, NormStyle,
-    Result, SequenceModelConfig, WeightFormat,
+    ExecutorError, Inventory, LayerWeightRole as Role, ModelWeightRole, NormStyle, Result,
+    SequenceModelConfig, WeightFormat,
 };
 use minifield_engine_api::GqaSpec;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Branches {
     Standard,
+    /// Absolute-position input, full visibility within each cached append.
+    Append,
     Expanded {
         width: u32,
         epsilon: f32,
@@ -21,13 +23,27 @@ pub(crate) enum Branches {
 }
 
 impl Branches {
-    pub(super) fn validate(self, c: &SequenceModelConfig, format: WeightFormat) -> Result<()> {
+    pub(in crate::sequence) fn validate(
+        self,
+        c: &SequenceModelConfig,
+        format: WeightFormat,
+    ) -> Result<()> {
+        if self == Self::Append {
+            if format != WeightFormat::Dense {
+                return Err(ExecutorError::Unsupported(
+                    "append attention requires dense weights",
+                ));
+            }
+            return c.validate_append();
+        }
+        c.validate()?;
         if self == Self::Standard {
             return Ok(());
         }
         if format != WeightFormat::Dense
             || c.norm_style != NormStyle::PreNorm
-            || c.layers.contains(&LayerKind::ShortConv)
+            || c.is_composed()
+            || !c.layers.iter().all(|kind| kind.is_attention())
         {
             return Err(ExecutorError::Unsupported(
                 "additional branches require dense pre-normalized attention",
@@ -65,7 +81,7 @@ impl Branches {
                 }
                 GqaSpec::new(c.attention_heads, kv_heads, c.head_dim)?;
             }
-            Self::Standard => {}
+            Self::Standard | Self::Append => {}
         }
         Ok(())
     }
@@ -87,6 +103,20 @@ impl Inventory<'_> {
         };
         match branches {
             Branches::Standard => {}
+            Branches::Append => {
+                let dim = u64::from(config.head_dim);
+                dense(Role::QueryBias, &[u64::from(config.attention_heads) * dim])?;
+                dense(Role::ValueBias, &[u64::from(config.key_value_heads) * dim])?;
+                dense(Role::FfnBias1, &[f])?;
+                for role in [
+                    Role::OperatorNormBias,
+                    Role::FfnNormBias,
+                    Role::OutputBias,
+                    Role::FfnBias2,
+                ] {
+                    dense(role, &[h])?;
+                }
+            }
             Branches::Expanded { width, .. } => {
                 for role in [
                     Role::LeadingNorm,

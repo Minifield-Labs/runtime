@@ -7,9 +7,14 @@ use minifield_engine_api::{ByteRange, Shape};
 use serde_json::json;
 
 use super::*;
-use crate::{ParsedTensor, loaders::gguf::GgufLoadTask};
+use crate::{
+    ParsedTensor,
+    loaders::gguf::GgufLoadTask,
+    session::{BundleLoadTask, fixtures},
+};
 
 mod companion;
+mod synthesis;
 
 const LIMITS: LoaderLimits = LoaderLimits {
     max_asset_bytes: 1 << 20,
@@ -22,6 +27,265 @@ const LIMITS: LoaderLimits = LoaderLimits {
 };
 
 type Inventory = BTreeMap<String, (Vec<u64>, StorageDType)>;
+
+#[test]
+fn block_attention_requires_explicit_equations_and_dense_inventory() {
+    let fields = json!({
+        "hidden_size":5, "intermediate_size":7, "num_hidden_layers":1,
+        "layer_types":["full_attention"], "num_attention_heads":2,
+        "num_key_value_heads":1, "head_dim":3, "norm_eps":1e-5,
+        "attention_visibility":"append", "position_embedding":"absolute",
+        "normalization":"layer_norm", "feed_forward_activation":"gelu",
+        "attention_bias":["q","v","out"], "feed_forward_bias":true,
+        "use_cache":true, "qk_norm":false
+    });
+    let object = fields.as_object().expect("sequence");
+    let dense_dtypes = HashMap::new();
+    let planner = |format| {
+        Planner::new(
+            Source::Safe {
+                inventory: HashMap::new(),
+                dense_dtypes: &dense_dtypes,
+            },
+            format,
+            HashMap::new(),
+            LIMITS,
+        )
+    };
+    let dense = planner(WeightFormat::Dense);
+    let prefix = "audio.sequence.";
+    let plan = dense.nested(object, prefix).expect("absolute positions");
+    for (name, width) in [("q_proj", 6), ("v_proj", 3), ("out_proj", 5)] {
+        let bias = format!("{prefix}model.layers.0.self_attn.{name}.bias");
+        let item = plan
+            .generic_plan()
+            .requirements
+            .iter()
+            .find(|item| item.tensor_name == bias)
+            .expect("projection bias");
+        assert_eq!(item.source_shape, Shape::new(&[width]).expect("vector"));
+    }
+    assert!(plan.config().validate().is_err());
+    let mut rotary = object.clone();
+    rotary.insert("head_dim".into(), json!(2));
+    rotary.insert("rope_theta".into(), json!(10000));
+    assert!(parse_sequence_object(&rotary).is_err());
+    let mut incompatible = plan.config().clone();
+    incompatible.rope_dim = 2;
+    assert!(
+        ModelWeightPlan::build(
+            incompatible,
+            prefix,
+            WeightFormat::Dense,
+            &HashMap::new(),
+            true,
+            Branches::Append,
+        )
+        .is_err()
+    );
+    assert!(
+        planner(WeightFormat::MixedV1)
+            .nested(object, prefix)
+            .is_err()
+    );
+    assert!(dense.nested(object, "codec.sequence.").is_err());
+    for (field, bad) in [
+        ("rope_theta", json!(10000)),
+        ("sliding_rope_dim", json!(0)),
+        ("attention_gate", json!(true)),
+        ("use_cache", json!(false)),
+        ("attention_bias", json!(["q", "q", "out"])),
+        ("feed_forward_bias", json!(false)),
+        ("norm_style", json!("sandwich_norm")),
+        ("dtype", json!("bf16")),
+    ] {
+        let mut invalid = object.clone();
+        invalid.insert(field.into(), bad);
+        assert!(dense.nested(&invalid, prefix).is_err(), "{field}");
+    }
+    for field in [
+        "position_embedding",
+        "normalization",
+        "qk_norm",
+        "use_cache",
+    ] {
+        let mut missing = object.clone();
+        missing.remove(field);
+        assert!(dense.nested(&missing, prefix).is_err(), "{field}");
+    }
+}
+
+#[test]
+fn streamed_encoder_binds_exact_shapes_and_requires_the_whole_inventory() {
+    let fixture = fixtures::Fixture::text().streamed();
+    let position = "audio.position.weight";
+    let mut options = fixtures::options();
+    options.loader.max_source_tensor_bytes = fixture.tensors[position].1.len() as u64 * 4;
+    let start =
+        |options| BundleLoadTask::new(fixtures::backend(), fixture.clone().source(), options);
+    fixtures::finish_load(start(options).expect("exact position budget")).expect("complete graph");
+    options.loader.max_source_tensor_bytes -= 1;
+    assert!(matches!(
+        start(options),
+        Err(ExecutorError::ResourceLimit(_))
+    ));
+
+    let mut invalid = fixture.clone();
+    let (shape, data) = invalid.tensors.get_mut(position).expect("position table");
+    *shape = vec![data.len()];
+    assert!(matches!(
+        fixtures::load(invalid.source()),
+        Err(ExecutorError::InvalidShape(_))
+    ));
+    let mut invalid = fixture.clone();
+    invalid.config["streamed_encoder"]["temporal_stem"][1]["output_size"] = json!(3);
+    assert!(matches!(
+        fixtures::load(invalid.source()),
+        Err(ExecutorError::InvalidShape(_))
+    ));
+    for name in [
+        position,
+        "audio.temporal_stem.0.bias",
+        "audio.projector.linear2.bias",
+    ] {
+        let mut invalid = fixture.clone();
+        invalid.tensors.remove(name);
+        assert!(matches!(
+            fixtures::load(invalid.source()),
+            Err(ExecutorError::MissingRequiredTensor)
+        ));
+    }
+    let mut extra = fixture;
+    extra.tensors.insert(
+        "audio.projector.norm.weight".into(),
+        (vec![4], vec![1.0; 4]),
+    );
+    assert!(matches!(
+        fixtures::load(extra.source()),
+        Err(ExecutorError::UnexpectedTensor)
+    ));
+}
+
+#[test]
+fn streamed_encoder_rejects_conflicting_selectors_and_partial_loaders() {
+    let fixture = fixtures::Fixture::text().streamed();
+    for (path, value) in [
+        ("/mean_pool", json!(0)),
+        ("/input_size", json!(u32::MAX)),
+        ("/temporal_stem/0/activation", json!("relu")),
+        ("/temporal_stem/1/stride", json!(0)),
+        ("/projector/normalization", json!("layer_norm")),
+        ("/sequence/attention_visibility", json!("causal")),
+    ] {
+        let mut invalid = fixture.clone();
+        *invalid.config["streamed_encoder"]
+            .pointer_mut(path)
+            .expect("field") = value;
+        assert!(fixtures::load(invalid.source()).is_err(), "{path}");
+    }
+    let mut invalid = fixture.clone();
+    invalid.config["streamed_encoder"]["projector"]["norm_eps"] = json!(1e-5);
+    assert!(fixtures::load(invalid.source()).is_err());
+    assert!(fixtures::load(fixture.clone().direct().source()).is_err());
+
+    // Even when only root weights are present, never publish a text-only graph.
+    let mut root = Fixture::root();
+    root.config["streamed_encoder"] = fixture.config["streamed_encoder"].clone();
+    let bytes = root.config.to_string().into_bytes();
+    assert!(crate::parse_sequence_config(&bytes).is_err());
+    assert!(matches!(
+        BundlePlan::placed_safetensors(
+            &bytes,
+            &root.parsed(),
+            WeightFormat::Dense,
+            HashMap::new(),
+            &HashMap::new(),
+            LIMITS,
+        ),
+        Err(ExecutorError::MissingRequiredTensor)
+    ));
+    let pointer = fixture.pointer().config.to_string();
+    assert!(crate::parse_encoder_config(pointer.as_bytes()).is_err());
+    root.kv
+        .insert("arbitrary.streamed_encoder.input_size".into(), json!(2));
+    assert!(matches!(
+        root.gguf(false),
+        Err(ExecutorError::Unsupported(_))
+    ));
+}
+
+#[test]
+fn mixed_root_keeps_dense_streamed_input_for_single_and_placed_loads() -> Result<()> {
+    let mut fixture = fixtures::Fixture::text().streamed();
+    fixture.config["num_hidden_layers"] = json!(2);
+    fixture.config["layer_types"] = json!(["full_attention", "full_attention"]);
+    fixture.config["tie_word_embeddings"] = json!(false);
+    fixture.config["intermediate_size"] = json!(128);
+    fixture.tensors.insert(
+        "lm_head.weight".into(),
+        fixture.tensors["model.embed_tokens.weight"].clone(),
+    );
+    for (name, shape) in [("w1", [128, 4]), ("w2", [4, 128]), ("w3", [128, 4])] {
+        fixture.tensors.insert(
+            format!("model.layers.0.feed_forward.{name}.weight"),
+            (shape.to_vec(), vec![0.; shape.iter().product()]),
+        );
+    }
+    let second: Vec<_> = fixture
+        .tensors
+        .iter()
+        .filter_map(|(name, tensor)| {
+            let role = name.strip_prefix("model.layers.0.")?;
+            Some((format!("model.layers.1.{role}"), tensor.clone()))
+        })
+        .collect();
+    fixture.tensors.extend(second);
+    let packed = "model.layers.1.feed_forward.w2.weight";
+    let crate::session::BundleSource::Safetensors { config, weights } =
+        fixture.safe(&[(packed, "int8-v1")])
+    else {
+        unreachable!()
+    };
+    let limits = fixtures::options().loader;
+    let stored = crate::loaders::safetensors::inspect(config.len(), &weights, limits)?;
+    let admit = |overrides| {
+        BundlePlan::placed_safetensors(
+            &config,
+            &stored.header.parsed,
+            stored.format,
+            overrides,
+            &stored.dense_dtypes,
+            limits,
+        )
+    };
+    for (name, format) in [
+        ("audio.projector.linear1.weight", WeightFormat::Int8V1),
+        ("audio.unclaimed.weight", WeightFormat::Dense),
+    ] {
+        let mut overrides = stored.quantization.clone();
+        overrides.insert(name.into(), format);
+        assert!(admit(overrides).is_err());
+    }
+    let (bundle, merged) = admit(stored.quantization)?;
+    let (root, ends) = bundle.split_placed()?;
+    let [entry, exit] = ends.routes(&root.stages(1)?)?;
+    let mut expected: HashSet<_> = merged.requirements.iter().map(|r| &r.tensor_name).collect();
+    for (lane, plan) in [entry, exit].iter().enumerate() {
+        for item in &plan.requirements {
+            assert!(expected.remove(&item.tensor_name));
+            if item.tensor_name.starts_with("audio.") {
+                assert_eq!(lane, 0);
+                assert_eq!(item.storage_dtype, StorageDType::F32);
+            } else if item.tensor_name.starts_with(packed) {
+                assert_eq!(lane, 1);
+            }
+        }
+    }
+    assert!(expected.is_empty());
+    let single = fixtures::load(crate::session::BundleSource::Safetensors { config, weights })?;
+    assert!(single.capabilities().inputs.contains(&"mel_block"));
+    Ok(())
+}
 
 // Express both physical layouts independently of the sequence and media planners.
 struct Fixture {

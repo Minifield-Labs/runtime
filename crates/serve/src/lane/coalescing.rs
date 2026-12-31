@@ -116,6 +116,62 @@ fn run(lane: &mut Lane<CpuBackend>, session: u64, mut action: Action) -> Outcome
 }
 
 #[test]
+fn paired_waiter_does_not_displace_the_permit_owner() -> Result<(), Box<dyn std::error::Error>> {
+    use minifield_executor_core::session::{PlacementPolicy, StageBudget};
+    use minifield_native_bundle::PairAssets;
+
+    let directory = super::Bundle::directory()?;
+    let path = directory.0.join("placed");
+    let mut bundle = Bundle::new(true, true);
+    bundle.config["tie_word_embeddings"] = false.into();
+    bundle.tensor("lm_head.weight", &[bundle::VOCAB, WIDTH]);
+    bundle.save(&path)?;
+    let limits = limits(64 << 20);
+    let backends = [1, 2].map(|id| Rc::new(RefCell::new(CpuBackend::new(id, limits))));
+    let policy = PlacementPolicy {
+        budgets: [StageBudget::new(limits); 2],
+        max_context_tokens: 8,
+        max_step_rows: 8,
+        cut: None,
+    };
+    let mut load = PairAssets::new(backends, &path, policy, None)?;
+    let model = Rc::new(
+        (0..4096)
+            .find_map(|_| match load.poll_step() {
+                CompletionPoll::Ready(result) => Some(result),
+                CompletionPoll::Pending => None,
+            })
+            .ok_or("paired load stalled")??,
+    );
+    let cursor = || -> Result<_, ExecutorError> {
+        let mut state = model.open(SessionLimits { max_tokens: 8 })?;
+        state.prefill(InputChunk::Tokens(vec![1]))?;
+        Ok(Cursor {
+            model: Rc::clone(&model),
+            state,
+        })
+    };
+    let mut owner = cursor()?;
+    let mut waiter = cursor()?;
+    // Preparing the append is host work; the next poll actually requests the pair.
+    assert!(matches!(owner.poll(true), Ok(Outcome::Pending)));
+    assert!(matches!(owner.poll(true), Ok(Outcome::Pending)));
+    assert!(matches!(waiter.poll(true), Ok(Outcome::Pending)));
+    assert!(matches!(waiter.poll(true), Ok(Outcome::WaitingForStage)));
+    for cursor in [&mut owner, &mut waiter] {
+        let result = (0..128).find_map(|_| match cursor.poll(true) {
+            Ok(Outcome::Pending) => None,
+            result => Some(result),
+        });
+        assert!(matches!(
+            result,
+            Some(Ok(Outcome::Step(SessionStep::Prefilled)))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn coalescing_failed_admission_keeps_survivor_serial_and_reusable() -> io::Result<()> {
     let bundle = super::Bundle::new()?;
     let mut lane = cpu_lane();

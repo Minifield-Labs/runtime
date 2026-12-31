@@ -1604,6 +1604,70 @@ fn sliding_window_causal_gqa_excludes_tokens_outside_window() {
 }
 
 #[test]
+fn causal_gqa_long_rows_match_ordered_softmax_bits() -> minifield_engine_api::Result<()> {
+    // Three new queries cross 511/512/513, move the window, or spill far into cached KV.
+    let cases = [
+        (510_usize, None),
+        (514, Some(513_u32)),
+        (1023, None),
+        (4094, None),
+    ];
+    for (prefix, window) in cases {
+        let rows = prefix + 3;
+        let cache_bytes = rows as u64 * 4;
+        let mut cpu = CpuBackend::new(
+            1,
+            ResourceLimits {
+                max_allocation_bytes: cache_bytes,
+                // K/V caches, appended K/V, query, output and only its staged copy.
+                max_total_bytes: 2 * cache_bytes + (2 * 3 + 3 * 6) * 4,
+                ..limits()
+            },
+        );
+        let mut spec = GqaSpec::new(2, 1, 1)?;
+        let mut keys: Vec<_> = [0.125, -0.25, 0.].into_iter().cycle().take(rows).collect();
+        let mut values: Vec<_> = [1., -3., 0.5, 2.].into_iter().cycle().take(rows).collect();
+        if let Some(size) = window {
+            spec = spec.with_window(size)?;
+            keys[..prefix + 1 - size as usize].fill(f32::MAX);
+        }
+        let cache = Shape::new(&[rows as u64, 1])?;
+        let mut kc = cpu.upload_f32(cache, &keys)?;
+        let mut vc = cpu.upload_f32(cache, &values)?;
+        // The last key sets a new maximum for one head, not the other.
+        keys[prefix..].copy_from_slice(&[-0.5, 0.25, 1.]);
+        values[prefix..].copy_from_slice(&[4., -5., 6.]);
+        let append = Shape::new(&[3, 1])?;
+        let k = cpu.upload_f32(append, &keys[prefix..])?;
+        let v = cpu.upload_f32(append, &values[prefix..])?;
+        let shape = Shape::new(&[3, 2])?;
+        let q = cpu.upload_f32(shape, &[2., -2., 1., -1., 2., -2.])?;
+        let mut out = cpu.allocate_f32(shape)?;
+        let mut len = prefix as u64;
+        cpu.causal_gqa(&mut out, &q, &k, &v, &mut kc, &mut vc, &mut len, spec)?;
+        assert_eq!(len, rows as u64);
+        for (cache, expected) in [(&kc, &keys), (&vc, &values)] {
+            for (actual, want) in cache.as_slice().iter().zip(expected) {
+                assert_eq!(actual.to_bits(), want.to_bits());
+            }
+        }
+        for (i, &query) in q.as_slice().iter().enumerate() {
+            let end = prefix + i / 2 + 1;
+            let start = window.map_or(0, |size| end.saturating_sub(size as usize));
+            let scores = keys[start..end].iter().map(|key| query * key);
+            let max = scores.clone().fold(f32::NEG_INFINITY, f32::max);
+            let weights = scores.map(|score| (score - max).exp());
+            let denom: f32 = weights.clone().sum();
+            let expected = weights
+                .zip(&values[start..end])
+                .fold(0_f32, |sum, (w, v)| sum + (w / denom) * v);
+            assert_eq!(out.as_slice()[i].to_bits(), expected.to_bits(), "{end}:{i}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn causal_gqa_window_straddles_cached_and_appended_heads() -> minifield_engine_api::Result<()> {
     let mut cpu = CpuBackend::new(1, limits());
     let spec = GqaSpec::new(4, 2, 5)?.with_window(2)?;
@@ -2198,33 +2262,60 @@ fn verification_packed_projection_pair_and_fused_activation() -> minifield_engin
 #[test]
 fn verification_attention_error_uses_query_row_not_cache_offset() -> minifield_engine_api::Result<()>
 {
-    let mut cpu = CpuBackend::new(3, limits());
+    let mut cpu = CpuBackend::new(
+        3,
+        ResourceLimits {
+            max_allocation_bytes: 8192,
+            max_total_bytes: 16384,
+            ..limits()
+        },
+    );
     let spec = GqaSpec::new(2, 1, 2)?;
-    let mut len = 1;
-    let mut keys = cpu.allocate_f32(Shape::new(&[3, 2])?)?;
-    let mut values = cpu.allocate_f32(Shape::new(&[3, 2])?)?;
-    let q = cpu.upload_f32(Shape::new(&[2, 4])?, &[1., 1., 1., 1., 1., 1., 2., 1.])?;
-    let k = cpu.upload_f32(Shape::new(&[2, 2])?, &[0., 0., f32::MAX, 0.])?;
-    let v = cpu.upload_f32(Shape::new(&[2, 2])?, &[2., 4., 6., 8.])?;
-    let mut out = cpu.allocate_f32(Shape::new(&[2, 4])?)?;
-    let mut status = VerificationStatus::default();
-    let error = cpu
-        .causal_gqa(&mut out, &q, &k, &v, &mut keys, &mut values, &mut len, spec)
-        .expect_err("score overflow");
-    cpu.verify_causal_gqa(
-        &mut out,
-        &q,
-        &k,
-        &v,
-        &mut keys,
-        &mut values,
-        &mut len,
-        spec,
-        &mut status,
-    )?;
-    status.check(0)?;
-    assert_eq!(status.check(1), Err(error));
-    assert_close(&cpu.read_f32(&out)?[..4], &[1., 2., 1., 2.], 0.);
+    let shape = Shape::new(&[3, 4])?;
+    let q = cpu.upload_f32(shape, &[1., 1., 1., 1., 1., 1., 2., 1., 1., 1., 1., 1.])?;
+    let k = cpu.upload_f32(Shape::new(&[3, 2])?, &[0., 0., f32::MAX, 0., 0., 0.])?;
+    let v = cpu.upload_f32(Shape::new(&[3, 2])?, &[2., 4., 6., 8., 9., 10.])?;
+    let independent = VerificationStatus::independent(3);
+    for mut status in [VerificationStatus::default(), independent] {
+        let mut len = 511;
+        let cache_shape = Shape::new(&[514, 2])?;
+        let mut keys = cpu.upload_f32(cache_shape, &[-0.; 1028])?;
+        let mut values = cpu.upload_f32(cache_shape, &[-0.; 1028])?;
+        let mut out = cpu.upload_f32(shape, &[-1.; 12])?;
+        let error = cpu
+            .causal_gqa(&mut out, &q, &k, &v, &mut keys, &mut values, &mut len, spec)
+            .expect_err("only the second head of row one overflows at key 513");
+        assert!(matches!(error, ExecutorError::BackendFailure(_)));
+        assert_eq!(len, 511);
+        assert_eq!(out.as_slice(), &[-1.; 12]);
+        for cache in [&keys, &values] {
+            for x in cache.as_slice() {
+                assert_eq!(x.to_bits(), (-0_f32).to_bits());
+            }
+        }
+        cpu.verify_causal_gqa(
+            &mut out,
+            &q,
+            &k,
+            &v,
+            &mut keys,
+            &mut values,
+            &mut len,
+            spec,
+            &mut status,
+        )?;
+        status.check(0)?;
+        assert_eq!(status.check(1), Err(error.clone()));
+        if status.is_independent() {
+            status.check(2)?;
+        } else {
+            assert_eq!(status.check(2), Err(error));
+        }
+        let first = [2. / 512., 4. / 512.];
+        assert_eq!(&out.as_slice()[..2], &first);
+        assert_eq!(&out.as_slice()[2..4], &first);
+        assert_eq!(&out.as_slice()[4..], &[6., 8., 0., 0., 6., 8., 6., 8.]);
+    }
     Ok(())
 }
 

@@ -248,6 +248,13 @@ impl CpuBackend {
         if !scale.is_finite() {
             return Err(ExecutorError::BackendFailure("GQA scale is non-finite"));
         }
+        let cache_offset = initial_len
+            .checked_mul(kv_width)
+            .ok_or(ExecutorError::Overflow("GQA cache offset overflows usize"))?;
+        if token_count == 0 {
+            return Ok(());
+        }
+        let mut scratch = [0.0_f32; 512];
         for token in 0..token_count {
             let visible = initial_len
                 .checked_add(token)
@@ -262,74 +269,65 @@ impl CpuBackend {
                     })?),
                 None => 0,
             };
+            let saved = (visible - start).min(scratch.len());
+            let cached = &mut scratch[..saved];
             'heads: for query_head in 0..query_heads {
-                let kv_head = query_head / group_size;
+                let head_offset = (query_head / group_size) * head_dim;
                 let query_start = token
                     .checked_mul(query_width)
                     .and_then(|offset| offset.checked_add(query_head.checked_mul(head_dim)?))
                     .ok_or(ExecutorError::Overflow("GQA query offset overflows usize"))?;
+                let query_row = &query.values[query_start..query_start + head_dim];
+                let score_at = |key_index: usize| {
+                    let (keys, index) = if key_index < initial_len {
+                        (&key_cache.values, key_index)
+                    } else {
+                        (&key.values, key_index - initial_len)
+                    };
+                    let offset = index * kv_width + head_offset;
+                    let key_row = &keys[offset..offset + head_dim];
+                    let mut dot = 0.0_f32;
+                    for (&q, &k) in query_row.iter().zip(key_row) {
+                        dot += q * k;
+                    }
+                    dot * scale
+                };
                 let mut maximum = f32::NEG_INFINITY;
                 for key_index in start..visible {
-                    let score = Self::gqa_score(
-                        query,
-                        key,
-                        key_cache,
-                        initial_len,
-                        key_index,
-                        query_start,
-                        kv_head,
-                        kv_width,
-                        head_dim,
-                        scale,
-                    );
-                    // Later passes repeat the same dot on immutable operands.
+                    let score = score_at(key_index);
                     if !score.is_finite() {
                         errors.reject(token, "GQA score is non-finite")?;
                         continue 'heads;
                     }
                     maximum = maximum.max(score);
+                    if let Some(slot) = cached.get_mut(key_index - start) {
+                        *slot = score;
+                    }
                 }
+                // Use the full maximum even for saved scores. Only the tail repeats the dot.
                 let mut denominator = 0.0_f32;
-                for key_index in start..visible {
-                    let score = Self::gqa_score(
-                        query,
-                        key,
-                        key_cache,
-                        initial_len,
-                        key_index,
-                        query_start,
-                        kv_head,
-                        kv_width,
-                        head_dim,
-                        scale,
-                    );
-                    denominator += (score - maximum).exp();
+                for score in cached.iter_mut() {
+                    *score = (*score - maximum).exp();
+                    denominator += *score;
+                }
+                let tail = (start + saved..visible).map(|i| (score_at(i) - maximum).exp());
+                for weight in tail.clone() {
+                    denominator += weight;
                 }
                 if !denominator.is_finite() || denominator <= 0.0 {
                     errors.reject(token, "GQA softmax denominator is invalid")?;
                     continue 'heads;
                 }
                 let row = &mut staged[query_start..query_start + head_dim];
-                for key_index in start..visible {
-                    let score = Self::gqa_score(
-                        query,
-                        key,
-                        key_cache,
-                        initial_len,
-                        key_index,
-                        query_start,
-                        kv_head,
-                        kv_width,
-                        head_dim,
-                        scale,
-                    );
-                    let probability = (score - maximum).exp() / denominator;
+                let weights = cached.iter().copied().chain(tail);
+                for (key_index, weight) in (start..visible).zip(weights) {
+                    let probability = weight / denominator;
                     let (values, index) = if key_index < initial_len {
                         (&value_cache.values, key_index)
                     } else {
                         (&value.values, key_index - initial_len)
                     };
-                    let offset = index * kv_width + kv_head * head_dim;
+                    let offset = index * kv_width + head_offset;
                     let value_row = &values[offset..offset + head_dim];
                     for (weighted, &value_at_key) in row.iter_mut().zip(value_row) {
                         *weighted += probability * value_at_key;
@@ -348,9 +346,6 @@ impl CpuBackend {
             .ok_or(ExecutorError::Overflow(
                 "GQA cache copy count overflows usize",
             ))?;
-        let cache_offset = initial_len
-            .checked_mul(kv_width)
-            .ok_or(ExecutorError::Overflow("GQA cache offset overflows usize"))?;
         key_cache.values[cache_offset..cache_offset + appended]
             .copy_from_slice(&key.values[..appended]);
         value_cache.values[cache_offset..cache_offset + appended]
@@ -358,31 +353,6 @@ impl CpuBackend {
         output.values.copy_from_slice(&staged);
         *cache_len = new_cache_len;
         Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn gqa_score(
-        query: &CpuBuffer,
-        key: &CpuBuffer,
-        key_cache: &CpuBuffer,
-        initial_len: usize,
-        key_index: usize,
-        query_start: usize,
-        kv_head: usize,
-        kv_width: usize,
-        head_dim: usize,
-        scale: f32,
-    ) -> f32 {
-        let mut dot = 0.0_f32;
-        for dimension in 0..head_dim {
-            let key_value = if key_index < initial_len {
-                key_cache.values[key_index * kv_width + kv_head * head_dim + dimension]
-            } else {
-                key.values[(key_index - initial_len) * kv_width + kv_head * head_dim + dimension]
-            };
-            dot += query.values[query_start + dimension] * key_value;
-        }
-        dot * scale
     }
 
     /// Apply B*V gated short convolution and update its old-to-new rolling U history.

@@ -41,7 +41,7 @@ Look for opportunities to share data closer to the consumer, accounting for regi
 ### Amortize expensive instructions and turn branches into bit-math
 Inspect the innermost loop for the heaviest instruction and either run it less often, move it to a faster pipe, or reformulate it with bit-ops:
 
-- **Share work across independent outputs**: in attention, loop over visible keys before value dimensions. Apply each probability to the whole value row without changing the key order of any sum.
+- **Share work across independent outputs**: in attention, loop over visible keys before value dimensions. Apply each probability to the whole value row without changing the key order of any sum. For ordered CPU softmax, reuse a bounded prefix of scores and exponentials across passes. Measure both short windows and contexts that exceed the buffer.
   - For ordered CPU dot products, interleave independent columns instead of splitting a reduction. Measure narrow outputs and scalar tails as well as full tiles.
 - **Coarsen rescaling**: unrolling 4 K/V steps in online-softmax attention cuts `exp` and accumulator rescaling by 4x.
 - **Use IEEE-754 bit representations for branchless reductions and dequant**:

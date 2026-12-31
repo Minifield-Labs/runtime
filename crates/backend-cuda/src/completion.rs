@@ -91,10 +91,11 @@ impl InferenceCompletion for CudaReadback {
             && let Some(staging) = retired
         {
             let capacity = staging.charge.reserved - staging.bytes as u64;
-            self.device
-                .pool
-                .borrow_mut()
-                .put_readback(capacity, staging.pinned);
+            self.device.pool.borrow_mut().put_readback(
+                staging.pool_epoch,
+                capacity,
+                staging.pinned,
+            );
         }
         CompletionPoll::Ready(output)
     }

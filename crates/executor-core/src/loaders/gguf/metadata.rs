@@ -3,7 +3,7 @@
 use super::{
     BTreeMap, BTreeSet, Cursor, Encoding, ExecutorError, Gguf, HashMap, LayerKind, LoaderLimits,
     ModelWeightPlan, NormStyle, NumericalMode, Result, SequenceModelConfig, SequenceStorageDType,
-    Shape, Value, WeightFormat, reserved,
+    Shape, StorageDType, Value, WeightFormat, reserved,
 };
 use serde_json::{Map, Number};
 
@@ -713,6 +713,33 @@ impl<'a> Scope<'a> {
         Ok(extent)
     }
 
+    fn dense_storage_dtype(&self) -> SequenceStorageDType {
+        let mut common = None;
+        for (name, tensor) in &self.file.tensors {
+            let in_scope = if self.prefix.is_empty() {
+                !["audio.", "predictor.", "codec."]
+                    .iter()
+                    .any(|scope| name.starts_with(scope))
+            } else {
+                name.starts_with(self.prefix)
+            };
+            if !in_scope {
+                continue;
+            }
+            let dtype = match tensor.storage_dtype() {
+                StorageDType::F32 | StorageDType::U8 => SequenceStorageDType::F32,
+                StorageDType::F16 => SequenceStorageDType::F16,
+                StorageDType::BF16 => SequenceStorageDType::BF16,
+            };
+            match common {
+                None => common = Some(dtype),
+                Some(previous) if previous != dtype => return SequenceStorageDType::F32,
+                Some(_) => {}
+            }
+        }
+        common.unwrap_or(SequenceStorageDType::F32)
+    }
+
     fn architecture(&self) -> Option<&str> {
         self.file
             .metadata
@@ -825,7 +852,7 @@ impl<'a> Scope<'a> {
             eos_token_id: self.number("eos_token_id")?,
             num_labels: labels,
             numerical_mode: NumericalMode::F32ReciprocalSqrtMultiply,
-            weight_storage_dtype: SequenceStorageDType::F32,
+            weight_storage_dtype: self.dense_storage_dtype(),
         };
         self.validate_plan(&config, pointer)?;
         Ok(config)

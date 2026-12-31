@@ -1078,6 +1078,68 @@ fn f16_conversion_handles_normal_zero_and_subnormal() {
 }
 
 #[test]
+fn gguf_v3_honors_f16_and_bf16_dense_tags_and_rejects_nonfinite() {
+    const VALUES: [f32; 8] = [1.0, -1.0, 0.5, -0.5, 0.0, 2.0, 3.0, -3.0];
+    const F16_WORDS: [u16; 8] = [
+        0x3c00, 0xbc00, 0x3800, 0xb800, 0x0000, 0x4000, 0x4200, 0xc200,
+    ];
+    const BF16_WORDS: [u16; 8] = [
+        0x3f80, 0xbf80, 0x3f00, 0xbf00, 0x0000, 0x4000, 0x4040, 0xc040,
+    ];
+    let fixture = |kind: u32| {
+        let mut native = model();
+        let mut reference = model();
+        let words = if kind == 30 { &BF16_WORDS } else { &F16_WORDS };
+        for (native_entry, reference_entry) in native.tensors.iter_mut().zip(&mut reference.tensors)
+        {
+            let count =
+                usize::try_from(native_entry.shape.iter().product::<u64>()).expect("small tensor");
+            native_entry.kind = kind;
+            native_entry.data = (0..count)
+                .flat_map(|index| words[index % words.len()].to_le_bytes())
+                .collect();
+            reference_entry.data = (0..count)
+                .flat_map(|index| VALUES[index % VALUES.len()].to_le_bytes())
+                .collect();
+        }
+        (native, reference)
+    };
+    let (_, reference_file) = fixture(1);
+    let reference = gguf_scores(&reference_file);
+    for (kind, expected) in [
+        (1_u32, SequenceStorageDType::F16),
+        (30, SequenceStorageDType::BF16),
+    ] {
+        let (file, _) = fixture(kind);
+        let bytes = file.binary();
+        let gguf = Gguf::parse(&bytes, limits()).expect("parse");
+        let config = gguf.sequence_config("").expect("config");
+        assert_eq!(config.weight_storage_dtype, expected);
+        let plan = ModelWeightPlan::from_config(config).expect("plan");
+        assert!(plan.generic_plan().requirements.iter().any(|requirement| {
+            requirement.role == "token_embedding" && requirement.layout == WeightLayout::Dense16
+        }));
+        assert_eq!(gguf_scores(&file), reference);
+
+        let mut bad = file;
+        bad.tensors[0].data[..2]
+            .copy_from_slice(&(if kind == 1 { 0x7c00_u16 } else { 0x7f80_u16 }).to_le_bytes());
+        let bad_bytes = bad.binary();
+        let bad_gguf = Gguf::parse(&bad_bytes, limits()).expect("parse nonfinite");
+        let bad_plan = ModelWeightPlan::from_config(bad_gguf.sequence_config("").expect("config"))
+            .expect("plan");
+        let task = GgufLoadTask::begin(
+            bad_gguf,
+            bad_bytes.into(),
+            bad_plan.generic_plan().clone(),
+            GgufOptions::default(),
+        )
+        .expect("begin");
+        assert!(load(task, &mut cpu()).is_err());
+    }
+}
+
+#[test]
 fn gguf_v3_parses_f32_and_repacks_q8_0_to_g128() {
     let mut bias = Entry::dense("bias", "", &[4]);
     bias.data = [1.5_f32, -2.0, 0.25, 4.0]

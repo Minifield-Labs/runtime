@@ -220,6 +220,17 @@ impl Gguf {
             .or_else(|| self.stacks.get(name).map(|stack| stack.source.shape))
     }
 
+    pub(crate) fn tensor_storage_dtype(&self, name: &str) -> Option<StorageDType> {
+        self.tensors
+            .get(name)
+            .map(|tensor| tensor.storage_dtype())
+            .or_else(|| {
+                self.stacks
+                    .get(name)
+                    .map(|stack| stack.source.storage_dtype())
+            })
+    }
+
     /// Partition a stack without copying its payload. A flattened stack has
     /// exactly `books * rows` complete rows; no padding or unused tail is legal.
     pub(crate) fn alias_stack(
@@ -332,6 +343,7 @@ impl Gguf {
         options: GgufOptions,
         retained_sources: u64,
         publication: &mut Publication<Fence, Buffer>,
+        supports_native: &dyn Fn(StorageDType, Shape) -> bool,
     ) -> Result<Vec<Upload>> {
         self.check_stacks()?;
         plan.validate(self.limits)?;
@@ -340,21 +352,32 @@ impl Gguf {
                 "GGUF requires a sequence weight plan",
             ));
         }
-        publication.prepare(&plan, role_bindings(&plan)?, plan.physical_count())?;
+        publication.prepare_with(
+            &plan,
+            role_bindings(&plan)?,
+            plan.physical_count(),
+            supports_native,
+        )?;
         let mut remaining = Targets::new(plan)?;
         let mut uploads = reserved(self.tensors.len())?;
         for (name, tensor) in self.tensors {
             let elements = tensor.shape.element_count()?;
-            let (target, scales, decoded) = if tensor.packed(&name, options)? {
-                let (codes, scales) = remaining.split(&name, tensor.shape)?;
+            let (mut target, scales, decoded) = if tensor.packed(&name, options)? {
+                let (mut codes, mut scales) = remaining.split(&name, tensor.shape)?;
+                codes.upload = publication.upload_dtype(codes.index)?;
+                scales.upload = publication.upload_dtype(scales.index)?;
                 let bytes = elements.checked_add((elements / GROUP as u64) * 4);
                 (codes, Some(scales), bytes)
             } else {
-                let (target, layout) = remaining.take(&name)?;
-                if target.storage != StorageDType::F32
+                let (mut target, layout) = remaining.take(&name)?;
+                target.upload = publication.upload_dtype(target.index)?;
+                let actual = tensor.storage_dtype();
+                if target.storage != actual
                     || !matches!(
                         layout,
-                        WeightLayout::Identity | WeightLayout::ConvHiddenSingletonWidth
+                        WeightLayout::Identity
+                            | WeightLayout::Dense16
+                            | WeightLayout::ConvHiddenSingletonWidth
                     )
                     || (tensor.shape != target.source && tensor.shape != target.operator)
                 {
@@ -362,7 +385,10 @@ impl Gguf {
                         "GGUF tensor does not match dense requirement",
                     ));
                 }
-                (target, None, elements.checked_mul(4))
+                let decoded = elements
+                    .checked_mul(target.upload.byte_width())
+                    .ok_or(ExecutorError::Overflow("GGUF decoded byte count"))?;
+                (target, None, Some(decoded))
             };
             // Every input is charged once, plus the largest single decoded
             // matrix (or codes + F32 scales), never a whole decoded stack.
@@ -375,6 +401,7 @@ impl Gguf {
                     "GGUF source and decoded staging exceed limit",
                 ));
             }
+            target.upload = publication.upload_dtype(target.index)?;
             uploads.push(Upload {
                 tensor,
                 target,
@@ -420,6 +447,7 @@ impl Targets {
                 index,
                 name,
                 storage,
+                upload: StorageDType::F32,
                 source,
                 operator,
             },

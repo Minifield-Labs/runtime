@@ -102,11 +102,23 @@ impl MediaPlan {
 }
 
 impl BundlePlan {
+    #[cfg(test)]
     pub(crate) fn safetensors(
         config: &[u8],
         parsed: &ParsedAsset,
         format: WeightFormat,
         overrides: HashMap<String, WeightFormat>,
+        limits: LoaderLimits,
+    ) -> Result<Self> {
+        Self::safetensors_with_dtypes(config, parsed, format, overrides, &HashMap::new(), limits)
+    }
+
+    pub(crate) fn safetensors_with_dtypes(
+        config: &[u8],
+        parsed: &ParsedAsset,
+        format: WeightFormat,
+        overrides: HashMap<String, WeightFormat>,
+        dense_dtypes: &HashMap<String, StorageDType>,
         limits: LoaderLimits,
     ) -> Result<Self> {
         limits.validate()?;
@@ -124,7 +136,16 @@ impl BundlePlan {
                 return Err(ExecutorError::DuplicateName);
             }
         }
-        Planner::new(Source::Safe(inventory), format, overrides, limits).build(&object)
+        Planner::new(
+            Source::Safe {
+                inventory,
+                dense_dtypes,
+            },
+            format,
+            overrides,
+            limits,
+        )
+        .build(&object)
     }
 
     fn plans(&self) -> impl Iterator<Item = &WeightPlan> {
@@ -197,7 +218,7 @@ impl BundlePlan {
                     "tensor exceeds addressable memory",
                 ));
             }
-            if let Source::Safe(inventory) = source {
+            if let Source::Safe { inventory, .. } = source {
                 let tensor = inventory
                     .get(item.tensor_name.as_str())
                     .ok_or(ExecutorError::MissingRequiredTensor)?;
@@ -210,7 +231,7 @@ impl BundlePlan {
                 }
             }
         }
-        if let Source::Safe(inventory) = source
+        if let Source::Safe { inventory, .. } = source
             && physical.len() != inventory.len()
         {
             return Err(ExecutorError::UnexpectedTensor);
@@ -238,41 +259,55 @@ impl BundlePlan {
 }
 
 enum Source<'a> {
-    Safe(HashMap<&'a str, &'a ParsedTensor>),
+    Safe {
+        inventory: HashMap<&'a str, &'a ParsedTensor>,
+        dense_dtypes: &'a HashMap<String, StorageDType>,
+    },
     Gguf(&'a Gguf),
 }
 
 impl Source<'_> {
     fn shape(&self, name: &str) -> Option<Shape> {
         match self {
-            Self::Safe(inventory) => inventory.get(name).map(|tensor| tensor.source_shape),
+            Self::Safe { inventory, .. } => inventory.get(name).map(|tensor| tensor.source_shape),
             Self::Gguf(index) => index.tensor_shape(name),
         }
     }
 
     fn sequence(&self, object: &Object, prefix: &str) -> Result<SequenceModelConfig> {
         match self {
-            Self::Safe(_) => parse_sequence_object(object),
+            Self::Safe { .. } => parse_sequence_object(object),
             Self::Gguf(index) => index.sequence_config(prefix),
+        }
+    }
+
+    fn dense_dtype(&self, name: &str) -> Option<StorageDType> {
+        match self {
+            Self::Safe { dense_dtypes, .. } => dense_dtypes.get(name).copied(),
+            Self::Gguf(index) => index.tensor_storage_dtype(name),
         }
     }
 
     fn media_dtype(&self, name: &str, dims: &[u64]) -> Result<StorageDType> {
         match self {
-            Self::Safe(inventory) => match inventory.get(name).map(|tensor| tensor.storage_dtype) {
-                Some(StorageDType::U8) => Err(ExecutorError::InvalidDType(
-                    "dense media role requires floating storage",
-                )),
-                // For split matrices only the suffixed codes and scales exist.
-                dtype => Ok(dtype.unwrap_or(StorageDType::F32)),
-            },
+            Self::Safe { inventory, .. } => {
+                match inventory.get(name).map(|tensor| tensor.storage_dtype) {
+                    Some(StorageDType::U8) => Err(ExecutorError::InvalidDType(
+                        "dense media role requires floating storage",
+                    )),
+                    // For split matrices only the suffixed codes and scales exist.
+                    dtype => Ok(dtype.unwrap_or(StorageDType::F32)),
+                }
+            }
             Self::Gguf(index) => {
                 if index.tensor_shape(name) != Some(Shape::new(dims)?) {
                     return Err(ExecutorError::InvalidShape(
                         "GGUF media tensor missing or transposed",
                     ));
                 }
-                Ok(StorageDType::F32)
+                Ok(index
+                    .tensor_storage_dtype(name)
+                    .unwrap_or(StorageDType::F32))
             }
         }
     }
@@ -327,7 +362,7 @@ impl<'a> Planner<'a> {
                 ));
             }
             let config = match &self.source {
-                Source::Safe(_) => parse_encoder_object(object)?,
+                Source::Safe { .. } => parse_encoder_object(object)?,
                 Source::Gguf(index) => EncoderConfig {
                     backbone: index.sequence_config("")?,
                     pointer_width: parse_pointer_width(object)?,
@@ -342,10 +377,11 @@ impl<'a> Planner<'a> {
                 ));
             }
             self.check_layers(&config.backbone)?;
-            RootPlan::Pointer(EncoderWeightPlan::from_config_with_quantization(
+            RootPlan::Pointer(EncoderWeightPlan::from_config_with_quantization_and_dtype(
                 config,
                 self.format,
                 &self.overrides,
+                Some(&|name| self.source.dense_dtype(name)),
             )?)
         } else {
             RootPlan::Sequence(self.root(object)?)
@@ -433,7 +469,15 @@ impl<'a> Planner<'a> {
                 kv_heads: positive(fields, "num_key_value_heads")?,
             },
         };
-        ModelWeightPlan::build(config, "", self.format, &self.overrides, true, branches)
+        ModelWeightPlan::build_with_dtype(
+            config,
+            "",
+            self.format,
+            &self.overrides,
+            true,
+            branches,
+            Some(&|name| self.source.dense_dtype(name)),
+        )
     }
 
     fn nested(&self, object: &Object, prefix: &str) -> Result<ModelWeightPlan> {
@@ -471,7 +515,15 @@ impl<'a> Planner<'a> {
                 ));
             }
         };
-        ModelWeightPlan::build(config, prefix, self.format, &self.overrides, true, branches)
+        ModelWeightPlan::build_with_dtype(
+            config,
+            prefix,
+            self.format,
+            &self.overrides,
+            true,
+            branches,
+            Some(&|name| self.source.dense_dtype(name)),
+        )
     }
 
     fn dense<const N: usize>(&mut self, name: &str, shape: [u32; N]) -> Result<()> {
@@ -500,6 +552,25 @@ impl<'a> Planner<'a> {
             name,
             dtype,
             &dimensions,
+            None,
+        )
+    }
+
+    fn table(&mut self, name: &str, rows: u32, cols: u32) -> Result<()> {
+        let dimensions = [u64::from(rows), u64::from(cols)];
+        let dtype = self.source.media_dtype(name, &dimensions)?;
+        let layout = if matches!(dtype, StorageDType::F16 | StorageDType::BF16) {
+            WeightLayout::Dense16
+        } else {
+            WeightLayout::Identity
+        };
+        push(
+            &mut self.media.plan.requirements,
+            name,
+            name,
+            dtype,
+            &dimensions,
+            layout,
             None,
         )
     }
@@ -764,7 +835,7 @@ impl<'a> Planner<'a> {
                     "learned codebook conflicts with FSQ levels",
                 ));
             }
-            self.dense("codec.codebook.weight", [codebook_size, fsq_dim])?;
+            self.table("codec.codebook.weight", codebook_size, fsq_dim)?;
             None
         } else {
             Some(fsq_levels(fields, codebook_size, fsq_dim)?)

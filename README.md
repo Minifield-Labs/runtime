@@ -104,7 +104,7 @@ minifield-serve --clear-kernel-cache "$CACHE"
 
 ## Supported execution
 
-[Architecture and bundle schema](docs/architecture.md) describes validated layer geometry, tied and independent heads, optional media components and bounded cooperative sessions. Dense F32, BF16 and F16 SafeTensors expand to F32; ternary, NF4 and signed INT8 matrices use group-128 scales, including mixed per-role formats. GGUF v3 supports F32 and Q8_0, with an optional in-memory INT8 repack for eligible matrices. Neither container implies support for arbitrary operations or layouts.
+[Architecture and bundle schema](docs/architecture.md) describes validated layer geometry, tied and independent heads, optional media components and bounded cooperative sessions. SafeTensors and GGUF v3 accept finite F32, BF16 and F16 dense weights. CUDA keeps eligible BF16 and F16 projection and embedding matrices at two bytes per element and widens them inside F32 operations. Other backends promote them at load. Norms, biases, convolution parameters and packed scales stay F32. Ternary, NF4 and signed INT8 matrices use group-128 scales, including mixed per-role formats. GGUF v3 also supports Q8_0, with an optional in-memory INT8 repack for eligible matrices. Neither container implies support for arbitrary operations or layouts.
 
 Hosts expose different parts of the engine. The [evaluation host](crates/evaluation-host/README.md) measures frozen classifier and pointer requests. The [browser harness](web/README.md) uses WebGPU for generation, constrained decoding, choice scoring, classification and pointer prediction. [Offline conversion](tools/converters/README.md) supports a narrower set of inputs than the loader. Rust inference doesn't invoke Python.
 

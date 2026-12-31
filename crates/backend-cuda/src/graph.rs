@@ -342,7 +342,7 @@ impl Device {
             || !trace.nodes.iter().any(|node| {
                 matches!(
                     node.kernel,
-                    Kernel::GreedyGather | Kernel::GreedyPackedGather
+                    Kernel::GreedyGather | Kernel::GreedyPackedGather | Kernel::GreedyDense16Gather
                 ) && node.allocations.iter().any(|a| Rc::ptr_eq(a, control))
             })
             || !trace.nodes.last().is_some_and(|n| {

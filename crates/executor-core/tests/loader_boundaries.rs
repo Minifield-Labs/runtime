@@ -75,11 +75,12 @@ fn drive(
 #[test]
 fn tensor_host_preflight_uses_uploaded_dtype_width_at_exact_boundaries() {
     let config = b"{}";
-    for (dtype, elements, uploaded_bytes) in [
-        ("U8", 1024, 1024_u64),
-        ("F32", 256, 1024),
-        ("BF16", 512, 2048),
-        ("F16", 512, 2048),
+    for (dtype, shape, layout, uploaded_bytes) in [
+        ("U8", "[1024]", WeightLayout::Identity, 1024_u64),
+        ("U8", "[16,64]", WeightLayout::Nf4Codes, 1024),
+        ("F32", "[256]", WeightLayout::Identity, 1024),
+        ("BF16", "[512]", WeightLayout::Identity, 2048),
+        ("F16", "[512]", WeightLayout::Identity, 2048),
     ] {
         let payload = if dtype == "U8" {
             (0_u8..=u8::MAX).cycle().take(1024).collect::<Vec<_>>()
@@ -87,7 +88,7 @@ fn tensor_host_preflight_uses_uploaded_dtype_width_at_exact_boundaries() {
             vec![0; 1024]
         };
         let header = format!(
-            "{{\"weight\":{{\"dtype\":\"{dtype}\",\"shape\":[{elements}],\"data_offsets\":[0,1024]}}}}"
+            "{{\"weight\":{{\"dtype\":\"{dtype}\",\"shape\":{shape},\"data_offsets\":[0,1024]}}}}"
         );
         let parsed = required(parse(&header, &payload));
         let bytes = asset(&header, &payload);
@@ -119,7 +120,7 @@ fn tensor_host_preflight_uses_uploaded_dtype_width_at_exact_boundaries() {
                         tensor_name: "weight".to_owned(),
                         storage_dtype: tensor.storage_dtype,
                         source_shape: tensor.source_shape,
-                        layout: WeightLayout::Identity,
+                        layout,
                         tied_to_role: None,
                     }],
                 },

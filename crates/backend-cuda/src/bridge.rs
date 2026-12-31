@@ -46,11 +46,12 @@ pub(crate) fn valid_ptx(bytes: &[u8]) -> Option<&std::ffi::CStr> {
 mod native {
     mod graph;
     mod module;
+    mod upload;
     use crate::{CudaDeviceInfo, kernels};
     pub(crate) use graph::GraphExec;
     use minifield_engine_api::{ExecutorError, Result};
     use std::{
-        cell::Cell,
+        cell::{Cell, OnceCell},
         ffi::{CStr, CString, c_char, c_int, c_void},
         ptr,
         rc::Rc,
@@ -140,6 +141,7 @@ mod native {
     #[allow(clippy::struct_field_names)]
     struct DriverFns {
         graphs: Option<graph::Functions>,
+        uploads: upload::Functions,
         cu_init: unsafe extern "C" fn(u32) -> c_int,
         cu_driver_get_version: unsafe extern "C" fn(*mut c_int) -> c_int,
         cu_device_get_count: unsafe extern "C" fn(*mut c_int) -> c_int,
@@ -204,6 +206,7 @@ mod native {
             unsafe {
                 Ok(Self {
                     graphs: graph::Functions::load(lib),
+                    uploads: upload::Functions::load(lib)?,
                     cu_init: lib.sym(c"cuInit")?,
                     cu_driver_get_version: lib.sym(c"cuDriverGetVersion")?,
                     cu_device_get_count: lib.sym(c"cuDeviceGetCount")?,
@@ -368,6 +371,7 @@ mod native {
         ctx: Rc<ContextHandle>,
         ptr: CuDevicePtr,
         len: usize,
+        upload_unconfirmed: Cell<bool>,
     }
 
     impl Buffer {
@@ -403,11 +407,15 @@ mod native {
         pub(crate) const fn byte_len(&self) -> usize {
             self.len
         }
+
+        pub(crate) fn upload_unconfirmed(&self) -> bool {
+            self.upload_unconfirmed.get()
+        }
     }
 
     impl Drop for Buffer {
         fn drop(&mut self) {
-            if self.ptr != 0 && !self.ctx.defer_frees.get() {
+            if self.ptr != 0 && !self.ctx.defer_frees.get() && !self.upload_unconfirmed() {
                 // SAFETY: `self.ptr` was allocated by `cuMemAlloc_v2` in `self.ctx`.
                 unsafe {
                     let _ = (self.ctx.fns.cu_ctx_set_current)(self.ctx.ctx);
@@ -504,6 +512,11 @@ mod native {
     pub(crate) struct Device {
         ctx: Rc<ContextHandle>,
         functions: Vec<CuFunction>,
+        upload_event: OnceCell<Event>,
+        #[cfg(test)]
+        force_upload_fallback: Cell<bool>,
+        #[cfg(test)]
+        upload_fault: Cell<Option<bool>>,
     }
 
     impl Drop for Device {
@@ -691,18 +704,18 @@ mod native {
                 Self {
                     ctx: Rc::new(handle),
                     functions,
+                    upload_event: OnceCell::new(),
+                    #[cfg(test)]
+                    force_upload_fallback: Cell::new(false),
+                    #[cfg(test)]
+                    upload_fault: Cell::new(None),
                 },
                 info,
                 report,
             ))
         }
 
-        pub(crate) fn allocate(
-            &self,
-            len: usize,
-            initial: Option<&[u8]>,
-            zero_init: bool,
-        ) -> Result<Buffer> {
+        pub(crate) fn allocate(&self, len: usize) -> Result<Buffer> {
             self.ctx.make_current()?;
             let mut ptr: CuDevicePtr = 0;
             // SAFETY: `len > 0` enforced by caller.
@@ -712,40 +725,12 @@ mod native {
                     "CUDA device allocation failed",
                 ));
             }
-            let buf = Buffer {
+            Ok(Buffer {
                 ctx: Rc::clone(&self.ctx),
                 ptr,
                 len,
-            };
-            if let Some(bytes) = initial {
-                self.upload(&buf, bytes)?;
-            } else if zero_init {
-                self.zero_fill(&buf, len)?;
-            }
-            Ok(buf)
-        }
-
-        pub(crate) fn upload(&self, dst: &Buffer, bytes: &[u8]) -> Result<()> {
-            if bytes.is_empty() {
-                return Ok(());
-            }
-            if bytes.len() > dst.len {
-                return Err(ExecutorError::OutOfBounds("CUDA upload exceeds buffer"));
-            }
-            self.ctx.make_current()?;
-            // SAFETY: `dst.ptr` has at least `bytes.len()` bytes.
-            if unsafe {
-                (self.ctx.fns.cu_memcpy_htod_async)(
-                    dst.ptr,
-                    bytes.as_ptr().cast::<c_void>(),
-                    bytes.len(),
-                    self.ctx.stream,
-                )
-            } != CUDA_SUCCESS
-            {
-                return Err(ExecutorError::BackendFailure("CUDA HtoD copy failed"));
-            }
-            Ok(())
+                upload_unconfirmed: Cell::new(false),
+            })
         }
 
         pub(crate) fn zero_fill(&self, dst: &Buffer, len: usize) -> Result<()> {
@@ -966,6 +951,10 @@ mod unsupported {
         pub(crate) const fn byte_len(&self) -> usize {
             self.len
         }
+
+        pub(crate) const fn upload_unconfirmed(&self) -> bool {
+            false
+        }
     }
 
     pub(crate) struct Event;
@@ -1073,12 +1062,7 @@ mod unsupported {
             Err(ExecutorError::Unsupported("native CUDA requires Linux"))
         }
 
-        pub(crate) fn allocate(
-            &self,
-            _len: usize,
-            _initial: Option<&[u8]>,
-            _zero_init: bool,
-        ) -> Result<Buffer> {
+        pub(crate) fn allocate(&self, _len: usize) -> Result<Buffer> {
             Err(ExecutorError::Unsupported("native CUDA requires Linux"))
         }
 

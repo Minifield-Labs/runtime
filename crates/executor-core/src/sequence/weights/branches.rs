@@ -2,7 +2,7 @@
 
 use super::{
     ExecutorError, Inventory, LayerKind, LayerWeightRole as Role, ModelWeightRole, NormStyle,
-    PlannedRole, Result, SequenceModelConfig, WeightFormat, WeightLayout, push,
+    Result, SequenceModelConfig, WeightFormat,
 };
 use minifield_engine_api::GqaSpec;
 
@@ -82,26 +82,8 @@ impl Inventory<'_> {
         let f = u64::from(config.effective_intermediate_size);
         let mut dense = |role: Role, dims: &[u64]| {
             let binding = ModelWeightRole::Layer { index, role };
-            let logical = binding.logical_name(self.prefix);
             let physical = format!("{}model.layers.{index}.{}", self.prefix, role.suffix());
-            let first = self.requirements.len();
-            push(
-                &mut self.requirements,
-                &logical,
-                &physical,
-                self.dtype,
-                dims,
-                WeightLayout::Identity,
-                None,
-            )?;
-            self.roles.insert(
-                binding,
-                PlannedRole {
-                    first,
-                    format: WeightFormat::Dense,
-                },
-            );
-            Ok::<_, ExecutorError>(())
+            self.add_dense(binding, &physical, dims)
         };
         match branches {
             Branches::Standard => {}

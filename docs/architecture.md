@@ -571,6 +571,8 @@ One zero-initialized F32 `[1]` fault flag covers all routing calls in a submissi
 
 ### Attention and cache storage
 
+Dense CPU F32 causal attention makes separate passes for the maximum, softmax denominator and weighted sum. In the last pass, each query head applies one probability per visible key to the whole value head. Each output dimension accumulates in key order without a score buffer.
+
 Dense CUDA attention uses online softmax for head widths of one through five warp strides and up to eight query heads per key/value head. The warp keeps the running sum and output in registers without a score matrix. Long causal rows can use split-K with bounded partials. Eager dispatch and graph topology share the same shape check.
 
 `KvOptions` selects causal attention storage independently of weight formats. `SequenceExecutor`, `SequenceClassifier` and `BundleLoadTask` accept it through `new_with_kv_options`. Existing constructors default to `KvPrecision::F32`. A resident graph shares the policy across opens, not the mutable state. Complete encoders and short convolution are unchanged.

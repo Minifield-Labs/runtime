@@ -37,6 +37,62 @@ Hosted CI covers portable checks and WASM compilation. Hardware release evidence
 
 For signed INT8 vocabulary heads, also run `cargo +1.89.0 test --locked -p minifield-executor-core --test bitplane_head -- --ignored --test-threads=1` on both a supported native Metal device and a Linux CUDA device. Require tied and independent loads, masked selection, exact split scores against serial decoding, partial verified commits and CUDA graph fallback. Use the [head benchmark](architecture.md#opt-in-signed-int8-vocabulary-heads) for matched timings.
 
+## Ranged weight checks
+
+Run the [ranged upload](architecture.md#ranged-safetensors-uploads) cases with nonzero test counts:
+
+```sh
+cargo +1.89.0 test --locked -p minifield-engine-api -p minifield-backend-cpu -p minifield-executor-core --lib ranged_weight
+cargo +1.89.0 test --locked -p minifield-executor-core --test loader_boundaries
+# Linux with CUDA
+MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-backend-cuda --lib ranged_weight -- --ignored --test-threads=1
+```
+
+Use a read cap smaller than a tensor and check exact dense values, packed bytes and scales through a short final window. Exercise offsets above 4 GiB without allocating the entire asset. Cancel mid-tensor, switch backend instances and change a final byte to another valid value. Require no partial publication and recovery of live charges after retirement. On CUDA, drop a writer with a copy pending and check that both the pinned source and destination stay charged until confirmed completion.
+
+## Rotary operation checks
+
+Run `cargo +1.89.0 test --locked -p minifield-backend-cpu --lib prefix_rotary` and, on Linux with CUDA, `MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-backend-cuda --test parity prefix_rotary -- --ignored --test-threads=1`. Require nonzero case counts, finite rotated pairs at distinct nonzero positions, bit-identical tails in every head and actual CUDA prefix dispatch. Compare the [two pairing rules](architecture.md#rotary-operations) at a partial width, where they differ.
+
+## Causal filter and delta checks
+
+Run `cargo +1.89.0 test --locked -p minifield-backend-cpu --lib causal_delta` and, on Linux with CUDA, `MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-backend-cuda --test parity causal_delta -- --ignored --test-threads=1`. Require nonzero case counts and native dispatch for both [operations](architecture.md#causal-filtering-and-gated-delta-updates). Compare every row, the raw history and the final matrix for an uninterrupted run and a split ending in a one-row append.
+
+## Routed row checks
+
+Run `cargo +1.89.0 test --locked -p minifield-backend-cpu --lib routed_rows` and, on Linux with CUDA, `MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-backend-cuda --test parity routed_rows -- --ignored --test-threads=1`. Require nonzero case counts, exact [route IDs](architecture.md#routed-rows) including cutoff ties, finite weighted results against independently decoded weights and sticky failure after a later valid call. Check native indexed dense and NF4 dispatch rather than full-bank projection.
+
+## Composed causal block checks
+
+Run the [composition](architecture.md#composed-causal-blocks) cases in addition to the operation checks above. Require nonzero test counts and actual native dispatch on CUDA.
+
+```sh
+cargo +1.89.0 test --locked -p minifield-executor-core --lib --tests -- composed_ delta_branch shared_routing
+# Linux with CUDA
+MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-executor-core -p minifield-backend-cuda --lib --tests -- --ignored --test-threads=1 composed_ delta_branch shared_routing
+```
+
+Compare hidden rows, scores and the next token after uninterrupted and chunked token and embedding inputs. Check exact replay on restore and independent continuations after fork. Cancel during a later chunk and repeat with insufficient cache. Neither failure may change the previous continuation. A bad route on an earlier row must prevent publication even when the last row is finite and no scores were requested.
+
+## Streamed feature block checks
+
+Run the [block prefill](architecture.md#streamed-feature-blocks) cases with
+nonzero test counts:
+
+```sh
+cargo +1.89.0 test --locked -p minifield-executor-core --lib mel_block
+# Linux with CUDA
+MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-executor-core --lib mel_block -- --ignored --test-threads=1
+```
+
+Compare projected rows and full finite root scores against an independent
+calculation. Include asymmetric trims, a partial final pool group and a
+second block after tokens and advancing generation. Check native dispatch
+on CUDA. Vary the root limit independently of the encoder table. Verify that
+a stale position, an overrun of either limit and cancellation during reset
+leave both continuations unchanged. Compare fork and restore with serial
+replay under both prefix-sharing policies.
+
 ## Complete encoder and decoder check
 
 For a conditioned bundle, freeze the valid mel rows and numeric prompt from an
@@ -49,13 +105,15 @@ changes scores. Measure load, encoding, prompt and steady-state decoding separat
 
 ## Unix server gate
 
-Review the [socket protocol](serve-protocol.md) against the [version 1 schema](serve-v1.schema.json), including header offsets, lengths, flags, operation tags and payloads. Independently compare the exact schema bytes' SHA-256 with the reviewed literal in `crates/serve/tests/protocol.rs`; don't refresh the pin to clear a failure. Check that optional GGUF fields leave existing v1 requests valid without changing framing. An incompatible change needs a new version and a separate pin. The server schema is outside `contracts/`; don't change the existing contract lock for it.
+Review the [socket protocol](serve-protocol.md) against the [version 1](serve-v1.schema.json) and [version 2](serve-v2.schema.json) schemas, including header offsets, lengths, flags, operation tags and payloads. Independently compare each schema's exact UTF-8 bytes' SHA-256 with its reviewed literal in `crates/serve/tests/protocol.rs`; don't refresh a pin to clear a failure. Keep v1 bytes and framing unchanged. An incompatible change needs a new version and a separate pin. The server schemas are outside `contracts/`; don't change the existing contract lock for them.
 
 On Unix, run the server tests and feature checks in addition to `ci` and `wasm`:
 
 ```sh
 python3 scripts/check_repository.py
 uv run --locked --project tools/qualification python -c 'import json,jsonschema; jsonschema.Draft202012Validator.check_schema(json.load(open("docs/serve-v1.schema.json")))'
+uv run --locked --project tools/qualification python -c 'import json,jsonschema; jsonschema.Draft202012Validator.check_schema(json.load(open("docs/serve-v2.schema.json")))'
+cargo +1.89.0 test --locked -p minifield-serve --test protocol --test socket
 cargo +1.89.0 test --locked -p minifield-serve
 cargo +1.89.0 check --locked -p minifield-serve --all-features --all-targets
 cargo +1.89.0 check --locked -p minifield-serve --features wgpu
@@ -86,6 +144,34 @@ MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-serve --feature
 Record the OS, adapter, CUDA ordinal where applicable, actual device assignment, comparison with CPU, and nonzero test count for each gate. Require simultaneous CPU and selected-device execution without substitution. Report unavailable devices separately; compiling a feature on another OS doesn't qualify it.
 
 On Metal, require both evaluation and serving to leave the supplied kernel cache path untouched. For CUDA cache changes, also [qualify cross-process PTX reuse](../crates/evaluation-host/README.md#qualify-cuda-cross-process-reuse).
+
+### Current scores and paired placement
+
+On CPU, check both protocol versions on separate connections and reject switching versions on a live connection. In v2, read current logits twice without `max_steps` or `sampling`. Require identical scores, then prefill a different token from the greedy winner and compare the next scores with explicit replay. Check that v1 still requires `max_steps` and advances. Include zero-credit parking and cancellation.
+
+Check a graph with both optional endpoints. Send interleaved blocks and tokens, including a reset, a position error and a selected row. Read the scores before and after conditioned output. Require the same scores, deterministic seeded PCM after restore and no leaked state across a finish or a fork. Include a unit with no output samples, a zero-step drain and a rejected change of seed. Check that v1 can't load or open the graph. Keep its schema pin unchanged.
+
+Run these startup and CLI checks without hardware. Then run the ignored targets on Linux with two available CUDA devices, separately from the single-card gates above. Require nonzero case counts for each command.
+
+```sh
+cargo +1.89.0 test --locked -p minifield-serve --bin minifield-serve cuda_pair
+cargo +1.89.0 test --locked -p minifield-executor-core --lib -- paired_endpoint duplex_wave
+cargo +1.89.0 test --locked -p minifield-infer --test prediction -- placement ordered_inputs
+cargo +1.89.0 test --locked -p minifield-serve --test protocol --test socket
+# Linux with two CUDA devices
+MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-executor-core --lib paired_endpoint_cuda -- --ignored --test-threads=1
+cargo +1.89.0 test --locked -p minifield-serve --features cuda --bin minifield-serve cuda_pair
+MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-serve --features cuda --test placement -- --ignored --test-threads=1
+MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-infer --features cuda --test placement -- --ignored --test-threads=1
+```
+
+For a release comparison, run the [paired CLI](../README.md#run-a-prediction) first. Wait for exit and release of both devices before starting the [paired server](../README.md#two-cuda-devices-and-current-scores). Use identical files, context, budgets and numeric inputs. Match `config_sha256` and `asset_sha256` in v2 `Inspect` to the files. Record requested and actual ordinals, driver, cut, contiguous layer ranges, per-device weight and peak charges, pending work, free memory and process peak RSS. Don't sum independent historical peaks.
+
+Successful placement, replay from an immutable checkpoint and agreement between native hosts don't establish reference equivalence. When expert scores are nearly tied, streamed encoder drift can change which experts are selected and amplify downstream differences. Even identical supplied codes can yield different waveform samples if pitch or phase differs. Before release, verify each bundle against an independent same-weight reference using numerical tolerances agreed in advance. Compare full finite scores and require exact token IDs, including the next step after restore and fork.
+
+Reject a single-device load on either member, reversed request order and an insufficient continuation budget. Require no candidate in `Inspect` before joint success, successful retry after rejection and independent progress on another configured device. Check credit stalls, cancellation and replay. After closing and unloading, wait for retirement on both devices and distinguish retained pools from live model or session charges. Repeat the load to check recovery.
+
+For models with media endpoints, match the exact feature frames, trims, selected indices, append boundaries, seeds and draw budgets between hosts. Compare sample counts, rate and PCM, including the tail, between hosts and against the independent reference. Count the immutable prepared prompt in resident bytes separately from physical weights. Measure cold load, first returned samples and first audible playback separately. Report any forced inputs and any mismatch with the reference independently of the playback result.
 
 ### Independent decode rows
 
@@ -164,6 +250,8 @@ When extending CUDA attention widths, verify both segmented prefill and long cau
 
 The Linux `gpu-cuda` gate runs [tools/check_spills.py](../tools/check_spills.py) after its OS guard and before device tests. It compiles a temporary Rust harness with `rustc +1.89.0 --edition=2024` that includes `crates/backend-cuda/src/kernels.rs`, prints `Kernel::ALL` names in order and prints release `library_source()`. It compiles that source with NVRTC 12 (`--gpu-architecture=compute_86 --fmad=false --std=c++17`), then runs `ptxas -arch=sm_86 -v` and `cuobjdump --dump-resource-usage`. It compares the exact name sets, rejects missing or duplicate rows and invalid fields, cross-checks stack and register values, and fails if any required tool or compiler output is missing.
 
+Each `ptxas` entry must report its own named properties, stack and spill counts, then registers. After a complete entry, `ptxas` may report a compiler helper without an entry declaration. Its properties must name a unique non-entry function and immediately precede a zero-byte stack and spill row. Helpers don't replace entries or reduce their measured charges.
+
 Budgets live in [tools/spill_baseline.txt](../tools/spill_baseline.txt). A missing budget means zero spill stores/loads, stack and local bytes; a clean unlisted kernel with those zero prints its measured registers for review and passes, while comparing its registers requires a reviewed budget entry. Any increase over an existing budget or a baseline row missing from compiled output fails. Existing nonzero legacy budgets are printed every run. Capture a candidate explicitly:
 
 ```sh
@@ -171,6 +259,8 @@ python3 tools/check_spills.py --print-baseline > tools/spill_baseline.txt
 ```
 
 Checking mode never rewrites or raises budgets. Missing NVRTC 12, `ptxas`, `cuobjdump` or the harness fails the gate and is not masked.
+
+The `sm_86` budgets account for stack frames on two paths that retain standard trigonometric argument reduction rather than fast approximations. `harmonic_source` takes the double-precision sine of a wrapped phase (48 bytes). `centered_waveform` takes the sine of a potentially large finite angle before converting polar bins with sine and cosine (32 bytes). These are measured compiler charges, not minimum requirements. Both budgets still allow zero spill stores, spill loads and local bytes.
 
 ### Output drift diagnostics
 

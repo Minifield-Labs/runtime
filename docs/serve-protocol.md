@@ -1,8 +1,8 @@
-# MFRT v1: local inference over a Unix socket
+# MFRT v1 and v2: local inference over a Unix socket
 
 `minifield-serve` keeps named model graphs resident. Clients send numeric inputs and request explicit outputs. There is no tokenizer, automatic BOS, text template, model discovery, or inference fallback in this protocol. See [bundle geometry and sessions](architecture.md) for the operations a bundle can expose.
 
-The [v1 schema](serve-v1.schema.json) pins decoded messages and the binary layout in `x-framing`. Its exact UTF-8 bytes are pinned by SHA-256 in [the protocol test](../crates/serve/tests/protocol.rs). Fork is an additive v1 extension: existing messages and framing are unchanged. Older servers may return `unsupported` for Fork. An incompatible protocol needs another version, schema and reviewed pin, not a change to v1.
+The [v1 schema](serve-v1.schema.json) and [v2 schema](serve-v2.schema.json) describe decoded messages and the binary layout in `x-framing`. The [protocol test](../crates/serve/tests/protocol.rs) pins their exact UTF-8 bytes separately by SHA-256. Older v1 servers may return `unsupported` for Fork. Use v2 for [paired placement](#paired-placement-v2), detailed device accounting, [reading current scores](#generate-and-chunks) without an append, [streamed feature blocks and selected tokens](#streamed-feature-blocks-and-selected-tokens-v2), or [conditioned PCM](#conditioned-pcm-v2). V2 also accepts the v1 operations on compatible models.
 
 ## Trust and lifetime
 
@@ -34,7 +34,7 @@ Use a Unix stream. Read a fixed **28-byte** header and then exactly `payload_len
 | Offset | Bytes | Field | Value |
 | ---: | ---: | --- | --- |
 | 0 | 4 | magic | ASCII `MFRT` |
-| 4 | 1 | version | `1` |
+| 4 | 1 | version | `1` or `2` |
 | 5 | 1 | op | Opcode below |
 | 6 | 2 | flags | `0` request, `1` final success, `2` output chunk, `5` final error |
 | 8 | 8 | request_id | Nonzero u64, unique among requests in flight on this connection |
@@ -43,7 +43,9 @@ Use a Unix stream. Read a fixed **28-byte** header and then exactly `payload_len
 
 The body is one UTF-8 JSON object, `{}` even for empty requests and replies. No delimiter follows it. The maximum is **16,777,216 bytes (16 MiB)** per payload in either direction, including whitespace and escaping. Use the exact flag values, not arbitrary bit combinations. Use integer JSON literals for IDs, counts and indices, with a decoder capable of preserving full u64 precision. Unsigned IDs and counters do not wrap. Floats must be finite at the indicated precision. Unknown or duplicate fields, positional arrays in place of objects, and explicit null for omitted request fields are invalid.
 
-Example Inspect request, ID 7, followed by its two-byte body:
+The first frame selects the connection's version. Use it for every subsequent request. All replies, including chunks, asynchronous errors and terminals, use the selected version. A different version on the same connection is fatal. To change versions, open another connection.
+
+Example v1 Inspect request, ID 7, followed by its two-byte body (for v2 replace `01` at offset 4 with `02`):
 
 ```text
 4d 46 52 54  01 03 00 00  07 00 00 00 00 00 00 00
@@ -77,6 +79,8 @@ Each row gives an example body. `S` means the session ID from a previous success
 
 ### Admission and Inspect
 
+#### Single-device Load
+
 Load requires `model_id`, `device` and `path`. Use a directory containing `config.json` and `model.safetensors`, or a GGUF v3 file. All paths are nonempty server-local strings without NUL. For example, to load a split bundle with missing media settings:
 
 ```json
@@ -102,9 +106,27 @@ On compatible CUDA drivers, idle slots reserve only virtual addresses for KV. Ac
 
 The asset ceiling is twice the device budget plus 16 MiB. It applies to the SafeTensors weights file or to the **combined** GGUF files and any supplemental JSON. GGUF headers count against this asset bound. Directory `config.json` and the SafeTensors header are each bounded by 16 MiB. Each source tensor is limited by the device budget. The loader also bounds retained source and staging together to the asset ceiling plus one device budget.
 
+#### Paired placement (v2)
+
+On Linux with CUDA, the operator can reserve an ordered pair with `--cuda-pair cuda:0,cuda:1` and a separate `--memory-limit` for each ordinal. Neither device accepts a single-device Load in either version. The v2 Load body for one causal sequence spanning that pair is:
+
+```json
+{"model_id":"c","device":"cuda:0","continuation_device":"cuda:1","path":"./bundle","max_tokens":4096}
+```
+
+Supply `continuation_device` and `max_tokens` together, never separately. Both device names must specify distinct CUDA ordinals after normalization, in the configured order. An unconfigured or reversed pair returns `unsupported`. The positive `max_tokens` limit is at most 131,072; the model can further restrict it. Use Inspect to determine the admitted context before Open.
+
+Use a SafeTensors directory with an independent vocabulary projection and a valid cut between layers. Don't supply `companion`, `companion_config` or `repack_int8`. Only `kv_precision:"f32"` (the default) is supported. Here `free_vram_reserve_bytes` sets a floor on **each** device, default 384 MiB. The weights file is limited to twice the sum of the two budgets plus 16 MiB. The configuration and header each have a 16 MiB limit. Each source tensor must fit the larger budget. Source reads use windows of at most 4 MiB, with a 256 MiB retained staging limit. The server checks each stage's actual storage against its own budget, not a pooled limit.
+
+Both stages and any synthesis prompt preparation must finish before the model is visible. Open, Prefill, Generate, Fork, Snapshot, Restore and Close address one session, not individual stages. A committed append covers both stages. Paired sessions don't use cross-session prefix lookup or grouped decode, even under `--prefix-sharing resident`.
+
+Every pair accepts `tokens` and `embeddings` and offers `tokens` and `logits`. The first device can also encode `mel_block`. Independently, the second can retain rows from `conditioned_tokens` and generate `conditioned_pcm`. These endpoints use the same payloads as on one device. Check Inspect before using them.
+
+#### Inspect
+
 A graph is published only after full validation, upload and admission. A failed load doesn't evict a resident model. Only idle models may be unloaded.
 
-Inspect returns a snapshot of the published registry without waiting for earlier requests or polling devices. A pending Load is absent. `active_sessions` counts successful Opens and Forks until close completes, not pending reservations. Each device reports its latest counters received by the server, including from unfinished or failed work. They can lag in-flight work. To observe a mutation, wait for its successful terminal before sending Inspect. Example:
+Inspect returns a snapshot of the published registry without waiting for earlier requests or polling devices. A pending Load is absent. `active_sessions` counts successful Opens and Forks until close completes, not pending reservations. Each device reports its latest counters received by the server, including from unfinished or failed work. They can lag in-flight work. To observe a mutation, wait for its successful terminal before sending Inspect. V1 example:
 
 ```json
 {
@@ -123,7 +145,29 @@ Lists are deterministic and contain no paths. Every configured device has one en
 
 Shared KV pages count once, even when retained by several cursors or snapshots. Diverging cursors allocate private pages as needed. Closing a session need not reduce device bytes if another owner still uses those pages or the backend retains a pool.
 
-An initialized `wgpu` device also reports the adapter selected by the backend serving that device. For example:
+V2 adds these fields to **every** device entry:
+
+- `limit_bytes` is the configured budget. `available` indicates whether the lane is still available, not whether a lazy backend has already initialized or has room for a particular request.
+- `resident_weight_bytes`, `cache_bytes`, `scratch_bytes`, `staged_branch_bytes` and `pending_operation_bytes` break down `resident_bytes`. `pending_operations` is the number of outstanding operations, not a byte count.
+- Each device keeps its own `peak_bytes`. Adding historical peaks doesn't measure simultaneous use.
+
+A paired CUDA device can also report `dispatches`, its cumulative device dispatch count. This is not a model-specific token or request count.
+
+V2 lists a paired model once, with the usual fields, one `active_sessions` count and four additional fields:
+
+- `continuation_device` names the second CUDA ordinal. `device` names the first. Match these canonical names to the two physical entries in `devices`.
+- `stages` contains exactly two records in execution order, for example `[{"device":"cuda:0","start":0,"end":3,"weight_bytes":8192},{"device":"cuda:1","start":3,"end":5,"weight_bytes":6144}]`. Layer ranges are contiguous, zero-based and half-open. The first stage owns the embedding and the second the score head. Their unique `weight_bytes` sum to the model's `resident_bytes`.
+- `config_sha256` and `asset_sha256` are lowercase 64-digit hexadecimal SHA-256 digests of the exact checked `config.json` and `model.safetensors` bytes, respectively. They identify the source, not a reserialization or a device representation.
+
+In v2, check each model's `inputs` and `outputs`, not its placement, for the available endpoints. `mel_block` is distinct from `mel`. `conditioned_tokens` and `conditioned_pcm` appear together with `sample_rate` in Hz. They don't require `mel_block`. For example, a single-device model entry can be:
+
+```json
+{"model_id":"d","device":"cpu","inputs":["tokens","embeddings","mel_block","conditioned_tokens"],"outputs":["tokens","logits","conditioned_pcm"],"resident_bytes":65536,"active_sessions":0,"max_tokens":512,"sample_rate":24000}
+```
+
+V1 Inspect retains the original counters for every device but omits paired models and any model exposing `mel_block` or `conditioned_tokens`, even on one device. V1 Open and Unload on these models return `not_found`. A v1 single-device Load of an otherwise valid graph requiring these endpoints returns `unsupported` without publication. Sending v2-only request fields in v1 returns `invalid_request`. Neither version exposes a pending model.
+
+An initialized `wgpu` device also reports the adapter selected by the backend serving that device. V1 example:
 
 ```json
 {"device":"wgpu","resident_bytes":16384,"peak_bytes":20480,"adapter":{"device_type":"integrated_gpu","vendor":4660,"device":42}}
@@ -137,13 +181,15 @@ The **entire** report must always fit one payload. Admission reserves compact JS
 
 Open requires `limits`; use `"limits":{}` for the admitted model cap. A supplied `max_tokens` is positive and cannot exceed that cap. The host ceiling is 131,072 logical tokens, further limited by the model. Context includes prior inputs and advancing generation. Both global and per-model session limits include pending Open and Fork reservations. Either limit can cause `resource_limit`. Unload stays `busy` while any session is reserved or open. Don't overlap mutations on a session. Prefill commits its whole input on success; no partial append is visible after a rejected request. Consecutive prefills can extend context.
 
-Send exactly one of these fields. Arrays and rows are nonempty; matrices are rectangular, time-major, and must match the model width. No special IDs are inserted. The request limit is 131,072 tokens, embedding rows or code rows, or 1,048,576 mel frames. The byte cap and model or remaining context can be tighter. Excess is rejected, not clipped.
+Send exactly one of these fields. Input sequences and matrix rows are nonempty; matrices are rectangular, time-major, and must match the model width. No special IDs are inserted. The request limit is 131,072 tokens, embedding rows or code rows, or 1,048,576 mel frames, including in the v2 forms. The byte cap and model or remaining context can be tighter. Excess is rejected, not clipped.
 
 | Input | Example | Elements |
 | --- | --- | --- |
 | Tokens | `{"tokens":[1,4]}` | Vocabulary IDs, u32 |
 | Embeddings | `{"embeddings":[[0.2,-0.1],[0.0,0.1]]}` | f32 rows |
 | Mel | `{"mel":[[0.2,0.3]]}` | f32 features, not recorded samples |
+| Mel block (v2) | `{"mel_block":{"frames":[[0.2,0.3],[0.4,0.1]],"trim_left":0,"trim_right":0,"position":0,"reset":true}}` | f32 features and encoder coordinates |
+| Selected tokens (v2) | `{"conditioned_tokens":{"tokens":[1,4,2],"indices":[0,2]}}` | u32 vocabulary IDs and relative row indices |
 | Codes | `{"codes":[[0,1],[2,3]]}` | u32 codebook IDs per frame |
 | Pointers | Example below | One complete segmented input |
 
@@ -170,6 +216,15 @@ Omit `segments` to use a single active segment. Otherwise supply one u32 per tok
 
 Snapshot and Restore operate on an idle session. A snapshot is reusable only on its originating session; up to 64 are retained per session. Restore replaces the full cursor, including rolling state, last scores, sampler history and RNG, pending input and waveform overlap. Close cancels outstanding work at a safe yield and releases the session and its snapshots. Closed handles are never reusable.
 
+#### Streamed feature blocks and selected tokens (v2)
+
+Supply all fields shown for each object. Wait for each Prefill success (`{}`) before relying on the append. It doesn't report positions.
+
+- For `mel_block`, `frames` contains finite feature rows. `trim_left` and `trim_right` are u64 counts removed from the **final stem output**, not the input frames. Their sum must fit u64. With `reset:false`, set the u64 `position` to the committed encoder length, initially zero. With `reset:true`, use zero and start a fresh encoder without clearing the root. If `R` rows remain after trimming, the next position is `position + R`. The encoder position table bounds this length. On a pair the untrimmed stem output must also fit the table. Only `floor(R / mean_pool)` rows enter the root context; at least one complete group is required. See [block geometry](architecture.md#streamed-feature-blocks). Splitting a block changes visibility and pooling. A failed reset replaces neither history. Tokens and generation never advance the encoder.
+- For `conditioned_tokens`, all `tokens` advance the root. `indices` is a strictly increasing list of up to 131,072 zero-based positions **within this append**, each less than `tokens` length. Use `[]` to advance without selecting. Each selected ID must also fit the conditioning table. The session queues each selected ID with its own post-token hidden row. Clients never supply hidden rows. Successful selections accumulate across prefills until a [conditioned PCM](#conditioned-pcm-v2) unit commits. Ordinary tokens and score reads select nothing.
+
+Snapshot, Restore and Fork include the encoder position and history, pending selections, and any active synthesis turn with its RNG and buffered samples.
+
 ### Forking a session
 
 Send `(op, flags, request_id, session_id) = (12, 0, request, parent)` with `{}` for the current committed state or `{"snapshot_id":N}` for a saved state. `N` must be a nonzero u64 owned by the parent. Omit the field rather than sending `null`. Success returns `(12, 1, request, child)` with `{}`. An error returns `(12, 5, request, parent)` with the usual `{"code":"..."}` body and publishes no child.
@@ -182,18 +237,22 @@ Fork works under both `isolated` and `resident` without matching prompts. Branch
 
 ### Generate and chunks
 
-Every Generate requires `output`, `priority` and `credits` (u32, zero allowed). Where shown, `max_steps` is a positive u64. The listed objects are **chunk bodies**, not terminals.
+Every Generate requires `output`, `priority` and `credits` (u32, zero allowed). Where shown, `max_steps` is a positive u64 except for `conditioned_pcm`. The listed objects are **chunk bodies**, not terminals.
 
 | Output | `max_steps` | Example chunk | Effect |
 | --- | --- | --- | --- |
 | `tokens` | Required | `{"token":5}` | Select and append one token per step, including the last |
-| `logits` | Required | `{"logits":[0.25,-0.5,0.75]}` | Raw pre-append scores; also append the selected token |
+| `logits` | Supplied (mandatory in v1) | `{"logits":[0.25,-0.5,0.75]}` | Raw pre-append scores; also append the selected token |
+| `logits` | Omitted (v2 only) | `{"logits":[0.25,-0.5,0.75]}` | Read the current full vocabulary scores once without sampling or advancing |
 | `classes` | Omit | `{"classes":[-0.25,0.75]}` | One nonadvancing result of raw scores |
 | `pointers` | Omit | See below | One nonadvancing result |
 | `codes` | Required | `{"codes":[0,3]}` | One predicted row; advance feedback |
 | `pcm` | Omit for submitted codes; required for prediction | `{"pcm":[-2,0,4],"sample_rate":8000}` | Drain queued rows or advance predicted frames, returning mono signed i16 samples |
+| `conditioned_pcm` (v2) | Required u32, zero only for a final drain | `{"pcm":[-2,0,4],"sample_rate":24000}` | Consume selected rows and advance synthesis, not the root |
 
-For advancing requests only, optional `sampling` fields override greedy defaults. For example:
+For a v2 score read, send `{"output":"logits","priority":"Live","credits":1}` after a committed prefill or step. Omit `max_steps`, `sampling` and `finish` entirely. The response is one chunk followed by the normal terminal. Reading again at the same cursor returns the same scores, including at the context limit. To supply your own choice, send `{"tokens":[5]}` in a separate Prefill. In either version, `"max_steps":1` instead selects and commits a token as part of Generate.
+
+For advancing `tokens`, `logits`, `codes` and predictive `pcm` only, optional `sampling` fields override greedy defaults. For example:
 
 ```json
 {"output":"logits","priority":"Speculative","credits":0,"max_steps":5,"sampling":{"temperature":0.6,"top_k":8,"rep_penalty":1.1,"rep_window":4,"seed":19}}
@@ -201,7 +260,7 @@ For advancing requests only, optional `sampling` fields override greedy defaults
 
 `temperature` is nonnegative f32, zero for greedy. `top_k` is a nonnegative host-size integer, zero for all candidates, at most vocabulary size. `rep_penalty` is positive f32 (default 1); `rep_window` is nonnegative, defaults to zero and cannot exceed session context. Omitting the u64 seed continues the session RNG. Sampling can affect the selected token but does not transform returned logits. A stop condition can end generation before `max_steps`.
 
-Only PCM accepts `finish`. It defaults to **false**. `{"output":"pcm","priority":"Live","credits":16}` drains queued code frames and retains overlap for later input. The Generate terminal ends this request, not the decoder stream. You can snapshot the overlap, prefill more code rows and continue. Predictive PCM takes `max_steps`; queued codes must be drained first.
+Only `pcm` and `conditioned_pcm` accept `finish`. For `pcm` it defaults to **false**. `{"output":"pcm","priority":"Live","credits":16}` drains queued code frames and retains overlap for later input. The Generate terminal ends this request, not the decoder stream. You can snapshot the overlap, prefill more code rows and continue. Predictive PCM takes `max_steps`; queued codes must be drained first.
 
 To end synthesis, send `{"output":"pcm","priority":"Live","credits":16,"finish":true}` with the last queued rows or after draining them. This emits the trimmed tail exactly once in chunks, never in the terminal. Predictor EOS also finishes synthesis. Finish pending PCM before switching to predicted codes. A finalized decoder cannot continue without restoring an earlier snapshot.
 
@@ -219,6 +278,33 @@ For example, a single binary question over two tokens could return:
 - `{"type":"extract","span":[0,2],"presence":0.9}`: half-open source-relative token span, or `"span":null` for absence.
 
 Answer values and probabilities are f64. Before inference, the server conservatively bounds score projections and pointer replies using both score planes, typed answer overhead and option counts. A projection that cannot be guaranteed to fit returns `resource_limit`. Serialization also checks actual size and rejects nonfinite output rather than substituting JSON null.
+
+#### Conditioned PCM (v2)
+
+After selecting token rows, send one Generate per [synthesis unit](architecture.md#generating-from-selected-token-rows). All seven fields are required. `sampling` is forbidden. For example, to start a turn:
+
+```json
+{"output":"conditioned_pcm","priority":"Live","credits":1,"max_steps":4,"min_steps":0,"seed":19,"finish":false}
+```
+
+Use a top-level unsigned 64-bit integer `seed`, including zero if desired. Repeat it unchanged throughout the turn, including the drain. It initializes the turn once, not on every request. The model controls sampling. `max_steps` and `min_steps` are u32 draw counts, not token, chunk or sample counts. A positive maximum must fit the model's draw limit and the independent synthesis context. The last draw is discarded.
+
+| Unit | `finish` | `max_steps` | `min_steps` |
+| --- | --- | --- | --- |
+| First, with selections | `false` | Positive | `0` |
+| Intermediate, with new selections | `false` | Positive | Equal to `max_steps` |
+| Last, possibly also first | `true` | Positive | `0` |
+| Drain only, active turn and no pending selections | `true` | `0` | `0` |
+
+A positive final unit needs selections unless a turn is already active. To flush buffered output without another draw, send:
+
+```json
+{"output":"conditioned_pcm","priority":"Live","credits":1,"max_steps":0,"min_steps":0,"seed":19,"finish":true}
+```
+
+Grant credit even if no samples are expected. Read PCM chunks in order through the separate `{}` success terminal. The current server returns at most one chunk per unit. No chunk means the unit succeeded without samples, not that the client should repeat it. Samples are signed 16-bit mono integers in a JSON array at the advertised `sample_rate`; use little-endian i16 when writing raw PCM. Before starting, the server reserves a payload bound of seven bytes per possible sample plus the JSON envelope with a maximal u32 sample rate. A bound above 16 MiB returns `resource_limit` without consuming selections.
+
+Each successful unit commits synthesis and consumes the queued selections together, even without a chunk. Root position and scores stay unchanged. `finish:true` ends only this turn; the next can start with a new seed. An invalid unit, changed seed or cancellation before commit leaves the previous turn and selections intact. There is no automatic retry or deduplication. Conditioned PCM never shares a decode step with other sessions.
 
 ## Flow control, ordering and cancellation
 
@@ -244,7 +330,7 @@ A final error is an object such as `{"code":"invalid_request"}`. It never contai
 
 | Code | Meaning |
 | --- | --- |
-| `unsupported_version` | Unsupported header version; a v1 error precedes disconnect |
+| `unsupported_version` | Unsupported or changed version; the error uses the bound version, or v1 if none was selected, before disconnect |
 | `invalid_request` | Bad header role, flags, JSON, field, shape, combination or asset, including nonfinite model weights |
 | `resource_limit` | Frame, projection, registry, device, context or host budget exceeded |
 | `not_found` | Missing model, file, session, snapshot or active target, including foreign or expired handles |

@@ -1,31 +1,35 @@
 //! Validated construction and optional packed execution policy.
 
 use super::{
-    AppendChoiceTask, Cell, ExecutorError, FenceRetirement, HashMap, InferenceOps, LayerKind,
-    LayerWeightRole, ModelContext, ModelTypedWeights, ModelWeightRole, NormStyle,
-    PrefillChoiceTask, PrefixTask, Rc, RefCell, ResolvedWeight, Result, SequenceExecutionLimits,
-    SequenceExecutionOptions, SequenceExecutor, SequenceLut2Mode, SequenceModelConfig,
-    SequencePrefix, TokenChoiceExecutor, TokenChunk, TokenId, WeightFormat, layer_role,
+    AppendChoiceTask, Cell, ExecutorError, FenceRetirement, HashMap, InferenceOps, LayerWeightRole,
+    ModelContext, ModelTypedWeights, ModelWeightRole, NormStyle, PrefillChoiceTask, PrefixTask, Rc,
+    RefCell, ResolvedWeight, Result, SequenceExecutionLimits, SequenceExecutionOptions,
+    SequenceExecutor, SequenceLut2Mode, SequenceModelConfig, SequencePrefix, TokenChoiceExecutor,
+    TokenChunk, TokenId, WeightFormat, layer_role,
 };
-use crate::sequence::weights::Branches;
-use minifield_engine_api::{BackendCapabilities, DType, OperationKind as Op};
+use crate::sequence::{
+    BlockSpec, FeedForward, Gate, Mixer, ModelWeightPlan, RotaryBasis, weights::Branches,
+};
+use minifield_engine_api::{BackendCapabilities, DType, DeltaSpec, OperationKind as Op};
 
 impl<B: minifield_engine_api::DecodeBatchOps> SequenceExecutor<B> {
     /// Whether verification can report numerical errors at the first failing
-    /// row. Packed causal KV operations report only whole-batch failures.
+    /// row. Full-block visibility, packed KV and composed blocks lack row-local verification.
     #[must_use]
     pub fn supports_batched_verification(&self) -> bool {
-        !self.uses_source_memory()
+        !self.is_composed()
+            && !self.uses_source_memory()
+            && self.context.weights.branches != Branches::Append
             && (self.context.kv.precision == crate::KvPrecision::F32
-                || self
-                    .config()
-                    .layers
-                    .iter()
-                    .all(|kind| *kind == LayerKind::ShortConv))
+                || !self.config().has_attention())
     }
 }
 
 impl<B: InferenceOps> SequenceExecutor<B> {
+    pub(crate) fn is_composed(&self) -> bool {
+        self.context.composed
+    }
+
     pub(crate) fn uses_source_memory(&self) -> bool {
         matches!(self.context.weights.branches, Branches::Cross { .. })
     }
@@ -97,7 +101,9 @@ impl<B: InferenceOps> SequenceExecutor<B> {
         options: SequenceExecutionOptions,
         kv: crate::KvOptions,
     ) -> Result<Self> {
-        weights.config().validate()?;
+        weights
+            .branches
+            .validate(weights.config(), weights.format())?;
         limits.validate(weights.config())?;
         let mut device = backend
             .try_borrow_mut()
@@ -108,9 +114,14 @@ impl<B: InferenceOps> SequenceExecutor<B> {
         }
         let packed = kv.precision == crate::KvPrecision::Int8G64;
         if packed {
+            if weights.branches == Branches::Append {
+                return Err(ExecutorError::Unsupported(
+                    "full-block attention requires F32 caches",
+                ));
+            }
             super::kv::validate(&*device, weights.config(), limits.max_logical_tokens)?;
         }
-        validate_kernels(&*device, &weights, Some(limits.max_logical_tokens), packed)?;
+        let routed = validate_kernels(&*device, &weights, Some(limits.max_logical_tokens), packed)?;
         device.poll_retired_fences()?;
         let retirement = device.fence_retirement();
         let lut2 = repack_lut2(&mut *device, &weights, &*retirement, options)?;
@@ -128,6 +139,8 @@ impl<B: InferenceOps> SequenceExecutor<B> {
                 limits,
                 model: Rc::new(super::SharedModel {
                     kv,
+                    composed: weights.config().is_composed(),
+                    routed,
                     trims: RefCell::default(),
                     retired_kv: RefCell::new(Vec::new()),
                     work: Cell::new(crate::InferenceWork::default()),
@@ -511,7 +524,7 @@ pub(in crate::sequence) fn validate_backbone<B: InferenceOps>(
     weights: &ModelTypedWeights<B::Buffer>,
     causal_capacity: Option<u64>,
 ) -> Result<()> {
-    validate_kernels(backend, weights, causal_capacity, false)
+    validate_kernels(backend, weights, causal_capacity, false).map(|_| ())
 }
 
 fn validate_kernels<B: InferenceOps>(
@@ -519,21 +532,79 @@ fn validate_kernels<B: InferenceOps>(
     weights: &ModelTypedWeights<B::Buffer>,
     causal_capacity: Option<u64>,
     packed: bool,
-) -> Result<()> {
-    let config = weights.config();
-    let caps = backend.capabilities();
-    if !caps.supports_nonblocking_completion {
+) -> Result<bool> {
+    let kernels = Requirements {
+        packed,
+        caps: backend.capabilities(),
+        config: weights.config(),
+        operand: |role| weights.operand_format(role),
+    };
+    check_kernels(
+        &kernels,
+        weights.branches,
+        weights.stage_start() == 0,
+        weights.is_terminal().then(|| weights.output_role()),
+        causal_capacity,
+        |role| Ok(weights.prepared_head(backend, role)?.is_some()),
+    )
+}
+
+impl ModelWeightPlan {
+    /// Check the same canonical operands and operations before starting either upload.
+    pub(crate) fn validate_stage_kernels<B: InferenceOps>(
+        &self,
+        backend: &B,
+        capacity: u64,
+    ) -> Result<()> {
+        let range = self.stage_range();
+        let kernels = Requirements {
+            packed: false,
+            caps: backend.capabilities(),
+            config: self.config(),
+            operand: |role| self.operand_format(role),
+        };
+        check_kernels(
+            &kernels,
+            self.branches,
+            range.start == 0,
+            (range.end == self.global_layers()).then_some(if self.config().tie_embedding {
+                ModelWeightRole::TiedLmHead
+            } else {
+                ModelWeightRole::UntiedLmHead
+            }),
+            Some(capacity),
+            |_| Ok(false),
+        )?;
+        Ok(())
+    }
+}
+
+fn check_kernels(
+    kernels: &Requirements<'_, impl Fn(ModelWeightRole) -> Result<WeightFormat>>,
+    branches: Branches,
+    entry: bool,
+    output: Option<ModelWeightRole>,
+    causal_capacity: Option<u64>,
+    prepared: impl Fn(ModelWeightRole) -> Result<bool>,
+) -> Result<bool> {
+    let config = kernels.config;
+    if config.is_composed()
+        && (causal_capacity.is_none() || !matches!(branches, Branches::Standard))
+    {
+        return Err(ExecutorError::Unsupported(
+            "composed blocks require standard causal execution",
+        ));
+    }
+    if !kernels.caps.supports_nonblocking_completion {
         return Err(ExecutorError::Unsupported(
             "sequence execution needs nonblocking completion",
         ));
     }
-    let kernels = Requirements {
-        packed,
-        caps,
-        weights,
-    };
-    kernels.require(Op::RowRmsNorm)?;
-    match weights.branches {
+    match branches {
+        Branches::Append => {
+            kernels.append(causal_capacity)?;
+            return Ok(false);
+        }
         Branches::Standard => {}
         Branches::Cross { kv_heads, .. } => {
             kernels.require(Op::CrossAttention)?;
@@ -545,7 +616,7 @@ fn validate_kernels<B: InferenceOps>(
                     u64::from(kv_heads) * u64::from(config.head_dim),
                 )?;
             }
-            if packed {
+            if kernels.packed {
                 return Err(ExecutorError::Unsupported(
                     "cross attention requires F32 caches",
                 ));
@@ -557,28 +628,33 @@ fn validate_kernels<B: InferenceOps>(
             }
         }
     }
-    weights.buffer_for(ModelWeightRole::EmbeddingNorm)?;
-    if config.vocab_size > 0
-        && weights
-            .prepared_head(backend, ModelWeightRole::TokenEmbedding)?
-            .is_none()
-    {
-        kernels.require(match weights.resolve(ModelWeightRole::TokenEmbedding)? {
-            ResolvedWeight::Dense(_) => Op::GatherRows,
-            ResolvedWeight::Packed { .. } => Op::PackedGatherRows,
+    kernels.require(Op::RowRmsNorm)?;
+    if output.is_some() {
+        kernels.dense(ModelWeightRole::EmbeddingNorm)?;
+    } else if config.norm_style == NormStyle::PreNorm {
+        kernels.require(Op::Add)?;
+    }
+    if entry && config.vocab_size > 0 && !prepared(ModelWeightRole::TokenEmbedding)? {
+        let format = (kernels.operand)(ModelWeightRole::TokenEmbedding)?;
+        kernels.require(if format.is_packed() {
+            Op::PackedGatherRows
+        } else {
+            Op::GatherRows
         })?;
     }
     if causal_capacity.is_none() {
         for op in [Op::Multiply, Op::GatherRows, Op::Linear, Op::RectCopy2d] {
             kernels.require(op)?;
         }
-    } else if weights.output_width() > 0 {
+    } else if let Some(role) = output
+        && config.num_labels.unwrap_or(config.vocab_size) > 0
+    {
         kernels.require(Op::Copy)?;
         kernels.require(Op::RectCopy2d)?;
         if config.vocab_size > 0 {
             kernels.require(Op::GatherColumns)?;
         }
-        if weights.classes().is_none() {
+        if config.num_labels.is_none() {
             if config.vocab_size > 1 << 24 {
                 return Err(ExecutorError::Unsupported(
                     "vocabulary exceeds exact device argmax range",
@@ -586,26 +662,35 @@ fn validate_kernels<B: InferenceOps>(
             }
             kernels.require(Op::Argmax)?;
         }
-        if weights
-            .prepared_head(backend, weights.output_role())?
-            .is_none()
-        {
-            kernels.project(weights.output_role())?;
+        if !prepared(role)? {
+            kernels.project(role)?;
         }
     }
-    for (index, &kind) in config.layers.iter().enumerate() {
-        kernels.layer(index, kind, causal_capacity)?;
+    let mut routed = false;
+    for (index, block) in config.blocks().enumerate() {
+        kernels.layer(index, block, causal_capacity)?;
+        routed |= matches!(block.ffn, FeedForward::RoutedShared(_));
     }
-    Ok(())
+    Ok(routed)
 }
 
-struct Requirements<'a, Buffer> {
+struct Requirements<'a, F> {
     packed: bool,
     caps: BackendCapabilities,
-    weights: &'a ModelTypedWeights<Buffer>,
+    config: &'a SequenceModelConfig,
+    operand: F,
 }
 
-impl<Buffer> Requirements<'_, Buffer> {
+impl<F: Fn(ModelWeightRole) -> Result<WeightFormat>> Requirements<'_, F> {
+    fn dense(&self, role: ModelWeightRole) -> Result<()> {
+        if (self.operand)(role)? != WeightFormat::Dense {
+            return Err(ExecutorError::InvalidLayout(
+                "dense buffer requested for a packed role",
+            ));
+        }
+        Ok(())
+    }
+
     fn require(&self, op: Op) -> Result<()> {
         self.caps.validate(DType::F32, op, 2, 0, 0)
     }
@@ -621,44 +706,122 @@ impl<Buffer> Requirements<'_, Buffer> {
     }
 
     fn project(&self, role: ModelWeightRole) -> Result<()> {
-        self.require(match self.weights.resolve(role)? {
-            ResolvedWeight::Dense(_) => Op::Linear,
-            ResolvedWeight::Packed { .. } => Op::PackedLinear,
+        self.projection((self.operand)(role)?)
+    }
+
+    fn projection(&self, format: WeightFormat) -> Result<()> {
+        self.require(if format.is_packed() {
+            Op::PackedLinear
+        } else {
+            Op::Linear
         })
     }
 
     fn pair(&self, left: ModelWeightRole, right: ModelWeightRole) -> Result<bool> {
-        if self.weights.role_quant(left) == self.weights.role_quant(right)
-            && matches!(self.weights.resolve(left)?, ResolvedWeight::Packed { .. })
-            && matches!(self.weights.resolve(right)?, ResolvedWeight::Packed { .. })
-        {
+        let left = (self.operand)(left)?;
+        let right = (self.operand)(right)?;
+        if left.is_packed() && left == right {
             self.require(Op::PackedLinearPair)?;
             Ok(true)
         } else {
-            self.project(left)?;
-            self.project(right)?;
+            self.projection(left)?;
+            self.projection(right)?;
             Ok(false)
         }
     }
 
-    fn layer(&self, index: usize, kind: LayerKind, capacity: Option<u64>) -> Result<()> {
+    fn append(&self, capacity: Option<u64>) -> Result<()> {
+        let rows = capacity.ok_or(ExecutorError::Unsupported(
+            "full-block attention requires cached execution",
+        ))?;
+        // The validated inventory binds only dense operands for this branch.
+        for op in [
+            Op::LayerNorm,
+            Op::Linear,
+            Op::AddBias,
+            Op::Add,
+            Op::Gelu,
+            Op::CrossAttention,
+        ] {
+            self.require(op)?;
+        }
+        self.cache(
+            Op::RectCopy2d,
+            rows,
+            u64::from(self.config.key_value_heads) * u64::from(self.config.head_dim),
+        )
+    }
+
+    fn delta(&self, index: usize, spec: DeltaSpec) -> Result<()> {
         use LayerWeightRole as Role;
         let role = |role| layer_role(index, role);
-        let config = self.weights.config();
-        self.weights.buffer_for(role(Role::OperatorNorm))?;
-        self.weights.buffer_for(role(Role::FfnNorm))?;
+        let [history, matrix] = super::storage::delta_shapes(spec)?;
+        self.cache(Op::CausalDepthwiseSilu, history.dim(0)?, history.dim(1)?)?;
+        self.cache(Op::GatedDelta, matrix.dim(0)?, matrix.dim(1)?)?;
+        self.require(Op::SwiGlu)?;
+        for control in [
+            Role::DeltaConv,
+            Role::DeltaNorm,
+            Role::DeltaLogRate,
+            Role::DeltaStepBias,
+        ] {
+            self.dense(role(control))?;
+        }
+        self.project(role(Role::DeltaQkv))?;
+        self.project(role(Role::DeltaGate))?;
+        self.pair(role(Role::DeltaStep), role(Role::DeltaMix))?;
+        self.project(role(Role::DeltaOut))
+    }
+
+    fn routed(&self, index: usize) -> Result<()> {
+        use LayerWeightRole as Role;
+        for op in [
+            Op::Linear,
+            Op::SoftmaxTopk,
+            Op::IndexedLinear,
+            Op::WeightedRows,
+            Op::SwiGlu,
+            Op::SigmoidGateHeads,
+            Op::Add,
+        ] {
+            self.require(op)?;
+        }
+        for control in [Role::Router, Role::SharedGate] {
+            self.dense(layer_role(index, control))?;
+        }
+        for bank in [Role::ExpertsW1, Role::ExpertsW3, Role::ExpertsW2] {
+            let role = layer_role(index, bank);
+            if !matches!(
+                (self.operand)(role)?,
+                WeightFormat::Dense | WeightFormat::Nf4V1
+            ) {
+                return Err(ExecutorError::Unsupported(
+                    "unsupported indexed bank format",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn layer(&self, index: usize, block: BlockSpec, capacity: Option<u64>) -> Result<()> {
+        use LayerWeightRole as Role;
+        let role = |role| layer_role(index, role);
+        let config = self.config;
+        self.dense(role(Role::OperatorNorm))?;
+        self.dense(role(Role::FfnNorm))?;
         match config.norm_style {
             NormStyle::PreNorm => self.require(Op::AddRowRmsNorm)?,
             NormStyle::SandwichNorm => {
                 self.require(Op::RmsNormAdd)?;
-                self.weights.buffer_for(role(Role::PostOperatorNorm))?;
-                self.weights.buffer_for(role(Role::PostFfnNorm))?;
+                self.dense(role(Role::PostOperatorNorm))?;
+                self.dense(role(Role::PostFfnNorm))?;
             }
         }
-        match kind {
-            LayerKind::ShortConv => {
+        match block.mixer {
+            Mixer::GatedDelta(spec) => self.delta(index, spec)?,
+            Mixer::ShortConv => {
                 self.require(Op::GatedShortConvolution)?;
-                self.weights.buffer_for(role(Role::ConvKernel))?;
+                self.dense(role(Role::ConvKernel))?;
                 self.project(role(Role::ConvInProjection))?;
                 self.project(role(Role::ConvOutProjection))?;
                 if capacity.is_some() {
@@ -669,14 +832,14 @@ impl<Buffer> Requirements<'_, Buffer> {
                     )?;
                 }
             }
-            LayerKind::FullAttention | LayerKind::SlidingAttention => {
+            Mixer::Full { gate, basis } | Mixer::Sliding { gate, basis } => {
                 if !self.packed {
                     self.require(Op::GroupedQueryAttention)?;
                 }
                 if let Some(cap) = capacity
                     && !self.packed
                 {
-                    let rows = if kind == LayerKind::SlidingAttention {
+                    let rows = if block.mixer.is_sliding() {
                         cap.min(u64::from(config.sliding_window.unwrap_or_default()))
                     } else {
                         cap
@@ -687,14 +850,16 @@ impl<Buffer> Requirements<'_, Buffer> {
                         u64::from(config.key_value_heads) * u64::from(config.head_dim),
                     )?;
                 }
+                self.require(match basis {
+                    RotaryBasis::Prefix => Op::PrefixRotary,
+                    RotaryBasis::Head if config.qk_norm => Op::QkNormRope,
+                    RotaryBasis::Head => Op::Rotary,
+                })?;
                 if config.qk_norm {
-                    self.require(Op::QkNormRope)?;
-                    self.weights.buffer_for(role(Role::QueryNorm))?;
-                    self.weights.buffer_for(role(Role::KeyNorm))?;
-                } else {
-                    self.require(Op::Rotary)?;
+                    self.dense(role(Role::QueryNorm))?;
+                    self.dense(role(Role::KeyNorm))?;
                 }
-                if config.attention_gate {
+                if gate != Gate::None {
                     self.require(Op::SigmoidGateHeads)?;
                     self.project(role(Role::AttentionGate))?;
                 }
@@ -703,20 +868,20 @@ impl<Buffer> Requirements<'_, Buffer> {
                 self.project(role(Role::OutputProjection))?;
             }
         }
+        if matches!(block.ffn, FeedForward::RoutedShared(_)) {
+            self.routed(index)?;
+        }
         let packed_pair = self.pair(role(Role::FfnW1), role(Role::FfnW3))?;
-        match self.weights.resolve(role(Role::FfnW2))? {
-            ResolvedWeight::Dense(_) => {
-                self.require(Op::SwiGlu)?;
-                self.require(Op::Linear)?;
-            }
-            ResolvedWeight::Packed { .. } => {
-                self.require(Op::PackedSwigluLinear)?;
-                if packed_pair
-                    && capacity.is_none_or(|rows| rows >= super::execution::PACKED_PREFILL_ROWS)
-                {
-                    self.require(Op::PackedSwigluPair)?;
-                    self.require(Op::PackedLinear)?;
-                }
+        if (self.operand)(role(Role::FfnW2))? == WeightFormat::Dense {
+            self.require(Op::SwiGlu)?;
+            self.require(Op::Linear)?;
+        } else {
+            self.require(Op::PackedSwigluLinear)?;
+            if packed_pair
+                && capacity.is_none_or(|rows| rows >= super::execution::PACKED_PREFILL_ROWS)
+            {
+                self.require(Op::PackedSwigluPair)?;
+                self.require(Op::PackedLinear)?;
             }
         }
         Ok(())

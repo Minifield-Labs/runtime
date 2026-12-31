@@ -54,6 +54,7 @@ impl Bundle {
 fn source(path: PathBuf) -> wire::LoadSource {
     wire::LoadSource {
         path,
+        placement: None,
         companion: None,
         companion_config: None,
         repack_int8: None,
@@ -98,7 +99,7 @@ impl Client {
 
     fn on(device: Device, owner: u64, budget: u64) -> io::Result<Self> {
         let (events, rx) = sync_channel(0);
-        let (tx, worker) = spawn(device, owner, budget, Arc::default(), events)?;
+        let (tx, worker) = spawn(device, owner, budget, None, Arc::default(), events)?;
         Ok(Self {
             device,
             tx,
@@ -354,6 +355,15 @@ fn rejected_sources_release_the_candidate_and_leave_open_sessions_intact() -> io
         directory.repack_int8 = Some(repack);
         reject(&mut client, directory, Fault::InvalidRequest);
     }
+    // A valid directory must not fall back to a single backend when placement
+    // was requested, even if it would fit on this device.
+    let mut placed = source(bundle.0.clone());
+    placed.placement = Some(wire::Placement {
+        continuation_device: Device::Cuda(1),
+        max_tokens: 8,
+    });
+    reject(&mut client, placed, Fault::InvalidRequest);
+
     let mut directory = source(bundle.0.clone());
     directory.companion = Some(bundle.0.join("missing"));
     reject(&mut client, directory, Fault::InvalidRequest);
@@ -449,6 +459,16 @@ fn missing_or_nonregular_assets_do_not_reserve_the_id() -> io::Result<()> {
     let bytes = client.admit(bundle.load("retry"));
     assert_eq!(client.stats.resident_bytes, bytes);
     Ok(())
+}
+
+#[test]
+fn conditioned_pcm_reserves_a_complete_signed_chunk() {
+    let envelope = serde_json::json!({"pcm": [], "sample_rate": u32::MAX});
+    let limit = (wire::MAX_PAYLOAD - envelope.to_string().len()) / "-32768,".len();
+    assert_eq!(check_conditioned_pcm(limit), Ok(()));
+    for samples in [limit + 1, usize::MAX] {
+        assert_eq!(check_conditioned_pcm(samples), Err(Fault::ResourceLimit));
+    }
 }
 
 #[test]

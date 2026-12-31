@@ -28,17 +28,14 @@ pub struct LoadedTensor<Buffer> {
 }
 
 impl<Buffer> LoadedTensor<Buffer> {
-    pub(crate) fn new(
+    pub(super) fn new(
         name: String,
         source_dtype: StorageDType,
         source_shape: Shape,
         operator_shape: Shape,
+        upload_dtype: StorageDType,
         buffer: Buffer,
     ) -> Self {
-        let upload_dtype = match source_dtype {
-            StorageDType::U8 => StorageDType::U8,
-            StorageDType::F32 | StorageDType::BF16 | StorageDType::F16 => StorageDType::F32,
-        };
         Self {
             name,
             source_dtype,
@@ -334,10 +331,9 @@ impl<Fence: InferenceCompletion<Output = ()>, Buffer> Publication<Fence, Buffer>
         }
     }
 
-    /// Resolve bindings without a native dense capability; all 16-bit dense
-    /// weights promote to F32. Kept for direct publication tests.
-    #[cfg(test)]
-    pub(super) fn prepare(
+    /// Resolve bindings for bounded writers, which only support F32 and U8.
+    /// This matches the promoted widths used by paired placement admission.
+    pub(super) fn prepare_promoted(
         &mut self,
         plan: &WeightPlan,
         bindings: Vec<TensorBinding>,
@@ -416,7 +412,7 @@ impl<Fence: InferenceCompletion<Output = ()>, Buffer> Publication<Fence, Buffer>
             .try_reserve_exact(tensor_count)
             .map_err(|_| ExecutorError::ResourceLimit("resolved weight list allocation failed"))?;
         for requirement in &self.expected {
-            upload_dtypes.push(resolve_upload_dtype(requirement, &supports_native)?);
+            upload_dtypes.push(requirement.resolve_upload_dtype(&supports_native)?);
         }
         self.upload_dtypes = upload_dtypes;
         Ok(())
@@ -445,6 +441,7 @@ impl<Fence: InferenceCompletion<Output = ()>, Buffer> Publication<Fence, Buffer>
             expected.storage_dtype,
             expected.source_shape,
             expected.layout.output_shape(expected.source_shape)?,
+            StorageDType::U8,
             buffer,
         );
         tensor.head = Some(part);
@@ -462,7 +459,7 @@ impl<Fence: InferenceCompletion<Output = ()>, Buffer> Publication<Fence, Buffer>
             .ok_or(ExecutorError::MissingRequiredTensor)
     }
 
-    pub(super) fn stage(&mut self, index: usize, mut tensor: LoadedTensor<Buffer>) -> Result<()> {
+    pub(super) fn stage(&mut self, index: usize, tensor: LoadedTensor<Buffer>) -> Result<()> {
         let upload_dtype = self.upload_dtype(index)?;
         let slot = self
             .slots
@@ -472,7 +469,11 @@ impl<Fence: InferenceCompletion<Output = ()>, Buffer> Publication<Fence, Buffer>
             return Err(ExecutorError::DuplicateName);
         }
         tensor.validate(&self.expected[index])?;
-        tensor.upload_dtype = upload_dtype;
+        if tensor.head.is_none() && tensor.upload_dtype != upload_dtype {
+            return Err(ExecutorError::InvalidDType(
+                "completed upload differs from the planned device dtype",
+            ));
+        }
         *slot = Some(tensor);
         Ok(())
     }
@@ -616,38 +617,6 @@ impl<Fence: InferenceCompletion<Output = ()>, Buffer> Publication<Fence, Buffer>
             owned_uploaded_bytes,
         })
     }
-}
-
-fn resolve_upload_dtype<F>(
-    requirement: &WeightRequirement,
-    supports_native: &F,
-) -> Result<StorageDType>
-where
-    F: Fn(StorageDType, Shape) -> bool,
-{
-    requirement.validate_storage()?;
-    if requirement.storage_dtype == StorageDType::U8 {
-        return Ok(StorageDType::U8);
-    }
-    if requirement.layout == WeightLayout::Dense16 {
-        if !matches!(
-            requirement.storage_dtype,
-            StorageDType::F16 | StorageDType::BF16
-        ) {
-            return Err(ExecutorError::InvalidLayout(
-                "native dense layout requires 16-bit storage",
-            ));
-        }
-        let operator_shape = requirement.layout.output_shape(requirement.source_shape)?;
-        return Ok(
-            if supports_native(requirement.storage_dtype, operator_shape) {
-                requirement.storage_dtype
-            } else {
-                StorageDType::F32
-            },
-        );
-    }
-    Ok(StorageDType::F32)
 }
 
 impl<Fence, Buffer> Drop for Publication<Fence, Buffer> {

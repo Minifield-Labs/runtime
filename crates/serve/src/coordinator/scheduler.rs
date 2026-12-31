@@ -17,6 +17,10 @@ use std::time::{Duration, Instant};
 pub(super) const DATA_CAPACITY: usize = super::WRITER_CAPACITY - 4;
 const RETRY: Duration = Duration::from_micros(250);
 
+pub(super) fn retry_at() -> Instant {
+    Instant::now() + RETRY
+}
+
 enum Turn {
     Waiting, // A preceding session mutation hasn't settled.
     Parked,
@@ -25,6 +29,7 @@ enum Turn {
     Polling,
     Yielded, // Cooperative boundary, runnable without waiting for a device.
     Pending(Instant),
+    Stage,
     Cancelling,
 }
 
@@ -82,7 +87,10 @@ impl Stream {
     }
 
     pub(super) fn reserved(&self) -> bool {
-        matches!(self.turn, Turn::Polling | Turn::Yielded | Turn::Pending(_))
+        matches!(
+            self.turn,
+            Turn::Polling | Turn::Yielded | Turn::Pending(_) | Turn::Stage
+        )
     }
 }
 
@@ -120,6 +128,9 @@ impl Client {
 
 #[derive(Default)]
 pub(super) struct Ready {
+    // Only explicit permit waiters sleep on this flag. A holder can be
+    // runnable between submissions even when neither device has pending work.
+    pub(super) stage_reserved: bool,
     queues: [VecDeque<Key>; 3],
     rounds: [u64; 3],
 }
@@ -148,6 +159,7 @@ impl Ready {
                     continue;
                 };
                 match stream.turn {
+                    Turn::Stage if self.stage_reserved => index += 1,
                     Turn::Pending(at) if at > now => {
                         earlier(wake, at);
                         index += 1;
@@ -168,7 +180,9 @@ impl Ready {
                                     let stream = streams.get(peer)?;
                                     let client = clients.get(&peer.client)?;
                                     let due = stream.round?;
-                                    stream.runnable(client, now).then_some(due)
+                                    stream
+                                        .runnable(client, now, self.stage_reserved)
+                                        .then_some(due)
                                 })
                                 .min();
                             if let Some(oldest) = oldest {
@@ -188,10 +202,16 @@ fn earlier(wake: &mut Option<Instant>, at: Instant) {
     *wake = Some(wake.map_or(at, |previous| previous.min(at)));
 }
 
+enum Wait {
+    None,
+    Device(Instant),
+    Stage,
+}
+
 pub(super) struct Control {
     pub(super) ticket: Ticket,
     pub(super) action: Action,
-    after: Option<Instant>,
+    wait: Wait,
 }
 
 impl Control {
@@ -199,15 +219,20 @@ impl Control {
         Self {
             ticket,
             action,
-            after: None,
+            wait: Wait::None,
         }
     }
 
-    pub(super) fn retry(ticket: Ticket) -> Self {
+    pub(super) fn resume(ticket: Ticket, result: &Result<Outcome, Fault>) -> Self {
+        let wait = match result {
+            Ok(Outcome::Pending) => Wait::Device(retry_at()),
+            Ok(Outcome::WaitingForStage) => Wait::Stage,
+            _ => Wait::None,
+        };
         Self {
             ticket,
             action: Action::Poll,
-            after: Some(Instant::now() + RETRY),
+            wait,
         }
     }
 
@@ -242,13 +267,14 @@ impl Lane {
             if self.loading && matches!(job.action, Action::Load { .. }) {
                 return false;
             }
-            if let Some(at) = job.after
-                && at > now
-            {
-                earlier(wake, at);
-                return false;
+            match job.wait {
+                Wait::Stage => !self.ready.stage_reserved,
+                Wait::Device(at) if at > now => {
+                    earlier(wake, at);
+                    false
+                }
+                _ => true,
             }
-            true
         })?;
         self.last = LastTurn::Control;
         self.controls.remove(index)
@@ -307,8 +333,27 @@ impl Coordinator {
         if lane.flight.is_some() || lane.failed {
             return None;
         }
-        let mut job = lane.choose(&mut self.clients, &mut self.streams, now, wake)?;
-        if matches!(job.ticket.kind, Kind::Generate) {
+        let mut job = lane
+            .choose(&mut self.clients, &mut self.streams, now, wake)
+            .or_else(|| {
+                // Every paired turn also polls retirement. Only send a dedicated
+                // poll when no client work is eligible, without a writer permit.
+                let at = lane.continuation.as_ref()?.retire?;
+                if at > now {
+                    earlier(wake, at);
+                    return None;
+                }
+                let ticket = Ticket {
+                    key: Key {
+                        client: 0,
+                        request: lane.owner,
+                    },
+                    session: 0,
+                    kind: Kind::Retire,
+                };
+                Some(Control::new(ticket, Action::Retire))
+            })?;
+        if lane.continuation.is_none() && matches!(job.ticket.kind, Kind::Generate) {
             lane.ready.coalesce(
                 &mut job,
                 &self.sessions,
@@ -420,8 +465,10 @@ impl Coordinator {
         {
             client.blocked.retain(|&queued| queued != key);
         }
-        if matches!(stream.turn, Turn::Ready | Turn::Yielded | Turn::Pending(_))
-            && let Some(lane) = self.lanes.get_mut(&stream.device)
+        if matches!(
+            stream.turn,
+            Turn::Ready | Turn::Yielded | Turn::Pending(_) | Turn::Stage
+        ) && let Some(lane) = self.lanes.get_mut(&stream.device)
         {
             lane.ready
                 .tier(stream.priority)
@@ -474,6 +521,10 @@ impl Coordinator {
                 stream.turn = Turn::Yielded;
                 return;
             }
+            Ok(Outcome::WaitingForStage) if !stream.stopping() => {
+                stream.turn = Turn::Stage;
+                return;
+            }
             Ok(Outcome::Pending) if !stream.stopping() => {
                 stream.turn = Turn::Pending(*retry.get_or_insert_with(|| Instant::now() + RETRY));
                 return;
@@ -489,7 +540,11 @@ impl Coordinator {
             }
         }
         match result {
-            Ok(Outcome::Yielded | Outcome::Pending | Outcome::Backbone) => self.cancel_started(key),
+            Ok(
+                Outcome::Yielded | Outcome::Pending | Outcome::Backbone | Outcome::WaitingForStage,
+            ) => {
+                self.cancel_started(key);
+            }
             Ok(Outcome::Step(SessionStep::Generated { chunk, done })) => {
                 let stopping = stream.stopping();
                 if let Some(chunk) = chunk {

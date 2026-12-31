@@ -2,7 +2,7 @@
 
 use std::io::{self, Write};
 
-use minifield_infer::{CliError, parse_args, run_with_reporter_and_kernel_cache};
+use minifield_infer::{CliError, parse_args, run_with_diagnostics};
 
 mod cache_args;
 
@@ -41,10 +41,14 @@ fn run() -> Result<(), CliError> {
     let stdout = io::stdout();
     let mut output = stdout.lock();
     let mut record = None;
-    let result =
-        run_with_reporter_and_kernel_cache(&options, &cache, stdin.lock(), &mut output, |value| {
-            record = Some(value);
-        });
+    let result = run_with_diagnostics(
+        &options,
+        &cache,
+        stdin.lock(),
+        &mut output,
+        &mut io::stderr(),
+        |value| record = Some(value),
+    );
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(record) = record {
         telemetry::report(record);

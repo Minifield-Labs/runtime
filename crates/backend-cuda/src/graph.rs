@@ -2,7 +2,7 @@
 //! operations first so no allocation, polling or staging occurs in capture.
 
 use crate::{
-    Allocation, CudaBackend, CudaBuffer, DType, Device, Kernel, ReadbackStaging, bridge, p,
+    Allocation, CudaBackend, CudaBuffer, DType, Device, Kernel, TransferStaging, bridge, p,
     vmm::{GraphBinding, GraphKey},
 };
 use minifield_engine_api::{
@@ -65,7 +65,7 @@ pub(super) struct State {
 
 impl State {
     #[cfg(all(test, target_os = "linux"))]
-    fn fail_after(&self, operation: Fault) -> Result<()> {
+    pub(super) fn fail_after(&self, operation: Fault) -> Result<()> {
         if self.fault.get() == operation {
             self.fault.set(Fault::None);
             return Err(ExecutorError::BackendFailure("injected CUDA graph failure"));
@@ -274,7 +274,7 @@ pub(super) struct Executable {
     key: Key,
     successor: Cell<u32>,
     control: Rc<Allocation>,
-    staging: RefCell<ReadbackStaging>,
+    staging: RefCell<TransferStaging>,
     _bindings: Vec<Rc<Allocation>>,
     inventory: BTreeMap<&'static str, u64>,
     stats: Rc<RefCell<CudaGraphStats>>,

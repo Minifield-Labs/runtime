@@ -3,10 +3,17 @@
 
 use super::{AllocationClass, ExecutorError, InferenceOps, Result, Shape};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotKind {
+    Output,
+    Upload,
+    Zero,
+}
+
 struct Slot<Buffer> {
     shape: Shape,
     live: bool,
-    uploaded: bool,
+    kind: SlotKind,
     buffer: Option<Buffer>,
 }
 
@@ -60,7 +67,33 @@ impl<Buffer> Scratch<Buffer> {
         self.slots.push(Slot {
             shape,
             live: true,
-            uploaded: true,
+            kind: SlotKind::Upload,
+            buffer: Some(buffer),
+        });
+        Ok(index)
+    }
+
+    // Initial recurrent inputs are read-only and can be shared by every
+    // matching layer in this submission. Never reuse them as outputs.
+    pub(super) fn zeroed<B: InferenceOps<Buffer = Buffer>>(
+        &mut self,
+        backend: &mut B,
+        shape: Shape,
+    ) -> Result<usize> {
+        if let Some(index) = self
+            .slots
+            .iter()
+            .position(|s| s.kind == SlotKind::Zero && s.shape == shape)
+        {
+            return Ok(index);
+        }
+        self.reserve()?;
+        let buffer = backend.allocate_f32_classified(shape, AllocationClass::Scratch)?;
+        let index = self.slots.len();
+        self.slots.push(Slot {
+            shape,
+            live: true,
+            kind: SlotKind::Zero,
             buffer: Some(buffer),
         });
         Ok(index)
@@ -111,7 +144,7 @@ impl<Buffer> Scratch<Buffer> {
         let available = self
             .slots
             .iter()
-            .filter(|slot| !slot.live && !slot.uploaded && slot.shape == shape)
+            .filter(|slot| !slot.live && slot.kind == SlotKind::Output && slot.shape == shape)
             .take(2)
             .count();
         for _ in available..2 {
@@ -120,7 +153,7 @@ impl<Buffer> Scratch<Buffer> {
             self.slots.push(Slot {
                 shape,
                 live: false,
-                uploaded: false,
+                kind: SlotKind::Output,
                 buffer: Some(buffer),
             });
         }
@@ -137,7 +170,7 @@ impl<Buffer> Scratch<Buffer> {
         if let Some(index) = self
             .slots
             .iter()
-            .position(|s| !s.live && !s.uploaded && s.shape == shape)
+            .position(|s| !s.live && s.kind == SlotKind::Output && s.shape == shape)
         {
             self.slots[index].live = true;
             return Ok(index);
@@ -148,7 +181,7 @@ impl<Buffer> Scratch<Buffer> {
         self.slots.push(Slot {
             shape,
             live: true,
-            uploaded: false,
+            kind: SlotKind::Output,
             buffer: Some(buffer),
         });
         Ok(index)
@@ -157,7 +190,7 @@ impl<Buffer> Scratch<Buffer> {
     pub(super) fn output_mut(&mut self, index: usize) -> Result<&mut Buffer> {
         self.slots
             .get_mut(index)
-            .filter(|s| s.live && !s.uploaded)
+            .filter(|s| s.live && s.kind == SlotKind::Output)
             .and_then(|s| s.buffer.as_mut())
             .ok_or(ExecutorError::BackendFailure(
                 "scratch output is unavailable",

@@ -139,29 +139,41 @@ def compile_ptx(source):
 
 
 def parse_ptxas(text):
-    rows, current = {}, None
-    for line in text.splitlines():
-        if match := re.search(r"Compiling entry function '([^']+)'", line):
-            current = match.group(1)
-            if current in rows:
-                raise SpillError(f"ptxas duplicate entry {current}")
-            rows[current] = {}
-        elif match := re.search(r"(\d+) bytes stack frame, (\d+) bytes spill stores, (\d+) bytes spill loads", line):
-            if current is None or "stack" in rows[current]:
-                raise SpillError("ptxas spill row out of order or duplicated")
-            rows[current].update(stack=int(match.group(1)), spill_stores=int(match.group(2)), spill_loads=int(match.group(3)))
-        elif match := re.search(r"Used (\d+) registers", line):
-            if current is None or "registers" in rows[current]:
-                raise SpillError("ptxas register row out of order or duplicated")
-            rows[current]["registers"] = int(match.group(1))
+    info = r"\s*ptxas info\s*:\s*"
+    properties = re.compile(info + r"Function properties for ([A-Za-z_][A-Za-z0-9_]*)\s*")
+    spills = re.compile(r"\s*([0-9]+) bytes stack frame, ([0-9]+) bytes spill stores, ([0-9]+) bytes spill loads\s*")
+    rows, seen = {}, set()
+    lines = iter(text.splitlines())
+    for line in lines:
+        if not line.strip() or re.fullmatch(info + r"Compile time = [0-9]+(?:\.[0-9]+)? ms\s*", line):
+            continue
+        if not rows and re.fullmatch(info + r"[0-9]+ bytes gmem(?:, [0-9]+ bytes cmem\[[0-9]+\])*\s*", line):
+            continue
+
+        entry = re.fullmatch(info + r"Compiling entry function '([^']+)' for 'sm_86'\s*", line)
+        header = properties.fullmatch(next(lines, "") if entry else line)
+        if not header or (entry and header[1] != entry[1]) or (not entry and not rows):
+            raise SpillError(f"ptxas unexpected or mismatched function record: {line}")
+        name = header[1]
+        # A helper must also be distinct from entries compiled later in the log.
+        if name in seen:
+            raise SpillError(f"ptxas duplicate function {name}")
+        seen.add(name)
+        fields = spills.fullmatch(next(lines, ""))
+        if not fields:
+            raise SpillError(f"ptxas missing or malformed spill row for {name}")
+        stack, stores, loads = map(int, fields.groups())
+        if not entry:
+            if stack or stores or loads:
+                raise SpillError(f"ptxas nonzero stack or spills for helper {name}")
+            continue
+        registers = re.fullmatch(info + r"Used ([0-9]+) registers(?:, .*)?\s*", next(lines, ""))
+        if not registers:
+            raise SpillError(f"ptxas missing or malformed register row for {name}")
+        rows[name] = (stores, loads, stack, int(registers[1]))
     if not rows:
         raise SpillError("ptxas reported no entry functions")
-    parsed = {}
-    for name, fields in rows.items():
-        if set(fields) != {"stack", "spill_stores", "spill_loads", "registers"}:
-            raise SpillError(f"ptxas incomplete row for {name}: {sorted(fields)}")
-        parsed[name] = (fields["spill_stores"], fields["spill_loads"], fields["stack"], fields["registers"])
-    return parsed
+    return rows
 
 
 def parse_cuobjdump(text):

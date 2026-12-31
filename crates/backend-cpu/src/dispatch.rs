@@ -2,10 +2,13 @@
 
 use super::{CpuBackend, CpuBuffer, CpuCompletion, CpuFenceRetirement};
 use minifield_engine_api::{
-    AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, Conv2dStride2Spec,
-    DecodeAttentionOps, DecodeBatchOps, DecodeConvOps, DecodeDenseOps, DecodePackedOps,
-    ExecutorError, FenceRetirement, GatedShortConvSpec, GqaSpec, InferenceOps, PackedHeadSpec,
-    RectCopy2d, ResourceReport, Result, RotarySpec, Shape, TokenId, TokenIds, VerificationStatus,
+    AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, BankRef,
+    CenteredSpectrumSpec, Conv2dStride2Spec, DecodeAttentionOps, DecodeBatchOps, DecodeConvOps,
+    DecodeDenseOps, DecodePackedOps, DeltaSpec, DeltaStep, ExecutorError, FenceRetirement,
+    FilterStep, GatedShortConvSpec, GqaSpec, HarmonicSource, HarmonicSpec, IndexedRows,
+    InferenceOps, PackedHeadSpec, PreciseTemporal, RectCopy2d, RelativeAttention, ResourceReport,
+    Result, RotarySpec, RouterSpec, Routes, RoutesMut, RowModulation, Shape, SignalActivation,
+    TemporalWindowSpec, TokenId, TokenIds, VerificationStatus,
 };
 use std::rc::Rc;
 
@@ -60,6 +63,14 @@ impl InferenceOps for CpuBackend {
         CpuBackend::allocate_f32_classified(self, shape, class)
     }
 
+    fn allocate_u8_classified(
+        &mut self,
+        shape: Shape,
+        class: AllocationClass,
+    ) -> Result<Self::Buffer> {
+        CpuBackend::allocate_u8_classified(self, shape, class)
+    }
+
     fn upload_f32_classified(
         &mut self,
         shape: Shape,
@@ -88,6 +99,16 @@ impl InferenceOps for CpuBackend {
 
     fn copy(&self, output: &mut Self::Buffer, input: &Self::Buffer) -> Result<()> {
         CpuBackend::copy(self, output, input)
+    }
+
+    fn copy_f32_span(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        source_offset: u64,
+        elements: u64,
+    ) -> Result<()> {
+        super::dense::copy_f32_span(self, output, input, source_offset, elements)
     }
 
     fn copy_rect_2d(
@@ -179,6 +200,13 @@ impl InferenceOps for CpuBackend {
         )
     }
 
+    fn cross_gqa_workspace(&self, rows: u64, memory: u64, spec: GqaSpec) -> Result<u64> {
+        // complete_attention stages the output and one reusable score row.
+        rows.checked_mul(spec.query_heads().packed_width()?)
+            .and_then(|output| output.checked_add(memory))
+            .ok_or(ExecutorError::Overflow("encoder GQA staging elements"))
+    }
+
     fn cross_gqa(
         &self,
         output: &mut CpuBuffer,
@@ -245,6 +273,72 @@ impl InferenceOps for CpuBackend {
         spec: RotarySpec,
     ) -> Result<()> {
         CpuBackend::split_half_rotary(self, output, input, positions, spec)
+    }
+
+    fn prefix_rotary(
+        &self,
+        out: &mut Self::Buffer,
+        input: &Self::Buffer,
+        positions: &[u64],
+        spec: RotarySpec,
+    ) -> Result<()> {
+        CpuBackend::prefix_rotary(self, out, input, positions, spec)
+    }
+
+    fn causal_depthwise_silu(
+        &self,
+        out: &mut Self::Buffer,
+        op: FilterStep<'_, Self::Buffer>,
+    ) -> Result<()> {
+        super::delta::filter(self, out, op)
+    }
+
+    fn gated_delta(
+        &self,
+        out: &mut Self::Buffer,
+        op: DeltaStep<'_, Self::Buffer>,
+        spec: DeltaSpec,
+    ) -> Result<()> {
+        super::delta::update(self, out, op, spec)
+    }
+
+    fn softmax_topk(
+        &self,
+        dst: RoutesMut<'_, Self::Buffer>,
+        logits: &Self::Buffer,
+        spec: RouterSpec,
+    ) -> Result<()> {
+        super::routing::softmax_topk(self, dst, logits, spec)
+    }
+
+    fn indexed_linear(
+        &self,
+        out: &mut Self::Buffer,
+        x: &Self::Buffer,
+        routes: Routes<'_, Self::Buffer>,
+        bank: BankRef<'_, Self::Buffer>,
+        rows: IndexedRows,
+        spec: RouterSpec,
+    ) -> Result<()> {
+        super::routing::indexed_linear(self, out, x, routes, &bank, rows, spec)
+    }
+
+    fn weighted_rows(
+        &self,
+        out: &mut Self::Buffer,
+        values: &Self::Buffer,
+        probs: &Self::Buffer,
+        fault: &mut Self::Buffer,
+    ) -> Result<()> {
+        super::routing::weighted_rows(self, out, values, probs, fault)
+    }
+
+    fn relative_attention(
+        &self,
+        output: &mut Self::Buffer,
+        input: RelativeAttention<'_, Self::Buffer>,
+    ) -> Result<()> {
+        super::attention_convolution::relative_attention(self, output, &input)
     }
 
     fn causal_gqa(
@@ -408,6 +502,103 @@ impl InferenceOps for CpuBackend {
         bias: &Self::Buffer,
     ) -> Result<()> {
         CpuBackend::add_bias(self, output, input, bias)
+    }
+
+    fn temporal_windows(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        spec: TemporalWindowSpec,
+        first_row: u64,
+    ) -> Result<()> {
+        super::attention_convolution::temporal_windows(self, output, input, spec, first_row)
+    }
+
+    fn relu(&self, output: &mut Self::Buffer, input: &Self::Buffer) -> Result<()> {
+        super::dense::relu(self, output, input)
+    }
+
+    fn mean_pool_rows(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        width: u64,
+    ) -> Result<()> {
+        super::dense::mean_pool_rows(self, output, input, width)
+    }
+
+    fn prefix_min_rows(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        rows: u64,
+    ) -> Result<()> {
+        super::signal::prefix_min_rows(self, output, input, rows)
+    }
+
+    fn precise_temporal(
+        &self,
+        output: &mut Self::Buffer,
+        step: PreciseTemporal<'_, Self::Buffer>,
+    ) -> Result<()> {
+        super::precise::precise_temporal(self, output, &step)
+    }
+
+    fn harmonic_source(
+        &self,
+        output: &mut Self::Buffer,
+        source: HarmonicSource<'_, Self::Buffer>,
+        spec: HarmonicSpec,
+    ) -> Result<()> {
+        super::precise::harmonic_source(self, output, source, spec)
+    }
+
+    fn centered_spectrum(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        plan: &Self::Buffer,
+        spec: CenteredSpectrumSpec,
+    ) -> Result<()> {
+        super::spectrum::centered_spectrum(self, output, input, plan, spec)
+    }
+
+    fn centered_waveform(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        plan: &Self::Buffer,
+        spec: CenteredSpectrumSpec,
+        magnitude_limit: f32,
+    ) -> Result<()> {
+        super::spectrum::centered_waveform(self, output, input, plan, spec, magnitude_limit)
+    }
+
+    fn signal_rows(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        activation: SignalActivation<'_, Self::Buffer>,
+    ) -> Result<()> {
+        super::signal::signal_rows(self, output, input, &activation)
+    }
+
+    fn normalize_rows(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        epsilon: f32,
+    ) -> Result<()> {
+        super::signal::normalize_rows(self, output, input, epsilon)
+    }
+
+    fn modulate_rows(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        mode: RowModulation<'_, Self::Buffer>,
+    ) -> Result<()> {
+        super::signal::modulate_rows(self, output, input, &mode)
     }
 
     fn gelu(&self, output: &mut Self::Buffer, input: &Self::Buffer) -> Result<()> {
@@ -749,7 +940,7 @@ impl DecodeBatchOps for CpuBackend {
         spec: RotarySpec,
         status: &mut VerificationStatus,
     ) -> Result<()> {
-        self.split_half_rotary_with_errors(
+        self.rotary_with_errors::<false>(
             output,
             input,
             positions,

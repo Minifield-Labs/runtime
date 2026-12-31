@@ -4,9 +4,11 @@ use std::rc::Rc;
 
 use crate::{
     AllocationClass, BackendCapabilities, BackendIdentity, BackendLease, BitplaneHeadRef,
-    BitplaneLayout, Conv2dStride2Spec, DType, ExecutorError, FenceRetirement, GatedShortConvSpec,
-    GqaSpec, GreedyDecision, GreedyStep, InferenceCompletion, PackedHeadSpec, RectCopy2d,
-    ResourceReport, Result, RotarySpec, Shape, TokenId,
+    BitplaneLayout, ByteRange, CenteredSpectrumSpec, Conv2dStride2Spec, DType, DeltaSpec,
+    ExecutorError, FenceRetirement, GatedShortConvSpec, GqaSpec, GreedyDecision, GreedyStep,
+    HarmonicSource, HarmonicSpec, InferenceCompletion, PackedHeadSpec, PreciseTemporal, RectCopy2d,
+    ResourceReport, Result, RotarySpec, RouterSpec, Shape, TemporalWindowSpec, TensorLayout,
+    TokenId,
 };
 
 fn validate_dense_weight_bytes(shape: Shape, dtype: DType, bytes: &[u8]) -> Result<()> {
@@ -45,6 +47,71 @@ fn validate_dense_weight_bytes(shape: Shape, dtype: DType, bytes: &[u8]) -> Resu
     Ok(())
 }
 
+/// A borrowed window already in the operator's final contiguous storage format.
+#[derive(Clone, Copy)]
+pub enum WeightChunk<'a> {
+    F32(&'a [f32]),
+    U8(&'a [u8]),
+}
+
+impl WeightChunk<'_> {
+    /// Validate an append to a contiguous weight and return the new byte cursor.
+    pub fn checked_end(
+        self,
+        layout: TensorLayout,
+        written_bytes: u64,
+        offset_bytes: u64,
+    ) -> Result<u64> {
+        let (dtype, size) = match self {
+            Self::F32(values) => (DType::F32, std::mem::size_of_val(values)),
+            Self::U8(bytes) => (DType::U8, bytes.len()),
+        };
+        if dtype != layout.dtype() {
+            return Err(ExecutorError::InvalidDType("weight chunk dtype differs"));
+        }
+        if size == 0 || offset_bytes != written_bytes || offset_bytes % dtype.byte_width() != 0 {
+            return Err(ExecutorError::InvalidLayout("invalid weight chunk range"));
+        }
+        let end = ByteRange {
+            offset: offset_bytes,
+            len: u64::try_from(size)
+                .map_err(|_| ExecutorError::Overflow("weight chunk exceeds u64"))?,
+        }
+        .end()?;
+        if end > layout.byte_extent() {
+            return Err(ExecutorError::OutOfBounds("weight chunk exceeds storage"));
+        }
+        if matches!(self, Self::F32(values) if !values.iter().all(|value| value.is_finite())) {
+            return Err(ExecutorError::InvalidArgument("non-finite weight"));
+        }
+        Ok(end)
+    }
+}
+
+/// Optional sequential upload into one private, backend-owned immutable weight.
+/// Dropping the writer discards the weight. Unconfirmed submissions must retain
+/// the destination and any staging storage until safe retirement.
+pub trait RangedWeightOps: InferenceOps {
+    /// Opaque, single-use destination bound to this instance and generation.
+    type WeightWriter;
+
+    /// Reserve a nonempty F32 or U8 weight, charging its full size up front.
+    fn begin_weight(&self, shape: Shape, dtype: DType) -> Result<Self::WeightWriter>;
+
+    /// Append finite values or raw bytes exactly at the next destination byte.
+    /// Poll the returned fence to success before another append or finish.
+    /// An append error invalidates the writer; discard it on failure or cancellation.
+    fn append_weight(
+        &self,
+        writer: &mut Self::WeightWriter,
+        offset_bytes: u64,
+        chunk: WeightChunk<'_>,
+    ) -> Result<Self::Fence>;
+
+    /// Expose read-only storage only after successful, gap-free completion.
+    fn finish_weight(&self, writer: Self::WeightWriter) -> Result<Self::Buffer>;
+}
+
 /// Row selector source for gather operations.
 ///
 /// `Host` carries caller-held token ids. `Device` points at a backend-resident
@@ -57,6 +124,176 @@ fn validate_dense_weight_bytes(shape: Shape, dtype: DType, bytes: &[u8]) -> Resu
 pub enum TokenIds<'a, B: InferenceOps + ?Sized> {
     Host(&'a [u32]),
     Device(&'a B::Buffer),
+}
+
+/// Contiguous F32 operands for [`InferenceOps::relative_attention`]. Query rows
+/// are `[R,H*D]`. Keys and values are `[L,H*D]`, old rows first, followed by
+/// the current `R` rows. Positions are already projected to `[2*L-1,H*D]`.
+/// Both biases are `[H,D]`, shared across rows.
+pub struct RelativeAttention<'a, T> {
+    pub query: &'a T,
+    pub key: &'a T,
+    pub value: &'a T,
+    pub positions: &'a T,
+    pub content_bias: &'a T,
+    pub position_bias: &'a T,
+}
+
+/// Dimensions inferred from the operands of [`RelativeAttention`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RelativeAttentionSpec {
+    /// Current query count `R`.
+    pub rows: u64,
+    /// Total visible key and value count `L`, including the current rows.
+    pub memory: u64,
+    pub heads: u64,
+    pub head_dim: u64,
+}
+
+impl<T> RelativeAttention<'_, T> {
+    /// Check exact matrix shapes and F32 byte extents. Backends still check
+    /// buffer access, ownership, layout, dtype and device limits.
+    pub fn validate_shapes(
+        &self,
+        output: &T,
+        shape: impl Fn(&T) -> Shape,
+    ) -> Result<RelativeAttentionSpec> {
+        let query = shape(self.query);
+        let key = shape(self.key);
+        let bias = shape(self.content_bias);
+        if query.rank() != 2 || key.rank() != 2 || bias.rank() != 2 {
+            return Err(ExecutorError::InvalidShape(
+                "relative attention requires matrices",
+            ));
+        }
+        let rows = query.dim(0)?;
+        let memory = key.dim(0)?;
+        let heads = bias.dim(0)?;
+        let head_dim = bias.dim(1)?;
+        if rows == 0 || memory < rows || heads == 0 || head_dim == 0 {
+            return Err(ExecutorError::InvalidShape(
+                "invalid relative attention dimensions",
+            ));
+        }
+        let width = bias.element_count()?;
+        let position_rows = memory
+            .checked_add(memory - 1)
+            .ok_or(ExecutorError::Overflow("relative position count"))?;
+        let positions = Shape::new(&[position_rows, width])?;
+        // The projected position table is at least as large as every other operand.
+        positions
+            .element_count()?
+            .checked_mul(DType::F32.byte_width())
+            .ok_or(ExecutorError::Overflow("relative position bytes"))?;
+        if query.dim(1)? != width
+            || key.dim(1)? != width
+            || shape(output) != query
+            || shape(self.value) != key
+            || shape(self.positions) != positions
+            || shape(self.position_bias) != bias
+        {
+            return Err(ExecutorError::InvalidShape(
+                "relative attention operand shape mismatch",
+            ));
+        }
+        Ok(RelativeAttentionSpec {
+            rows,
+            memory,
+            heads,
+            head_dim,
+        })
+    }
+}
+
+/// F32 operands for [`InferenceOps::causal_depthwise_silu`]. Raw rows are `[N,C]`
+/// and oldest-to-current taps are `[C,W]`. Both histories are `[W-1,C]`, including
+/// empty `[0,C]` buffers for a single tap. Initialize the first history to zero.
+pub struct FilterStep<'a, T> {
+    pub raw: &'a T,
+    pub taps: &'a T,
+    pub prior: &'a T,
+    pub next: &'a mut T,
+}
+
+/// F32 operands for [`InferenceOps::gated_delta`]. Each filtered row packs queries
+/// and keys of shape `[A,K]` each followed by values `[B,V]`. Step and mix are
+/// `[N,B]`, log rate and step bias `[B]`, and both matrices `[B*K,V]` in head
+/// order. Initialize the first matrix to zero.
+pub struct DeltaStep<'a, T> {
+    pub filtered: &'a T,
+    pub step: &'a T,
+    pub mix: &'a T,
+    pub log_rate: &'a T,
+    pub step_bias: &'a T,
+    pub prior: &'a T,
+    pub next: &'a mut T,
+}
+
+/// Expert-major `[E*O,J]` matrices, dense F32 or canonical low-nibble-first NF4.
+#[derive(Clone, Copy)]
+pub enum BankRef<'a, T> {
+    Dense(&'a T),
+    /// U8 `[E*O,J/2]` codes with F32 `[E*O,J/128]` group scales.
+    Nf4 {
+        codes: &'a T,
+        scales: &'a T,
+    },
+}
+
+/// Row layout and direction of an indexed projection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IndexedRows {
+    /// Expand `[N,J]` to `[N*L,O]` with `O` equal to the expert width.
+    Broadcast,
+    /// Contract `[N*L,J]` to `[N*L,O]` with `J` equal to the expert width.
+    PerRoute,
+}
+
+/// Paired F32 `[N,L]` outputs and a writable F32 `[1]` fault flag. Initialize
+/// the flag to zero once per submission and share it across all routing calls.
+/// Reject the submission on completion if nonzero. No operation clears it.
+pub struct RoutesMut<'a, T> {
+    pub ids: &'a mut T,
+    pub probs: &'a mut T,
+    pub fault: &'a mut T,
+}
+
+/// F32 `[N,L]` exact integer selectors and the same sticky flag as [`RoutesMut`].
+pub struct Routes<'a, T> {
+    pub ids: &'a T,
+    pub fault: &'a mut T,
+}
+
+/// Elementwise activation for [`InferenceOps::signal_rows`].
+#[derive(Clone, Copy)]
+pub enum SignalActivation<'a, T> {
+    /// Multiply negative values by a finite, nonnegative slope.
+    LeakyRelu { negative_slope: f32 },
+    /// `x * tanh(softplus(x))` with numerically stable softplus.
+    Mish,
+    /// `0.5*x*(1 + tanh(sqrt(2/pi)*(x + 0.044715*x^3)))`, not exact-erf GELU.
+    GeluTanh,
+    /// `x + sin(alpha[c]*x)^2 / (alpha[c] + epsilon)` with signed F32 `[C]`
+    /// coefficients and finite positive epsilon.
+    Snake { alpha: &'a T, epsilon: f32 },
+    /// Hyperbolic tangent.
+    Tanh,
+}
+
+/// F32 operands for [`InferenceOps::modulate_rows`]. Broadcast each `[C]`
+/// vector across all rows of the `[T,C]` input.
+#[derive(Clone, Copy)]
+pub enum RowModulation<'a, T> {
+    /// Center each row and divide by `sqrt(population_variance + epsilon)`,
+    /// then multiply by `1 + scale[c]` and add `shift[c]`. Both vectors are
+    /// `[C]` and epsilon must be finite and positive.
+    Normalize {
+        shift: &'a T,
+        scale: &'a T,
+        epsilon: f32,
+    },
+    /// `skip[t,c] + gate[c] * input[t,c]` with `[T,C]` skip and `[C]` gate.
+    Residual { skip: &'a T, gate: &'a T },
 }
 
 /// Finite, backend-neutral inference operation contract.
@@ -89,6 +326,27 @@ pub trait InferenceOps {
     fn poll_retired_fences(&self) -> Result<()>;
     fn capabilities(&self) -> BackendCapabilities;
     fn resource_report(&self) -> ResourceReport;
+
+    /// Current free bytes on a separately managed device, after driver allocations.
+    /// Return `None` only when no independent device budget applies. A failed
+    /// driver query must propagate its error rather than disabling admission.
+    fn driver_free_bytes(&self) -> Result<Option<u64>> {
+        Ok(None)
+    }
+
+    /// On a physical headroom shortage, drop only idle device scratch.
+    /// Never reclaim pending work or live allocations. A `true` result means
+    /// the caller should query driver free space again, not assume any gain.
+    fn release_idle_device_scratch(&self) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Live charges for a new reservation. Exclude idle storage only if the
+    /// allocator reclaims it as needed before enforcing its aggregate limit.
+    /// This does not make that storage physically free for `driver_free_bytes`.
+    fn admission_report(&self) -> Result<ResourceReport> {
+        Ok(self.resource_report())
+    }
 
     /// Highest total backend-accounted storage since construction, including
     /// completion results and physical pools. Driver memory isn't included.
@@ -130,6 +388,17 @@ pub trait InferenceOps {
         shape: Shape,
         class: AllocationClass,
     ) -> Result<Self::Buffer>;
+
+    /// Allocate classified writable U8 storage with unspecified initial
+    /// contents. Fully overwrite it before reading any bytes.
+    fn allocate_u8_classified(
+        &mut self,
+        shape: Shape,
+        class: AllocationClass,
+    ) -> Result<Self::Buffer> {
+        let _ = (shape, class);
+        Err(ExecutorError::Unsupported("byte allocation unavailable"))
+    }
 
     /// Upload f32 values into an explicitly classified backend-owned buffer.
     fn upload_f32_classified(
@@ -230,6 +499,21 @@ pub trait InferenceOps {
         rectangle: RectCopy2d,
     ) -> Result<()>;
 
+    /// Copy `elements` consecutive F32 bit patterns starting at `source_offset`
+    /// (in elements) into a distinct output of exactly that size. Both tensors
+    /// must be nonempty and contiguous, with independently chosen positive
+    /// ranks. See [`crate::validate_f32_span`] for shape and range checks.
+    fn copy_f32_span(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        source_offset: u64,
+        elements: u64,
+    ) -> Result<()> {
+        let _ = (output, input, source_offset, elements);
+        Err(ExecutorError::Unsupported("F32 span copy unavailable"))
+    }
+
     /// Row-wise argmax over f32 `[T, V]` logits: `output[t]` is the index of
     /// the first strict maximum in row `t`, written as an exact f32 integer,
     /// or NaN when the row contains any non-finite element. `output` is f32
@@ -295,6 +579,46 @@ pub trait InferenceOps {
         scales: &Self::Buffer,
         ids: TokenIds<'_, Self>,
     ) -> Result<()>;
+
+    /// Stable F32 softmax over each full `[N,E]` logits row. Take the largest
+    /// L probabilities (lower ID first on ties), renormalize by their sum and
+    /// return pairs in increasing ID order. Nonfinite logits poison the row
+    /// with NaNs and set the submission fault to one.
+    fn softmax_topk(
+        &self,
+        _dst: RoutesMut<'_, Self::Buffer>,
+        _logits: &Self::Buffer,
+        _spec: RouterSpec,
+    ) -> Result<()> {
+        Err(ExecutorError::Unsupported("softmax selection unavailable"))
+    }
+
+    /// Project each row through only its selected matrices. Route `(n,l)`
+    /// writes row `n*L+l`. Invalid IDs produce a NaN row without a bank read.
+    /// Invalid IDs and nonfinite results set the submission fault to one.
+    fn indexed_linear(
+        &self,
+        _out: &mut Self::Buffer,
+        _x: &Self::Buffer,
+        _routes: Routes<'_, Self::Buffer>,
+        _bank: BankRef<'_, Self::Buffer>,
+        _rows: IndexedRows,
+        _spec: RouterSpec,
+    ) -> Result<()> {
+        Err(ExecutorError::Unsupported("indexed projection unavailable"))
+    }
+
+    /// Combine `[N*L,H]` rows with `[N,L]` probabilities in supplied order
+    /// into `[N,H]`. Nonfinite weights or results set the same `[1]` fault.
+    fn weighted_rows(
+        &self,
+        _out: &mut Self::Buffer,
+        _values: &Self::Buffer,
+        _probs: &Self::Buffer,
+        _fault: &mut Self::Buffer,
+    ) -> Result<()> {
+        Err(ExecutorError::Unsupported("weighted reduction unavailable"))
+    }
 
     /// Packed ternary linear: `output[t, r] = sum_k input[t, k] * w[r, k]` where
     /// `w` is the `minifield.ternary.v1` dequantization of `codes`/`scales` as
@@ -552,6 +876,16 @@ pub trait InferenceOps {
         Err(ExecutorError::Unsupported("scaled addition is unsupported"))
     }
 
+    /// Upper bound in F32 elements for temporary storage in one [`Self::cross_gqa`]
+    /// call, excluding its operands. Supply positive query and memory row bounds
+    /// and a windowless spec. The default reserves the full score matrix.
+    /// Backends with other storage requirements should override this estimate.
+    fn cross_gqa_workspace(&self, rows: u64, memory: u64, spec: GqaSpec) -> Result<u64> {
+        rows.checked_mul(u64::from(spec.query_heads().heads()))
+            .and_then(|queries| queries.checked_mul(memory))
+            .ok_or(ExecutorError::Overflow("cross attention workspace"))
+    }
+
     /// Each query attends to every row of immutable, nonempty K/V memory.
     /// Query and memory lengths are independent. No rotary or window is applied.
     fn cross_gqa(
@@ -608,6 +942,61 @@ pub trait InferenceOps {
         positions: &[u64],
         spec: RotarySpec,
     ) -> Result<()>;
+
+    /// Rotate a contiguous prefix of each packed head at one scalar position per token.
+    /// For `R = spec.rotary_dim()`, rotate `(i, i + R/2)` for `i < R/2`, preserving
+    /// `[R, head_dim)` bit for bit. Convert positions and indices to F32 and compute
+    /// `position * (1 / theta^(2*i/R))` in F32 before taking sine and cosine.
+    fn prefix_rotary(
+        &self,
+        out: &mut Self::Buffer,
+        input: &Self::Buffer,
+        positions: &[u64],
+        spec: RotarySpec,
+    ) -> Result<()> {
+        let _ = (out, input, positions, spec);
+        Err(ExecutorError::Unsupported("prefix rotary is unsupported"))
+    }
+
+    /// Apply a causal per-channel filter then `SiLU` to nonempty rows, producing
+    /// `[N,C]`. Save the final `W-1` raw rows of prior followed by raw in next.
+    fn causal_depthwise_silu(
+        &self,
+        out: &mut Self::Buffer,
+        op: FilterStep<'_, Self::Buffer>,
+    ) -> Result<()> {
+        let _ = (out, op);
+        Err(ExecutorError::Unsupported("causal filter is unsupported"))
+    }
+
+    /// For each row in order, decay the matrix, predict with the L2-normalized
+    /// key, then add the key times the sigmoid-gated prediction error. Read
+    /// `[N,B*V]` with the normalized query scaled by `1/sqrt(K)` after correction.
+    /// Require nonempty input and save the final matrix separately from prior.
+    fn gated_delta(
+        &self,
+        out: &mut Self::Buffer,
+        op: DeltaStep<'_, Self::Buffer>,
+        spec: DeltaSpec,
+    ) -> Result<()> {
+        let _ = (out, op, spec);
+        Err(ExecutorError::Unsupported("gated delta is unsupported"))
+    }
+
+    /// Attend over all `L >= R > 0` memory rows independently per head.
+    /// For query `i` and key `j`, score the sum of the content-biased query
+    /// dotted with key `j` and the position-biased query dotted with position
+    /// `R-1-i+j`, divided by `sqrt(D)`. Apply stable softmax over `j` and
+    /// write the weighted values to a separate contiguous F32 `[R,H*D]`
+    /// output. No mask or cache update. Defaults to `Unsupported`.
+    fn relative_attention(
+        &self,
+        output: &mut Self::Buffer,
+        input: RelativeAttention<'_, Self::Buffer>,
+    ) -> Result<()> {
+        let _ = (output, input);
+        Err(ExecutorError::Unsupported("relative attention unavailable"))
+    }
 
     /// Append packed K/V rows to the supplied caches and calculate causal GQA output.
     /// The cache length changes only after all shapes and input bounds have been accepted.
@@ -715,6 +1104,159 @@ pub trait InferenceOps {
     fn silu(&self, output: &mut Self::Buffer, input: &Self::Buffer) -> Result<()> {
         let _ = (output, input);
         Err(ExecutorError::Unsupported("silu is unsupported by backend"))
+    }
+
+    /// Extract a contiguous F32 tile `[M,K*C]` from time-major `[T,C]`.
+    /// Require `M > 0` and `first_row + M <= spec.output_rows(T)`.
+    /// For `u = first_row + m`, column `k*C + c` of row `m` samples channel
+    /// `c` at `u*stride + k*dilation` in the repeated, zero-padded sequence.
+    /// Tile boundaries never introduce padding. Defaults to `Unsupported`.
+    fn temporal_windows(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        spec: TemporalWindowSpec,
+        first_row: u64,
+    ) -> Result<()> {
+        let _ = (output, input, spec, first_row);
+        Err(ExecutorError::Unsupported("temporal windows unavailable"))
+    }
+
+    /// Evaluate a [`PreciseTemporal`] projection into a distinct allocation.
+    /// Preserve f64 through normalization, accumulation and activation.
+    /// Zero norms and nonfinite results must fail or poison the result.
+    fn precise_temporal(
+        &self,
+        output: &mut Self::Buffer,
+        step: PreciseTemporal<'_, Self::Buffer>,
+    ) -> Result<()> {
+        let _ = (output, step);
+        Err(ExecutorError::Unsupported("precise projection unavailable"))
+    }
+
+    /// Emit F32 `[F*hop,H]` into a distinct allocation. For one-based partial
+    /// `h`, sum F32 `(pitch*h/sample_rate) % 1` in frame order in f64. Add
+    /// `hop*sum` to the prior phase modulo one, saving the last phase even
+    /// when unvoiced. Round the sine to F32 and repeat it for the whole hop.
+    /// Above the strict voiced threshold mix it at `amplitude` with noise at
+    /// `voiced_noise`; otherwise emit only noise at `amplitude/unvoiced_divisor`.
+    /// Index the noise table by absolute sample modulo `N`.
+    fn harmonic_source(
+        &self,
+        output: &mut Self::Buffer,
+        source: HarmonicSource<'_, Self::Buffer>,
+        spec: HarmonicSpec,
+    ) -> Result<()> {
+        let _ = (output, source, spec);
+        Err(ExecutorError::Unsupported("harmonic source unavailable"))
+    }
+
+    /// Reflect `[S,1]` by `N/2` samples at each end without repeating the
+    /// boundary samples. Apply a periodic Hann window at each hop and write
+    /// unnormalized one-sided DFT rows, real bins then imaginary (negative
+    /// sine) bins. Use contiguous F32 buffers, a distinct destination and
+    /// the read-only `[N,3]` plan from [`CenteredSpectrumSpec::coefficients`].
+    fn centered_spectrum(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        plan: &Self::Buffer,
+        spec: CenteredSpectrumSpec,
+    ) -> Result<()> {
+        let _ = (output, input, plan, spec);
+        Err(ExecutorError::Unsupported("centered spectrum unavailable"))
+    }
+
+    /// Synthesize contiguous F32 rows of log magnitudes followed by phase
+    /// parameters using the same plan as [`Self::centered_spectrum`]. Cap
+    /// exponentiated magnitudes at `magnitude_limit` and take the sine of
+    /// each phase parameter as radians. Invert with `1/N` scaling, overlap
+    /// Hann-windowed frames, divide by summed squared windows and trim `N/2`
+    /// samples at each end. Write to a distinct allocation. Nonfinite inputs
+    /// or a zero denominator must fail or poison the result.
+    fn centered_waveform(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        plan: &Self::Buffer,
+        spec: CenteredSpectrumSpec,
+        magnitude_limit: f32,
+    ) -> Result<()> {
+        let _ = (output, input, plan, spec, magnitude_limit);
+        Err(ExecutorError::Unsupported("centered waveform unavailable"))
+    }
+
+    /// Replace negative elements with zero over equal nonempty contiguous F32
+    /// layouts. Preserve `NaN` and positive infinity. Defaults to `Unsupported`.
+    fn relu(&self, output: &mut Self::Buffer, input: &Self::Buffer) -> Result<()> {
+        let _ = (output, input);
+        Err(ExecutorError::Unsupported("relu is unsupported"))
+    }
+
+    /// Reduce contiguous F32 `[R,H]` to nonempty `[floor(R/width),H]`.
+    /// Sum each column in row order over disjoint groups of `width > 0` rows,
+    /// then divide once by `width` in F32. Ignore an incomplete final group.
+    /// Defaults to `Unsupported`.
+    fn mean_pool_rows(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        width: u64,
+    ) -> Result<()> {
+        let _ = (output, input, width);
+        Err(ExecutorError::Unsupported("row mean pooling unavailable"))
+    }
+
+    /// Write a distinct copy of nonempty contiguous F32 `[T,C]`, replacing
+    /// the first `rows` (`1..=T`) with the column minima over all `T` input
+    /// rows. The first minimum wins ties. A nonfinite value anywhere must
+    /// fail the operation or make that column's minimum nonfinite.
+    fn prefix_min_rows(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        rows: u64,
+    ) -> Result<()> {
+        let _ = (output, input, rows);
+        Err(ExecutorError::Unsupported("prefix row minima unavailable"))
+    }
+
+    /// Apply `activation` to nonempty contiguous F32 `[T,C]` input, writing
+    /// a separate output of the same shape. Defaults to `Unsupported`.
+    fn signal_rows(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        activation: SignalActivation<'_, Self::Buffer>,
+    ) -> Result<()> {
+        let _ = (output, input, activation);
+        Err(ExecutorError::Unsupported("signal activation unavailable"))
+    }
+
+    /// Divide each nonempty contiguous F32 `[T,C]` row by
+    /// `max(sqrt(sum(x²)), epsilon)` with finite positive epsilon. Write a
+    /// separate output of the same shape. Defaults to `Unsupported`.
+    fn normalize_rows(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        epsilon: f32,
+    ) -> Result<()> {
+        let _ = (output, input, epsilon);
+        Err(ExecutorError::Unsupported("L2 normalization unavailable"))
+    }
+
+    /// Apply channel modulation to nonempty contiguous F32 `[T,C]` input.
+    /// Output must match the input shape and not alias any operand.
+    /// Defaults to `Unsupported`.
+    fn modulate_rows(
+        &self,
+        output: &mut Self::Buffer,
+        input: &Self::Buffer,
+        mode: RowModulation<'_, Self::Buffer>,
+    ) -> Result<()> {
+        let _ = (output, input, mode);
+        Err(ExecutorError::Unsupported("row modulation unavailable"))
     }
 
     /// 3x3 stride-2 padding-1 2D convolution in NCHW layout:

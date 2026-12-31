@@ -180,7 +180,6 @@ impl CpuBackend {
     }
 
     /// Apply split-half `RoPE` to packed `[tokens, heads * head_dim]` rows.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
     pub fn split_half_rotary(
         &self,
         output: &mut CpuBuffer,
@@ -188,11 +187,22 @@ impl CpuBackend {
         positions: &[u64],
         spec: RotarySpec,
     ) -> Result<()> {
-        self.split_half_rotary_with_errors(output, input, positions, spec, &mut RowErrors::eager())
+        self.rotary_with_errors::<false>(output, input, positions, spec, &mut RowErrors::eager())
+    }
+
+    /// Rotate the two halves of each head's contiguous active prefix.
+    pub fn prefix_rotary(
+        &self,
+        out: &mut CpuBuffer,
+        input: &CpuBuffer,
+        positions: &[u64],
+        spec: RotarySpec,
+    ) -> Result<()> {
+        self.rotary_with_errors::<true>(out, input, positions, spec, &mut RowErrors::eager())
     }
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-    pub(super) fn split_half_rotary_with_errors(
+    pub(super) fn rotary_with_errors<const PREFIX: bool>(
         &self,
         output: &mut CpuBuffer,
         input: &CpuBuffer,
@@ -200,7 +210,11 @@ impl CpuBackend {
         spec: RotarySpec,
         errors: &mut RowErrors<'_>,
     ) -> Result<()> {
-        self.check_operation(OperationKind::Rotary)?;
+        self.check_operation(if PREFIX {
+            OperationKind::PrefixRotary
+        } else {
+            OperationKind::Rotary
+        })?;
         self.check_f32_buffer(input)?;
         let input_shape = input.descriptor.layout.shape();
         let tokens = spec.heads().validate_packed(input_shape)?;
@@ -228,6 +242,35 @@ impl CpuBackend {
                 return Err(ExecutorError::InvalidArgument(
                     "RoPE position is not representable as finite f32",
                 ));
+            }
+            if PREFIX {
+                let start = token * packed_width;
+                let source = &input.values[start..start + packed_width];
+                let target = &mut output.values[start..start + packed_width];
+                let active = 2 * rotary_half;
+                for column in 0..rotary_half {
+                    let exponent = (2 * column) as f32 / active as f32;
+                    let angle = position_f32 * spec.theta().powf(exponent).recip();
+                    let (sine, cosine) = angle.sin_cos();
+                    for base in (0..packed_width).step_by(head_dim) {
+                        let left = base + column;
+                        let right = left + rotary_half;
+                        let first = source[left] * cosine - source[right] * sine;
+                        let second = source[right] * cosine + source[left] * sine;
+                        if !first.is_finite() || !second.is_finite() {
+                            return Err(ExecutorError::BackendFailure(
+                                "RoPE produced a non-finite value",
+                            ));
+                        }
+                        target[left] = first;
+                        target[right] = second;
+                    }
+                }
+                for base in (0..packed_width).step_by(head_dim) {
+                    let tail = base + active..base + head_dim;
+                    target[tail.clone()].copy_from_slice(&source[tail]);
+                }
+                continue;
             }
             for head in 0..head_count {
                 let head_start = token

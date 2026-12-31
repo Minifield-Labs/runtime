@@ -926,6 +926,132 @@ fn load_gated(
 }
 
 #[test]
+fn composed_inventory() {
+    let config = json!({
+        "hidden_size":128, "intermediate_size":5, "block_auto_adjust_ff_dim":false,
+        "num_hidden_layers":1, "layer_types":["gated_delta"],
+        "gated_delta":{"key_heads":1,"key_dim":3,"value_heads":2,"value_dim":4,
+                       "kernel_size":2,"l2_epsilon":1e-6},
+        "feed_forward":{"kind":"routed_shared","experts":2,"selected":1,"expert_width":3},
+        "vocab_size":3, "tie_word_embeddings":true, "norm_eps":1e-5, "dtype":"float32"
+    });
+    let mut header = serde_json::Map::new();
+    let mut size = 0;
+    let mut add = |name: &str, dtype: StorageDType, shape: &[u64]| {
+        let end = size + shape.iter().product::<u64>() * dtype.byte_width();
+        header.insert(
+            name.to_owned(),
+            json!({"dtype":format!("{dtype:?}"),"shape":shape,"data_offsets":[size,end]}),
+        );
+        size = end;
+    };
+    add("model.embed_tokens.weight", StorageDType::F32, &[3, 128]);
+    add("model.embedding_norm.weight", StorageDType::F32, &[128]);
+    for (role, shape) in [
+        ("operator_norm", &[128][..]),
+        ("ffn_norm", &[128]),
+        ("delta.gate", &[8, 128]),
+        ("delta.step", &[2, 128]),
+        ("delta.mix", &[2, 128]),
+        ("delta.out", &[128, 8]),
+        ("delta.conv", &[14, 1, 2]),
+        ("delta.norm", &[4]),
+        ("delta.log_rate", &[2]),
+        ("delta.step_bias", &[2]),
+        ("feed_forward.router", &[2, 128]),
+        ("feed_forward.shared_gate", &[1, 128]),
+        ("feed_forward.w1", &[5, 128]),
+        ("feed_forward.w3", &[5, 128]),
+        ("feed_forward.w2", &[128, 5]),
+        ("feed_forward.experts.w2", &[256, 3]),
+    ] {
+        add(
+            &format!("model.layers.0.{role}.weight"),
+            StorageDType::F32,
+            shape,
+        );
+    }
+    let mut levels = serde_json::Map::new();
+    for (role, scheme, rows, cols) in [
+        ("feed_forward.experts.w1", "nf4-v1", 6, 64),
+        ("feed_forward.experts.w3", "nf4-v1", 6, 64),
+        ("delta.qkv", "int8-v1", 14, 128),
+    ] {
+        let base = format!("model.layers.0.{role}.weight");
+        add(&format!("{base}.scales"), StorageDType::F16, &[rows, 1]);
+        add(&format!("{base}.codes"), StorageDType::U8, &[rows, cols]);
+        levels.insert(base, json!(scheme));
+    }
+    let encoded = serde_json::to_string(&levels).expect("levels");
+    header.insert(
+        "__metadata__".into(),
+        json!({"format":"minifield.mixed.v1","tensor_quantization":encoded}),
+    );
+    let mut cpu = backend(128 * 1024);
+    let mut bytes = zero_asset(&header, size);
+    let weights = load_gated(&config, &bytes, None, &mut cpu).expect("mixed inventory");
+    let role = |role| ModelWeightRole::Layer { index: 0, role };
+    assert_eq!(
+        weights.role_quant(role(LayerWeightRole::ExpertsW1)),
+        WeightFormat::Nf4V1
+    );
+    assert_eq!(
+        weights
+            .buffer_for(role(LayerWeightRole::DeltaConv))
+            .expect("taps")
+            .len(),
+        28
+    );
+    drop(weights);
+
+    *bytes.last_mut().expect("INT8 code") = 128;
+    assert!(load_gated(&config, &bytes, None, &mut cpu).is_err());
+    for suffix in [
+        "delta.step_bias.weight",
+        "feed_forward.experts.w1.weight.scales",
+    ] {
+        let mut bad = header.clone();
+        let removed = bad
+            .remove(&format!("model.layers.0.{suffix}"))
+            .expect("role");
+        bad.insert("unknown.weight".into(), removed);
+        assert!(load_gated(&config, &zero_asset(&bad, size), None, &mut cpu).is_err());
+    }
+    let mut bad = header.clone();
+    bad.insert(
+        "unexpected.weight".into(),
+        json!({"dtype":"F32","shape":[1],"data_offsets":[size,size+4]}),
+    );
+    assert!(load_gated(&config, &zero_asset(&bad, size + 4), None, &mut cpu).is_err());
+    let mut bad = header.clone();
+    bad["model.layers.0.feed_forward.experts.w2.weight"]["shape"] = json!([3, 256]);
+    assert!(load_gated(&config, &zero_asset(&bad, size), None, &mut cpu).is_err());
+    header["__metadata__"]["tensor_quantization"] =
+        json!(encoded.replacen('{', r#"{"model.layers.0.delta.qkv.weight":"int8-v1","#, 1));
+    assert!(matches!(
+        load_gated(&config, &zero_asset(&header, size), None, &mut cpu),
+        Err(ExecutorError::DuplicateName)
+    ));
+    let parsed =
+        parse_sequence_config(&serde_json::to_vec(&config).expect("config")).expect("geometry");
+    for suffix in [
+        "delta.mix",
+        "feed_forward.router",
+        "feed_forward.experts.w1",
+    ] {
+        let name = format!("model.layers.0.{suffix}.weight");
+        assert!(
+            ModelWeightPlan::from_config_with_quantization(
+                parsed.clone(),
+                WeightFormat::MixedV1,
+                &[(name, WeightFormat::Int8V1)].into(),
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
 fn non_square_gated_attention_and_sandwich_roles_bind_original_bytes() {
     let mut cpu = backend(64 * 1024);
     let mut inventory = gated_inventory();

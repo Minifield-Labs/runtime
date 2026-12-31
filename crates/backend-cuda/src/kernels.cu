@@ -402,6 +402,34 @@ extern "C" __global__ void rotary(
     rotary_impl(out, in, table, p.v[0], p);
 }
 
+// Params: [pair_count, heads, head_dim, rotary_dim]. One thread owns two outputs.
+extern "C" __global__ void prefix_rotary(
+    float* out,
+    const float* in,
+    const float* table,
+    Params p
+) {
+    unsigned int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= p.v[0]) return;
+    unsigned int row = index / (p.v[2] / 2u);
+    unsigned int column = index % (p.v[2] / 2u);
+    unsigned int base = row * p.v[2];
+    unsigned int half_prefix = p.v[3] / 2u;
+    if (column >= half_prefix) {
+        unsigned int tail = base + 2u * column;
+        out[tail] = in[tail];
+        out[tail + 1u] = in[tail + 1u];
+        return;
+    }
+    unsigned int offset = (row / p.v[1]) * p.v[3] + 2u * column;
+    float cosine = table[offset];
+    float sine = table[offset + 1u];
+    unsigned int first = base + column;
+    unsigned int second = first + half_prefix;
+    out[first] = in[first] * cosine - in[second] * sine;
+    out[second] = in[second] * cosine + in[first] * sine;
+}
+
 // Params: [tokens,q_heads,kv_heads,head_dim,epsilon_bits].
 __device__ __forceinline__ void qk_norm_rope_impl(
     float* query_out,
@@ -748,6 +776,48 @@ extern "C" __global__ void silu(
     unsigned int index = blockIdx.x * blockDim.x + threadIdx.x;
     if (index >= p.v[0]) return;
     out[index] = silu_fn(in[index]);
+}
+
+// Temporal kernels receive low/high word pairs, starting with the output extent.
+__device__ __forceinline__ unsigned long long temporal_param(const Params& p, unsigned int slot) {
+    return (static_cast<unsigned long long>(p.v[2 * slot + 1]) << 32) | p.v[2 * slot];
+}
+
+extern "C" __global__ void temporal_windows(float* out, const float* in, Params p) {
+    const auto index = row_offset(blockIdx.x, blockDim.x) + threadIdx.x;
+    if (index >= temporal_param(p, 0)) return;
+    const unsigned int channels = p.v[2], kernel = p.v[3];
+    const auto rows = temporal_param(p, 2), first = temporal_param(p, 3);
+    const auto stride = temporal_param(p, 4), dilation = temporal_param(p, 5);
+    const auto repeat = temporal_param(p, 6), left = temporal_param(p, 7);
+    const auto tap = index / channels;
+    // The validated tile ends within the padded extent, including the last tap.
+    const auto padded = (first + tap / kernel) * stride + (tap % kernel) * dilation;
+    float value = 0.0f;
+    if (padded >= left) {
+        const auto row = (padded - left) / repeat;
+        if (row < rows) value = in[row * channels + index % channels];
+    }
+    out[index] = value;
+}
+
+extern "C" __global__ void relu(float* out, const float* in, Params p) {
+    const auto index = row_offset(blockIdx.x, blockDim.x) + threadIdx.x;
+    if (index >= temporal_param(p, 0)) return;
+    const float x = in[index];
+    out[index] = x < 0.0f ? 0.0f : x;
+}
+
+extern "C" __global__ void mean_pool_rows(float* out, const float* in, Params p) {
+    const auto index = row_offset(blockIdx.x, blockDim.x) + threadIdx.x;
+    if (index >= temporal_param(p, 0)) return;
+    const auto channels = temporal_param(p, 1), width = temporal_param(p, 2);
+    const auto start = (index / channels) * width * channels + index % channels;
+    float sum = 0.0f;
+    for (unsigned long long i = 0; i < width; ++i) {
+        sum = __fadd_rn(sum, in[start + i * channels]);
+    }
+    out[index] = __fdiv_rn(sum, static_cast<float>(width));
 }
 
 // Params: [in_channels,out_channels,height,width,out_height,out_width,depthwise,silu].

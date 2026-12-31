@@ -1,13 +1,14 @@
-use std::fmt::Debug;
+use std::{cell::Cell, fmt::Debug};
 
 use minifield_backend_cpu::{CpuBackend, CpuBuffer, CpuCompletion};
 use minifield_engine_api::{
-    AssetProvider, ByteRange, ExecutorError, MemoryAssetProvider, MemoryAssetRead, ResourceLimits,
+    AssetProvider, ByteRange, CallbackAssetProvider, ExecutorError, MemoryAssetProvider,
+    MemoryAssetRead, ResourceLimits,
 };
 use minifield_executor_core::{
-    LoadRequest, LoaderLimits, LoaderPoll, LoaderStage, ParsedAsset, TypedWeights, WeightFormat,
-    WeightLayout, WeightLoadTask, WeightPlan, WeightRequirement, detect_weight_format,
-    parse_safetensors_header,
+    LoadRequest, LoaderLimits, LoaderPoll, LoaderStage, ParsedAsset, StorageDType, TypedWeights,
+    WeightFormat, WeightLayout, WeightLoadTask, WeightPlan, WeightRequirement,
+    detect_weight_format, loaders::safetensors::RangedWeightLoadTask, parse_safetensors_header,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -148,6 +149,164 @@ fn tensor_host_preflight_uses_uploaded_dtype_width_at_exact_boundaries() {
             }
             assert_eq!(task.resource_report().total_loader_bytes(), Ok(0));
         }
+    }
+}
+
+#[test]
+fn ranged_weight_promotes_native_eligible_matrix_across_short_windows() {
+    let header = r#"{"matrix":{"dtype":"F16","shape":[1,5],"data_offsets":[0,10]}}"#;
+    let payload: Vec<_> = [0x3c00_u16, 0xc000, 0x0001, 0x8000, 0x3800]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let parsed = required(parse(header, &payload));
+    let bytes = asset(header, &payload);
+    let digest = Sha256::digest(&bytes).into();
+    let tensor = &parsed.tensors[0];
+    let request = LoadRequest {
+        config_name: "format".into(),
+        config_bytes: vec![],
+        expected_config_sha256: Sha256::digest([]).into(),
+        declared_asset_bytes: parsed.asset_bytes,
+        expected_asset_sha256: digest,
+        plan: WeightPlan {
+            config_name: "format".into(),
+            requirements: vec![WeightRequirement {
+                role: "matrix".into(),
+                tensor_name: tensor.name.clone(),
+                storage_dtype: StorageDType::F16,
+                source_shape: tensor.source_shape,
+                layout: WeightLayout::Dense16,
+                tied_to_role: None,
+            }],
+        },
+        limits: limits(4096),
+    };
+    let mut provider = MemoryAssetProvider::new(bytes, 5);
+    let mut backend = CpuBackend::new(
+        7,
+        ResourceLimits {
+            max_allocation_bytes: 64,
+            max_total_bytes: 64,
+            max_pending_operations: 1,
+        },
+    );
+    let mut task = required(RangedWeightLoadTask::begin(request, 5));
+    let result = (0..64).find_map(|_| match task.poll_step(&mut provider, &mut backend) {
+        LoaderPoll::Pending => None,
+        LoaderPoll::Ready(result) => Some(result),
+    });
+    let Some(result) = result else {
+        panic!("ranged load did not finish");
+    };
+    let weights = required(result);
+    assert_eq!(weights.asset_sha256(), digest);
+    assert_eq!(weights.tensors()[0].source_dtype, StorageDType::F16);
+    assert_eq!(weights.tensors()[0].upload_dtype(), StorageDType::F32);
+    assert_eq!(weights.owned_uploaded_bytes(), 20);
+    assert_eq!(backend.resource_report().resident_weight_bytes, 20);
+    let values = required(weights.buffer_for_role("matrix")).as_slice();
+    let expected = [1.0_f32, -2.0, 2_f32.powi(-24), -0.0, 0.5];
+    assert_eq!(values.len(), expected.len());
+    for (actual, expected) in values.iter().zip(expected) {
+        assert_eq!(actual.to_bits(), expected.to_bits());
+    }
+}
+
+#[test]
+fn ranged_weight_partial_load_never_publishes_after_interruption_or_changed_tail() {
+    let header = r#"{
+        "first":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},
+        "second":{"dtype":"BF16","shape":[257],"data_offsets":[4,518]}
+    }"#;
+    let payload = [0; 518];
+    let parsed = required(parse(header, &payload));
+    let bytes = asset(header, &payload);
+    let request = LoadRequest {
+        config_name: "format".to_owned(),
+        config_bytes: vec![],
+        expected_config_sha256: Sha256::digest([]).into(),
+        declared_asset_bytes: parsed.asset_bytes,
+        expected_asset_sha256: Sha256::digest(&bytes).into(),
+        plan: WeightPlan {
+            config_name: "format".to_owned(),
+            requirements: parsed
+                .tensors
+                .iter()
+                .map(|tensor| WeightRequirement {
+                    role: tensor.name.clone(),
+                    tensor_name: tensor.name.clone(),
+                    storage_dtype: tensor.storage_dtype,
+                    source_shape: tensor.source_shape,
+                    layout: WeightLayout::Identity,
+                    tied_to_role: None,
+                })
+                .collect(),
+        },
+        limits: limits(4096),
+    };
+    let budget = ResourceLimits {
+        max_allocation_bytes: 4096,
+        max_total_bytes: 4096,
+        max_pending_operations: 4,
+    };
+    let mut owner = CpuBackend::new(7, budget);
+    let mut other = CpuBackend::new(7, budget);
+    for failure in [
+        LoaderStage::Cancelled,
+        LoaderStage::Backend,
+        LoaderStage::Identity,
+    ] {
+        let consumed = Cell::new(0);
+        let mut provider = CallbackAssetProvider::new(parsed.asset_bytes, 256, |range, out| {
+            let end = range.end()?;
+            assert_eq!(range.offset, consumed.replace(end));
+            let start = required(usize::try_from(range.offset));
+            out.copy_from_slice(&bytes[start..required(usize::try_from(end))]);
+            if end == parsed.asset_bytes && failure == LoaderStage::Identity {
+                // Change the last BF16 to another finite value, so only the digest detects it.
+                out[out.len() - 1] = 0x3f;
+            }
+            Ok(())
+        });
+        let mut task = required(RangedWeightLoadTask::begin(request.clone(), 256));
+        for _ in 0..64 {
+            assert!(matches!(
+                task.poll_step(&mut provider, &mut owner),
+                LoaderPoll::Pending
+            ));
+            if consumed.get() > parsed.payload_start + 4
+                && owner.resource_report().resident_weight_bytes > 4
+            {
+                break;
+            }
+        }
+        assert!(consumed.get() > parsed.payload_start + 4 && consumed.get() < parsed.asset_bytes);
+        assert!(owner.resource_report().resident_weight_bytes > 4);
+        if failure == LoaderStage::Cancelled {
+            required(task.cancel());
+        } else {
+            let backend = if failure == LoaderStage::Backend {
+                &mut other
+            } else {
+                &mut owner
+            };
+            let result = (0..64).find_map(|_| match task.poll_step(&mut provider, backend) {
+                LoaderPoll::Pending => None,
+                LoaderPoll::Ready(result) => Some(result),
+            });
+            let Some(Err(error)) = result else {
+                panic!("interrupted load must terminate without publishing");
+            };
+            assert_eq!(error.stage, failure);
+            if failure == LoaderStage::Backend {
+                assert_eq!(error.cause, ExecutorError::WrongBackend);
+            } else {
+                assert_eq!(consumed.get(), parsed.asset_bytes);
+            }
+        }
+        assert_eq!(owner.resource_report().total_owned_bytes(), Ok(0));
+        assert_eq!(other.resource_report().total_owned_bytes(), Ok(0));
     }
 }
 

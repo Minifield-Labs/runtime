@@ -21,7 +21,10 @@ impl<B: InferenceOps> Recorder<'_, B> {
         index: usize,
         role: Role,
     ) -> Result<usize> {
-        if !matches!(self.weights.branches, Branches::Expanded { .. }) {
+        if !matches!(
+            self.weights.branches,
+            Branches::Expanded { .. } | Branches::Append
+        ) {
             return Ok(input);
         }
         let bias = self.weights.buffer_for(layer_role(index, role))?;

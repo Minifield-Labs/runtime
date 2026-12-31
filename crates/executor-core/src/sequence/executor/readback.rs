@@ -3,7 +3,7 @@
 use super::{
     CompletionPoll, ExecutorError, InferenceCompletion, InferenceOps, ModelContext, Rc, Result,
     SequencePrefix, Tensor, TokenId, TokenIds, append_tokens,
-    prefix_task::{CopyState, Submission},
+    prefix_task::{Boundary, CausalState, CopyState, Submission},
     shape,
 };
 
@@ -189,18 +189,24 @@ impl<B: InferenceOps> InferenceCompletion for ChoiceLogitsTask<B> {
     }
 }
 
+enum ChoicePhase<B: InferenceOps> {
+    Fencing(usize),
+    Reading(B::Readback),
+    Terminal,
+}
+
 /// Nonblocking one-pass prefill plus caller-selected logits readback.
 ///
 /// The whole prompt runs as one `[T, ...]` model pass over freshly staged
 /// prefix storage; only the selected columns of its final `[1, V]` logits row
 /// are gathered into `[1, K]` and read back. The staged storage, gathered
-/// buffer, and scratch stay retained until the readback is terminal, so only
-/// K f32 values ever cross to the host. No prefix is published and no greedy
-/// sample is computed.
+/// buffer, and scratch stay retained until the readback is terminal. Only K
+/// scores and any routing status cross to the host. No prefix is published
+/// and no greedy sample is computed.
 pub struct PrefillChoiceTask<B: InferenceOps> {
     // Fields drop in declaration order. Free the pending readback slot before
     // submission abandonment requests its retirement fence.
-    readback: Option<B::Readback>,
+    phase: ChoicePhase<B>,
     submission: Submission<B>,
     expected: usize,
 }
@@ -222,7 +228,7 @@ impl<B: InferenceOps> PrefillChoiceTask<B> {
         let gathered = task
             .scratch
             .reserve_output(&mut *task.context.borrow_backend()?, extent)?;
-        let recorded = (|| -> Result<B::Readback> {
+        let recorded = (|| -> Result<ChoicePhase<B>> {
             task.prepare(CopyState::Cache, tokens.len() as u64)?;
             task.recording();
             let mut backend = task.context.borrow_backend()?;
@@ -233,7 +239,7 @@ impl<B: InferenceOps> PrefillChoiceTask<B> {
             append_tokens(
                 &task.context,
                 &mut *backend,
-                state,
+                CausalState::new(state, task.source.as_ref(), task.composition.as_deref_mut()),
                 tokens,
                 TokenIds::Host(tokens),
                 super::bitplane::TokenOutput::Scores,
@@ -247,11 +253,17 @@ impl<B: InferenceOps> PrefillChoiceTask<B> {
                 ))?;
             let output = task.scratch.output_mut(gathered)?;
             backend.gather_columns(output, &logits.buffer, selectors)?;
-            backend.read_f32_async(output)
+            if task.context.routed {
+                drop(backend);
+                task.submit()?;
+                Ok(ChoicePhase::Fencing(gathered))
+            } else {
+                Ok(ChoicePhase::Reading(backend.read_f32_async(output)?))
+            }
         })();
         match recorded {
-            Ok(readback) => Ok(Self {
-                readback: Some(readback),
+            Ok(phase) => Ok(Self {
+                phase,
                 submission: task,
                 expected: selectors.len(),
             }),
@@ -267,17 +279,45 @@ impl<B: InferenceOps> InferenceCompletion for PrefillChoiceTask<B> {
     type Output = Vec<f32>;
 
     fn poll_step(&mut self) -> CompletionPoll<Self::Output> {
-        let Some(readback) = self.readback.as_mut() else {
-            return CompletionPoll::Ready(Err(ExecutorError::CompletionConsumed));
+        let result = match &mut self.phase {
+            ChoicePhase::Fencing(gathered) => {
+                let task = &mut self.submission;
+                let result = task.poll().and_then(|boundary| match boundary {
+                    Boundary::Pending => Ok(None),
+                    Boundary::Fenced => {
+                        let output = task.scratch.buffer(*gathered)?;
+                        task.context
+                            .borrow_backend()?
+                            .read_f32_async(output)
+                            .map(Some)
+                    }
+                    _ => Err(ExecutorError::BackendFailure("missing choice fence")),
+                });
+                match result {
+                    Ok(None) => return CompletionPoll::Pending,
+                    Ok(Some(readback)) => {
+                        self.phase = ChoicePhase::Reading(readback);
+                        return CompletionPoll::Pending;
+                    }
+                    Err(error) => {
+                        self.phase = ChoicePhase::Terminal;
+                        return task.finish(Err(error));
+                    }
+                }
+            }
+            ChoicePhase::Reading(readback) => match readback.poll_step() {
+                CompletionPoll::Pending => return CompletionPoll::Pending,
+                CompletionPoll::Ready(result) => result,
+            },
+            ChoicePhase::Terminal => {
+                return CompletionPoll::Ready(Err(ExecutorError::CompletionConsumed));
+            }
         };
-        let CompletionPoll::Ready(result) = readback.poll_step() else {
-            return CompletionPoll::Pending;
-        };
-        self.readback = None;
-        // The terminal readback confirms all preceding work. Until then the
-        // submission is recording, so abandonment fences every input and slot.
+        self.phase = ChoicePhase::Terminal;
+        // A direct readback also confirms all preceding work.
         self.submission.choice_completed();
         let result = result.and_then(|values| {
+            self.submission.validate_output()?;
             self.submission.context.validate_backend()?;
             if values.len() != self.expected {
                 return Err(ExecutorError::BackendFailure(
@@ -295,12 +335,10 @@ impl<B: InferenceOps> InferenceCompletion for PrefillChoiceTask<B> {
     }
 
     fn cancel(&mut self) -> Result<()> {
-        let readback = self
-            .readback
-            .as_mut()
-            .ok_or(ExecutorError::CompletionConsumed)?;
-        readback.cancel()?;
-        self.readback = None;
+        if let ChoicePhase::Reading(readback) = &mut self.phase {
+            readback.cancel()?;
+        }
+        self.phase = ChoicePhase::Terminal;
         self.submission.cancel()
     }
 }

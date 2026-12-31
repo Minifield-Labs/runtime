@@ -4,10 +4,13 @@ use super::CpuFenceRetirement;
 use minifield_engine_api::{
     AllocationClass, BackendCapabilities, BackendIdentity, BackendKind, BackendLease, BufferAccess,
     BufferDescriptor, CompletionPoll, DType, DTypeSet, ExecutorError, InferenceCompletion,
-    OperationKind, OperationSet, PrecisionPolicy, ResourceLimits, ResourceReport, Result, Shape,
-    TensorLayout,
+    OperationKind, OperationSet, PrecisionPolicy, RangedWeightOps, ResourceLimits, ResourceReport,
+    Result, Shape, TensorLayout, WeightChunk,
 };
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct ClassBytes {
@@ -119,6 +122,13 @@ impl CpuBuffer {
     pub(super) fn byte_len(&self) -> u64 {
         self.descriptor.layout.byte_extent()
     }
+
+    pub(super) fn check_writable(&self) -> Result<()> {
+        if self.descriptor.access != BufferAccess::ReadWrite {
+            return Err(ExecutorError::InvalidArgument("output buffer is read-only"));
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn check_finite(values: &[f32]) -> Result<()> {
@@ -161,6 +171,8 @@ impl CpuBackend {
         let operations = OperationSet::empty()
             .with(OperationKind::Copy)
             .with(OperationKind::RectCopy2d)
+            .with(OperationKind::CopyF32Span)
+            .with(OperationKind::PrefixMinRows)
             .with(OperationKind::GatherRows)
             .with(OperationKind::GatherColumns)
             .with(OperationKind::Add)
@@ -168,11 +180,18 @@ impl CpuBackend {
             .with(OperationKind::Linear)
             .with(OperationKind::RowRmsNorm)
             .with(OperationKind::Rotary)
+            .with(OperationKind::PrefixRotary)
             .with(OperationKind::GroupedQueryAttention)
             .with(OperationKind::ScaledAdd)
             .with(OperationKind::CrossAttention)
+            .with(OperationKind::RelativeAttention)
             .with(OperationKind::CenteredGluConvolution)
             .with(OperationKind::GatedShortConvolution)
+            .with(OperationKind::CausalDepthwiseSilu)
+            .with(OperationKind::GatedDelta)
+            .with(OperationKind::SoftmaxTopk)
+            .with(OperationKind::IndexedLinear)
+            .with(OperationKind::WeightedRows)
             .with(OperationKind::SwiGlu)
             .with(OperationKind::PackedGatherRows)
             .with(OperationKind::PackedLinear)
@@ -188,7 +207,17 @@ impl CpuBackend {
             .with(OperationKind::AddBias)
             .with(OperationKind::Gelu)
             .with(OperationKind::Silu)
-            .with(OperationKind::Conv2dStride2);
+            .with(OperationKind::Conv2dStride2)
+            .with(OperationKind::TemporalWindows)
+            .with(OperationKind::Relu)
+            .with(OperationKind::MeanPoolRows)
+            .with(OperationKind::SignalRows)
+            .with(OperationKind::NormalizeRows)
+            .with(OperationKind::ModulateRows)
+            .with(OperationKind::PreciseTemporal)
+            .with(OperationKind::HarmonicSource)
+            .with(OperationKind::CenteredSpectrum)
+            .with(OperationKind::CenteredWaveform);
         let capabilities = BackendCapabilities {
             dtypes: DTypeSet::only(DType::F32).with(DType::U8),
             operations,
@@ -316,7 +345,7 @@ impl CpuBackend {
         check_finite(&buffer.values)
     }
 
-    fn check_buffer_layout(&self, buffer: &CpuBuffer) -> Result<()> {
+    pub(super) fn check_buffer_layout(&self, buffer: &CpuBuffer) -> Result<()> {
         if !Rc::ptr_eq(&buffer.tracker, &self.tracker) {
             return Err(ExecutorError::WrongBackend);
         }
@@ -365,6 +394,11 @@ impl CpuBackend {
         check_finite(&buffer.values)
     }
 
+    pub(super) fn check_writable_f32(&self, buffer: &CpuBuffer) -> Result<()> {
+        self.check_f32_buffer(buffer)?;
+        buffer.check_writable()
+    }
+
     /// Sliced operations must separately validate the values they consume.
     pub(super) fn check_f32_layout(&self, buffer: &CpuBuffer) -> Result<()> {
         self.check_buffer_layout(buffer)?;
@@ -396,8 +430,21 @@ impl CpuBackend {
                 "output layout differs from required contiguous shape",
             ));
         }
-        if output.descriptor.access != BufferAccess::ReadWrite {
-            return Err(ExecutorError::InvalidArgument("output buffer is read-only"));
+        output.check_writable()
+    }
+
+    pub(super) fn check_unary_output(
+        &self,
+        output: &CpuBuffer,
+        input: &CpuBuffer,
+        shape: Shape,
+    ) -> Result<()> {
+        self.check_f32_layout(input)?;
+        self.check_output_layout(output, shape)?;
+        if output.is_empty() || input.descriptor.allocation == output.descriptor.allocation {
+            return Err(ExecutorError::InvalidArgument(
+                "expected a nonempty, distinct output allocation",
+            ));
         }
         Ok(())
     }
@@ -416,84 +463,9 @@ impl CpuBackend {
         shape: Shape,
         class: AllocationClass,
     ) -> Result<CpuBuffer> {
-        self.check_submit()?;
-        let layout = TensorLayout::contiguous(DType::F32, shape)?;
-        self.capabilities.validate(
-            DType::F32,
-            OperationKind::Copy,
-            shape.rank(),
-            shape.element_count()?,
-            layout.byte_extent(),
-        )?;
-        let elements = usize::try_from(shape.element_count()?)
-            .map_err(|_| ExecutorError::Overflow("element count exceeds usize"))?;
-
-        let (identity, allocation) = {
-            let tracker = self.tracker.borrow();
-            tracker
-                .limits
-                .validate_allocation(layout.byte_extent(), tracker_owned_bytes(&tracker)?)?;
-            tracker
-                .next_allocation
-                .checked_add(1)
-                .ok_or(ExecutorError::Overflow(
-                    "allocation identifier overflows u64",
-                ))?;
-            tracker
-                .live_bytes
-                .checked_add(layout.byte_extent())
-                .ok_or(ExecutorError::Overflow("CPU live bytes overflow u64"))?;
-            let mut classes = tracker.live_by_class;
-            classes.checked_add(class, layout.byte_extent())?;
-            (tracker.identity, tracker.next_allocation)
-        };
-
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(elements)
-            .map_err(|_| ExecutorError::ResourceLimit("CPU allocation failed"))?;
-        values.resize(elements, 0.0);
-
-        let mut tracker = self.tracker.borrow_mut();
-        tracker
-            .limits
-            .validate_allocation(layout.byte_extent(), tracker_owned_bytes(&tracker)?)?;
-        if tracker.next_allocation != allocation || tracker.identity != identity {
-            return Err(ExecutorError::BackendFailure(
-                "CPU allocator changed during allocation",
-            ));
-        }
-        tracker.next_allocation =
-            tracker
-                .next_allocation
-                .checked_add(1)
-                .ok_or(ExecutorError::Overflow(
-                    "allocation identifier overflows u64",
-                ))?;
-        tracker.live_bytes = tracker
-            .live_bytes
-            .checked_add(layout.byte_extent())
-            .ok_or(ExecutorError::Overflow("CPU live bytes overflow u64"))?;
-        tracker
-            .live_by_class
-            .checked_add(class, layout.byte_extent())?;
-        tracker.peak_accounted_bytes = tracker
-            .peak_accounted_bytes
-            .max(tracker_owned_bytes(&tracker)?);
-        let descriptor = BufferDescriptor {
-            backend: tracker.identity,
-            allocation,
-            layout,
-            access: BufferAccess::ReadWrite,
-        };
-        drop(tracker);
-        Ok(CpuBuffer {
-            descriptor,
-            class,
-            values,
-            bytes: Vec::new(),
-            tracker: Rc::clone(&self.tracker),
-        })
+        let (mut buffer, elements) = self.reserve_tensor(shape, DType::F32, class)?;
+        buffer.values.resize(elements, 0.0);
+        Ok(buffer)
     }
 
     /// Allocate a writable u8 buffer for opaque packed payloads such as ternary
@@ -503,23 +475,36 @@ impl CpuBackend {
         shape: Shape,
         class: AllocationClass,
     ) -> Result<CpuBuffer> {
+        let (mut buffer, elements) = self.reserve_tensor(shape, DType::U8, class)?;
+        buffer.bytes.resize(elements, 0);
+        Ok(buffer)
+    }
+
+    fn reserve_tensor(
+        &self,
+        shape: Shape,
+        dtype: DType,
+        class: AllocationClass,
+    ) -> Result<(CpuBuffer, usize)> {
         self.check_submit()?;
-        let layout = TensorLayout::contiguous(DType::U8, shape)?;
+        let layout = TensorLayout::contiguous(dtype, shape)?;
         self.capabilities.validate(
-            DType::U8,
+            dtype,
             OperationKind::Copy,
             shape.rank(),
             shape.element_count()?,
             layout.byte_extent(),
         )?;
-        self.allocate_bytes(layout, class)
+        self.reserve_storage(layout, class)
     }
 
     // Packed pages are private byte allocations, not public tensors subject to
     // the backend's F32 element-count cap. Both paths share the byte ledger.
     pub(super) fn allocate_cache_page(&self, bytes: u64) -> Result<CpuBuffer> {
         let layout = TensorLayout::contiguous(DType::U8, Shape::new(&[bytes])?)?;
-        self.allocate_bytes(layout, AllocationClass::Cache)
+        let (mut buffer, elements) = self.reserve_storage(layout, AllocationClass::Cache)?;
+        buffer.bytes.resize(elements, 0);
+        Ok(buffer)
     }
 
     pub(super) fn admit_cache_growth(&self, page_bytes: u64, extra: u64) -> Result<()> {
@@ -534,7 +519,13 @@ impl CpuBackend {
         Ok(())
     }
 
-    fn allocate_bytes(&self, layout: TensorLayout, class: AllocationClass) -> Result<CpuBuffer> {
+    // Charge and reserve the final capacity. Only initialized elements are
+    // added to the vectors, so a private writer needn't zero the whole tensor.
+    fn reserve_storage(
+        &self,
+        layout: TensorLayout,
+        class: AllocationClass,
+    ) -> Result<(CpuBuffer, usize)> {
         let elements = usize::try_from(layout.shape().element_count()?)
             .map_err(|_| ExecutorError::Overflow("element count exceeds usize"))?;
 
@@ -558,11 +549,14 @@ impl CpuBackend {
             (tracker.identity, tracker.next_allocation)
         };
 
+        let mut values = Vec::new();
         let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(elements)
-            .map_err(|_| ExecutorError::ResourceLimit("CPU allocation failed"))?;
-        bytes.resize(elements, 0);
+        match layout.dtype() {
+            DType::F32 => values.try_reserve_exact(elements),
+            DType::U8 => bytes.try_reserve_exact(elements),
+            _ => return Err(ExecutorError::InvalidDType("unsupported CPU storage")),
+        }
+        .map_err(|_| ExecutorError::ResourceLimit("CPU allocation failed"))?;
 
         let mut tracker = self.tracker.borrow_mut();
         tracker
@@ -597,13 +591,14 @@ impl CpuBackend {
             access: BufferAccess::ReadWrite,
         };
         drop(tracker);
-        Ok(CpuBuffer {
+        let buffer = CpuBuffer {
             descriptor,
             class,
-            values: Vec::new(),
+            values,
             bytes,
             tracker: Rc::clone(&self.tracker),
-        })
+        };
+        Ok((buffer, elements))
     }
 
     /// Copy host bytes into an owned CPU buffer with an explicit resource class.
@@ -684,5 +679,74 @@ impl CpuBackend {
             .try_reserve_exact(elements)
             .map_err(|_| ExecutorError::ResourceLimit("CPU staging allocation failed"))?;
         Ok(values)
+    }
+}
+
+/// A private CPU weight reservation. Only an acknowledged, complete write
+/// can transfer the underlying buffer to an operator.
+pub struct CpuWeightWriter {
+    buffer: CpuBuffer,
+    written: Option<u64>,
+    ready: Rc<Cell<bool>>,
+}
+
+impl CpuWeightWriter {
+    fn check_ready(&self, backend: &CpuBackend) -> Result<()> {
+        backend.check_submit()?;
+        if !Rc::ptr_eq(&self.buffer.tracker, &backend.tracker) {
+            return Err(ExecutorError::WrongBackend);
+        }
+        self.buffer.descriptor.validate_for(backend.identity())?;
+        if !self.ready.get() {
+            return Err(ExecutorError::InvalidArgument("weight fence not confirmed"));
+        }
+        Ok(())
+    }
+}
+
+impl RangedWeightOps for CpuBackend {
+    type WeightWriter = CpuWeightWriter;
+
+    fn begin_weight(&self, shape: Shape, dtype: DType) -> Result<Self::WeightWriter> {
+        if shape.element_count()? == 0 {
+            return Err(ExecutorError::InvalidShape("empty weight"));
+        }
+        let (buffer, _) = self.reserve_tensor(shape, dtype, AllocationClass::Weight)?;
+        Ok(CpuWeightWriter {
+            buffer,
+            written: Some(0),
+            ready: Rc::new(Cell::new(true)),
+        })
+    }
+
+    fn append_weight(
+        &self,
+        writer: &mut Self::WeightWriter,
+        offset_bytes: u64,
+        chunk: WeightChunk<'_>,
+    ) -> Result<Self::Fence> {
+        // Leave the cursor absent on any error, even if an earlier fence succeeds later.
+        let written = writer
+            .written
+            .take()
+            .ok_or(ExecutorError::InvalidArgument("failed weight writer"))?;
+        writer.check_ready(self)?;
+        let end = chunk.checked_end(writer.buffer.descriptor.layout, written, offset_bytes)?;
+        let fence = self.weight_fence(&writer.ready)?;
+        match chunk {
+            WeightChunk::F32(values) => writer.buffer.values.extend_from_slice(values),
+            WeightChunk::U8(bytes) => writer.buffer.bytes.extend_from_slice(bytes),
+        }
+        writer.written = Some(end);
+        Ok(fence)
+    }
+
+    fn finish_weight(&self, mut writer: Self::WeightWriter) -> Result<Self::Buffer> {
+        writer.check_ready(self)?;
+        if writer.written != Some(writer.buffer.byte_len()) {
+            return Err(ExecutorError::InvalidLayout("incomplete weight"));
+        }
+        writer.buffer.descriptor.access = BufferAccess::ReadOnly;
+        Ok(writer.buffer)
     }
 }

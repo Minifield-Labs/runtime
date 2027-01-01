@@ -1582,6 +1582,11 @@ impl InferenceOps for CudaBackend {
         self.capabilities
     }
 
+    fn prefers_short_int8_ffn(&self) -> bool {
+        let info = self.device_info();
+        (info.compute_major, info.compute_minor) == (8, 6) && !self.options.int8_prefill
+    }
+
     fn resource_report(&self) -> ResourceReport {
         self.device.reap();
         self.device

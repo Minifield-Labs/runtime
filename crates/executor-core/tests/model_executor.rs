@@ -667,6 +667,8 @@ struct DeferredState {
     dropped_pending_fences: Cell<u32>,
     dropped_pending_readbacks: Cell<u32>,
     lut2_supported: Cell<bool>,
+    prefer_short_ffn: Cell<bool>,
+    activated_pairs: Cell<usize>,
     repack_calls: Cell<usize>,
     repack_limit: Cell<Option<usize>>,
     repack_error: RefCell<Option<ExecutorError>>,
@@ -1223,6 +1225,10 @@ impl InferenceOps for DeferredBackend {
             .packed_swiglu_linear(output, gate, up, codes, scales)
     }
 
+    fn prefers_short_int8_ffn(&self) -> bool {
+        self.state.prefer_short_ffn.get()
+    }
+
     fn packed_swiglu_pair(
         &self,
         output: &mut Self::Buffer,
@@ -1232,6 +1238,8 @@ impl InferenceOps for DeferredBackend {
         codes_b: &Self::Buffer,
         scales_b: &Self::Buffer,
     ) -> Result<()> {
+        let pairs = &self.state.activated_pairs;
+        pairs.set(pairs.get() + 1);
         self.cpu
             .packed_swiglu_pair(output, input, codes_a, scales_a, codes_b, scales_b)
     }
@@ -2253,7 +2261,11 @@ fn masked_known_continuation_matches_full_prefill_and_resamples_empty_tails() {
     );
 }
 
-fn lut2_policy_fixture(layers: &[&str]) -> (Vec<u8>, Vec<u8>) {
+fn packed_policy_fixture(
+    layers: &[&str],
+    format: WeightFormat,
+    overrides: &HashMap<String, WeightFormat>,
+) -> (Vec<u8>, Vec<u8>) {
     let mut config: Value = serde_json::from_slice(CONFIG).expect("config");
     config["hidden_size"] = serde_json::json!(128);
     config["intermediate_size"] = serde_json::json!(128);
@@ -2263,12 +2275,20 @@ fn lut2_policy_fixture(layers: &[&str]) -> (Vec<u8>, Vec<u8>) {
     config["num_hidden_layers"] = json!(layers.len());
     config["layer_types"] = json!(layers);
     let config = serde_json::to_vec(&config).expect("config bytes");
-    let plan = ModelWeightPlan::from_config_with_format(
+    let plan = ModelWeightPlan::from_config_with_quantization(
         parse_sequence_config(&config).expect("config"),
-        WeightFormat::TernaryV1,
+        format,
+        overrides,
     )
     .expect("plan");
     let mut header = serde_json::Map::new();
+    if format == WeightFormat::MixedV1 {
+        let schemes: HashMap<_, _> = overrides.keys().map(|key| (key, "int8-v1")).collect();
+        header.insert(
+            "__metadata__".into(),
+            json!({"format":"minifield.mixed.v1","tensor_quantization":serde_json::to_string(&schemes).expect("schemes")}),
+        );
+    }
     let mut payload = Vec::new();
     for requirement in &plan.generic_plan().requirements {
         if requirement.tied_to_role.is_some() {
@@ -2277,6 +2297,15 @@ fn lut2_policy_fixture(layers: &[&str]) -> (Vec<u8>, Vec<u8>) {
         let count = usize::try_from(requirement.source_shape.element_count().expect("count"))
             .expect("count usize");
         let (dtype, bytes) = match requirement.storage_dtype {
+            StorageDType::U8 if format != WeightFormat::TernaryV1 => (
+                "U8",
+                (0..count)
+                    .map(|i| {
+                        let code = i8::try_from((i * 7 + i / 128) % 23).expect("small code") - 11;
+                        code.to_ne_bytes()[0]
+                    })
+                    .collect(),
+            ),
             StorageDType::U8 => ("U8", vec![0x55; count]),
             StorageDType::F16 => (
                 "F16",
@@ -2322,21 +2351,32 @@ fn lut2_policy_fixture(layers: &[&str]) -> (Vec<u8>, Vec<u8>) {
 fn load_lut2_policy_weights(
     state: Rc<DeferredState>,
 ) -> (DeferredBackend, ModelTypedWeights<CpuBuffer>) {
-    load_lut2_layers(state, &["conv"])
+    load_packed_layers(state, &["conv"], WeightFormat::TernaryV1)
 }
 
-fn load_lut2_layers(
+fn load_packed_layers(
     state: Rc<DeferredState>,
     layers: &[&str],
+    format: WeightFormat,
 ) -> (DeferredBackend, ModelTypedWeights<CpuBuffer>) {
-    let (config, bytes) = lut2_policy_fixture(layers);
-    let request = ModelLoadRequest::new_with_format(
+    let mut overrides = HashMap::new();
+    if format == WeightFormat::MixedV1 {
+        for role in ["w1", "w3"] {
+            overrides.insert(
+                format!("model.layers.0.feed_forward.{role}.weight"),
+                WeightFormat::Int8V1,
+            );
+        }
+    }
+    let (config, bytes) = packed_policy_fixture(layers, format, &overrides);
+    let request = ModelLoadRequest::new_with_quantization(
         config.clone(),
         digest(&config),
         u64::try_from(bytes.len()).expect("length"),
         digest(&bytes),
         loader_limits(bytes.len()),
-        WeightFormat::TernaryV1,
+        format,
+        &overrides,
     )
     .expect("request");
     let mut backend = DeferredBackend::new(state);
@@ -2348,6 +2388,68 @@ fn load_lut2_layers(
             LoaderPoll::Ready(Ok(weights)) => return (backend, weights),
             LoaderPoll::Ready(Err(error)) => panic!("load failed: {error:?}"),
         }
+    }
+}
+
+#[test]
+fn short_int8_ffn_preserves_hidden_rows_and_optional_capabilities() {
+    let load = |format, prefer, missing| {
+        let state = Rc::new(DeferredState::default());
+        state.prefer_short_ffn.set(prefer);
+        state.missing_operation.set(missing);
+        let (backend, weights) = load_packed_layers(Rc::clone(&state), &["conv"], format);
+        let limits = SequenceExecutionLimits {
+            max_logical_tokens: 95,
+        };
+        let exec = SequenceExecutor::new(backend, weights, limits).expect("short context");
+        (state, exec)
+    };
+    let run = |exec: &SequenceExecutor<DeferredBackend>, rows, output| {
+        ready(
+            &mut exec
+                .forward_tokens(None, vec![1; rows], output)
+                .expect("pass"),
+        )
+    };
+    let (state, exec) = load(WeightFormat::Int8V1, true, None);
+    let (ordinary, reference) = load(WeightFormat::Int8V1, false, None);
+    for rows in [31, 32, 33, 63, 64, 65] {
+        let expected = run(&reference, rows, SequenceOutput::Hidden);
+        let actual = run(&exec, rows, SequenceOutput::Hidden);
+        assert_eq!(actual.hidden, expected.hidden);
+        assert_eq!(
+            state.activated_pairs.replace(0),
+            usize::from(matches!(rows, 32 | 64))
+        );
+        assert_eq!(ordinary.activated_pairs.get(), 0);
+    }
+    let scored = run(&exec, 32, SequenceOutput::Scores);
+    let serial = run(&reference, 32, SequenceOutput::Scores);
+    assert_eq!(scored.scores, serial.scores);
+    let base = scored.prefix.expect("prefix");
+    let task = exec.verify_tokens(
+        &base,
+        &[2; 16],
+        minifield_executor_core::VerifyReadout::Scores,
+    );
+    let verified = ready(&mut task.expect("verification"));
+    let mut tail = reference
+        .forward_tokens(serial.prefix.as_ref(), vec![2; 16], SequenceOutput::Scores)
+        .expect("ordinary tail");
+    assert_eq!(
+        verified.scores(15).expect("last row"),
+        ready(&mut tail).scores
+    );
+    assert_eq!(state.activated_pairs.get(), 0);
+    for (format, missing) in [
+        (WeightFormat::Int8V1, Some(OperationKind::PackedSwigluPair)),
+        (WeightFormat::MixedV1, None),
+        (WeightFormat::TernaryV1, None),
+    ] {
+        let (state, exec) = load(format, true, missing);
+        let output = run(&exec, 32, SequenceOutput::Hidden);
+        assert_eq!(output.hidden.len(), 32 * 128);
+        assert_eq!(state.activated_pairs.get(), 0);
     }
 }
 
@@ -2450,7 +2552,11 @@ fn lut2_capability_and_lease_failures_are_rejected_before_repacking() {
         let state = Rc::new(DeferredState::default());
         state.lut2_supported.set(true);
         // Both QK normalization and a long packed FFN pass are reachable on this graph.
-        let (backend, weights) = load_lut2_layers(Rc::clone(&state), &["conv", "full_attention"]);
+        let (backend, weights) = load_packed_layers(
+            Rc::clone(&state),
+            &["conv", "full_attention"],
+            WeightFormat::TernaryV1,
+        );
         state.missing_operation.set(Some(operation));
         assert!(matches!(
             SequenceExecutor::new(

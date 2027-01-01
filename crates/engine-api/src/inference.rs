@@ -766,6 +766,13 @@ pub trait InferenceOps {
         scales_b: &Self::Buffer,
     ) -> Result<()>;
 
+    /// Prefer producing `SwiGLU` in the paired projection on ordinary 32- and
+    /// 64-row causal FFNs with three signed group-128 matrices. Both packed
+    /// operations must still be advertised. Verification has a separate policy.
+    fn prefers_short_int8_ffn(&self) -> bool {
+        false
+    }
+
     /// Whether this backend consumes ternary code streams repacked into the
     /// two-weight LUT2 layout. When true, loaders may call
     /// `repack_ternary_lut2` once per packed stream at load and route the

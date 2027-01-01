@@ -122,6 +122,8 @@ impl<B: InferenceOps> SequenceExecutor<B> {
             super::kv::validate(&*device, weights.config(), limits.max_logical_tokens)?;
         }
         let routed = validate_kernels(&*device, &weights, Some(limits.max_logical_tokens), packed)?;
+        let composed = weights.config().is_composed();
+        let short_int8_ffn = !composed && short_int8_ffn(&*device, &weights);
         device.poll_retired_fences()?;
         let retirement = device.fence_retirement();
         let lut2 = repack_lut2(&mut *device, &weights, &*retirement, options)?;
@@ -139,8 +141,9 @@ impl<B: InferenceOps> SequenceExecutor<B> {
                 limits,
                 model: Rc::new(super::SharedModel {
                     kv,
-                    composed: weights.config().is_composed(),
+                    composed,
                     routed,
+                    short_int8_ffn,
                     trims: RefCell::default(),
                     retired_kv: RefCell::new(Vec::new()),
                     work: Cell::new(crate::InferenceWork::default()),
@@ -525,6 +528,28 @@ pub(in crate::sequence) fn validate_backbone<B: InferenceOps>(
     causal_capacity: Option<u64>,
 ) -> Result<()> {
     validate_kernels(backend, weights, causal_capacity, false).map(|_| ())
+}
+
+// Below the general tiled crossover the fused pair is optional. Never make
+// short contexts require a new operation just because the backend prefers it.
+fn short_int8_ffn<B: InferenceOps>(backend: &B, weights: &ModelTypedWeights<B::Buffer>) -> bool {
+    if !backend.prefers_short_int8_ffn()
+        || weights.branches != Branches::Standard
+        || weights.stage_start() != 0
+        || !weights.is_terminal()
+        || weights.classes().is_some()
+    {
+        return false;
+    }
+    let ops = backend.capabilities().operations;
+    ops.contains(Op::PackedSwigluPair)
+        && ops.contains(Op::PackedLinear)
+        && (0..weights.config().layers.len()).all(|index| {
+            use LayerWeightRole::{FfnW1, FfnW2, FfnW3};
+            [FfnW1, FfnW3, FfnW2]
+                .into_iter()
+                .all(|role| weights.role_quant(layer_role(index, role)) == WeightFormat::Int8V1)
+        })
 }
 
 fn validate_kernels<B: InferenceOps>(

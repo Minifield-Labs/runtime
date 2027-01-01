@@ -42,6 +42,40 @@ fn enabled(options: CudaOptions) -> CudaBackend {
 
 #[test]
 #[ignore = "requires native CUDA"]
+fn short_int8_ffn_preserves_every_down_projection_bit() {
+    let mut gpu = enabled(CudaOptions::default());
+    let info = gpu.device_info();
+    assert_eq!(
+        gpu.prefers_short_int8_ffn(),
+        (info.compute_major, info.compute_minor) == (8, 6)
+    );
+    for rows in [32, 64] {
+        let mut pair = Projection::new(rows, 384, 256).bind(&mut gpu, [1, 1]);
+        let mut down = Projection::new(rows, 256, 384).bind(&mut gpu, [1, 1]);
+        let (codes, scales) = (&down.codes[0], &down.scales[0]);
+        pair.run(&gpu, Op::Pair);
+        gpu.packed_swiglu_linear(&mut down.a, &pair.a, &pair.b, codes, scales)
+            .expect("activate in down tiles");
+        pair.run(&gpu, Op::OutputGate);
+        gpu.packed_linear(&mut down.b, &pair.a, codes, scales)
+            .expect("consume activated pair");
+        let reference = read(&gpu, &down.a);
+        let actual = read(&gpu, &down.b);
+        assert_eq!(reference.len(), rows * 256);
+        assert!(reference.iter().any(|&x| x != 0.0));
+        assert!(reference.iter().all(|x| x.is_finite()));
+        assert!(
+            reference
+                .iter()
+                .map(|x| x.to_bits())
+                .eq(actual.iter().map(|x| x.to_bits()))
+        );
+    }
+    assert!(!enabled(PREFILL).prefers_short_int8_ffn());
+}
+
+#[test]
+#[ignore = "requires native CUDA"]
 fn independent_rows() {
     for options in [CudaOptions::default(), DECODE] {
         let mut gpu = enabled(options);

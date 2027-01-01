@@ -337,6 +337,8 @@ cargo +1.89.0 test --locked -p minifield-backend-cuda --test parity greedy:: -- 
 
 `CudaOptions::int8_decode` selects DP4A for one to four rows on `sm_86` or newer. `int8_prefill` selects signed MMA for at least 16 rows on `sm_80` or newer. Both quantize activations for eligible group-128 INT8 projections and can change near ties. Inspect actual dispatches, not just the requested mode. These switches and `decode_graph` default off, independently of the server's KV precision.
 
+For the ordinary `sm_86` FFN, compare both placements of SwiGLU at 32 and 64 rows with activation quantization off. Require bit-identical down-projection outputs, including multiple scale groups, plus exact scores and generated IDs on matched appends. Check neighboring lengths, the pruned final row, missing optional operations and mixed formats. The paired and down kernel names are the same on both paths, so launch counts alone can't establish a speedup.
+
 `graph` and `combined` use F32 copy-on-write attention pages. Require eager fallback with no captures or replays and `model.timed=false`. Don't report fallback timing as graph throughput. Use the `greedy::` hardware tests to check replay on stable storage, recapture at the dense split-K boundary, eager fallback for static packed allocations and F32 page changes, and behavior across snapshot restores.
 
 For packed replay, use a Linux RTX A4000 with CUDA virtual memory support. Compare the same synthetic short convolution, full attention and sliding attention model with `Int8G64` KV in both arms. Only `decode_graph` changes.

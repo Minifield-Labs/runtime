@@ -101,6 +101,7 @@ struct SharedModel<B: InferenceOps> {
     kv: crate::KvOptions,
     composed: bool,
     routed: bool,
+    short_int8_ffn: bool,
     retired_kv: RefCell<Vec<Rc<kv::Pin<B>>>>,
     trims: kv::Trims<B>,
     work: Cell<super::InferenceWork>,

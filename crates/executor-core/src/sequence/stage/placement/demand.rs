@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use minifield_engine_api::{DeltaSpec, ExecutorError, Result, RouterSpec};
+use minifield_engine_api::{BackendCapabilities, DeltaSpec, ExecutorError, Result, RouterSpec};
 
 use super::{StageExtras, add, product};
 use crate::{
@@ -169,6 +169,51 @@ impl<'a> Inventory<'a> {
         stage.cost.transfer = product(add(product(read, 2)?, span)?, 4)?;
         Ok(stage)
     }
+}
+
+// A single-lane prefill already owns its weights and committed history.
+// Bound one private quantum with the same recorder buckets as a placed stage.
+// No head, selected rows, activation quantization or auxiliary networks run here.
+pub(in crate::sequence) fn merged_prefill_bytes(
+    config: &SequenceModelConfig,
+    context: u64,
+    rows: u64,
+    caps: BackendCapabilities,
+) -> Result<Option<u64>> {
+    let inventory = Inventory {
+        config,
+        groups: Vec::new(),
+        context,
+        rows,
+    };
+    let mut stage = inventory.stage(false, true)?;
+    let mut sealing = 0;
+    for block in config.blocks() {
+        stage.include_block(block)?;
+        if block.mixer.is_full() && context >= SLAB_ROWS {
+            // Unlike a paired append, this step can seal a slab begun in an
+            // earlier private quantum. Its old pages stay live until the fence.
+            let width = u64::from(config.key_value_heads) * u64::from(config.head_dim);
+            sealing = add(sealing, product(SLAB_ROWS * 8, width)?)?;
+        }
+    }
+    let cost = stage.working_set()?;
+    if cost.largest > caps.max_allocation_bytes
+        || cost.elements > caps.max_elements
+        || cost.rank > caps.max_rank
+    {
+        return Ok(None);
+    }
+    [
+        cost.scratch,
+        cost.transfer,
+        cost.history,
+        cost.kv_step,
+        sealing,
+    ]
+    .into_iter()
+    .try_fold(0, add)
+    .map(Some)
 }
 
 // Each recording slice fences before the next. Use a sliding window so
@@ -373,8 +418,12 @@ impl Stage<'_> {
             }
         }
         self.cost.include_weights(group)?;
+        self.include_block(self.inventory.config.block(index)?)?;
+        self.working_set()
+    }
+
+    fn include_block(&mut self, block: crate::sequence::BlockSpec) -> Result<()> {
         let config = self.inventory.config;
-        let block = config.block(index)?;
         let grows = self.device && self.slices.push(block.mixer);
         match block.mixer {
             Mixer::GatedDelta(spec) => self.delta(spec)?,
@@ -398,6 +447,10 @@ impl Stage<'_> {
         if let FeedForward::RoutedShared(spec) = block.ffn {
             self.routed(spec)?;
         }
+        Ok(())
+    }
+
+    fn working_set(&self) -> Result<Demand> {
         Ok(Demand {
             scratch: add(self.cost.scratch, self.gather)?,
             ..self.cost

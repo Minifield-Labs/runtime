@@ -18,6 +18,8 @@ use super::{
     ResolvedWeight, SequenceModelConfig, WeightFormat,
 };
 
+pub(crate) const PREFILL_QUANTUM: usize = 32;
+
 /// Which packed FFN ops consume LUT2-repacked ternary code streams when the
 /// backend produced them at load. The raw streams always stay resident, so
 /// every mode is semantically identical; this only picks the kernel path.

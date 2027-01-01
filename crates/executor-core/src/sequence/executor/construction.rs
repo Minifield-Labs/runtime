@@ -34,6 +34,55 @@ impl<B: InferenceOps> SequenceExecutor<B> {
         matches!(self.context.weights.branches, Branches::Cross { .. })
     }
 
+    pub(crate) fn merged_prefill_bytes(&self, end: u64) -> Result<Option<u64>> {
+        let ctx = &self.context;
+        if !ctx.short_int8_ffn || ctx.kv.precision != crate::KvPrecision::F32 {
+            return Ok(None);
+        }
+        // Changing the row count of a dense projection can change the
+        // reduction selected by a library GEMM. Qualify every mixer too.
+        let config = self.config();
+        for (index, kind) in config.layers.iter().enumerate() {
+            use LayerWeightRole as Role;
+            let signed =
+                |role| ctx.weights.role_quant(layer_role(index, role)) == WeightFormat::Int8V1;
+            let qualified = if kind.is_conv() {
+                signed(Role::ConvInProjection) && signed(Role::ConvOutProjection)
+            } else {
+                signed(Role::QueryProjection)
+                    && signed(Role::KeyProjection)
+                    && signed(Role::ValueProjection)
+                    && signed(Role::OutputProjection)
+                    && (!config.attention_gate || signed(Role::AttentionGate))
+            };
+            if !qualified {
+                return Ok(None);
+            }
+        }
+        // Round the last private page up, without charging unrelated unused
+        // context. Overflow in the larger optional shape keeps the old schedule.
+        let context = end
+            .saturating_add(super::pages::PAGE_ROWS - 1)
+            .min(ctx.limits.max_logical_tokens);
+        match crate::sequence::stage::placement::merged_prefill_bytes(
+            config,
+            context,
+            (2 * super::PREFILL_QUANTUM) as u64,
+            ctx.borrow_backend()?.capabilities(),
+        ) {
+            Err(ExecutorError::Overflow(_) | ExecutorError::ResourceLimit(_)) => Ok(None),
+            result => result,
+        }
+    }
+
+    pub(crate) fn can_merge_prefill(&self, bytes: u64) -> Result<bool> {
+        Ok(self
+            .context
+            .borrow_backend()?
+            .merged_prefill_budget()?
+            .is_some_and(|available| bytes <= available))
+    }
+
     pub fn new(
         backend: B,
         weights: ModelTypedWeights<B::Buffer>,

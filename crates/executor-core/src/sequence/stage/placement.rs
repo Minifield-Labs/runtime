@@ -9,6 +9,7 @@ use minifield_engine_api::{
 use crate::{ModelWeightPlan, WeightPlan, sequence::executor::PAGE_ROWS};
 
 mod demand;
+pub(in crate::sequence) use demand::merged_prefill_bytes;
 use demand::{Demand, Inventory};
 
 #[cfg(test)]

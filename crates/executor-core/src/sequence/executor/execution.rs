@@ -1162,7 +1162,14 @@ impl<'a, B: InferenceOps> Recorder<'a, B> {
             [Role::FfnW1, Role::FfnW3, Role::FfnW2]
         }
         .map(|role| layer_role(index, role));
-        if rows >= PACKED_PREFILL_ROWS
+        // Use the actual FFN extent: scores-only passes can prune the last
+        // layer to one row. The tiled helper doesn't implement verification.
+        let short = matches!(rows, 32 | 64)
+            && !leading
+            && self.verification.is_none()
+            && matches!(self.mode, Mode::Causal { .. })
+            && self.context.is_some_and(|ctx| ctx.short_int8_ffn);
+        if (rows >= PACKED_PREFILL_ROWS || short)
             && let Some(out) = self.packed_prefill(operand, [gate, up, down], extent, hidden)?
         {
             return Ok(out);

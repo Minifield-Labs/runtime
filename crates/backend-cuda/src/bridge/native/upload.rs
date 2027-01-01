@@ -1,4 +1,7 @@
 //! A borrowed source must be fully consumed before returning, even on error.
+//! CUDA 12.8's `cuMemcpyBatchAsync` with `DURING_API_CALL` still read large
+//! pageable sources after return on driver 575.64.03 under stream backlog.
+//! Use the ordered synchronous copy for every borrow, regardless of size.
 
 #[cfg(test)]
 use super::PinnedHost;
@@ -11,32 +14,8 @@ use std::{
 
 const COPY_FAILED: ExecutorError = ExecutorError::BackendFailure("CUDA HtoD copy failed");
 const CU_STREAM_PER_THREAD: CuStream = ptr::without_provenance_mut(2);
-const CU_MEMCPY_SRC_ACCESS_ORDER_DURING_API_CALL: c_int = 2;
-
-#[repr(C)]
-struct CopyAttributes {
-    source_order: c_int,
-    source_location: [c_int; 2],
-    destination_location: [c_int; 2],
-    flags: u32,
-}
-
-// The original CUDA 12.8 ABI has a failure-index output. The separate _v2
-// symbol does not, so it must not be loaded with this signature.
-type CopyBatch = unsafe extern "C" fn(
-    *mut CuDevicePtr,
-    *mut CuDevicePtr,
-    *mut usize,
-    usize,
-    *mut CopyAttributes,
-    *mut usize,
-    usize,
-    *mut usize,
-    CuStream,
-) -> c_int;
 
 pub(super) struct Functions {
-    batch: Option<CopyBatch>,
     copy_ptds: unsafe extern "C" fn(CuDevicePtr, *const c_void, usize) -> c_int,
     wait_event: unsafe extern "C" fn(CuStream, CuEvent, u32) -> c_int,
 }
@@ -46,7 +25,6 @@ impl Functions {
         // SAFETY: signatures match the named CUDA driver entry points.
         unsafe {
             Ok(Self {
-                batch: lib.sym(c"cuMemcpyBatchAsync").ok(),
                 copy_ptds: lib.sym(c"cuMemcpyHtoD_v2_ptds")?,
                 wait_event: lib.sym(c"cuStreamWaitEvent")?,
             })
@@ -67,41 +45,6 @@ impl Device {
         let stream = self.ctx.stream;
         #[cfg(test)]
         let fault = self.upload_fault.take();
-        #[cfg(test)]
-        let force_fallback = self.force_upload_fallback.get() || fault.is_some();
-        #[cfg(not(test))]
-        let force_fallback = false;
-        if let Some(copy) = fns.uploads.batch.filter(|_| !force_fallback) {
-            let mut destination = dst.ptr;
-            let mut source = bytes.as_ptr() as CuDevicePtr;
-            let mut size = bytes.len();
-            let mut attributes = CopyAttributes {
-                source_order: CU_MEMCPY_SRC_ACCESS_ORDER_DURING_API_CALL,
-                source_location: [0; 2],
-                destination_location: [0; 2],
-                flags: 0,
-            };
-            let mut index = 0;
-            let mut failed = 0;
-            // SAFETY: one copy from an independently borrowed host slice to
-            // a live device buffer. CUDA consumes the source within the call
-            // and enqueues the destination write on the explicit stream.
-            let status = unsafe {
-                copy(
-                    &raw mut destination,
-                    &raw mut source,
-                    &raw mut size,
-                    1,
-                    &raw mut attributes,
-                    &raw mut index,
-                    1,
-                    &raw mut failed,
-                    stream,
-                )
-            };
-            return self.finish_host_upload(dst, stream, status, false);
-        }
-
         let event = if let Some(event) = self.upload_event.get() {
             event.raw
         } else {
@@ -172,11 +115,6 @@ impl Device {
             dst.upload_unconfirmed.set(true);
         }
         Err(COPY_FAILED)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn force_upload_fallback(&self) {
-        self.force_upload_fallback.set(true);
     }
 
     #[cfg(test)]

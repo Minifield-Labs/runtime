@@ -558,8 +558,6 @@ mod native {
         functions: Vec<CuFunction>,
         upload_event: OnceCell<Event>,
         #[cfg(test)]
-        force_upload_fallback: Cell<bool>,
-        #[cfg(test)]
         upload_fault: Cell<Option<bool>>,
     }
 
@@ -751,8 +749,6 @@ mod native {
                     ctx: Rc::new(handle),
                     functions,
                     upload_event: OnceCell::new(),
-                    #[cfg(test)]
-                    force_upload_fallback: Cell::new(false),
                     #[cfg(test)]
                     upload_fault: Cell::new(None),
                 },

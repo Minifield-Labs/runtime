@@ -37,6 +37,10 @@ Hosted CI covers portable checks and WASM compilation. Hardware release evidence
 
 For signed INT8 vocabulary heads, also run `cargo +1.89.0 test --locked -p minifield-executor-core --test bitplane_head -- --ignored --test-threads=1` on both a supported native Metal device and a Linux CUDA device. Require tied and independent loads, masked selection, exact split scores against serial decoding, partial verified commits and CUDA graph fallback. Use the [head benchmark](architecture.md#opt-in-signed-int8-vocabulary-heads) for matched timings.
 
+## Borrowed CUDA upload checks
+
+On Linux with CUDA, run `MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-backend-cuda --lib borrowed_ -- --ignored --test-threads=1`. Overwrite pageable and page-locked sources immediately after return. With earlier writes queued, the device must see the original values, including at 1 and 4 MiB. Check that unconfirmed writes stay charged and can't be reused.
+
 ## Ranged weight checks
 
 Run the [ranged upload](architecture.md#ranged-safetensors-uploads) cases with nonzero test counts:

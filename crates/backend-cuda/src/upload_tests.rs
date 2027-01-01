@@ -26,9 +26,12 @@ fn read(backend: &CudaBackend, buffer: &CudaBuffer) -> Result<Vec<f32>> {
     }
 }
 
-fn pinned_uploads(gpu: &mut CudaBackend) -> Result<()> {
+#[test]
+#[ignore = "requires real native CUDA device"]
+fn borrowed_pinned_uploads_preserve_lifetime_and_order() -> Result<()> {
     const WIDTH: usize = 8192;
     const CODE_BYTES: usize = 512;
+    let gpu = &mut CudaBackend::new(1, LIMITS)?;
     let shape = Shape::new(&[2, WIDTH as u64])?;
     let mut output = gpu.allocate_f32_uninit(shape, AllocationClass::Scratch)?;
     let mut pin = gpu.device.raw.alloc_pinned(4 * WIDTH)?;
@@ -87,11 +90,31 @@ fn pinned_uploads(gpu: &mut CudaBackend) -> Result<()> {
 
 #[test]
 #[ignore = "requires real native CUDA device"]
-fn borrowed_pinned_uploads_preserve_lifetime_and_order() -> Result<()> {
-    let mut gpu = CudaBackend::new(1, LIMITS)?;
-    pinned_uploads(&mut gpu)?;
-    gpu.device.raw.force_upload_fallback();
-    pinned_uploads(&mut gpu)
+fn borrowed_pageable_upload_consumes_source_before_return_under_backlog() -> Result<()> {
+    let limits = ResourceLimits {
+        max_allocation_bytes: 4 << 20,
+        max_total_bytes: 32 << 20,
+        ..LIMITS
+    };
+    let mut gpu = CudaBackend::new(1, limits)?;
+    for bytes in [1_usize << 20, 4 << 20] {
+        let shape = Shape::new(&[(bytes / 4) as u64])?;
+        let buffer = gpu.allocate_f32_uninit(shape, AllocationClass::Scratch)?;
+        let raw = buffer.allocation.raw()?;
+        let mut source = vec![0x39; bytes];
+        // Queue writes on the consumer stream before the upload. Nothing may
+        // synchronize between the copy returning and the caller reusing its bytes.
+        for _ in 0..64 {
+            gpu.device.raw.zero_fill(raw, bytes)?;
+        }
+        gpu.device.raw.upload(raw, &source)?;
+        source.fill(0xcd);
+        std::hint::black_box(&source);
+        let values = read(&gpu, &buffer)?;
+        assert_eq!(values.len(), bytes / 4);
+        assert!(values.iter().all(|v| v.to_bits() == 0x3939_3939));
+    }
+    Ok(())
 }
 
 #[test]

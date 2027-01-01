@@ -14,7 +14,10 @@ use crate::{
         pipeline::{AudioGenerationPipeline, Frame},
         synthesis::SynthesisTask,
     },
-    sequence::stage::{continuation::StagePermit, placement::Admission},
+    sequence::{
+        executor::PREFILL_QUANTUM as QUANTUM,
+        stage::{continuation::StagePermit, placement::Admission},
+    },
 };
 use minifield_engine_api::{
     CompletionPoll, EncoderOps, ExecutorError, InferenceCompletion, Result,
@@ -28,7 +31,6 @@ use batch::Joined;
 use conditioned::Selection;
 use root::{Input, RootForward};
 
-const QUANTUM: usize = 32;
 const CAPACITY: ExecutorError = ExecutorError::ResourceLimit("session context capacity exceeded");
 const CONDITIONING: ExecutorError =
     ExecutorError::InvalidArgument("output needs compatible conditioning");
@@ -162,6 +164,7 @@ struct Prefill<B: EncoderOps> {
     retained_frames: Option<Arc<Vec<Vec<f32>>>>,
     stable: usize,
     save_edge: bool,
+    merged_bytes: Option<u64>,
     task: Option<RootForward<B>>,
 }
 
@@ -175,6 +178,7 @@ impl<B: EncoderOps> Prefill<B> {
             retained_frames: None,
             stable: 0,
             save_edge: false,
+            merged_bytes: None,
             task: None,
         }
     }
@@ -301,8 +305,19 @@ impl<B: EncoderOps> Prefill<B> {
                 }
             }
             Source::Tokens(ids) => {
+                // Only join two hidden-only passes. Recheck live headroom at
+                // each issue, before consuming input or staging any history.
+                let count = if ids.len() > 2 * QUANTUM
+                    && let Some(bytes) = self.merged_bytes
+                    && let Some(root) = graph.root()
+                    && root.can_merge_prefill(bytes)?
+                {
+                    2 * QUANTUM
+                } else {
+                    bound
+                };
                 let output = select(ids.len());
-                self.task = Some(start(Input::Tokens(take(ids, bound)), output)?);
+                self.task = Some(start(Input::Tokens(take(ids, count)), output)?);
             }
             Source::Marked(selection) => {
                 let output = select(selection.remaining());
@@ -1030,11 +1045,19 @@ impl<B: EncoderOps> Session<B> {
                 )))
             }
         } else {
-            Job::Root(Box::new(Prefill::new(
+            let mut prefill = Prefill::new(
                 Source::Tokens(ids.into_iter()),
                 self.state.prefix.clone(),
                 end,
-            )))
+            );
+            if end - position > (2 * QUANTUM) as u64
+                && self.domain.is_none()
+                && self.state.block_prefix.is_none()
+                && let Some(root) = root
+            {
+                prefill.merged_bytes = root.merged_prefill_bytes(end)?;
+            }
+            Job::Root(Box::new(prefill))
         })
     }
 

@@ -27,6 +27,7 @@ mod fork;
 mod kv;
 mod mel_block;
 mod placed;
+mod prefill;
 mod shared_prefix;
 
 #[test]

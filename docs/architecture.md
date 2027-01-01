@@ -442,6 +442,10 @@ Under `a.gen.code.`, `embd.weight` and `out_embd.weight` split into contiguous b
 
 The server returns to the scheduler after every load, prefill or generation quantum. Once the lane has polled retired fences, it uses the pending operation count in its regular resource report to decide whether to delay the next poll. A zero count permits an immediate retry. Publication and memory release still require the original completion checks.
 
+An isolated token prefill normally takes up to 32 rows at a time. With more than 64 tokens left, CUDA `sm_86` can combine two nonterminal quanta on a single-stage sequence with F32 KV, signed group-128 mixer and FFN projections and ordinary, unquantized activations. Each poll then records at most 2 layers instead of 4. The last 64 or fewer tokens keep their original boundaries. No extra tokens are generated or published.
+
+The larger step must fit the per-allocation limits, live backend budget and free device memory, including temporary KV pages, slab consolidation and readback. Low headroom keeps the smaller step. Shared, marked, paired, source-conditioned, embedding and audio prefills keep their original scheduling.
+
 Media stages on the same backend can hand off immutable device buffers without
 a host readback. A handoff publishes all its results together only after the
 submission fence succeeds and the backend instance and generation still match.

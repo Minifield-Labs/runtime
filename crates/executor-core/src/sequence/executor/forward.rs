@@ -461,6 +461,15 @@ impl<B: InferenceOps> ForwardTask<B> {
         let Some(request) = self.request.as_mut() else {
             return Err(ExecutorError::CompletionConsumed);
         };
+        // Only the session's unpublished token append carries prefill_start.
+        // Keep the same row-layer bound per poll when joining two quanta.
+        let layers = if task.scratch.prefill_start.is_some()
+            && self.rows == (2 * super::PREFILL_QUANTUM) as u64
+        {
+            LAYERS_PER_STEP / 2
+        } else {
+            LAYERS_PER_STEP
+        };
         let memory = request.mixing.take_memory();
         let mut recorder = match &request.mixing {
             Mixing::Causal { positions, .. } => Recorder::causal(
@@ -490,12 +499,8 @@ impl<B: InferenceOps> ForwardTask<B> {
         }
         let all_rows = self.requested.is_some_and(SequenceOutput::hidden);
         let scores = self.requested.is_some_and(SequenceOutput::scores);
-        let output = recorder.advance(
-            &mut self.cursor,
-            request.source.input(),
-            all_rows,
-            LAYERS_PER_STEP,
-        )?;
+        let output =
+            recorder.advance(&mut self.cursor, request.source.input(), all_rows, layers)?;
         if !matches!(request.source, Source::Tokens(_)) {
             request.source = Source::Embeddings(Vec::new());
         }

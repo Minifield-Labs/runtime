@@ -334,6 +334,14 @@ pub trait InferenceOps {
         Ok(None)
     }
 
+    /// Live byte allowance for joining two nonterminal 32-row token prefills.
+    /// Opt in only if a 64-row causal pass preserves the two separate passes'
+    /// arithmetic with signed group-128 projections and F32 cache storage.
+    /// This is a scheduling hint, not a reservation or an allocation override.
+    fn merged_prefill_budget(&self) -> Result<Option<u64>> {
+        Ok(None)
+    }
+
     /// On a physical headroom shortage, drop only idle device scratch.
     /// Never reclaim pending work or live allocations. A `true` result means
     /// the caller should query driver free space again, not assume any gain.

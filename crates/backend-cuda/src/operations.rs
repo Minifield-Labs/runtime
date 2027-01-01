@@ -1599,6 +1599,16 @@ impl InferenceOps for CudaBackend {
         self.memory_info().map(|(free, _)| Some(free))
     }
 
+    fn merged_prefill_budget(&self) -> Result<Option<u64>> {
+        if !self.prefers_short_int8_ffn() {
+            return Ok(None);
+        }
+        let used = self.admission_report()?.total_owned_bytes()?;
+        let available = self.device.limits.max_total_bytes.saturating_sub(used);
+        let (free, _) = self.memory_info()?;
+        Ok(Some(available.min(free)))
+    }
+
     fn release_idle_device_scratch(&self) -> Result<bool> {
         self.device.reject_trace()?;
         self.device.raw.require_allocation_context()?;

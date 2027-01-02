@@ -114,9 +114,11 @@ The window limits each source read, not the total asset, header or destination s
 
 ### Paired causal execution
 
-`PlacedLoadTask` admits one SafeTensors inventory on two independent backend
-instances. The entry stage looks up tokens and the continuation computes
-vocabulary scores. Each contiguous layer range keeps its own cache.
+`PlacedLoadTask::new` accepts a ranged SafeTensors source.
+`PlacedLoadTask::new_gguf` accepts an owned `BundleSource::Gguf` or
+`BundleSource::GgufPair`. Both place one checked inventory on two independent
+backend instances. The entry stage looks up tokens and the continuation
+computes vocabulary scores. Each contiguous layer range keeps its own cache.
 For a tied head, supply only the embedding table. Each source window goes
 to both devices, including both codes and scales for a packed table.
 The parameter count includes the table once. Each device pays for its
@@ -127,6 +129,23 @@ headroom separately. Both stages use ranged
 writers: admission, byte reports and actual residency count four bytes
 per element for dense weights, including F16 and BF16 sources. Both uploads
 and the whole-asset digest must succeed before a resident model becomes visible.
+
+For GGUF, placement follows each tensor's role, not the file containing it.
+Use the same [companion settings](#split-media-metadata), repack choice and
+source hashes as a single-device load. The loader retains the original source
+vectors through the upload. Budget their capacities, including any supplement,
+plus the index and staging space. A window bounds the source slice and each
+promoted output independently. It must fit a whole scalar, a decoded Q8_0
+block (128 bytes) or a repack group (136 input bytes), as applicable.
+For a tied table, allow one transfer copy per device. Repacking produces
+codes and scales once per window and submits them in order. Neither stage
+can publish its copy while the other still has an outstanding transfer.
+
+The native paired loader opens every named GGUF member and checks the
+combined file sizes before reserving payload memory. Each poll reads up to
+4 MiB into the final source buffers. It checks each open descriptor and
+its path after reading and again before returning the model. Replacing
+a file mid-load invalidates the whole pair, even at the same length.
 
 The entry device runs the optional feature encoder and projector, for
 ordinary mel segments or streamed blocks. The continuation device runs the

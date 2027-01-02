@@ -22,6 +22,7 @@ use crate::{
 
 mod bindings;
 mod metadata;
+pub(crate) mod paired;
 #[cfg(test)]
 mod tests;
 
@@ -388,11 +389,25 @@ fn block_values(block: &[u8; BLOCK_BYTES]) -> Result<impl Iterator<Item = f32>> 
 
 fn decode(tensor: Tensor, bytes: &[u8]) -> Result<Vec<f32>> {
     let raw = tensor.bytes(bytes)?;
-    let mut values = reserved(
-        usize::try_from(tensor.shape.element_count()?)
-            .map_err(|_| ExecutorError::Overflow("GGUF decoded element count"))?,
-    )?;
-    match tensor.encoding {
+    let elements = usize::try_from(tensor.shape.element_count()?)
+        .map_err(|_| ExecutorError::Overflow("GGUF decoded element count"))?;
+    decode_range(tensor.encoding, raw, elements)
+}
+
+fn decode_range(encoding: Encoding, raw: &[u8], elements: usize) -> Result<Vec<f32>> {
+    let (block, width) = match encoding {
+        Encoding::F32 => (1, 4),
+        Encoding::F16 | Encoding::BF16 => (1, 2),
+        Encoding::Q8 => (BLOCK, BLOCK_BYTES),
+    };
+    if elements == 0
+        || !elements.is_multiple_of(block)
+        || (elements / block).checked_mul(width) != Some(raw.len())
+    {
+        return Err(ExecutorError::InvalidShape("invalid GGUF decode range"));
+    }
+    let mut values = reserved(elements)?;
+    match encoding {
         Encoding::F32 => {
             for word in raw.as_chunks::<4>().0 {
                 let value = f32::from_le_bytes(*word);
@@ -521,6 +536,24 @@ impl SourceBytes {
     }
 }
 
+// Cover gaps, metadata tensors and trailing padding in file order,
+// independent of plan order. Frame both files, but not legacy singles.
+fn hash_step(bytes: &SourceBytes, digest: &mut Sha256, hashed: &mut [usize; 2]) -> bool {
+    let (primary, companion) = bytes.parts();
+    for (part, offset) in std::iter::once(primary).chain(companion).zip(hashed) {
+        if *offset < part.len() {
+            if *offset == 0 && companion.is_some() {
+                digest.update((part.len() as u64).to_le_bytes());
+            }
+            let end = offset.saturating_add(1 << 20).min(part.len());
+            digest.update(&part[*offset..end]);
+            *offset = end;
+            return false;
+        }
+    }
+    true
+}
+
 enum Head {
     Requested(HeadRequest),
     Admitted(Pair),
@@ -576,22 +609,8 @@ impl Source {
             }
             other => self.head = other,
         }
-        let (primary, companion) = self.bytes.parts();
-        // Cover gaps, metadata tensors and trailing padding in file order,
-        // independent of plan order. Frame both files, but not legacy singles.
-        for (bytes, hashed) in std::iter::once(primary)
-            .chain(companion)
-            .zip(&mut self.hashed)
-        {
-            if *hashed < bytes.len() {
-                if *hashed == 0 && companion.is_some() {
-                    self.digest.update((bytes.len() as u64).to_le_bytes());
-                }
-                let end = hashed.saturating_add(1 << 20).min(bytes.len());
-                self.digest.update(&bytes[*hashed..end]);
-                *hashed = end;
-                return Ok(false);
-            }
+        if !hash_step(&self.bytes, &mut self.digest, &mut self.hashed) {
+            return Ok(false);
         }
         let (target, values) = if let Some(scales) = self.pending_scales.take() {
             scales
@@ -601,6 +620,7 @@ impl Source {
             scales,
         }) = self.uploads.next()
         {
+            let (primary, companion) = self.bytes.parts();
             let bytes = match tensor.origin {
                 Origin::Primary => primary,
                 Origin::Companion => {
@@ -705,6 +725,7 @@ impl<B: InferenceOps> GgufLoadTask<B> {
         };
         Self::start(
             gguf.asset_len,
+            [gguf.data_base, 0],
             gguf,
             SourceBytes::Shared(bytes),
             plan,
@@ -726,6 +747,41 @@ impl<B: InferenceOps> GgufLoadTask<B> {
         backend: &B,
         plan: impl FnOnce(&mut Gguf) -> Result<(P, WeightPlan)>,
     ) -> Result<(Self, P)> {
+        let mut input = OwnedIndex::new(bytes, companion, config, limits)?;
+        let (publication, plan) = plan(&mut input.index)?;
+        let task = Self::start(
+            input.retained,
+            input.hashed,
+            input.index,
+            input.bytes,
+            plan,
+            options,
+            input.digest,
+            input.config_hash,
+            &|dtype, shape| backend.supports_dense_weight(dtype.as_dtype(), shape),
+        )?;
+        Ok((task, publication))
+    }
+}
+
+/// The validated inventory and its original allocations stay together through planning.
+pub(crate) struct OwnedIndex {
+    pub(crate) index: Gguf,
+    bytes: SourceBytes,
+    retained: u64,
+    config_hash: [u8; 32],
+    digest: Sha256,
+    hashed: [usize; 2],
+    budget: u64,
+}
+
+impl OwnedIndex {
+    pub(crate) fn new(
+        bytes: Vec<u8>,
+        companion: Option<Vec<u8>>,
+        config: Option<&Vec<u8>>,
+        limits: LoaderLimits,
+    ) -> Result<Self> {
         limits.validate()?;
         // Only initialized bytes belong to the asset and its digest. Moving a
         // truncated Vec into the reader still retains the entire allocation.
@@ -764,7 +820,7 @@ impl<B: InferenceOps> GgufLoadTask<B> {
             None
         };
         let primary_header = &bytes[..index.data_base];
-        let (publication, plan) = plan(&mut index)?;
+        let mut hashed = [0; 2];
         let mut digest = Sha256::new();
         let config_hash = if let Some(header) = companion_header {
             let mut headers = Sha256::new();
@@ -779,25 +835,26 @@ impl<B: InferenceOps> GgufLoadTask<B> {
             headers.finalize().into()
         } else {
             digest.update(primary_header);
+            hashed[0] = primary_header.len();
             digest.clone().finalize().into()
         };
-        let sources = SourceBytes::Owned { bytes, companion };
-        let task = Self::start(
-            retained,
+        Ok(Self {
             index,
-            sources,
-            plan,
-            options,
-            digest,
+            bytes: SourceBytes::Owned { bytes, companion },
+            retained,
             config_hash,
-            &|dtype, shape| backend.supports_dense_weight(dtype.as_dtype(), shape),
-        )?;
-        Ok((task, publication))
+            digest,
+            hashed,
+            budget,
+        })
     }
+}
 
+impl<B: InferenceOps> GgufLoadTask<B> {
     #[allow(clippy::too_many_arguments)]
     fn start(
         retained: u64,
+        hashed: [usize; 2],
         gguf: Gguf,
         bytes: SourceBytes,
         plan: WeightPlan,
@@ -806,11 +863,6 @@ impl<B: InferenceOps> GgufLoadTask<B> {
         config_hash: [u8; 32],
         supports_native: &dyn Fn(StorageDType, Shape) -> bool,
     ) -> Result<Self> {
-        let hashed = if bytes.parts().1.is_some() {
-            0
-        } else {
-            gguf.data_base
-        };
         let mut publication = Publication::new();
         let staging_budget = gguf.limits.max_retained_host_bytes.saturating_sub(retained);
         let uploads = gguf.prepare(plan, options, retained, &mut publication, supports_native)?;
@@ -823,7 +875,7 @@ impl<B: InferenceOps> GgufLoadTask<B> {
                 head: None,
                 staging_budget,
                 digest,
-                hashed: [hashed, 0],
+                hashed,
             }),
             config_hash,
             asset_hash: [0; 32],

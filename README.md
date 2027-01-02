@@ -50,7 +50,7 @@ printf '%s\n' '[1,3]' | minifield-infer --model-dir "$BUNDLE" \
   --input tokens --output logits
 ```
 
-Use a SafeTensors directory with a tied or independent vocabulary head. A tied model stores the token table once in the file and keeps a copy on each device. Set `ASSET` for the source file and `PER_DEVICE` for each device's weights, state and working storage, in bytes. Add `--continuation-max-runtime-bytes N` to give the second device a different limit. Only in paired mode can a runtime limit be smaller than the asset limit. Neither device can borrow the other's budget.
+Use a SafeTensors directory or replace `--model-dir "$BUNDLE"` with `--gguf "$PRIMARY"` and any companion options above. Both sources support tied and independent vocabulary heads. A tied model stores the token table once in the file and keeps a copy on each device. Set `ASSET` for the source bytes and `PER_DEVICE` for each device's weights, state and working storage, in bytes. Add `--continuation-max-runtime-bytes N` to give the second device a different limit. Only in paired mode can a runtime limit be smaller than the asset limit. Neither device can borrow the other's budget.
 
 The [paired CLI](crates/infer-cli/README.md#two-cuda-devices) also accepts mel features, features followed by token IDs and supplied code frames when the bundle declares those inputs. The first device encodes features. The second predicts codes or decodes samples. A paired waveform decoder needs its own `codec.sequence`. Check the [server's paired endpoints](docs/serve-protocol.md#paired-placement-v2) separately.
 
@@ -148,7 +148,9 @@ minifield-serve --clear-kernel-cache "$CACHE"
 
 ## Supported execution
 
-[Architecture and bundle schema](docs/architecture.md) describes validated layer geometry, tied and independent heads, optional media components and bounded cooperative sessions. SafeTensors and GGUF v3 accept finite F32, BF16 and F16 dense weights. CUDA keeps eligible BF16 and F16 projection and embedding matrices at two bytes per element and widens them inside F32 operations. Other backends promote them at load. Norms, biases, convolution parameters and packed scales stay F32. Ternary, NF4 and signed INT8 matrices use group-128 scales, including mixed per-role formats. GGUF v3 also supports Q8_0, with an optional in-memory INT8 repack for eligible matrices. Neither container implies support for arbitrary operations or layouts.
+[Architecture and bundle schema](docs/architecture.md) describes validated layer geometry, tied and independent heads, optional media components and bounded cooperative sessions. SafeTensors and GGUF v3 accept finite F32, BF16 and F16 dense weights. Single-device CUDA keeps eligible BF16 and F16 projection and embedding matrices at two bytes per element and widens them inside F32 operations. Paired placement and other backends promote them at load. Norms, biases, convolution parameters and packed scales stay F32. Ternary, NF4 and signed INT8 matrices use group-128 scales, including mixed per-role formats. GGUF v3 also supports Q8_0, with an optional in-memory INT8 repack for eligible matrices. Neither container implies support for arbitrary operations or layouts.
+
+Rust callers can place a GGUF file or a primary and companion together with `PlacedLoadTask::new_gguf`. The loader keeps the original files in host memory and uploads [bounded windows](docs/architecture.md#paired-causal-execution) to the devices that need each tensor.
 
 For [composed causal blocks](docs/architecture.md#composed-causal-blocks), use JSON and SafeTensors. A sequence can interleave gated delta updates with attention and combine selected experts with a shared feed-forward branch. These blocks use eager execution, not grouped decode or graph replay.
 

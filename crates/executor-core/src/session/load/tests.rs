@@ -9,25 +9,35 @@ use crate::{
 };
 use minifield_backend_cpu::CpuBackend;
 use minifield_engine_api::{
-    CompletionPoll, EncoderSegments, ExecutorError, InferenceCompletion, InferenceOps,
+    CompletionPoll, EncoderOps, EncoderSegments, ExecutorError, InferenceCompletion, InferenceOps,
     ResourceLimits, Result,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{cell::RefCell, rc::Rc};
 
-type Model = ResidentModel<CpuBackend>;
+mod placed_gguf;
 
-fn step(session: &mut Session<CpuBackend>) -> Result<SessionStep> {
-    for _ in 0..2000 {
-        if let CompletionPoll::Ready(result) = session.poll() {
+fn until_ready<T>(mut poll: impl FnMut() -> CompletionPoll<T>) -> Result<T> {
+    let start = std::time::Instant::now();
+    loop {
+        if let CompletionPoll::Ready(result) = poll() {
             return result;
         }
+        assert!(start.elapsed() < std::time::Duration::from_secs(60));
+        std::thread::yield_now();
     }
-    panic!("session never completed")
 }
 
-fn run(model: &Model, input: InputChunk, output: OutputKind) -> Result<OutputChunk> {
+fn step<B: EncoderOps>(session: &mut Session<B>) -> Result<SessionStep> {
+    until_ready(|| session.poll())
+}
+
+fn run<B: EncoderOps>(
+    model: &ResidentModel<B>,
+    input: InputChunk,
+    output: OutputKind,
+) -> Result<OutputChunk> {
     let mut session = model.open(SessionLimits {
         max_tokens: model.capabilities().max_tokens,
     })?;
@@ -52,7 +62,7 @@ fn run(model: &Model, input: InputChunk, output: OutputKind) -> Result<OutputChu
     Ok(chunk)
 }
 
-fn scores(model: &Model, input: InputChunk) -> Result<Vec<f32>> {
+fn scores<B: EncoderOps>(model: &ResidentModel<B>, input: InputChunk) -> Result<Vec<f32>> {
     let OutputChunk::Logits(values) = run(model, input, OutputKind::Logits)? else {
         panic!("expected raw logits")
     };
@@ -478,7 +488,8 @@ fn gguf_name(name: &str) -> String {
     let mut name = name
         .replace("model.embed_tokens", "token_embd")
         .replace("model.embedding_norm", "output_norm")
-        .replace("model.layers.0.", "blk.0.");
+        .replace("lm_head.weight", "output.weight")
+        .replace("model.layers.", "blk.");
     for (source, target) in [
         ("operator_norm", "attn_norm"),
         ("self_attn.q_layernorm", "attn_q_norm"),
@@ -616,13 +627,18 @@ fn gguf_file_with_bf16(
         header.extend(dtype.to_le_bytes());
         header.extend(bytes);
     }
+    let directory = header.len();
+    let mut last = directory;
     let mut data = Vec::new();
     for (name, (shape, values)) in tensors {
+        last = header.len();
         data.resize(data.len().next_multiple_of(32), 0);
         let packed = shape.last() == Some(&128)
             && matches!(
                 name.as_str(),
                 "model.embed_tokens.weight"
+                    | "lm_head.weight"
+                    | "model.layers.1.self_attn.v_proj.weight"
                     | "a.gen.code.embd.weight"
                     | "a.gen.code.out_embd.weight"
             );
@@ -636,6 +652,8 @@ fn gguf_file_with_bf16(
         }
         let dtype = if packed {
             8_u32
+        } else if name == "model.layers.1.self_attn.q_proj.weight" {
+            1
         } else if bf16 == Some(name.as_str()) {
             30
         } else {
@@ -644,8 +662,14 @@ fn gguf_file_with_bf16(
         header.extend(dtype.to_le_bytes());
         header.extend((data.len() as u64).to_le_bytes());
         if packed {
-            for block in values.chunks_exact(32) {
-                data.extend(0x2000_u16.to_le_bytes());
+            for (index, block) in values.chunks_exact(32).enumerate() {
+                // Vary the four source scales inside a repacked projection group.
+                let scale = if name.ends_with(".v_proj.weight") {
+                    [0x1000, 0x1400, 0x1800, 0x1c00][index % 4]
+                } else {
+                    0x2000_u16
+                };
+                data.extend(scale.to_le_bytes());
                 data.extend(block.iter().map(|x| {
                     if *x < 0.0 {
                         129
@@ -655,6 +679,20 @@ fn gguf_file_with_bf16(
                         0
                     }
                 }));
+            }
+        } else if dtype == 1 {
+            // The fixture grid is normal in binary16 except for zero.
+            for value in values {
+                let bits = value.to_bits();
+                let word = if value == 0.0 {
+                    bits >> 16
+                } else {
+                    ((bits >> 16) & 0x8000) | (((bits & 0x7fff_ffff) >> 13) - (112 << 10))
+                };
+                let Ok(word) = u16::try_from(word) else {
+                    unreachable!()
+                };
+                data.extend(word.to_le_bytes());
             }
         } else if dtype == 30 {
             data.extend(values.into_iter().flat_map(|value| {
@@ -666,6 +704,8 @@ fn gguf_file_with_bf16(
             data.extend(values.into_iter().flat_map(f32::to_le_bytes));
         }
     }
+    // The directory, payload and canonical role order need not agree.
+    header[directory..].rotate_left(last - directory);
     header.resize(header.len().next_multiple_of(32), 0);
     let data_base = header.len();
     header.extend(data);
@@ -719,7 +759,7 @@ fn mixed_gguf_pointer_projects_promoted_weight() -> Result<()> {
 }
 
 fn pair(fixture: Fixture, flat: bool, repack_int8: bool) -> (BundleSource, usize, usize) {
-    let (root, mut media): (Tensors, Tensors) = fixture
+    let (root, media): (Tensors, Tensors) = fixture
         .tensors
         .into_iter()
         .partition(|(name, _)| name.starts_with("model.") || name.starts_with("a.gen.wav."));
@@ -727,6 +767,17 @@ fn pair(fixture: Fixture, flat: bool, repack_int8: bool) -> (BundleSource, usize
         unreachable!()
     };
     let (bytes, base) = gguf_file(root, metadata(width, false, Some("primary")));
+    let (companion, companion_base, config) = companion_file(media, flat);
+    let source = BundleSource::GgufPair {
+        bytes,
+        companion,
+        config,
+        repack_int8,
+    };
+    (source, base, companion_base)
+}
+
+fn companion_file(mut media: Tensors, flat: bool) -> (Vec<u8>, usize, Option<Vec<u8>>) {
     let codec = media.contains_key("codec.input_proj.weight");
     let predictor = media.contains_key("predictor.head_norm.weight");
     if predictor {
@@ -741,14 +792,25 @@ fn pair(fixture: Fixture, flat: bool, repack_int8: bool) -> (BundleSource, usize
                 && !name.ends_with("spectrum")
                 && !name.ends_with("sample_rate"))
     });
-    let (companion, companion_base) = gguf_file(media, fields);
-    let source = BundleSource::GgufPair {
-        bytes,
-        companion,
-        config: codec.then(|| br#"{"codec":{"sample_rate":8000}}"#.to_vec()),
-        repack_int8,
-    };
-    (source, base, companion_base)
+    if media.contains_key("codec.sequence.model.embedding_norm.weight") {
+        fields.extend(
+            metadata(4, false, None)
+                .into_iter()
+                .map(|(name, kind, mut value)| {
+                    if name == "ordinary.vocab_size" {
+                        value.fill(0);
+                    }
+                    (
+                        name.replace("ordinary.", "ordinary.codec.sequence."),
+                        kind,
+                        value,
+                    )
+                }),
+        );
+    }
+    let (companion, base) = gguf_file(media, fields);
+    let config = codec.then(|| br#"{"codec":{"sample_rate":8000}}"#.to_vec());
+    (companion, base, config)
 }
 
 fn framed_hash(parts: &[&[u8]]) -> [u8; 32] {
@@ -913,7 +975,7 @@ fn gguf_rejects_spare_capacity_in_each_owned_input_before_upload() {
     assert_eq!(lane.borrow().resource_report().resident_weight_bytes, 0);
 }
 
-fn after_feedback(model: &Model) -> Result<Vec<f32>> {
+fn after_feedback<B: EncoderOps>(model: &ResidentModel<B>) -> Result<Vec<f32>> {
     let mut session = model.open(SessionLimits { max_tokens: 4 })?;
     session.prefill(InputChunk::Tokens(vec![1, 2]))?;
     assert_eq!(step(&mut session)?, SessionStep::Prefilled);

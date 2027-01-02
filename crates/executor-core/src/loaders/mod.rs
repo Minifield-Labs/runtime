@@ -13,6 +13,7 @@ pub mod gguf;
 mod paired;
 mod publication;
 pub mod safetensors;
+mod transfer;
 
 pub use publication::{LoadedTensor, TypedWeights};
 pub use safetensors::{

@@ -4,6 +4,8 @@
 mod bundle;
 #[path = "../../serve/tests/support/conditioned.rs"]
 mod conditioned;
+#[path = "prediction/gguf.rs"]
+mod gguf;
 #[path = "prediction/ordered.rs"]
 mod ordered;
 
@@ -232,7 +234,7 @@ fn placement_requires_explicit_distinct_devices_context_and_independent_limits()
         "--model-dir bundle --backend cuda:0 --continuation-device cuda:00",
         "--model-dir bundle --backend cuda:0 --continuation-device cpu",
         "--model-dir bundle --backend cuda:0 --continuation-max-runtime-bytes 4096",
-        "--gguf bundle --backend cuda:0 --continuation-device cuda:1",
+        "--gguf bundle --backend cuda:1 --continuation-device cuda:1",
     ] {
         assert!(parse(&format!("{invalid} --max-context-tokens 3")).is_err());
     }
@@ -245,6 +247,81 @@ fn placement_requires_explicit_distinct_devices_context_and_independent_limits()
     ] {
         assert!(parse(&format!("{pair} --max-context-tokens 3 {invalid}")).is_err());
     }
+}
+
+#[test]
+fn placement_accepts_explicit_gguf_members_and_retains_numeric_limits() {
+    use minifield_infer::{Backend, ModelSource};
+
+    let parse = |flags: &str| {
+        let args = format!(
+            "--gguf root --backend cuda:3 --continuation-device cuda:1 --max-context-tokens 8 \
+             --input tokens --output logits --max-asset-bytes 4096 --max-runtime-bytes 2048 \
+             --continuation-max-runtime-bytes 3072 {flags}"
+        );
+        parse_args(args.split_whitespace().map(OsString::from))
+    };
+    let root = parse("").expect("single GGUF");
+    assert_eq!(root.source, ModelSource::Gguf("root".into()));
+    assert_eq!(root.backend, Backend::CudaPair([3, 1]));
+    assert_eq!(root.max_output_tokens, 0);
+    assert_eq!(root.max_asset_bytes, 4096);
+    assert_eq!(root.max_runtime_bytes, 2048);
+    assert_eq!(root.continuation_max_runtime_bytes, Some(3072));
+    assert!(!root.repack_int8);
+    assert_eq!(parse("--repack-int8 false").expect("dense"), root);
+    for (flags, config) in [
+        ("--companion media", None),
+        (
+            "--companion media --companion-config settings",
+            Some("settings"),
+        ),
+    ] {
+        let split = parse(&format!("{flags} --repack-int8 true")).expect("split GGUF");
+        assert_eq!(
+            split,
+            CliOptions {
+                source: ModelSource::GgufPair {
+                    primary: "root".into(),
+                    companion: "media".into(),
+                    config: config.map(PathBuf::from),
+                },
+                repack_int8: true,
+                ..root.clone()
+            }
+        );
+    }
+    for invalid in [
+        "--companion-config settings",
+        "--companion media --max-output-tokens 1",
+        "--bos false",
+        "--repack-int8 1",
+    ] {
+        assert!(parse(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn placement_gguf_reference_exercises_tied_scores_and_private_decoder() {
+    let fixture = Bundle::new();
+    gguf::save(&fixture.dir).expect("paired fixture");
+    let options = fixture.pair_options("--input tokens --output logits", true, 1 << 20);
+    let dense = scores(&run(&options, TOKENS).1);
+    let packed = CliOptions {
+        repack_int8: true,
+        ..options
+    };
+    let (_, output, record) = run(&packed, TOKENS);
+    // The inventory includes the packed scale type, not only the codes.
+    assert_eq!(
+        record["model"]["weight_formats"],
+        json!(["fp16", "fp32", "int8"])
+    );
+    assert_ne!(scores(&output), dense);
+    let codes = fixture.pair_options("--input codes --output pcm", true, 1 << 20);
+    let pcm = run(&codes, gguf::CODES).1;
+    assert_eq!(pcm.len(), 16);
+    assert!(pcm.iter().any(|&byte| byte != 0));
 }
 
 #[test]

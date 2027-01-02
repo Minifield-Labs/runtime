@@ -1,5 +1,8 @@
 #![cfg(unix)]
 
+#[path = "placement/gguf.rs"]
+mod gguf;
+
 use minifield_backend_cpu::CpuBackend;
 use minifield_engine_api::{
     CompletionPoll, ExecutorError, InferenceCompletion, InferenceOps, ResourceLimits,
@@ -19,13 +22,21 @@ const CONFIG: &[u8] = br#"{
 fn asset(tied: bool) -> Vec<u8> {
     let mut header = json!({});
     let mut size = 0;
-    let mut add = |role: &str, shape: &[usize]| {
+    roles(tied, |role, shape| {
         let start = size;
         size += 4 * shape.iter().product::<usize>();
         header[format!("{role}.weight")] = json!({
             "dtype":"F32", "shape":shape, "data_offsets":[start,size]
         });
-    };
+    });
+    let header = header.to_string();
+    let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+    bytes.extend(header.as_bytes());
+    bytes.resize(bytes.len() + size, 0);
+    bytes
+}
+
+fn roles(tied: bool, mut add: impl FnMut(&str, &[usize])) {
     add("model.embed_tokens", &[2, 2]);
     if !tied {
         add("lm_head", &[2, 2]);
@@ -45,11 +56,6 @@ fn asset(tied: bool) -> Vec<u8> {
             );
         }
     }
-    let header = header.to_string();
-    let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
-    bytes.extend(header.as_bytes());
-    bytes.resize(bytes.len() + size, 0);
-    bytes
 }
 
 struct Bundle {
@@ -63,27 +69,32 @@ const LIMITS: ResourceLimits = ResourceLimits {
     max_pending_operations: 4096,
 };
 
+const POLICY: PlacementPolicy = PlacementPolicy {
+    budgets: [StageBudget::new(LIMITS); 2],
+    max_context_tokens: 8,
+    max_step_rows: 2,
+    cut: None,
+};
+
 impl Bundle {
-    fn new(case: &str, bytes: &[u8]) -> std::io::Result<Self> {
+    fn empty(case: &str) -> std::io::Result<Self> {
         let dir = std::env::temp_dir().join(format!("pair-{case}-{}", std::process::id()));
         fs::create_dir(&dir)?;
-        let bundle = Self {
+        Ok(Self {
             dir,
             lanes: [1, 2].map(|id| Rc::new(RefCell::new(CpuBackend::new(id, LIMITS)))),
-        };
+        })
+    }
+
+    fn new(case: &str, bytes: &[u8]) -> std::io::Result<Self> {
+        let bundle = Self::empty(case)?;
         fs::write(bundle.dir.join("config.json"), CONFIG)?;
         fs::write(bundle.dir.join("model.safetensors"), bytes)?;
         Ok(bundle)
     }
 
     fn load(&self, cap: u64) -> Result<PairAssets<CpuBackend>, OpenError> {
-        let policy = PlacementPolicy {
-            budgets: [StageBudget::new(LIMITS); 2],
-            max_context_tokens: 8,
-            max_step_rows: 2,
-            cut: None,
-        };
-        PairAssets::new(self.lanes.clone(), &self.dir, policy, Some(cap))
+        PairAssets::new(self.lanes.clone(), &self.dir, POLICY, Some(cap))
     }
 
     fn resident(&self) -> [u64; 2] {

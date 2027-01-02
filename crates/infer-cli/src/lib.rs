@@ -431,9 +431,9 @@ impl CliOptions {
                     "paired logits require omitted or zero --max-output-tokens".into(),
                 ));
             }
-            if first == second || !matches!(self.source, ModelSource::Directory(_)) {
+            if first == second {
                 return Err(CliError::Usage(
-                    "paired placement requires distinct CUDA ordinals and --model-dir".into(),
+                    "paired placement requires distinct CUDA ordinals".into(),
                 ));
             }
             if self.input == InputKind::Text
@@ -534,7 +534,8 @@ Embeddings are time-major JSON rows; chunks are ordered objects in one array, e.
 Each chunk supplies tokens, embeddings, mel_block or conditioned_tokens. Only chunks to PCM/WAV require --seed N,\n\
 a positive explicit --max-output-tokens N (acoustic draws) and selected token rows. Omit --bos for this mode.\n\
 Byte defaults: stdin 4 MiB, assets 512 MiB, runtime 2 GiB. Single-device runtime must cover the asset limit.\n\
-Pair: distinct --backend cuda:N and --continuation-device cuda:M, --model-dir and explicit --max-context-tokens.\n\
+Pair: distinct --backend cuda:N and --continuation-device cuda:M with explicit --max-context-tokens.\n\
+Use --model-dir or --gguf (with optional companion and config). Paired execution uses eager F32 KV.\n\
 Runtime limit per device; --continuation-max-runtime-bytes overrides the second device only.\n\
 Pair accepts numeric inputs to tokens or current logits, and tokens, mel, mel-tokens, codes or chunks to PCM/WAV.\n\
 Omit --bos for a pair; paired logits accept omitted or zero steps.\n\

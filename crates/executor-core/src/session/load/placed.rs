@@ -7,14 +7,17 @@ use minifield_engine_api::{
 };
 
 use super::{
-    BundleInventory, BundleOptions, BundlePlan, CompletionPoll, EncoderOps, ExecutorError,
-    InferenceCompletion, Rc, RefCell, ResidentModel, Result, TypedWeights, safetensors,
-    synthesis::Preparing,
+    BundleInventory, BundleOptions, BundlePlan, BundleSource, CompletionPoll, EncoderOps,
+    ExecutorError, GgufOptions, InferenceCompletion, LoaderLimits, MemoryAssetProvider, Rc,
+    RefCell, ResidentModel, Result, TypedWeights, WeightPlan, safetensors, synthesis::Preparing,
 };
 use crate::{
     ModelWeightPlan, SequenceExecutionLimits, SequenceLut2Mode, SequenceModelConfig,
     codec::MaskedCodePredictor,
-    loaders::safetensors::ranged::PairedReader,
+    loaders::{
+        gguf::{OwnedIndex, paired::PairedGguf},
+        safetensors::ranged::PairedReader,
+    },
     sequence::stage::{
         StageWeights,
         continuation::{PairedSequence, StagePermit},
@@ -61,9 +64,94 @@ fn distinct(first: &BackendLease, second: &BackendLease) -> Result<()> {
 }
 
 struct Request {
-    config: Vec<u8>,
     policy: PlacementPolicy,
     window: u64,
+}
+
+struct SafeInput<B: RangedWeightOps, P: AssetProvider> {
+    reader: PairedReader<B, P>,
+    config: Vec<u8>,
+    header: Option<safetensors::StoredRepresentation>,
+}
+
+struct GgufInput<B: RangedWeightOps> {
+    reader: PairedGguf<B>,
+    bundle: Option<BundlePlan>,
+}
+
+enum Reader<B: RangedWeightOps, P: AssetProvider> {
+    Safe(Box<SafeInput<B, P>>),
+    Gguf(Box<GgufInput<B>>),
+}
+
+impl<B: RangedWeightOps, P: AssetProvider> Reader<B, P> {
+    fn bind(&mut self, backends: [&B; 2]) -> Result<()> {
+        match self {
+            Self::Safe(input) => input.reader.bind(backends),
+            Self::Gguf(input) => input.reader.bind(backends),
+        }
+    }
+
+    fn poll_source(&mut self) -> Result<bool> {
+        match self {
+            Self::Safe(input) => {
+                input.header = input.reader.poll_header()?;
+                Ok(input.header.is_some())
+            }
+            Self::Gguf(input) => input.reader.poll_hash(),
+        }
+    }
+
+    fn prepare(
+        &mut self,
+        backends: &Lanes<B>,
+        request: &Request,
+        limits: LoaderLimits,
+    ) -> Result<Candidate> {
+        let place =
+            |bundle, merged: &WeightPlan| Candidate::prepare(backends, request, bundle, merged);
+        match self {
+            Self::Safe(input) => {
+                let stored = input
+                    .header
+                    .take()
+                    .ok_or(ExecutorError::CompletionConsumed)?;
+                let parsed = stored.header.parsed;
+                let (bundle, merged) = BundlePlan::placed_safetensors(
+                    &input.config,
+                    &parsed,
+                    stored.format,
+                    stored.quantization,
+                    &stored.dense_dtypes,
+                    limits,
+                )?;
+                input.config = Vec::new();
+                let (candidate, routes) = place(bundle, &merged)?;
+                input.reader.prepare(parsed, &merged, routes.each_ref())?;
+                Ok(candidate)
+            }
+            Self::Gguf(input) => {
+                let bundle = input
+                    .bundle
+                    .take()
+                    .ok_or(ExecutorError::CompletionConsumed)?;
+                let (bundle, merged) = bundle.placed_inventory()?;
+                let (candidate, routes) = place(bundle, &merged)?;
+                input.reader.prepare(merged, routes.each_ref())?;
+                Ok(candidate)
+            }
+        }
+    }
+
+    fn poll_weights(
+        &mut self,
+        backends: &mut [&mut B; 2],
+    ) -> Result<Option<[TypedWeights<B::Buffer>; 2]>> {
+        match self {
+            Self::Safe(input) => input.reader.poll_weights(backends),
+            Self::Gguf(input) => input.reader.poll_weights(backends),
+        }
+    }
 }
 
 struct Candidate {
@@ -75,23 +163,13 @@ struct Candidate {
 }
 
 impl Candidate {
-    fn prepare<B: RangedWeightOps, P: AssetProvider>(
-        reader: &mut PairedReader<B, P>,
+    fn prepare<B: RangedWeightOps>(
         backends: &Lanes<B>,
         request: &Request,
-        stored: safetensors::StoredRepresentation,
-        limits: crate::LoaderLimits,
-    ) -> Result<Self> {
-        let parsed = stored.header.parsed;
-        let (bundle, merged) = BundlePlan::placed_safetensors(
-            &request.config,
-            &parsed,
-            stored.format,
-            stored.quantization,
-            &stored.dense_dtypes,
-            limits,
-        )?;
-        let inventory = BundleInventory::collect(&bundle, &merged)?;
+        bundle: BundlePlan,
+        merged: &WeightPlan,
+    ) -> Result<(Self, [WeightPlan; 2])> {
+        let inventory = BundleInventory::collect(&bundle, merged)?;
         let (root, ends) = bundle.split_placed()?;
         let max_tokens = request
             .policy
@@ -109,14 +187,14 @@ impl Candidate {
             plan.validate_stage_kernels(&*backend, placement.max_context_tokens)?;
         }
         let routes = ends.routes(&plans)?;
-        reader.prepare(parsed, &merged, routes.each_ref())?;
-        Ok(Self {
+        let candidate = Self {
             inventory,
             config: root.config().clone(),
             plans,
             placement,
             ends,
-        })
+        };
+        Ok((candidate, routes))
     }
 
     fn bind<B: EncoderOps>(
@@ -151,10 +229,10 @@ impl Candidate {
 
 struct Loading<B: RangedWeightOps, P: AssetProvider> {
     // Retire incomplete uploads before releasing the candidate's lane permit.
-    reader: PairedReader<B, P>,
+    reader: Reader<B, P>,
     predictor_scale: Option<B::Buffer>,
     request: Request,
-    header: Option<safetensors::StoredRepresentation>,
+    source_ready: bool,
     candidate: Option<(Candidate, StagePermit)>,
     waiting_for_stage: bool,
 }
@@ -163,26 +241,25 @@ impl<B: EncoderOps + RangedWeightOps, P: AssetProvider> Loading<B, P> {
     fn advance(
         &mut self,
         backends: &Lanes<B>,
-        limits: crate::LoaderLimits,
+        limits: LoaderLimits,
     ) -> Result<Option<[TypedWeights<B::Buffer>; 2]>> {
         let [mut first, mut second] = borrow(backends)?;
         self.reader.bind([&first, &second])?;
         if self.candidate.is_some() {
             return self.reader.poll_weights(&mut [&mut first, &mut second]);
         }
-        let Some(stored) = self.header.take() else {
+        if !self.source_ready {
             drop((first, second));
-            self.header = self.reader.poll_header()?;
+            self.source_ready = self.reader.poll_source()?;
             return Ok(None);
-        };
+        }
         let Some(permit) = StagePermit::acquire(&first.lease(), &second.lease()) else {
-            self.header = Some(stored);
             self.waiting_for_stage = true;
             return Ok(None);
         };
         self.waiting_for_stage = false;
         drop((first, second));
-        let plan = Candidate::prepare(&mut self.reader, backends, &self.request, stored, limits)?;
+        let plan = self.reader.prepare(backends, &self.request, limits)?;
         if let Some(config) = &plan.ends.predictor {
             // Recheck both leases under the upload borrow after preflight.
             // The constant shares the exit publication fence with the file weights.
@@ -194,7 +271,6 @@ impl<B: EncoderOps + RangedWeightOps, P: AssetProvider> Loading<B, P> {
             )?);
         }
         self.candidate = Some((plan, permit));
-        self.request.config = Vec::new();
         Ok(None)
     }
 }
@@ -220,6 +296,40 @@ pub struct PlacedLoadTask<B: EncoderOps + RangedWeightOps, P: AssetProvider> {
     options: BundleOptions,
 }
 
+impl<B: EncoderOps + RangedWeightOps> PlacedLoadTask<B, MemoryAssetProvider> {
+    /// Load one GGUF or an explicit GGUF pair. The window bounds each source
+    /// range and each promoted or repacked upload on either lane.
+    pub fn new_gguf(
+        backends: [Rc<RefCell<B>>; 2],
+        source: BundleSource,
+        options: BundleOptions,
+        policy: PlacementPolicy,
+        window_bytes: u64,
+    ) -> Result<Self> {
+        Self::begin(backends, options, policy, window_bytes, |limits| {
+            let (bytes, companion, config, repack_int8) = match source {
+                BundleSource::Gguf { bytes, repack_int8 } => (bytes, None, None, repack_int8),
+                BundleSource::GgufPair {
+                    bytes,
+                    companion,
+                    config,
+                    repack_int8,
+                } => (bytes, Some(companion), config, repack_int8),
+                BundleSource::Safetensors { .. } => {
+                    return Err(ExecutorError::InvalidArgument("expected GGUF source"));
+                }
+            };
+            let options = GgufOptions { repack_int8 };
+            let mut owned = OwnedIndex::new(bytes, companion, config.as_ref(), limits)?;
+            let bundle = BundlePlan::gguf(&mut owned.index, options, limits, config.as_deref())?;
+            Ok(Reader::Gguf(Box::new(GgufInput {
+                reader: PairedGguf::new(owned, options, window_bytes)?,
+                bundle: Some(bundle),
+            })))
+        })
+    }
+}
+
 impl<B: EncoderOps + RangedWeightOps, P: AssetProvider> PlacedLoadTask<B, P> {
     /// Backends are in execution order. Placement uses F32 caches and canonical
     /// weights; automatic optional repacking admits no duplicate streams.
@@ -237,7 +347,34 @@ impl<B: EncoderOps + RangedWeightOps, P: AssetProvider> PlacedLoadTask<B, P> {
         backends: [Rc<RefCell<B>>; 2],
         source: PlacedSource<P>,
         mut options: BundleOptions,
+        policy: PlacementPolicy,
+    ) -> Result<Self> {
+        // A GGUF directory may also contain non-weight records. Only SafeTensors
+        // has a one-to-one correspondence between records and physical roles.
+        options.loader.max_tensors = options.loader.max_tensors.min(MAX_TENSOR_REQUIREMENTS);
+        Self::begin(backends, options, policy, source.window_bytes, |limits| {
+            let reader = PairedReader::new(
+                source.provider,
+                &source.config,
+                source.asset_bytes,
+                source.expected_asset_sha256,
+                source.window_bytes,
+                limits,
+            )?;
+            Ok(Reader::Safe(Box::new(SafeInput {
+                reader,
+                config: source.config,
+                header: None,
+            })))
+        })
+    }
+
+    fn begin(
+        backends: Lanes<B>,
+        options: BundleOptions,
         mut policy: PlacementPolicy,
+        window: u64,
+        open: impl FnOnce(LoaderLimits) -> Result<Reader<B, P>>,
     ) -> Result<Self> {
         if options.max_tokens == 0 {
             return Err(ExecutorError::InvalidArgument("positive context required"));
@@ -249,15 +386,7 @@ impl<B: EncoderOps + RangedWeightOps, P: AssetProvider> PlacedLoadTask<B, P> {
             return Err(ExecutorError::WrongBackend);
         }
         policy.max_context_tokens = policy.max_context_tokens.min(options.max_tokens);
-        options.loader.max_tensors = options.loader.max_tensors.min(MAX_TENSOR_REQUIREMENTS);
-        let mut reader = PairedReader::new(
-            source.provider,
-            &source.config,
-            source.asset_bytes,
-            source.expected_asset_sha256,
-            source.window_bytes,
-            options.loader,
-        )?;
+        let mut reader = open(options.loader)?;
         {
             let [first, second] = borrow(&backends)?;
             distinct(&first.lease(), &second.lease())?;
@@ -269,12 +398,8 @@ impl<B: EncoderOps + RangedWeightOps, P: AssetProvider> PlacedLoadTask<B, P> {
             phase: Phase::Reading(Box::new(Loading {
                 reader,
                 predictor_scale: None,
-                request: Request {
-                    config: source.config,
-                    policy,
-                    window: source.window_bytes,
-                },
-                header: None,
+                request: Request { policy, window },
+                source_ready: false,
                 candidate: None,
                 waiting_for_stage: false,
             })),
@@ -353,7 +478,12 @@ impl<B: EncoderOps + RangedWeightOps, P: AssetProvider> InferenceCompletion
 
     fn cancel(&mut self) -> Result<()> {
         let result = match &mut self.phase {
-            Phase::Reading(load) => load.reader.cancel(),
+            Phase::Reading(load) => match &mut load.reader {
+                Reader::Safe(input) => input.reader.cancel(),
+                // Owned GGUF has no outstanding provider read. Dropping the
+                // reader below retires both lanes before releasing the permit.
+                Reader::Gguf(_) => Ok(()),
+            },
             Phase::Preparing { task, .. } => task.cancel(),
             Phase::Cancelled | Phase::Finished => return Err(ExecutorError::CompletionConsumed),
         };

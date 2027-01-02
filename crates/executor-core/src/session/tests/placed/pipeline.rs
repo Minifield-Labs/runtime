@@ -160,13 +160,20 @@ fn paired_prefill_rolls_back_both_lanes_and_releases_waiters() {
         retire(&lanes, &model);
         assert_eq!(reports(&lanes), baseline);
 
-        // Entry quantum two overlaps continuation one. Also fail the final
-        // continuation after the entry lane has completed the entire input.
-        let faults: &[usize] = if layer == 0 { &[3] } else { &[0, 6] };
-        for &index in faults {
-            let mut bad = IDS;
+        // CPU routing can fail before a readback exists. Fault the first
+        // concurrent wave, then the next one after seeing both lanes live.
+        // The last continuation also runs after the entry lane has drained.
+        let faults: &[usize] = if layer == 0 { &[3, 6] } else { &[0, 3, 9] };
+        for (wave, &index) in faults.iter().enumerate() {
+            let mut bad = IDS.to_vec();
+            bad.extend_from_slice(&IDS[..3]);
             bad[index] = 3;
-            overlap(&mut owner, &lanes, InputChunk::Tokens(bad.to_vec()));
+            let input = InputChunk::Tokens(bad);
+            if wave == 0 {
+                owner.prefill(input).expect("queue first-wave fault");
+            } else {
+                overlap(&mut owner, &lanes, input);
+            }
             assert!(matches!(
                 finish(&mut owner),
                 Err(ExecutorError::BackendFailure(_))

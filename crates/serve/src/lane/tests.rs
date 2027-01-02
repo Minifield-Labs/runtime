@@ -47,6 +47,7 @@ impl Bundle {
         Action::Load {
             model_id: id.into(),
             source: source(self.0.clone()),
+            route: None,
         }
     }
 }
@@ -337,6 +338,123 @@ fn gguf_reads_share_one_exact_budget_and_preserve_explicit_repacking() -> io::Re
 }
 
 #[test]
+fn cuda_pair_requires_exactly_one_placement_authority() -> io::Result<()> {
+    let bundle = Bundle::new()?;
+    let continuation = Device::Cuda(3);
+    let route = PairRoute {
+        max_tokens: 8,
+        cut: Some(1),
+    };
+    let mut input = source(bundle.0.clone());
+    let reject = |input: &LoadSource, route| {
+        assert!(matches!(
+            assets::pair_source(input, route, continuation),
+            Err(Fault::InvalidRequest)
+        ));
+    };
+    reject(&input, None);
+    for max_tokens in [0, wire::MAX_TOKENS + 1] {
+        reject(
+            &input,
+            Some(PairRoute {
+                max_tokens,
+                ..route
+            }),
+        );
+    }
+    reject(
+        &input,
+        Some(PairRoute {
+            cut: Some(0),
+            ..route
+        }),
+    );
+    input.kv_precision = Some(minifield_engine_api::KvPrecision::Int8G64);
+    reject(&input, Some(route));
+    input.kv_precision = Some(minifield_engine_api::KvPrecision::F32);
+    assert!(matches!(
+        assets::pair_source(&input, Some(route), continuation),
+        Ok((8, None))
+    ));
+    input.placement = Some(wire::Placement {
+        continuation_device: continuation,
+        max_tokens: 5,
+    });
+    reject(&input, Some(route));
+    assert!(matches!(
+        assets::pair_source(&input, None, continuation),
+        Ok((5, None))
+    ));
+    assert!(matches!(
+        assets::pair_source(&input, None, Device::Cuda(1)),
+        Err(Fault::InvalidRequest)
+    ));
+    input.repack_int8 = Some(false);
+    reject(&input, None);
+    input.placement = None;
+    reject(&input, Some(route));
+
+    let mut client = Client::cpu(40, 1 << 20)?;
+    let action = Action::Load {
+        model_id: "routed".into(),
+        source: source(bundle.0.clone()),
+        route: Some(route),
+    };
+    assert!(matches!(client.run(0, action), Err(Fault::InvalidRequest)));
+    assert_eq!(client.stats.resident_bytes, 0);
+    assert!(client.admit(bundle.load("routed")) > 0);
+    Ok(())
+}
+
+#[test]
+fn cuda_pair_route_uses_metadata_and_only_explicit_gguf_members() -> io::Result<()> {
+    let bundle = Bundle::directory()?;
+    let route = Some(PairRoute {
+        max_tokens: wire::MAX_TOKENS,
+        cut: None,
+    });
+    let continuation = Device::Cuda(1);
+    let mut input = source(bundle.0.join("primary"));
+    assert!(matches!(
+        assets::pair_source(&input, route, continuation),
+        Err(Fault::NotFound)
+    ));
+    let companion = bundle.0.join("companion");
+    let config = bundle.0.join("config.json");
+    for path in [&input.path, &companion, &config] {
+        fs::write(path, b"data")?;
+    }
+    assert!(matches!(
+        assets::pair_source(&input, route, continuation),
+        Ok((wire::MAX_TOKENS, Some(files)))
+            if files.primary == input.path && files.companion.is_none()
+                && files.config.is_none() && !files.repack_int8
+    ));
+    input.companion_config = Some(config);
+    assert!(matches!(
+        assets::pair_source(&input, route, continuation),
+        Err(Fault::InvalidRequest)
+    ));
+    input.companion = Some(companion);
+    input.repack_int8 = Some(true);
+    assert!(matches!(
+        assets::pair_source(&input, route, continuation),
+        Ok((_, Some(files))) if files.primary == input.path && files.repack_int8
+            && files.companion == input.companion.as_deref()
+            && files.config == input.companion_config.as_deref()
+    ));
+    input.placement = Some(wire::Placement {
+        continuation_device: continuation,
+        max_tokens: 8,
+    });
+    assert!(matches!(
+        assets::pair_source(&input, None, continuation),
+        Err(Fault::InvalidRequest)
+    ));
+    Ok(())
+}
+
+#[test]
 fn rejected_sources_release_the_candidate_and_leave_open_sessions_intact() -> io::Result<()> {
     let bundle = Bundle::new()?;
     let mut client = Client::cpu(38, 1 << 20)?;
@@ -346,6 +464,7 @@ fn rejected_sources_release_the_candidate_and_leave_open_sessions_intact() -> io
         let action = Action::Load {
             model_id: "retry".into(),
             source,
+            route: None,
         };
         assert!(matches!(client.run(0, action), Err(error) if error == fault));
         assert_eq!(client.stats.resident_bytes, bytes);

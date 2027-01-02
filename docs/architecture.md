@@ -203,6 +203,15 @@ previous pair intact. Fork and restore carry both histories together.
 Paired sessions use eager execution and F32 KV, without explicit local views,
 cross-session prefix lookup or independent decode batching.
 
+[Private endpoint replay](serve-protocol.md#private-endpoint-replay) keeps
+the placement decision in the host, outside the wire decoder. The server
+checks the same two leases and reserves inspection space before starting a
+load. An explicit v2 pair and a routed v1 endpoint have different visibility,
+including while an Open waits for publication. Both use the same device lane
+and the same joint rollback and retirement rules. Only the experimental
+route requests a 64-row step ceiling; actual grouping still depends on both
+stages and the input.
+
 ### GGUF v3 bindings
 
 GGUF resolves complete, scoped metadata suffixes independently of the namespace spelling. Conflicting matches reject. Root lookup excludes nested `audio.`, `predictor.` and `codec.` keys. Dimensions must agree with the contiguous block inventory and reversed GGML tensor dimensions. Missing dimensions must be unambiguous; the loader never fills gaps from a named preset.

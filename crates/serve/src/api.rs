@@ -14,12 +14,20 @@ use crate::wire::{Adapter, Device, Fault, Frame, LoadSource, ModelPlacement, Rej
 
 pub(crate) const WRITER_CAPACITY: usize = 16;
 
+// Operator-only replay policy. It never appears in a request or reply.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PairRoute {
+    pub max_tokens: u64,
+    pub cut: Option<usize>,
+}
+
 #[derive(Debug)]
 pub(crate) struct Config {
     pub socket: PathBuf,
     pub kernel_cache: Arc<minifield_engine_api::KernelCacheConfig>,
     pub limits: BTreeMap<Device, u64>,
     pub cuda_pair: Option<[Device; 2]>,
+    pub pair_route: Option<PairRoute>,
     pub max_sessions: usize,
     pub max_sessions_per_model: usize,
     pub prefix_sharing: PrefixSharing,
@@ -59,6 +67,7 @@ pub(crate) enum Action {
     Load {
         model_id: String,
         source: LoadSource,
+        route: Option<PairRoute>,
     },
     Unload(String),
     Open {

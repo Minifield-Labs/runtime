@@ -204,6 +204,14 @@ Reject a single-device load on either member, reversed request order and an insu
 
 For models with media endpoints, match the exact feature frames, trims, selected indices, append boundaries, seeds and draw budgets between hosts. Compare sample counts, rate and PCM, including the tail, between hosts and against the independent reference. Count the immutable prepared prompt in resident bytes separately from physical weights. Measure cold load, first returned samples and first audible playback separately. Report any forced inputs and any mismatch with the reference independently of the playback result.
 
+### Private paired replay
+
+Use a private socket and the same server binary in both arms. For the reference, configure the entry device alone. For the candidate, add the continuation budget, `--cuda-pair cuda:0,cuda:1` and `--pair-route-max-tokens "$CONTEXT"`. Match the request's original context, repacking choice, F32 KV, isolated prefixes and session limits. Set `--pair-route-cut "$CUT"` only when testing a specific feasible split. Repeat with ordinals reversed. Don't change a production service for this check.
+
+Replay the same v1 request bytes. Check ordinary features, token appends, predicted and supplied frames, snapshot, restore and fork. Compare the exact scores, tokens, sample rate and PCM through the final drain. Verify that the entry endpoint reports aggregate model storage once, both device counters remain visible and no placement fields appear in v1. Check that a v2 client can't see, open or unload a private replay model. Reject a missing companion, wrong precision, oversized context or infeasible cut without a published model. Retry a valid load.
+
+Redirect stderr to a private file or drain it continuously so a full pipe can't stall the worker. Match `pair_candidate` and `pair_removed` JSON records using the source and configuration digests. A candidate isn't proof of publication: also require Load success and Inspect. Record the cut, step ceiling, device order, contiguous ranges, stage weights, limits, accounted bytes, individual peaks, free bytes, pending operations and dispatch counts. Check pending work again after retirement. Never sum the device peaks or treat removal as proof that all deferred releases have finished.
+
 ### Independent decode rows
 
 Run the CPU arithmetic, executor, scheduler, real lane and socket cases. On each native host, run its packed KV preflight and both ignored executor filters directly. Require a nonzero test count for each command, including the split-head case on both devices and the separate conditioned-source case on CUDA.

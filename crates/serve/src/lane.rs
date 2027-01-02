@@ -8,7 +8,10 @@ mod paired;
 mod tests;
 
 use crate::{
-    api::{Action, DecodeReply, DecodeTurn, Event, Key, Outcome, PairStats, Reply, Stats, Work},
+    api::{
+        Action, DecodeReply, DecodeTurn, Event, Key, Outcome, PairRoute, PairStats, Reply, Stats,
+        Work,
+    },
     wire::{self, Device, Fault, LoadSource},
 };
 use minifield_backend_cpu::CpuBackend;
@@ -228,6 +231,15 @@ impl Worker {
                 break;
             }
         }
+        if D::PAIRED
+            && let Some(mut lane) = lane
+        {
+            lane.loading.clear();
+            lane.sessions.clear();
+            for resident in lane.models.into_values() {
+                let _ = lane.devices.remove(resident);
+            }
+        }
     }
 }
 
@@ -239,6 +251,12 @@ struct Cursor<B: EncoderOps> {
 struct Loading<T> {
     id: String,
     task: T,
+    route: Option<PairRoute>,
+}
+
+struct Resident<B: EncoderOps> {
+    model: Rc<ResidentModel<B>>,
+    routed: bool,
 }
 
 // Keep the concrete loader and backend set together. A paired lane never
@@ -247,14 +265,20 @@ trait Devices<B: EncoderOps> {
     type Load: InferenceCompletion<Output = ResidentModel<B>>;
     const PAIRED: bool;
 
-    fn load(&self, source: &LoadSource) -> Result<Self::Load, Fault>;
+    fn load(&self, source: &LoadSource, route: Option<PairRoute>) -> Result<Self::Load, Fault>;
     fn pending_load(task: &Self::Load) -> Outcome;
     fn poll_retired(&self) -> Result<(), ExecutorError>;
     fn stats(&self) -> Result<(Stats, Option<Box<PairStats>>), ExecutorError>;
     fn placement(
         &self,
         model: &ResidentModel<B>,
+        route: Option<PairRoute>,
     ) -> Result<Option<Box<wire::ModelPlacement>>, Fault>;
+    fn remove(&self, resident: Resident<B>) -> Result<(), ExecutorError> {
+        debug_assert!(!resident.routed);
+        drop(resident);
+        Ok(())
+    }
 }
 
 fn backend_stats(
@@ -282,8 +306,8 @@ impl<B: EncoderOps> Devices<B> for Single<B> {
     type Load = BundleLoadTask<B>;
     const PAIRED: bool = false;
 
-    fn load(&self, source: &LoadSource) -> Result<Self::Load, Fault> {
-        if source.placement.is_some() {
+    fn load(&self, source: &LoadSource, route: Option<PairRoute>) -> Result<Self::Load, Fault> {
+        if route.is_some() || source.placement.is_some() {
             return Err(Fault::InvalidRequest);
         }
         let (source, options, kv) = assets::read(source, self.bytes)?;
@@ -308,7 +332,11 @@ impl<B: EncoderOps> Devices<B> for Single<B> {
         Ok((stats, None))
     }
 
-    fn placement(&self, _: &ResidentModel<B>) -> Result<Option<Box<wire::ModelPlacement>>, Fault> {
+    fn placement(
+        &self,
+        _: &ResidentModel<B>,
+        _: Option<PairRoute>,
+    ) -> Result<Option<Box<wire::ModelPlacement>>, Fault> {
         Ok(None)
     }
 }
@@ -316,7 +344,7 @@ impl<B: EncoderOps> Devices<B> for Single<B> {
 struct Lane<B: EncoderOps, D: Devices<B> = Single<B>> {
     loading: HashMap<Key, Loading<D::Load>>,
     sessions: HashMap<u64, Cursor<B>>,
-    models: HashMap<String, Rc<ResidentModel<B>>>,
+    models: HashMap<String, Resident<B>>,
     devices: D,
 }
 
@@ -344,8 +372,8 @@ impl<B: EncoderOps, D: Devices<B>> Lane<B, D> {
         self.devices.poll_retired()?;
         // Fences are lane-wide, but abandoned prefixes belong to the
         // originating graph, which may no longer have an open cursor.
-        for model in self.models.values() {
-            model.release_retired()?;
+        for resident in self.models.values() {
+            resident.model.release_retired()?;
         }
         Ok(())
     }
@@ -356,7 +384,13 @@ impl<B: EncoderOps + DecodeBatchOps + 'static, D: Devices<B>> Lane<B, D> {
         // Retirement and accounting errors invalidate the lane, not just one row.
         self.poll_retired()?;
         let key = work.key;
-        let mut result = self.execute(work);
+        let mut removed = None;
+        let mut result = self.execute(work, &mut removed);
+        if let Some(resident) = removed {
+            // A failure after detaching the graph cannot be rolled back as a
+            // normal Unload rejection. Treat it as an accounting error.
+            self.devices.remove(resident)?;
+        }
         self.poll_retired()?;
         let (stats, pair) = self.devices.stats()?;
         let pending = stats.report.pending_operations != 0
@@ -386,26 +420,18 @@ impl<B: EncoderOps + DecodeBatchOps + 'static, D: Devices<B>> Lane<B, D> {
         })
     }
 
-    fn execute(&mut self, work: Work) -> Result<Outcome, Fault> {
+    fn execute(&mut self, work: Work, removed: &mut Option<Resident<B>>) -> Result<Outcome, Fault> {
         let Work {
             key,
             session,
             action,
         } = work;
         match action {
-            Action::Load { model_id, source } => {
-                if self.models.contains_key(&model_id)
-                    || self.loading.values().any(|load| load.id == model_id)
-                {
-                    return Err(Fault::AlreadyExists);
-                }
-                self.loading
-                    .try_reserve(1)
-                    .map_err(|_| Fault::ResourceLimit)?;
-                let task = self.devices.load(&source)?;
-                self.loading.insert(key, Loading { id: model_id, task });
-                return self.poll_load(key);
-            }
+            Action::Load {
+                model_id,
+                source,
+                route,
+            } => return self.load(key, model_id, &source, route),
             Action::Poll if session == 0 => return self.poll_load(key),
             // execute_reply polls both retirement queues and every resident
             // before reporting the next idle ticket, without polling a cursor.
@@ -415,17 +441,17 @@ impl<B: EncoderOps + DecodeBatchOps + 'static, D: Devices<B>> Lane<B, D> {
                     return Err(Fault::NotFound);
                 };
                 // Only this entry and its open cursors own this resident handle.
-                if Rc::strong_count(entry.get()) != 1 {
+                if Rc::strong_count(&entry.get().model) != 1 {
                     return Err(Fault::Busy);
                 }
-                entry.remove();
+                *removed = Some(entry.remove());
             }
             Action::Open {
                 model_id,
                 max_tokens,
                 sharing,
             } => {
-                let model = self.models.get(&model_id).ok_or(Fault::NotFound)?;
+                let model = &self.models.get(&model_id).ok_or(Fault::NotFound)?.model;
                 self.sessions
                     .try_reserve(1)
                     .map_err(|_| Fault::ResourceLimit)?;
@@ -593,6 +619,24 @@ impl<B: EncoderOps + DecodeBatchOps + 'static, D: Devices<B>> Lane<B, D> {
         self.sessions.get_mut(&id).ok_or(Fault::NotFound)
     }
 
+    fn load(
+        &mut self,
+        key: Key,
+        id: String,
+        source: &LoadSource,
+        route: Option<PairRoute>,
+    ) -> Result<Outcome, Fault> {
+        if self.models.contains_key(&id) || self.loading.values().any(|load| load.id == id) {
+            return Err(Fault::AlreadyExists);
+        }
+        self.loading
+            .try_reserve(1)
+            .map_err(|_| Fault::ResourceLimit)?;
+        let task = self.devices.load(source, route)?;
+        self.loading.insert(key, Loading { id, task, route });
+        self.poll_load(key)
+    }
+
     fn poll_load(&mut self, key: Key) -> Result<Outcome, Fault> {
         let Entry::Occupied(mut entry) = self.loading.entry(key) else {
             return Err(Fault::NotFound);
@@ -601,7 +645,7 @@ impl<B: EncoderOps + DecodeBatchOps + 'static, D: Devices<B>> Lane<B, D> {
         let CompletionPoll::Ready(result) = task.poll_step() else {
             return Ok(D::pending_load(task));
         };
-        let id = entry.remove().id;
+        let Loading { id, route, .. } = entry.remove();
         let model = result?;
         self.models
             .try_reserve(1)
@@ -613,11 +657,17 @@ impl<B: EncoderOps + DecodeBatchOps + 'static, D: Devices<B>> Lane<B, D> {
             max_tokens: caps.max_tokens,
             sample_rate: caps.sample_rate,
             resident_bytes: model.resident_bytes(),
-            placement: self.devices.placement(&model)?,
+            placement: self.devices.placement(&model, route)?,
         };
         // Private until the coordinator has admitted the complete Inspect entry.
         // A rejected candidate is removed with an ordinary idle Unload.
-        self.models.insert(id, Rc::new(model));
+        self.models.insert(
+            id,
+            Resident {
+                model: Rc::new(model),
+                routed: route.is_some(),
+            },
+        );
         Ok(loaded)
     }
 }

@@ -110,7 +110,7 @@ minifield-serve --socket "$dir/s" --memory-limit "cuda:0=$FIRST" \
   --max-sessions 2 --max-sessions-per-model 2
 ```
 
-Neither member accepts a single-device `Load`. Use version 2 for the pair, name the devices in startup order and bound the context at load time:
+Neither member accepts a single-device `Load`. For client-selected placement, use version 2, name the devices in startup order and bound the context at load time:
 
 ```json
 {"model_id":"split","device":"cuda:0","continuation_device":"cuda:1","path":"/data/bundle","max_tokens":4096}
@@ -119,6 +119,8 @@ Neither member accepts a single-device `Load`. Use version 2 for the pair, name 
 Use a SafeTensors directory, F32 KV and a tied or independent vocabulary head. Admission checks each device separately, with a default free-memory floor of 384 MiB on each (`free_vram_reserve_bytes`). Paired sessions don't reuse other sessions' prefills or share decode turns. After successful `Load`, check both stage ranges, device counters and file hashes in version 2 `Inspect`.
 
 For a long prefill, the first device can start the next chunk while the second finishes the previous one. The client still sends one request and receives one completion. Generation waits for the complete prefix.
+
+For an isolated comparison with an unchanged v1 client, the operator can instead opt into [private endpoint replay](docs/serve-protocol.md#private-endpoint-replay). This requires a separate test server, explicit limits and both devices. It never falls back to one device. Leave it off for ordinary service.
 
 On a version 2 connection, after `Open` and `Prefill`, send `{"output":"logits","priority":"Live","credits":1}` to `Generate` for one current score vector without appending a token. Omit both `max_steps` and `sampling`. This works on one device too. Wait for the terminal before sending a selected token with `Prefill`. Supplying `max_steps` still advances the session, as in version 1.
 

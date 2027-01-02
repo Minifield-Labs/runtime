@@ -51,11 +51,12 @@ fn check(
     } // Release all input handles before requesting either readback.
     if spans.is_empty() {
         assert_eq!(gpu.dispatch_total(), 0);
-    } else if let Some(count) = gathers {
-        assert_eq!(
-            gpu.dispatch_counts(),
-            BTreeMap::from([("rect_gather", count)])
-        );
+    } else {
+        let dispatch = match gathers {
+            Some(count) => ("rect_gather", count),
+            None => ("rect_copy", 2 * spans.len() as u64),
+        };
+        assert_eq!(gpu.dispatch_counts(), BTreeMap::from([dispatch]));
     }
     for (channel, (buffer, want)) in [&keys, &values].into_iter().zip(expected).enumerate() {
         let got = read(gpu, buffer);

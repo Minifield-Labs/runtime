@@ -120,6 +120,51 @@ impl CudaBackend {
 mod tests {
     use super::{RectCopy2d, Result, Shape, parameters, span};
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires real native CUDA device"]
+    fn paired_rows_reject_aliases_before_launch() -> Result<()> {
+        use super::{CudaBackend, CudaBuffer, ExecutorError, InferenceOps};
+        use minifield_engine_api::ResourceLimits;
+
+        let mut gpu = CudaBackend::new(
+            77,
+            ResourceLimits {
+                max_total_bytes: 1 << 24,
+                max_allocation_bytes: 1 << 22,
+                max_pending_operations: 16,
+            },
+        )?;
+        let shape = Shape::new(&[3, 8])?;
+        let mut keys = gpu.allocate_f32(shape)?;
+        let mut values = gpu.allocate_f32(shape)?;
+        let source = gpu.allocate_f32(shape)?;
+        let alias = |buffer: &CudaBuffer| CudaBuffer {
+            descriptor: buffer.descriptor,
+            lease: buffer.lease.clone(),
+            allocation: buffer.allocation.clone(),
+            graph: None,
+        };
+        let mut same = alias(&keys);
+        let row = |dst| RectCopy2d::new(0, 0, dst, 0, 1, 8);
+        let first = ([&source; 2], row(0));
+        gpu.reset_dispatch_counts();
+        assert!(matches!(
+            gpu.copy_rect_pairs([&mut keys, &mut same], &[first]),
+            Err(ExecutorError::Unsupported(_))
+        ));
+        let other = alias(&values);
+        for inputs in [[&source, &same], [&other, &source]] {
+            let group = [first, ([&source; 2], row(1)), (inputs, row(2))];
+            assert!(matches!(
+                gpu.copy_rect_pairs([&mut keys, &mut values], &group),
+                Err(ExecutorError::Unsupported(_))
+            ));
+        }
+        assert_eq!(gpu.dispatch_total(), 0);
+        Ok(())
+    }
+
     #[test]
     fn paired_ranges_require_disjoint_full_rows_and_addressable_elements() -> Result<()> {
         let full = Shape::new(&[65_536, 65_536])?;

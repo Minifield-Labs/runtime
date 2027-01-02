@@ -1,11 +1,12 @@
 //! Physical spelling, alias partitioning and exact plan admission.
 
+use super::super::paired::PairedPublication;
 use super::{
     BTreeMap, BTreeSet, Destination, Encoding, ExecutorError, GROUP, Gguf, GgufOptions, HashMap,
     Publication, Result, Shape, StorageDType, Tensor, Upload, WeightFormat, WeightLayout,
     WeightPlan, WeightRequirement, reserved,
 };
-use minifield_engine_api::{InferenceCompletion, TensorBinding};
+use minifield_engine_api::{InferenceCompletion, RangedWeightOps, TensorBinding};
 
 const SCOPES: [&str; 3] = ["audio.sequence.", "predictor.sequence.", "codec.sequence."];
 
@@ -345,6 +346,46 @@ impl Gguf {
         publication: &mut Publication<Fence, Buffer>,
         supports_native: &dyn Fn(StorageDType, Shape) -> bool,
     ) -> Result<Vec<Upload>> {
+        let bindings = self.validate_plan(&plan)?;
+        publication.prepare_with(&plan, bindings, plan.physical_count(), supports_native)?;
+        let limit = self.limits.max_retained_host_bytes;
+        let mut uploads = self.uploads(plan, options)?;
+        for upload in &mut uploads {
+            // Single-lane uploads stage one matrix (or codes + F32 scales),
+            // never a whole decoded stack. Ranged writers budget by window.
+            let elements = upload.tensor.shape.element_count()?;
+            let decoded = if upload.scales.is_some() {
+                elements.checked_add((elements / GROUP as u64) * 4)
+            } else {
+                upload.target.upload = publication.upload_dtype(upload.target.index)?;
+                elements.checked_mul(upload.target.upload.byte_width())
+            }
+            .ok_or(ExecutorError::Overflow("GGUF decoded byte count"))?;
+            let retained = decoded
+                .checked_add(retained_sources)
+                .ok_or(ExecutorError::Overflow("GGUF staging byte count"))?;
+            if retained > limit || isize::try_from(decoded).is_err() {
+                return Err(ExecutorError::ResourceLimit(
+                    "GGUF source and decoded staging exceed limit",
+                ));
+            }
+        }
+        Ok(uploads)
+    }
+
+    pub(super) fn prepare_paired<B: RangedWeightOps>(
+        self,
+        plan: WeightPlan,
+        options: GgufOptions,
+        publication: &mut PairedPublication<B>,
+        stages: [&WeightPlan; 2],
+    ) -> Result<Vec<Upload>> {
+        let bindings = self.validate_plan(&plan)?;
+        publication.prepare(&plan, bindings, plan.physical_count(), stages)?;
+        self.uploads(plan, options)
+    }
+
+    fn validate_plan(&self, plan: &WeightPlan) -> Result<Vec<TensorBinding>> {
         self.check_stacks()?;
         plan.validate(self.limits)?;
         if plan.config_name != "sequence" {
@@ -352,23 +393,18 @@ impl Gguf {
                 "GGUF requires a sequence weight plan",
             ));
         }
-        publication.prepare_with(
-            &plan,
-            role_bindings(&plan)?,
-            plan.physical_count(),
-            supports_native,
-        )?;
+        role_bindings(plan)
+    }
+
+    fn uploads(self, plan: WeightPlan, options: GgufOptions) -> Result<Vec<Upload>> {
         let mut remaining = Targets::new(plan)?;
         let mut uploads = reserved(self.tensors.len())?;
         for (name, tensor) in self.tensors {
-            let elements = tensor.shape.element_count()?;
-            let (target, scales, decoded) = if tensor.packed(&name, options)? {
+            let (target, scales) = if tensor.packed(&name, options)? {
                 let (codes, scales) = remaining.split(&name, tensor.shape)?;
-                let bytes = elements.checked_add((elements / GROUP as u64) * 4);
-                (codes, Some(scales), bytes)
+                (codes, Some(scales))
             } else {
-                let (mut target, layout) = remaining.take(&name)?;
-                target.upload = publication.upload_dtype(target.index)?;
+                let (target, layout) = remaining.take(&name)?;
                 let actual = tensor.storage_dtype();
                 if target.storage != actual
                     || !matches!(
@@ -383,22 +419,8 @@ impl Gguf {
                         "GGUF tensor does not match dense requirement",
                     ));
                 }
-                let decoded = elements
-                    .checked_mul(target.upload.byte_width())
-                    .ok_or(ExecutorError::Overflow("GGUF decoded byte count"))?;
-                (target, None, Some(decoded))
+                (target, None)
             };
-            // Every input is charged once, plus the largest single decoded
-            // matrix (or codes + F32 scales), never a whole decoded stack.
-            let decoded = decoded.ok_or(ExecutorError::Overflow("GGUF decoded byte count"))?;
-            let retained = decoded
-                .checked_add(retained_sources)
-                .ok_or(ExecutorError::Overflow("GGUF staging byte count"))?;
-            if retained > self.limits.max_retained_host_bytes || isize::try_from(decoded).is_err() {
-                return Err(ExecutorError::ResourceLimit(
-                    "GGUF source and decoded staging exceed limit",
-                ));
-            }
             uploads.push(Upload {
                 tensor,
                 target,

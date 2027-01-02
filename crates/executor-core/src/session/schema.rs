@@ -38,6 +38,8 @@ pub(crate) enum RootPlan {
 
 pub(crate) struct BundlePlan {
     pub(crate) root: RootPlan,
+    // A serial root needn't use a cache. Placement requires causal execution.
+    allows_causal_root: bool,
     pub(crate) audio: Option<AudioConfig>,
     pub(crate) predictor: Option<PredictorConfig>,
     pub(crate) codec: Option<CodecConfig>,
@@ -338,9 +340,16 @@ impl BundlePlan {
         let object = Self::placed_config(config)?;
         let bundle =
             Planner::safe(parsed, format, overrides, dense_dtypes, limits)?.build(&object)?;
-        let RootPlan::Sequence(root) = &bundle.root else {
+        bundle.placed_inventory()
+    }
+
+    pub(super) fn placed_inventory(self) -> Result<(Self, WeightPlan)> {
+        let RootPlan::Sequence(root) = &self.root else {
             return Err(ExecutorError::Unsupported("placed sequence root required"));
         };
+        if !self.allows_causal_root || !matches!(root.branches, Branches::Standard) {
+            return Err(ExecutorError::Unsupported("placed causal root required"));
+        }
         if root.classes().is_some()
             || root.config().vocab_size == 0
             || root.config().layers.len() < 2
@@ -349,8 +358,8 @@ impl BundlePlan {
                 "placement requires at least two layers and a vocabulary head",
             ));
         }
-        let merged = bundle.merged()?;
-        Ok((bundle, merged))
+        let merged = self.merged()?;
+        Ok((self, merged))
     }
 
     fn plans(&self) -> impl Iterator<Item = &WeightPlan> {
@@ -669,6 +678,7 @@ impl<'a> Planner<'a> {
         };
         let plan = BundlePlan {
             root,
+            allows_causal_root: matches!(object.get("use_cache"), None | Some(Value::Bool(true))),
             audio,
             predictor,
             codec,

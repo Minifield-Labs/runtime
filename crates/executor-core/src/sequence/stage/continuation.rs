@@ -6,7 +6,7 @@ use super::{
     placement::{Admission, StagePlan},
 };
 use crate::sequence::{
-    ForwardTask, InferenceWork, SequenceModelConfig, SequenceOutput, SequencePrefix,
+    ForwardOutput, ForwardTask, InferenceWork, SequenceModelConfig, SequenceOutput, SequencePrefix,
     executor::SessionInfo,
 };
 use minifield_engine_api::{
@@ -28,6 +28,10 @@ impl StagePermit {
         let entry = first.try_reserve()?;
         let terminal = second.try_reserve()?;
         Some(Self([entry, terminal]))
+    }
+
+    fn is_contended(&self) -> bool {
+        self.0.iter().any(BackendReservation::is_contended)
     }
 }
 
@@ -220,10 +224,7 @@ impl<B: InferenceOps> PairedSequence<B> {
         ids: Vec<TokenId>,
         output: SequenceOutput,
     ) -> Result<PairedForward<B>> {
-        let rows = ids.len() as u64;
-        self.begin(prefix, rows, output, |entry| {
-            self.stages[0].forward_tokens(entry, ids)
-        })
+        self.begin(prefix, Input::Tokens(ids), output)
     }
 
     pub(crate) fn forward_embeddings(
@@ -232,50 +233,65 @@ impl<B: InferenceOps> PairedSequence<B> {
         values: Vec<f32>,
         output: SequenceOutput,
     ) -> Result<PairedForward<B>> {
-        let rows = values.len() / self.placement.config.hidden_size as usize;
-        self.begin(prefix, rows as u64, output, |entry| {
-            self.stages[0].forward_embeddings(entry, values)
-        })
+        self.begin(prefix, Input::Embeddings(values), output)
     }
 
     fn begin(
         &self,
         prefix: Option<&PairedPrefix<B>>,
-        rows: u64,
+        input: Input,
         output: SequenceOutput,
-        entry: impl FnOnce(Option<&SequencePrefix<B>>) -> Result<ForwardTask<B>>,
     ) -> Result<PairedForward<B>> {
-        let start = prefix.map_or(0, PairedPrefix::position);
-        let end = start.checked_add(rows).ok_or(ExecutorError::Overflow(
-            "sequence stage position overflows u64",
-        ))?;
-        if rows > self.plan().max_step_rows || end > self.session_info().4 {
-            return Err(ExecutorError::ResourceLimit(
-                "sequence span exceeds placement",
-            ));
-        }
-        let terminal = prefix.map(|state| &state.terminal);
-        self.stages[1].validate_span(terminal, start, rows, output)?;
-        let task = entry(prefix.map(|state| &state.entry))?;
-        let quantum = Quantum {
-            selection: None,
-            task,
-            boundary: Some(Boundary::Entry(terminal.cloned())),
-            rows,
-            end,
+        let mut quantum = self.quantum(prefix.cloned());
+        quantum.start(Group {
+            input,
             output,
-            sequence: Self {
-                stages: Rc::clone(&self.stages),
-                placement: Rc::clone(&self.placement),
-            },
-            waiting: false,
-            permit: None,
-        };
+            more: false,
+        })?;
         Ok(PairedForward {
             quantum: Some(quantum),
             marked: None,
         })
     }
+
+    // Unlike a single explicit span, a prefill pulls its first group only
+    // after admission. The caller retains the unconsumed input while queued.
+    pub(crate) fn prefill(&self, prefix: Option<PairedPrefix<B>>) -> PairedForward<B> {
+        PairedForward {
+            quantum: Some(self.quantum(prefix)),
+            marked: None,
+        }
+    }
+
+    fn quantum(&self, prefix: Option<PairedPrefix<B>>) -> Quantum<B> {
+        let (entry, terminal) = prefix.map(|p| (p.entry, p.terminal)).unzip();
+        Quantum {
+            sequence: Self {
+                stages: Rc::clone(&self.stages),
+                placement: Rc::clone(&self.placement),
+            },
+            entry,
+            terminal,
+            task: None,
+            ahead: None,
+            span: None,
+            selection: None,
+            waiting: false,
+            permit: None,
+        }
+    }
+}
+
+pub(crate) enum Input {
+    Tokens(Vec<TokenId>),
+    Embeddings(Vec<f32>),
+}
+
+pub(crate) struct Group {
+    pub(crate) input: Input,
+    pub(crate) output: SequenceOutput,
+    // Another known group follows before the next publication/edge.
+    pub(crate) more: bool,
 }
 
 pub(crate) struct PairedOutput<B: InferenceOps> {
@@ -306,103 +322,18 @@ impl<B: InferenceOps> PairedForward<B> {
     pub(crate) fn waiting_for_stage(&self) -> bool {
         self.quantum.as_ref().is_some_and(|quantum| quantum.waiting)
     }
-}
 
-// Keep only the inactive lane's prefix here. The active lane's submission
-// owns its source and candidate through retirement.
-enum Boundary<B: InferenceOps> {
-    Entry(Option<SequencePrefix<B>>),
-    Terminal(SequencePrefix<B>),
-}
-
-struct Quantum<B: InferenceOps> {
-    task: ForwardTask<B>,
-    boundary: Option<Boundary<B>>,
-    selection: Option<Box<[u32]>>,
-    rows: u64,
-    end: u64,
-    output: SequenceOutput,
-    sequence: PairedSequence<B>,
-    // An unpolled quantum has no permit but is still runnable.
-    waiting: bool,
-    // Drop the local submission first. Its retirement queue owns and charges
-    // any unconfirmed work before another request can acquire the allowance.
-    permit: Option<StagePermit>,
-}
-
-impl<B: InferenceOps> Quantum<B> {
-    fn advance(&mut self) -> Result<Option<PairedOutput<B>>> {
-        let pair = &self.sequence;
-        if self.permit.is_some() {
-            pair.validate()?;
-        } else {
-            let capture_bytes = self.selection.as_ref().map_or(0, |indices| {
-                // At most max_step_rows (u16), each row has u32 width.
-                indices.len() as u64 * u64::from(pair.placement.config.hidden_size) * 4
-            });
-            self.permit = pair.reserve_for(Admission::Root { capture_bytes })?;
-            self.waiting = self.permit.is_none();
-            if self.waiting {
-                return Ok(None);
-            }
-        }
-        let result = match self.task.poll_step() {
-            CompletionPoll::Pending => return Ok(None),
-            CompletionPoll::Ready(result) => result?,
-        };
-        let prefix = result.prefix.ok_or(DISCONTINUITY)?;
-        if prefix.logical_length() != self.end {
-            return Err(DISCONTINUITY);
-        }
-        match self
-            .boundary
-            .take()
-            .ok_or(ExecutorError::CompletionConsumed)?
-        {
-            Boundary::Entry(terminal) => {
-                // Local completion has checked routing and every F32 value.
-                // Move the entire readback into the other lane's private task.
-                pair.stages[0].validate_prefix(&prefix)?;
-                self.task = pair.stages[1].resume(
-                    terminal.as_ref(),
-                    self.end - self.rows,
-                    self.rows,
-                    result.hidden,
-                    self.output,
-                )?;
-                if let Some(indices) = self.selection.take() {
-                    self.task.select_hidden(indices.into_vec());
-                }
-                self.boundary = Some(Boundary::Terminal(prefix));
-                Ok(None)
-            }
-            Boundary::Terminal(entry) => {
-                let prefix = PairedPrefix {
-                    entry,
-                    terminal: prefix,
-                };
-                pair.validate_prefix(&prefix)?;
-                Ok(Some(PairedOutput {
-                    prefix,
-                    hidden: result.hidden,
-                    scores: result.scores,
-                }))
-            }
-        }
-    }
-}
-
-impl<B: InferenceOps> InferenceCompletion for PairedForward<B> {
-    type Output = PairedOutput<B>;
-
-    fn poll_step(&mut self) -> CompletionPoll<Self::Output> {
+    pub(crate) fn poll_with(
+        &mut self,
+        next: impl FnOnce() -> Result<Group>,
+    ) -> CompletionPoll<PairedOutput<B>> {
         let Some(quantum) = self.quantum.as_mut() else {
             return CompletionPoll::Ready(Err(ExecutorError::CompletionConsumed));
         };
-        let result = match quantum.advance() {
+        let result = match quantum.advance(next) {
             Ok(None) => return CompletionPoll::Pending,
             Ok(Some(output)) => {
-                self.marked = quantum.task.take_marked();
+                self.marked = quantum.task.as_mut().and_then(ForwardTask::take_marked);
                 Ok(output)
             }
             Err(error) => Err(error),
@@ -410,12 +341,225 @@ impl<B: InferenceOps> InferenceCompletion for PairedForward<B> {
         self.quantum = None;
         CompletionPoll::Ready(result)
     }
+}
+
+#[derive(Clone, Copy)]
+struct Span {
+    rows: u64,
+    end: u64,
+    output: SequenceOutput,
+    more: bool,
+}
+
+// Reuse this second submission slot across all interior waves. Whichever
+// lane finishes first parks only its confirmed result until its peer finishes.
+struct Ahead<B: InferenceOps> {
+    task: Option<ForwardTask<B>>,
+    span: Option<Span>,
+    result: Option<ForwardOutput<B>>,
+}
+
+struct Quantum<B: InferenceOps> {
+    sequence: PairedSequence<B>,
+    entry: Option<SequencePrefix<B>>,
+    terminal: Option<SequencePrefix<B>>,
+    // The first entry and all terminal passes share the primary slot.
+    task: Option<ForwardTask<B>>,
+    ahead: Option<Box<Ahead<B>>>,
+    span: Option<Span>,
+    selection: Option<Box<[u32]>>,
+    waiting: bool,
+    // Both submissions retire before another request can acquire the pair.
+    permit: Option<StagePermit>,
+}
+
+impl<B: InferenceOps> Quantum<B> {
+    fn issue(&self, group: Group) -> Result<(ForwardTask<B>, Span)> {
+        let Group {
+            input,
+            output,
+            more,
+        } = group;
+        let pair = &self.sequence;
+        let start = self
+            .entry
+            .as_ref()
+            .map_or(0, SequencePrefix::logical_length);
+        let rows = match &input {
+            Input::Tokens(ids) => ids.len(),
+            Input::Embeddings(values) => values.len() / pair.placement.config.hidden_size as usize,
+        } as u64;
+        let end = start.checked_add(rows).ok_or(ExecutorError::Overflow(
+            "sequence stage position overflows u64",
+        ))?;
+        if rows > pair.plan().max_step_rows || end > pair.session_info().4 {
+            return Err(ExecutorError::ResourceLimit(
+                "sequence span exceeds placement",
+            ));
+        }
+        if let Some(prior) = self.span {
+            // The matching terminal prefix is still being computed. Its
+            // exact position is checked again before accepting this residual.
+            if prior.end != start {
+                return Err(DISCONTINUITY);
+            }
+        } else {
+            pair.stages[1].validate_span(self.terminal.as_ref(), start, rows, output)?;
+        }
+        let entry = self.entry.as_ref();
+        let task = match input {
+            Input::Tokens(ids) => pair.stages[0].forward_tokens(entry, ids)?,
+            Input::Embeddings(values) => pair.stages[0].forward_embeddings(entry, values)?,
+        };
+        Ok((
+            task,
+            Span {
+                rows,
+                end,
+                output,
+                more,
+            },
+        ))
+    }
+
+    fn start(&mut self, group: Group) -> Result<()> {
+        let (task, span) = self.issue(group)?;
+        self.entry = None;
+        self.task = Some(task);
+        self.span = Some(span);
+        Ok(())
+    }
+
+    fn handoff(&mut self, span: Span, mut result: ForwardOutput<B>) -> Result<()> {
+        let entry = result.prefix.take().ok_or(DISCONTINUITY)?;
+        if entry.logical_length() != span.end {
+            return Err(DISCONTINUITY);
+        }
+        self.sequence.stages[0].validate_prefix(&entry)?;
+        // The entry fence, routing checks and finite readback succeeded.
+        // Move the sole residual into the receiving task, never clone it.
+        let mut task = self.sequence.stages[1].resume(
+            self.terminal.as_ref(),
+            span.end - span.rows,
+            span.rows,
+            result.hidden,
+            span.output,
+        )?;
+        if let Some(indices) = self.selection.take() {
+            task.select_hidden(indices.into_vec());
+        }
+        self.task = Some(task);
+        self.terminal = None;
+        self.entry = Some(entry);
+        self.span = Some(span);
+        Ok(())
+    }
+
+    fn advance(&mut self, next: impl FnOnce() -> Result<Group>) -> Result<Option<PairedOutput<B>>> {
+        if let Some(permit) = &self.permit {
+            let pair = &self.sequence;
+            pair.validate()?;
+            // A confirmed residual stays covered until the receiving pass
+            // consumes it. Recheck live capacity once for the new wave, not
+            // on every poll of its submissions. Drain on contention so a
+            // waiter gets a turn at the next matched prefix.
+            if self.entry.is_some() && self.ahead.as_ref().is_some_and(|a| a.span.is_none()) {
+                if self.span.is_some_and(|s| s.more) && !permit.is_contended() {
+                    pair.plan()
+                        .admit(pair.backends(), Admission::Root { capture_bytes: 0 })?;
+                    let (task, span) = self.issue(next()?)?;
+                    let slot = self.ahead.as_mut().ok_or(DISCONTINUITY)?;
+                    slot.task = Some(task);
+                    slot.span = Some(span);
+                } else {
+                    pair.plan()
+                        .admit(pair.backends(), Admission::Continuation)?;
+                    self.ahead = None;
+                }
+            }
+        } else {
+            let capture_bytes = self.selection.as_ref().map_or(0, |indices| {
+                indices.len() as u64 * u64::from(self.sequence.placement.config.hidden_size) * 4
+            });
+            self.permit = self
+                .sequence
+                .reserve_for(Admission::Root { capture_bytes })?;
+            self.waiting = self.permit.is_none();
+            if self.waiting {
+                return Ok(None);
+            }
+            if self.span.is_none() {
+                let group = next()?;
+                if group.more {
+                    self.ahead = Some(Box::new(Ahead {
+                        task: None,
+                        span: None,
+                        result: None,
+                    }));
+                }
+                self.start(group)?;
+            }
+        }
+        let span = self.span.ok_or(DISCONTINUITY)?;
+        if let Some(task) = &mut self.task
+            && let CompletionPoll::Ready(result) = task.poll_step()
+        {
+            let result = result?;
+            let Some(entry) = self.entry.take() else {
+                self.handoff(span, result)?;
+                return Ok(None);
+            };
+            let terminal = result.prefix.ok_or(DISCONTINUITY)?;
+            if terminal.logical_length() != span.end {
+                return Err(DISCONTINUITY);
+            }
+            let prefix = PairedPrefix { entry, terminal };
+            self.sequence.validate_prefix(&prefix)?;
+            if self.ahead.is_none() {
+                return Ok(Some(PairedOutput {
+                    prefix,
+                    hidden: result.hidden,
+                    scores: result.scores,
+                }));
+            }
+            self.terminal = Some(prefix.terminal);
+            self.task = None;
+        }
+        if let Some(ahead) = &mut self.ahead {
+            if let Some(task) = &mut ahead.task
+                && let CompletionPoll::Ready(result) = task.poll_step()
+            {
+                ahead.result = Some(result?);
+                ahead.task = None;
+            }
+            if self.task.is_none()
+                && let Some(result) = ahead.result.take()
+            {
+                let span = ahead.span.take().ok_or(DISCONTINUITY)?;
+                self.handoff(span, result)?;
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl<B: InferenceOps> InferenceCompletion for PairedForward<B> {
+    type Output = PairedOutput<B>;
+
+    fn poll_step(&mut self) -> CompletionPoll<Self::Output> {
+        self.poll_with(|| Err(DISCONTINUITY))
+    }
 
     fn cancel(&mut self) -> Result<()> {
         let mut quantum = self
             .quantum
             .take()
             .ok_or(ExecutorError::CompletionConsumed)?;
-        quantum.task.cancel()
+        let primary = quantum
+            .task
+            .as_mut()
+            .map_or(Ok(()), InferenceCompletion::cancel);
+        let entry = quantum.ahead.as_mut().and_then(|slot| slot.task.as_mut());
+        primary.and(entry.map_or(Ok(()), InferenceCompletion::cancel))
     }
 }

@@ -153,8 +153,18 @@ next root operation. A waiting session yields instead of polling a busy
 device in a loop.
 
 A prefill or decode step transfers all live F32 residual rows at the cut,
-before the next layer's input normalization. Neither prefix publishes until
-both stages finish and pass their numerical checks. Cancellation leaves the
+before the next layer's input normalization. When the next prefill rows are
+already known, entry can process them while continuation consumes the
+previous handoff. Each stage advances its own history in order. At most
+one chunk runs on each device, and the next handoff waits for both stages.
+This preserves the existing per-device workspace and transfer bounds.
+The pair stays reserved while a handoff is live. If another operation
+tries to acquire either device, the pipeline drains the current handoff
+and yields the pair before resuming. The waiting operation never sees
+the pending prefix.
+
+Neither prefix publishes until the last chunk clears both stages and
+passes the numerical checks. Cancellation or a failed stage leaves the
 previous pair intact. Fork and restore carry both histories together.
 Paired sessions use eager execution and F32 KV, without explicit local views,
 cross-session prefix lookup or independent decode batching.
@@ -444,7 +454,7 @@ The server returns to the scheduler after every load, prefill or generation quan
 
 An isolated token prefill normally takes up to 32 rows at a time. With more than 64 tokens left, CUDA `sm_86` can combine two nonterminal quanta on a single-stage sequence with F32 KV, signed group-128 mixer and FFN projections and ordinary, unquantized activations. Each poll then records at most 2 layers instead of 4. The last 64 or fewer tokens keep their original boundaries. No extra tokens are generated or published.
 
-The larger step must fit the per-allocation limits, live backend budget and free device memory, including temporary KV pages, slab consolidation and readback. Low headroom keeps the smaller step. Shared, marked, paired, source-conditioned, embedding and audio prefills keep their original scheduling.
+The larger step must fit the per-allocation limits, live backend budget and free device memory, including temporary KV pages, slab consolidation and readback. Low headroom keeps the smaller step. Shared, marked, paired, source-conditioned, embedding and audio prefills keep their original chunk sizes. [Paired execution](#paired-causal-execution) can overlap work on consecutive chunks without joining them.
 
 Media stages on the same backend can hand off immutable device buffers without
 a host readback. A handoff publishes all its results together only after the

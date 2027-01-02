@@ -116,6 +116,8 @@ Neither member accepts a single-device `Load`. Use version 2 for the pair, name 
 
 Use a SafeTensors directory, F32 KV and an independent vocabulary head. Admission checks each device separately, with a default free-memory floor of 384 MiB on each (`free_vram_reserve_bytes`). Paired sessions don't reuse other sessions' prefills or share decode turns. After successful `Load`, check both stage ranges, device counters and file hashes in version 2 `Inspect`.
 
+For a long prefill, the first device can start the next chunk while the second finishes the previous one. The client still sends one request and receives one completion. Generation waits for the complete prefix.
+
 On a version 2 connection, after `Open` and `Prefill`, send `{"output":"logits","priority":"Live","credits":1}` to `Generate` for one current score vector without appending a token. Omit both `max_steps` and `sampling`. This works on one device too. Wait for the terminal before sending a selected token with `Prefill`. Supplying `max_steps` still advances the session, as in version 1.
 
 For a streamed encoder or conditioned synthesis graph, use version 2 even on one device. Check the advertised inputs and outputs before use. `mel_block` continues or resets the encoder. `conditioned_tokens` retains selected hidden rows on the model's device. `conditioned_pcm` consumes those rows without advancing the root or replacing its scores. See [the wire contract](docs/serve-protocol.md) for credits and [turn boundaries](docs/architecture.md#generating-from-selected-token-rows) for seed and drain rules.

@@ -85,6 +85,7 @@ pub(crate) enum Admission {
     Block { start: u64, end: u64 },
     Operation { private_growth: u64 },
     Root { capture_bytes: u64 },
+    Continuation,
 }
 
 /// Incremental high-water estimates, excluding storage already live at selection.
@@ -367,7 +368,7 @@ impl StagePlan {
         }
     }
 
-    // The paired lane serializes staging. Already published histories, snapshots,
+    // Each wave can submit one step per device. Published histories, snapshots,
     // weights and abandoned work are live charges, not new reservations.
     pub(super) fn admit<B: InferenceOps>(
         &self,
@@ -381,6 +382,9 @@ impl StagePlan {
             }
             let (device, host) = match admission {
                 Admission::Save => (0, 0),
+                // On drain, the residual is ready and no new entry work runs.
+                Admission::Continuation if index == 0 => (0, 0),
+                Admission::Continuation => (stage.root_step_bytes, stage.root_transfer_bytes),
                 // A completed encoder append or earlier captured rows can
                 // already be live when the next root quantum gets its permit.
                 Admission::Root { capture_bytes } => {

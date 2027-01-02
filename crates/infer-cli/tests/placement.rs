@@ -38,7 +38,7 @@ impl Directory {
                 "--backend",
                 backend,
                 "--max-context-tokens",
-                "64",
+                "128",
                 "--input",
                 "tokens",
                 "--output",
@@ -177,7 +177,13 @@ fn cuda_pair_placement() -> Result {
     assert_eq!(continuation(true)?, expected);
     let mut extended = PROMPT.to_vec();
     extended.push(expected[0]);
-    for input in [PROMPT.as_slice(), &extended] {
+    // Fill the pipeline twice and drain a partial chunk before reading scores.
+    let long = PROMPT.repeat(15);
+    assert_eq!(
+        dir.predict("tokens", &long, true)?,
+        dir.predict("tokens", &long, false)?
+    );
+    for input in [PROMPT.as_slice(), &extended, &long] {
         let scores = |pair| -> Result<Vec<f32>> {
             let output = dir.predict("logits", input, pair)?;
             Ok(serde_json::from_slice(&output)?)

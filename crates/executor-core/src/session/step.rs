@@ -16,7 +16,10 @@ use crate::{
     },
     sequence::{
         executor::PREFILL_QUANTUM as QUANTUM,
-        stage::{continuation::StagePermit, placement::Admission},
+        stage::{
+            continuation::{Group, Input, StagePermit},
+            placement::Admission,
+        },
     },
 };
 use minifield_engine_api::{
@@ -29,7 +32,7 @@ mod conditioned;
 mod root;
 use batch::Joined;
 use conditioned::Selection;
-use root::{Input, RootForward};
+use root::RootForward;
 
 const CAPACITY: ExecutorError = ExecutorError::ResourceLimit("session context capacity exceeded");
 const CONDITIONING: ExecutorError =
@@ -156,6 +159,31 @@ enum Source<B: EncoderOps> {
     Encoding(Box<Endpoint<AudioTask<B>>>),
 }
 
+impl<B: EncoderOps> Source<B> {
+    fn known_rows(&self, width: usize) -> Option<usize> {
+        match self {
+            Self::Tokens(ids) => Some(ids.len()),
+            Self::Rows(rows) => Some(rows.len()),
+            Self::Embeddings { values, .. } => Some(values.len() / width),
+            _ => None,
+        }
+    }
+
+    fn group(&mut self, count: usize, width: usize) -> Result<Input> {
+        Ok(match self {
+            Self::Tokens(ids) => Input::Tokens(take(ids, count)),
+            Self::Rows(rows) if count == 1 => Input::Embeddings(rows.next().ok_or(CONDITIONING)?),
+            Self::Rows(rows) => {
+                let mut flat = Vec::with_capacity(count * width);
+                flat.extend(rows.by_ref().take(count).flatten());
+                Input::Embeddings(flat)
+            }
+            Self::Embeddings { values, .. } => Input::Embeddings(take(values, count * width)),
+            _ => return Err(UNAVAILABLE),
+        })
+    }
+}
+
 struct Prefill<B: EncoderOps> {
     source: Source<B>,
     prefix: Option<RootPrefix<B>>,
@@ -274,6 +302,14 @@ impl<B: EncoderOps> Prefill<B> {
 
     fn issue(&mut self, graph: &Graph<B>) -> Result<()> {
         let width = graph.sequence_config()?.hidden_size as usize;
+        if let Some(pair) = graph.paired()
+            && self.source.known_rows(width).is_some()
+        {
+            // Transfer, rather than retain, any private prefix from an
+            // earlier drain. It must not pin an extra generation for the run.
+            self.task = Some(RootForward::prefill(pair, self.prefix.take())?);
+            return Ok(());
+        }
         let quantum = graph
             .paired()
             .map_or(QUANTUM, |root| root.max_rows().min(QUANTUM));
@@ -304,20 +340,22 @@ impl<B: EncoderOps> Prefill<B> {
                     self.projected(output)?;
                 }
             }
-            Source::Tokens(ids) => {
+            Source::Tokens(_) | Source::Rows(_) | Source::Embeddings { .. } => {
+                let rows = self.source.known_rows(width).ok_or(UNAVAILABLE)?;
                 // Only join two hidden-only passes. Recheck live headroom at
                 // each issue, before consuming input or staging any history.
-                let count = if ids.len() > 2 * QUANTUM
+                let count = if rows > 2 * QUANTUM
                     && let Some(bytes) = self.merged_bytes
                     && let Some(root) = graph.root()
                     && root.can_merge_prefill(bytes)?
                 {
                     2 * QUANTUM
                 } else {
-                    bound
+                    bound.min(rows)
                 };
-                let output = select(ids.len());
-                self.task = Some(start(Input::Tokens(take(ids, count)), output)?);
+                self.save_edge = self.stable > 0 && count == self.stable;
+                self.stable = self.stable.saturating_sub(count);
+                self.task = Some(start(self.source.group(count, width)?, select(rows))?);
             }
             Source::Marked(selection) => {
                 let output = select(selection.remaining());
@@ -333,28 +371,6 @@ impl<B: EncoderOps> Prefill<B> {
                     select(remaining.len()),
                 )?);
                 *offset += count;
-            }
-            Source::Rows(rows) => {
-                let output = select(rows.len());
-                let count = bound.min(rows.len());
-                let values = if count == 1 {
-                    rows.next().ok_or(CONDITIONING)?
-                } else {
-                    let mut flat = Vec::with_capacity(count * width);
-                    flat.extend(rows.by_ref().take(count).flatten());
-                    flat
-                };
-                self.task = Some(start(Input::Embeddings(values), output)?);
-            }
-            Source::Embeddings { values, .. } => {
-                let output = select(values.len() / width);
-                let rows = bound.min(values.len() / width);
-                self.save_edge = self.stable > 0 && rows == self.stable;
-                self.stable = self.stable.saturating_sub(rows);
-                self.task = Some(start(
-                    Input::Embeddings(take(values, rows * width)),
-                    output,
-                )?);
             }
         }
         Ok(())
@@ -401,7 +417,30 @@ impl<B: EncoderOps> Prefill<B> {
             }
             return Ok(None);
         };
-        let Some(result) = task.poll()? else {
+        let Some(result) = task.poll_with(|| {
+            // A wave may pull one known group after reserving both devices.
+            // Drain at a stable edge so we retain its exact matched prefix.
+            let pair = graph.paired().ok_or(UNAVAILABLE)?;
+            let width = graph.sequence_config()?.hidden_size as usize;
+            let rows = self.source.known_rows(width).ok_or(UNAVAILABLE)?;
+            let mut count = rows.min(pair.max_rows()).min(QUANTUM);
+            if self.stable > 0 {
+                count = count.min(self.stable);
+                self.stable -= count;
+                self.save_edge = self.stable == 0;
+            }
+            let output = if rows > count {
+                SequenceOutput::Hidden
+            } else {
+                root_output(graph)
+            };
+            Ok(Group {
+                input: self.source.group(count, width)?,
+                output,
+                more: rows > count && !self.save_edge,
+            })
+        })?
+        else {
             return Ok(None);
         };
         let remaining = match &mut self.source {
@@ -421,6 +460,7 @@ impl<B: EncoderOps> Prefill<B> {
         {
             segment.root_edge.clone_from(&result.prefix);
         }
+        self.save_edge = false;
         if remaining > 0 {
             self.prefix = result.prefix;
             return Ok(None);

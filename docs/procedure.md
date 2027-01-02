@@ -171,7 +171,7 @@ Run these startup and CLI checks without hardware. Then run the ignored targets 
 
 ```sh
 cargo +1.89.0 test --locked -p minifield-serve --bin minifield-serve cuda_pair
-cargo +1.89.0 test --locked -p minifield-executor-core --lib -- paired_endpoint duplex_wave
+cargo +1.89.0 test --locked -p minifield-executor-core --lib -- session::tests::placed duplex_wave
 cargo +1.89.0 test --locked -p minifield-infer --test prediction -- placement ordered_inputs
 cargo +1.89.0 test --locked -p minifield-serve --test protocol --test socket
 # Linux with two CUDA devices
@@ -182,6 +182,8 @@ MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-infer --feature
 ```
 
 For a release comparison, run the [paired CLI](../README.md#run-a-prediction) first. Wait for exit and release of both devices before starting the [paired server](../README.md#two-cuda-devices-and-current-scores). Use identical files, context, budgets and numeric inputs. Match `config_sha256` and `asset_sha256` in v2 `Inspect` to the files. Record requested and actual ordinals, driver, cut, contiguous layer ranges, per-device weight and peak charges, pending work, free memory and process peak RSS. Don't sum independent historical peaks.
+
+For prefill overlap, use at least 3 chunks and a partial last chunk. Check both a token sequence and continuous rows against serial replay. Cancel with work pending on both lanes, then replay from the last committed prefix. Verify both reservations become available and retired work drains. A device trace must show entry working on the next chunk while continuation processes the previous one. Measure uninstrumented latency separately, in both run orders, with identical inputs and placement. Compare against one device too when the model fits.
 
 Successful placement, replay from an immutable checkpoint and agreement between native hosts don't establish reference equivalence. When expert scores are nearly tied, streamed encoder drift can change which experts are selected and amplify downstream differences. Even identical supplied codes can yield different waveform samples if pitch or phase differs. Before release, verify each bundle against an independent same-weight reference using numerical tolerances agreed in advance. Compare full finite scores and require exact token IDs, including the next step after restore and fork.
 

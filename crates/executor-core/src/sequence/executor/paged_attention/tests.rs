@@ -80,6 +80,33 @@ fn block_attention_sees_the_current_tail_and_preserves_shared_history() -> Resul
 }
 
 #[test]
+fn gather_wraps_across_a_short_final_page_in_chronological_order() -> Result<()> {
+    let mut backend = backend();
+    let mut pages = Pages::new(PAGE_ROWS + 3, 1);
+    let start = PAGE_ROWS - 2;
+    let end = start + 7;
+    let extent = shape(end - start, 1)?;
+    let keys = backend.upload_f32(extent, &[1., 2., 3., 4., 5., 6., 7.])?;
+    let values = backend.upload_f32(extent, &[-1., -2., -3., -4., -5., -6., -7.])?;
+    scatter(
+        &mut backend,
+        &mut pages,
+        start,
+        start..end,
+        [&keys, &values],
+        None,
+    )?;
+    pages.end = end;
+
+    let mut k = backend.allocate_f32(extent)?;
+    let mut v = backend.allocate_f32(extent)?;
+    gather(&backend, &pages, start, &mut k, &mut v)?;
+    assert_eq!(k.as_slice(), keys.as_slice());
+    assert_eq!(v.as_slice(), values.as_slice());
+    Ok(())
+}
+
+#[test]
 #[allow(clippy::expect_used)]
 fn stepped_prefill_reduces_gather_copies_through_sequential_decode() {
     const QUANTUM: u16 = 32;

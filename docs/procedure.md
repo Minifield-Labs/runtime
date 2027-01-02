@@ -66,6 +66,12 @@ Run `cargo +1.89.0 test --locked -p minifield-backend-cpu --lib rejects_nonfinit
 
 Run `cargo +1.89.0 test --locked -p minifield-backend-cpu --lib -- linear verification_dense independent_rows`. Compare output bits with sequential F32 dot products below, at and above eight columns, including multiple rows and empty dimensions. Check that eager failure leaves the first nonfinite cell and all later destinations untouched. Verification must flag the affected rows and zero only nonfinite results.
 
+## F32 history gather checks
+
+Run `cargo +1.89.0 test --locked -p minifield-executor-core --lib paged_attention` and, on Linux with CUDA, `MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-backend-cuda --lib --test parity paired_rows -- --ignored --test-threads=1`. Require nonzero test counts. Check both outputs bit for bit, including untouched rows, after dropping the sources before readback. Require native `rect_gather` dispatch for full-width ranges, ordered copies for overlapping destinations and no launch when an output aliases another buffer.
+
+Compare the same prefill and decode on both revisions, including partial pages, a completed 512-row block and a sliding-window wrap. Record launch counts separately from elapsed time. A faster gather alone doesn't establish a faster request.
+
 ## CPU causal attention checks
 
 Run `cargo +1.89.0 test --locked -p minifield-backend-cpu --lib -- gqa verification_attention`. For [dense F32 attention](architecture.md#attention-and-cache-storage), compare output and cache bits against a scalar reference across a cached prefix, a multi-row append and a sliding window. Include 511, 512 and 513 visible keys and a longer context with the maximum beyond the first 512 keys. Check that a late nonfinite score prevents any eager publication and that verification isolates failures without dropping valid rows.

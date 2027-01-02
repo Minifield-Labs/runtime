@@ -296,6 +296,10 @@ pub enum RowModulation<'a, T> {
     Residual { skip: &'a T, gate: &'a T },
 }
 
+/// Two borrowed sources and the rectangle to copy from each into its
+/// corresponding output in [`InferenceOps::copy_rect_pairs`].
+pub type PairedRect<'a, T> = ([&'a T; 2], RectCopy2d);
+
 /// Finite, backend-neutral inference operation contract.
 ///
 /// Implementors own buffer storage and expose pollable fence/readback completion types.
@@ -506,6 +510,23 @@ pub trait InferenceOps {
         input: &Self::Buffer,
         rectangle: RectCopy2d,
     ) -> Result<()>;
+
+    /// Apply [`Self::copy_rect_2d`] to both outputs for each pair in order.
+    /// Later writes win where rectangles overlap. An empty slice does nothing.
+    /// Sources may repeat, but both outputs must be disjoint from each other
+    /// and from every source. On error, no partial progress is guaranteed.
+    fn copy_rect_pairs(
+        &self,
+        outputs: [&mut Self::Buffer; 2],
+        pairs: &[PairedRect<'_, Self::Buffer>],
+    ) -> Result<()> {
+        let [first, second] = outputs;
+        for &([a, b], rect) in pairs {
+            self.copy_rect_2d(first, a, rect)?;
+            self.copy_rect_2d(second, b, rect)?;
+        }
+        Ok(())
+    }
 
     /// Copy `elements` consecutive F32 bit patterns starting at `source_offset`
     /// (in elements) into a distinct output of exactly that size. Both tensors

@@ -45,9 +45,8 @@ fn gather<B: InferenceOps>(
     key: &mut B::Buffer,
     value: &mut B::Buffer,
 ) -> Result<()> {
-    let mut row = start;
-    while row < pages.end {
-        let physical = row % pages.capacity;
+    let next = |row: &mut u64| -> Result<_> {
+        let physical = *row % pages.capacity;
         let page = pages
             .page(physical / PAGE_ROWS)
             .ok_or(ExecutorError::InvalidArgument(
@@ -55,14 +54,25 @@ fn gather<B: InferenceOps>(
             ))?;
         let extent = page.key.shape.dim(0)?;
         let offset = physical % extent.max(PAGE_ROWS);
-        let rows = (pages.end - row).min(extent - offset);
-        copy(
-            backend,
-            [key, value],
-            [&page.key.buffer, &page.value.buffer],
-            RectCopy2d::new(offset, 0, row - start, 0, rows, pages.width),
-        )?;
-        row += rows;
+        let rows = (pages.end - *row).min(extent - offset);
+        let rect = RectCopy2d::new(offset, 0, *row - start, 0, rows, pages.width);
+        *row += rows;
+        Ok(([&page.key.buffer, &page.value.buffer], rect))
+    };
+
+    let mut row = start;
+    while row < pages.end {
+        let mut pairs = [next(&mut row)?; 3];
+        let mut count = 1;
+        while count < pairs.len() && row < pages.end {
+            pairs[count] = next(&mut row)?;
+            count += 1;
+        }
+        backend.copy_rect_pairs([key, value], &pairs[..count])?;
+        #[cfg(test)]
+        for _ in 0..2 * count {
+            super::pages::copied();
+        }
     }
     Ok(())
 }

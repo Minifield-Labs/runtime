@@ -147,6 +147,7 @@ kernels! {
     GreedyDense16Gather = 120 => "greedy_dense16_gather",
     Dense16LinearGemmSliced = 121 => "dense16_linear_gemm_sliced",
     DenseGatherOne = 122 => "dense_gather_one",
+    RectGather = 123 => "rect_gather",
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -169,6 +170,7 @@ pub(crate) fn library_source() -> String {
     let int8_mma = include_str!("shaders/int8_mma.cu");
     let greedy = include_str!("shaders/greedy.cu");
     let bitplane = include_str!("shaders/bitplane.cu");
+    let gather = concat!(include_str!("shaders/rect_gather.cu"), "\n");
     let diagnostics = if cfg!(test) {
         "#define BITPLANE_INTERVAL_TEST"
     } else {
@@ -194,6 +196,7 @@ pub(crate) fn library_source() -> String {
         kv,
         diagnostics,
         bitplane,
+        gather,
     ]
     .join("\n")
 }

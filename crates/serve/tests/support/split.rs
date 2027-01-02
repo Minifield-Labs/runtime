@@ -1,4 +1,4 @@
-//! Small v1 split source with a tied head, Q8_0 down projections, direct mel,
+//! Small v1 split source with a tied head, `Q8_0` down projections, direct mel,
 //! a masked predictor and a private waveform sequence.
 
 use super::gguf_writer;

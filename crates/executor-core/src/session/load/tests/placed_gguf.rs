@@ -236,17 +236,34 @@ fn compare<B: EncoderOps + RangedWeightOps>(
     assert_eq!(scores(&placed, input())?, expected);
     if !matches!(media, Media::None) {
         let frame = run(&serial, input(), OutputKind::Codes)?;
-        assert!(matches!(&frame, OutputChunk::Codes(ids) if ids.len() == 2));
         assert_eq!(run(&placed, input(), OutputKind::Codes)?, frame);
         assert_eq!(after_feedback(&placed)?, after_feedback(&serial)?);
-    }
-    if matches!(media, Media::Waveform) {
-        for chunk in [input(), InputChunk::Codes(vec![vec![1, 3]])] {
-            let samples = run(&serial, chunk.clone(), OutputKind::Pcm)?;
-            assert!(
-                matches!(&samples, OutputChunk::Pcm { pcm, sample_rate: 8000 } if pcm.len() == 4 && pcm.iter().any(|&s| s != 0))
-            );
-            assert_eq!(run(&placed, chunk, OutputKind::Pcm)?, samples);
+        let OutputChunk::Codes(ids) = frame else {
+            panic!("expected a predicted frame");
+        };
+        assert_eq!(ids.len(), 2);
+        if matches!(media, Media::Waveform) {
+            let decode = |codes| {
+                let chunk = InputChunk::Codes(vec![codes]);
+                let samples = run(&serial, chunk.clone(), OutputKind::Pcm)?;
+                assert_eq!(run(&placed, chunk, OutputKind::Pcm)?, samples);
+                assert!(
+                    matches!(&samples, OutputChunk::Pcm { pcm, sample_rate: 8000 } if pcm.len() == 4)
+                );
+                Ok::<_, ExecutorError>(samples)
+            };
+            // Each binary coordinate of code 3 is zero. The predictor is
+            // allowed to select a silent frame, so check both controls.
+            let silence = OutputChunk::Pcm {
+                pcm: vec![0; 4],
+                sample_rate: 8000,
+            };
+            assert_eq!(decode(vec![3, 3])?, silence);
+            assert_ne!(decode(vec![1, 3])?, silence);
+            let predicted = decode(ids)?;
+            for model in [&serial, &placed] {
+                assert_eq!(run(model, input(), OutputKind::Pcm)?, predicted);
+            }
         }
     }
     Ok(placed)

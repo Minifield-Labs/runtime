@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 
 mod endpoints;
+mod media;
 mod pipeline;
 mod tied;
 

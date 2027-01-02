@@ -1641,11 +1641,7 @@ fn pair_reply(host: &mut Coordinator, key: Key, outcome: Outcome, reserved: bool
     });
 }
 
-#[test]
-fn permit_waiters_yield_to_holder_and_resume_by_priority_on_cancellation() {
-    let (mut host, peer) = pair_host();
-    request_pair(&mut host, &peer, 1, "A");
-    let load = next(&mut host, PRIMARY);
+fn paired_model() -> Outcome {
     let mut model = loaded();
     if let Outcome::Loaded { placement, .. } = &mut model {
         *placement = Some(Box::new(ModelPlacement {
@@ -1660,7 +1656,49 @@ fn permit_waiters_yield_to_holder_and_resume_by_priority_on_cancellation() {
             asset_sha256: [2; 32],
         }));
     }
-    pair_reply(&mut host, load.key, model, false);
+    model
+}
+
+#[test]
+fn v2_retires_unrepresentable_paired_endpoints_without_publishing() {
+    for (input, output) in [
+        ("mel", "logits"),
+        ("codes", "pcm"),
+        ("tokens", "codes"),
+        ("tokens", "pcm"),
+    ] {
+        let (mut host, peer) = pair_host();
+        let baseline = host.inspect_bytes;
+        request_pair(&mut host, &peer, 1, "A");
+        let load = next(&mut host, PRIMARY);
+        let mut model = paired_model();
+        if let Outcome::Loaded {
+            inputs, outputs, ..
+        } = &mut model
+        {
+            *inputs = vec![input];
+            *outputs = vec![output];
+        }
+        pair_reply(&mut host, load.key, model, false);
+        assert_eq!(peer.inspect(&mut host, 2)["models"], serde_json::json!([]));
+        let cleanup = next(&mut host, PRIMARY);
+        assert!(matches!(cleanup.action, Action::Unload(id) if id == "A"));
+        pair_reply(&mut host, cleanup.key, Outcome::Ack, false);
+        peer.error(&mut host, 1, "unsupported");
+        assert_eq!(host.inspect_bytes, baseline);
+        request_pair(&mut host, &peer, 3, "A");
+        let retry = next(&mut host, PRIMARY);
+        pair_reply(&mut host, retry.key, paired_model(), false);
+        peer.frame(&mut host, 3, 1);
+    }
+}
+
+#[test]
+fn permit_waiters_yield_to_holder_and_resume_by_priority_on_cancellation() {
+    let (mut host, peer) = pair_host();
+    request_pair(&mut host, &peer, 1, "A");
+    let load = next(&mut host, PRIMARY);
+    pair_reply(&mut host, load.key, paired_model(), false);
     peer.frame(&mut host, 1, 1);
     let [low, medium, high] = [2, 3, 4].map(|id| {
         peer.request_open(&mut host, id, "A");

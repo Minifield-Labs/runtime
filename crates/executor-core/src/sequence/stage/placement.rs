@@ -10,6 +10,7 @@ use crate::{ModelWeightPlan, WeightPlan, sequence::executor::PAGE_ROWS};
 
 mod demand;
 pub(in crate::sequence) use demand::merged_prefill_bytes;
+pub(crate) use demand::nested;
 use demand::{Demand, Inventory};
 
 #[cfg(test)]
@@ -68,6 +69,10 @@ impl StreamedCache {
 #[derive(Default)]
 pub(crate) struct StageExtras<'a> {
     pub plans: Vec<&'a WeightPlan>,
+    /// Generated F32 constants have no source requirement or parameter count.
+    pub generated_weight_bytes: u64,
+    /// Root rows replaceable from the checkpoint preceding the mel edge.
+    pub mel_replay_rows: u64,
     pub base_bytes: u64,
     pub history_bytes: u64,
     pub append_bytes: u64,
@@ -92,7 +97,7 @@ pub(crate) enum Admission {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StageReport {
     pub identity: BackendIdentity,
-    /// All assigned physical weights, including nested sequences and media,
+    /// All assigned weights, including generated constants and nested sequences,
     /// before allocator padding. Excludes immutable prepared state.
     pub weight_bytes: u64,
     /// Peak including host staging, prepared state, histories and working storage.
@@ -244,7 +249,8 @@ impl Available {
         }
         // Atomic multi-quantum prefill can retain the committed generation,
         // the previous private quantum and its successor through one fence.
-        let private = product(cost.history, 3)?;
+        // A revisable mel segment also pins the state before its first mutable row.
+        let private = product(cost.history, 3 + u64::from(extras.mel_replay_rows != 0))?;
         let pages = add(cost.kv, cost.kv_overlap)?;
         // Endpoint demand already accounts for overlapping generations. Only
         // the root's recurrent state needs the three-generation multiplier.
@@ -303,7 +309,13 @@ impl StagePlan {
         }
         let mut entry = Available::read(&backends[0], policy.budgets[0])?;
         let mut exit = Available::read(&backends[1], policy.budgets[1])?;
-        let inventory = Inventory::new(model, window_bytes, max_context_tokens, max_step_rows)?;
+        let inventory = Inventory::new(
+            model,
+            window_bytes,
+            max_context_tokens,
+            max_step_rows,
+            extras[0].mel_replay_rows,
+        )?;
         let [entry_extra, exit_extra] = extras;
         let first_weights = Demand::auxiliary(&entry_extra, window_bytes)?;
         let last_weights = Demand::auxiliary(&exit_extra, window_bytes)?;

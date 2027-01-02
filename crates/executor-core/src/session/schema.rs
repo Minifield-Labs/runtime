@@ -181,8 +181,8 @@ impl BundlePlan {
     }
 
     // Never discard declarations for components that aren't bound to either stage.
-    fn placed_config(config: &[u8]) -> Result<Object> {
-        const ROOT_FIELDS: &[&str] = &[
+    fn placed_sequence_fields(object: &Object, root: bool) -> Result<()> {
+        const SEQUENCE_FIELDS: &[&str] = &[
             "architecture",
             "architectures",
             "model_type",
@@ -234,13 +234,18 @@ impl BundlePlan {
             "sliding_attn_rotary_dim",
             "sliding_rope_theta",
             "sliding_rope_dim",
-            "streamed_encoder",
         ];
-        let object = config_object(config)?;
         if object.keys().any(|key| {
-            !ROOT_FIELDS.contains(&key.as_str()) && !SYNTHESIS_COMPONENTS.contains(&key.as_str())
-        }) || cache_mode(&object)? == Some(false)
-            || optional_object(&object, "rope_parameters")?.is_some_and(|fields| {
+            let name = key.as_str();
+            let component = if root {
+                matches!(name, "audio" | "streamed_encoder" | "predictor" | "codec")
+                    || SYNTHESIS_COMPONENTS.contains(&name)
+            } else {
+                name == "expanded_block"
+            };
+            !component && !SEQUENCE_FIELDS.contains(&name)
+        }) || (root && cache_mode(object)? == Some(false))
+            || optional_object(object, "rope_parameters")?.is_some_and(|fields| {
                 fields
                     .keys()
                     .any(|key| !matches!(key.as_str(), "rope_type" | "rope_theta"))
@@ -249,6 +254,75 @@ impl BundlePlan {
             return Err(ExecutorError::Unsupported(
                 "unsupported placed sequence declaration",
             ));
+        }
+        if let Some(block) = optional_object(object, "expanded_block")? {
+            exact_fields(
+                block,
+                &["kernel_size", "batch_norm_eps", "ffn_residual_scale"],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn placed_config(config: &[u8]) -> Result<Object> {
+        fn fields(object: &Object, allowed: &[&str]) -> Result<()> {
+            if object.keys().any(|key| !allowed.contains(&key.as_str())) {
+                return Err(ExecutorError::Unsupported("unknown placed media field"));
+            }
+            Ok(())
+        }
+
+        let object = config_object(config)?;
+        Self::placed_sequence_fields(&object, true)?;
+        let audio = optional_object(&object, "audio")?;
+        let predictor = optional_object(&object, "predictor")?;
+        let codec = optional_object(&object, "codec")?;
+        if let Some(audio) = audio {
+            fields(audio, &["mel_bins", "downsampler", "sequence", "projector"])?;
+            if let Some(down) = optional_object(audio, "downsampler")? {
+                exact_fields(down, &["stem_channels", "output_size"])?;
+            }
+            if let Some(projector) = optional_object(audio, "projector")? {
+                fields(
+                    projector,
+                    &["hidden_size", "norm_eps", "normalization", "activation"],
+                )?;
+            }
+        }
+        if let Some(predictor) = predictor {
+            exact_fields(
+                predictor,
+                &[
+                    "codebook_count",
+                    "vocab_size",
+                    "eos_code",
+                    "reveal_schedule",
+                    "sequence",
+                ],
+            )?;
+        }
+        if let Some(codec) = codec {
+            fields(
+                codec,
+                &[
+                    "codebook_count",
+                    "codebook_size",
+                    "fsq_dim",
+                    "frame_stack",
+                    "n_fft",
+                    "hop_length",
+                    "sample_rate",
+                    "spectrum",
+                    "projection_size",
+                    "levels",
+                    "sequence",
+                ],
+            )?;
+        }
+        for component in [audio, predictor, codec].into_iter().flatten() {
+            if let Some(sequence) = optional_object(component, "sequence")? {
+                Self::placed_sequence_fields(sequence, false)?;
+            }
         }
         Ok(object)
     }

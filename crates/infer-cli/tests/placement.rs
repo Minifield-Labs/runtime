@@ -148,6 +148,50 @@ fn cuda_pair_ordered_inputs() -> Result {
 
 #[test]
 #[ignore = "requires Linux with CUDA ordinals 0 and 1 and NVRTC"]
+fn cuda_pair_mel_suffix_and_supplied_codes() -> Result {
+    let mut model = fixture();
+    let width = bundle::WIDTH;
+    model.config["audio"] = serde_json::json!({"mel_bins":width});
+    let mut decoder = model.tower("codec.sequence.", false, width);
+    decoder["use_cache"] = true.into();
+    decoder["max_position_embeddings"] = 128.into();
+    model.config["codec"] = serde_json::json!({
+        "sequence":decoder,"codebook_count":2,"codebook_size":4,"fsq_dim":2,
+        "levels":[2,2],"frame_stack":2,"n_fft":8,"hop_length":2,"sample_rate":8000
+    });
+    model.tensor("codec.input_proj.weight", &[width, 4]);
+    model.tensor("codec.output_proj.weight", &[10, width]);
+    let dir = Directory(PathBuf::from(format!(
+        "/tmp/mfrt-infer-frames-{}",
+        process::id()
+    )));
+    model.save(&dir.0)?;
+    let predict = |pair: bool, input, output, payload: &[u8]| -> Result<Vec<u8>> {
+        let mut options = dir.options(output, pair.then_some("cuda:1"))?;
+        options.input = input;
+        dir.run(&options, payload)
+    };
+    let frames = vec![vec![0.5_f32; width]; 33];
+    let prompt = serde_json::to_vec(&(frames, PROMPT))?;
+    let scores = |pair| -> Result<Vec<f32>> {
+        Ok(serde_json::from_slice(&predict(
+            pair,
+            InputKind::MelTokens,
+            "logits",
+            &prompt,
+        )?)?)
+    };
+    compare(&scores(true)?, &scores(false)?);
+    let samples = |pair| predict(pair, InputKind::Codes, "pcm", b"[[1,2],[0,3]]");
+    let expected = samples(false)?;
+    assert_eq!(expected.len(), 16);
+    assert!(expected.iter().any(|&byte| byte != 0));
+    assert_eq!(samples(true)?, expected);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux with CUDA ordinals 0 and 1 and NVRTC"]
 fn cuda_pair_tied_placement() -> Result {
     let mut model = fixture();
     model.config["tie_word_embeddings"] = true.into();

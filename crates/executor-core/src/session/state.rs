@@ -97,6 +97,9 @@ impl<B: EncoderOps> Clone for Marks<B> {
 
 pub(super) struct State<B: EncoderOps> {
     pub position: u64,
+    // Supplied code frames count toward the session limit, never the root KV
+    // cursor. Draining the queue doesn't undo their logical positions.
+    pub code_rows: u64,
     pub prefix: Option<RootPrefix<B>>,
     pub payload: Arc<FrozenStatePayload>,
     pub record: Option<Rc<Record<B>>>,
@@ -162,6 +165,7 @@ impl<B: EncoderOps> State<B> {
     fn empty() -> Self {
         Self {
             position: 0,
+            code_rows: 0,
             prefix: None,
             payload: Arc::default(),
             record: None,
@@ -189,7 +193,7 @@ impl<B: EncoderOps> State<B> {
                 }
                 None => 0,
             };
-            if position != self.position {
+            if position.checked_add(self.code_rows) != Some(self.position) {
                 return Err(ExecutorError::InvalidArgument(
                     "inconsistent prefix position",
                 ));
@@ -214,6 +218,7 @@ impl<B: EncoderOps> State<B> {
         }
         Ok(Self {
             position: self.position,
+            code_rows: self.code_rows,
             prefix,
             payload: Arc::clone(&self.payload),
             record: self.record.clone(),

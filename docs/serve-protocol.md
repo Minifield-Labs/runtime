@@ -124,6 +124,8 @@ A single Prefill can run consecutive input chunks on the two devices at the same
 
 Every pair accepts `tokens` and `embeddings` and offers `tokens` and `logits`. The first device can also encode `mel_block`. Independently, the second can retain rows from `conditioned_tokens` and generate `conditioned_pcm`. These endpoints use the same payloads as on one device. Check Inspect before using them.
 
+The v2 paired model description doesn't include ordinary `mel`, `codes` or `pcm`. A paired Load with these endpoints returns `unsupported` without publishing the model. Use the [paired CLI](../crates/infer-cli/README.md#two-cuda-devices) or a single-device Load for those inputs and outputs.
+
 #### Inspect
 
 A graph is published only after full validation, upload and admission. A failed load doesn't evict a resident model. Only idle models may be unloaded.

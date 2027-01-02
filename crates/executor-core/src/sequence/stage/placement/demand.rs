@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use minifield_engine_api::{BackendCapabilities, DeltaSpec, ExecutorError, Result, RouterSpec};
 
 use super::{StageExtras, add, product};
+
 use crate::{
     FeedForward, Mixer, ModelWeightPlan, SequenceModelConfig, WeightLayout, WeightRequirement,
     sequence::executor::{
@@ -13,6 +14,8 @@ use crate::{
         stage::{PAGE_ROWS, SLAB_ROWS},
     },
 };
+
+pub(crate) mod nested;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Demand {
@@ -32,7 +35,17 @@ pub(super) struct Demand {
 
 impl Demand {
     pub(super) fn auxiliary(extras: &StageExtras<'_>, window: u64) -> Result<Self> {
-        let mut cost = Self::default();
+        let generated = extras.generated_weight_bytes;
+        let mut cost = Self {
+            weights: generated,
+            resident: generated,
+            // Unit values, encoded upload and pending host staging.
+            upload: product(generated, 3)?,
+            ..Self::default()
+        };
+        if generated != 0 {
+            cost.buffer(1, generated / 4, generated)?;
+        }
         for plan in &extras.plans {
             for item in &plan.requirements {
                 if item.tied_to_role.is_some() {
@@ -97,6 +110,7 @@ pub(super) struct Inventory<'a> {
     groups: Vec<Group>,
     context: u64,
     rows: u64,
+    replay: u64,
 }
 
 impl<'a> Inventory<'a> {
@@ -105,6 +119,7 @@ impl<'a> Inventory<'a> {
         window: u64,
         context: u64,
         rows: u64,
+        replay: u64,
     ) -> Result<Self> {
         let config = model.config();
         if config.vocab_size > 1 << 24
@@ -130,6 +145,7 @@ impl<'a> Inventory<'a> {
             groups,
             context,
             rows,
+            replay,
         })
     }
 
@@ -190,6 +206,7 @@ pub(in crate::sequence) fn merged_prefill_bytes(
         groups: Vec::new(),
         context,
         rows,
+        replay: 0,
     };
     let mut stage = inventory.stage(false, true)?;
     let mut sealing = 0;
@@ -342,13 +359,14 @@ impl Stage<'_> {
         Ok(())
     }
 
-    fn attention(&mut self, sliding: bool, grows: bool) -> Result<()> {
+    fn cache(&mut self, sliding: bool) -> Result<u64> {
         let config = self.inventory.config;
         let context = self.inventory.context;
         let rows = self.inventory.rows;
-        let heads = u64::from(config.attention_heads);
-        let dim = u64::from(config.head_dim);
-        let width = product(u64::from(config.key_value_heads), dim)?;
+        let width = product(
+            u64::from(config.key_value_heads),
+            u64::from(config.head_dim),
+        )?;
         let capacity = if sliding {
             context.min(u64::from(
                 config
@@ -370,14 +388,17 @@ impl Stage<'_> {
         self.allocation(product(page, width)?, false)?;
         // An unaligned append can touch a page at each end. A circular
         // window can also cross a short last page before wrapping.
-        let touched = if sliding && rows > 1 && !capacity.is_multiple_of(PAGE_ROWS) {
-            add(rows, 2 * (PAGE_ROWS - 1))?
-        } else {
-            add(rows, PAGE_ROWS - 1)?.div_ceil(PAGE_ROWS) * PAGE_ROWS
-        };
         let row_bytes = product(width, 8)?;
         let cache = product(capacity, row_bytes)?;
-        let growth = product(capacity.min(touched), row_bytes)?;
+        let touched = |count| {
+            let extent = if sliding && count > 1 && !capacity.is_multiple_of(PAGE_ROWS) {
+                add(count, 2 * (PAGE_ROWS - 1))?
+            } else {
+                add(count, PAGE_ROWS - 1)?.div_ceil(PAGE_ROWS) * PAGE_ROWS
+            };
+            product(capacity.min(extent), row_bytes)
+        };
+        let growth = touched(rows)?;
         // Full prefixes share all completed pages. Only one old tail per
         // version can diverge. Sliding writes can replace a whole ring across
         // a long private prefill, plus the pages touched by the last quantum.
@@ -389,16 +410,38 @@ impl Stage<'_> {
         self.cost.kv = add(self.cost.kv, cache)?;
         self.cost.kv_step = add(self.cost.kv_step, growth)?;
         self.cost.kv_overlap = add(self.cost.kv_overlap, overlap)?;
+        // Replaying from a retained checkpoint can diverge from the committed
+        // root across a whole segment, not only the tail of the latest append.
+        if self.inventory.replay != 0 {
+            let pinned = touched(self.inventory.replay)?;
+            self.cost.kv_overlap = add(self.cost.kv_overlap, pinned)?;
+        }
         let gather = self.allocation(product(working, width)?, true)?;
         self.gather = self.gather.max(product(gather, 2)?);
-        let queries = product(rows, heads)?;
+        Ok(working)
+    }
+
+    fn attention_slots(&mut self) -> Result<u64> {
+        let config = self.inventory.config;
+        let rows = self.inventory.rows;
+        let dim = u64::from(config.head_dim);
+        let width = product(u64::from(config.key_value_heads), dim)?;
+        let queries = product(rows, u64::from(config.attention_heads))?;
         if !self.attention {
             self.attention = true;
             self.scratch(product(queries, dim)?, 3)?;
             self.scratch(product(rows, width)?, 3)?;
             self.scratch(queries, 1)?;
         }
+        Ok(queries)
+    }
+
+    fn attention(&mut self, sliding: bool, grows: bool) -> Result<()> {
+        let working = self.cache(sliding)?;
+        let queries = self.attention_slots()?;
         if grows {
+            let rows = self.inventory.rows;
+            let dim = u64::from(self.inventory.config.head_dim);
             // Both rotation tables and either the score matrix or eight
             // split reductions per head may be retained by a queued layer.
             self.scratch(product(rows, dim)?, 2)?;
@@ -415,16 +458,21 @@ impl Stage<'_> {
             // A signed projection may retain each growth of its byte operands
             // and group scales. Same-width projections reuse that workspace.
             for &width in &self.inventory.groups[index].signed_widths {
-                if self.signed_widths.insert(width) {
-                    let count = product(self.inventory.rows, width)?;
-                    self.scratch(count.div_ceil(4), 1)?;
-                    self.scratch(count.div_ceil(128), 1)?;
-                }
+                self.signed_projection(width)?;
             }
         }
         self.cost.include_weights(group)?;
         self.include_block(self.inventory.config.block(index)?)?;
         self.working_set()
+    }
+
+    fn signed_projection(&mut self, width: u64) -> Result<()> {
+        if self.signed_widths.insert(width) {
+            let count = product(self.inventory.rows, width)?;
+            self.scratch(count.div_ceil(4), 1)?;
+            self.scratch(count.div_ceil(128), 1)?;
+        }
+        Ok(())
     }
 
     fn include_block(&mut self, block: crate::sequence::BlockSpec) -> Result<()> {

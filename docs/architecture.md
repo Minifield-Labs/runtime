@@ -128,10 +128,12 @@ writers: admission, byte reports and actual residency count four bytes
 per element for dense weights, including F16 and BF16 sources. Both uploads
 and the whole-asset digest must succeed before a resident model becomes visible.
 
-The optional streamed encoder and projector live on the entry device.
-The continuation device owns the optional conditioned synthesis sequence,
-prompt, flow and waveform decoder. Each may be present independently.
-Both endpoints belong to the same authenticated inventory as the root.
+The entry device runs the optional feature encoder and projector, for
+ordinary mel segments or streamed blocks. The continuation device runs the
+optional code predictor and waveform decoder, or conditioned synthesis with
+its own sequence, prompt and flow. A paired codec must declare its own
+`codec.sequence`. Single-device codecs can still reuse the root weights.
+Each endpoint belongs to the same authenticated inventory as the root.
 The planner includes their weights, histories and workspace on the device
 that uses them. It distinguishes driver capacity from host staging. Under
 driver-memory pressure, CUDA reclaims only idle device scratch, not pinned
@@ -151,6 +153,14 @@ stage charges new storage only for the pages it writes, including a private
 copy of the shared tail. Untouched pages, snapshots and work awaiting a
 fence remain charged as long as they're live. A checkpoint can share the
 existing pages without reserving space for a hypothetical encoder run.
+
+For ordinary mel, `ResidentModel::mel_rows` reports the root extent of
+a fresh segment before prefill. Appending to a causal segment can replace
+its last incomplete stride. A complete encoder can revise the entire segment.
+Both stages retain the previous root prefix until replacement succeeds.
+Predicted codes feed back into both stages as one embedding row per frame.
+Supplied code frames advance the decoder alone. A fork or restore preserves
+the frame cursor and waveform overlap together with the two root histories.
 
 Selected token rows stay on the continuation device. Endpoint tasks reserve
 the pair for the duration of their device work, releasing it before the

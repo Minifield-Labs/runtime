@@ -143,6 +143,7 @@ fn prepare_input<B: EncoderOps>(
 ) -> Result<(InputChunk, Option<Vec<u32>>), CliError> {
     let input = match request {
         Request::Raw(bytes) => bytes,
+        Request::Media(media) => return media.prepare(model, options, measurement),
         Request::Numeric(request) => {
             let (earlier, last) = request.admit(model, measurement)?;
             if options.input == InputKind::Chunks
@@ -180,16 +181,13 @@ fn prepare_input<B: EncoderOps>(
         InputKind::Embeddings | InputKind::Chunks => {
             return Err(CliError::Prediction("expected a decoded numeric request"));
         }
-        InputKind::Mel => InputChunk::Mel(serde_json::from_slice(input)?),
-        InputKind::MelTokens => {
-            let (frames, ids): (Vec<Vec<f32>>, Vec<u32>) = serde_json::from_slice(input)?;
-            if ids.is_empty() {
-                return Err(CliError::Prediction("empty decoder prompt"));
-            }
-            measurement.input_tokens = Some(ids.len());
-            return Ok((InputChunk::Mel(frames), Some(ids)));
+        InputKind::Mel | InputKind::MelTokens | InputKind::Codes => {
+            return crate::request::Media::decode(options.input, input)?.prepare(
+                model,
+                options,
+                measurement,
+            );
         }
-        InputKind::Codes => InputChunk::Codes(serde_json::from_slice(input)?),
     };
     Ok((chunk, None))
 }

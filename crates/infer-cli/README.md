@@ -80,13 +80,19 @@ the weights in bounded ranges instead of retaining the whole file. Admission lea
 384 MiB free on each card and uses F32 caches and eager execution. With `--kernel-cache`,
 both devices share [one directory and cap](../../README.md#native-kernel-disk-cache).
 
-Use `tokens`, `embeddings` or `chunks` input with `logits` or `tokens` output.
-[Conditioned audio](#numeric-chunks) also accepts `chunks` with `pcm` or `wav`.
-The streamed encoder runs on the first device, synthesis on the second. Omit
-`--bos`. For current logits, omit `--max-output-tokens` or set it to `0`; positive
-steps are rejected. The CLI checks the numeric input structure before opening
-either device. It checks model-dependent widths, root IDs and root context
-(including projected input rows and generated token budget) before any prefill.
+Use `tokens`, `embeddings`, `chunks`, `mel` or `mel-tokens` input with `logits`
+or `tokens` output. For PCM or WAV, supply `codes` to a decoder, or `tokens`,
+`mel` or `mel-tokens` to a bundle with both predictor and decoder.
+[Conditioned audio](#numeric-chunks) uses `chunks` and an explicit seed.
+The first device encodes features. The second runs prediction and synthesis.
+A paired codec needs its own `codec.sequence`; sharing the root for waveform
+decoding requires a single device.
+
+Omit `--bos`. For current logits, omit `--max-output-tokens` or set it to `0`;
+positive steps are rejected. The CLI checks numeric structure before opening
+either device. It checks widths, root IDs and root context before prefill,
+including downsampled rows, trailing tokens and feedback from predicted frames.
+Supplied codes consume decoder positions, not root positions.
 Paired placement accepts tied and independent vocabulary heads. With a tied head
 each device needs room for the token table. GGUF, repacking, text, a classifier
 and single-device fallback aren't supported here.

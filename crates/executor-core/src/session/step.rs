@@ -10,7 +10,7 @@ use crate::{
     PointerTask, SequenceExecutor, SequenceModelConfig, SequenceOutput, SequencePrefix,
     audio::{AudioRows, AudioTask},
     codec::{
-        DecodeTask, DecoderState, FsqWaveformDecoder,
+        DecodeTask, DecoderState, FsqWaveformDecoder, PredictedFrame,
         pipeline::{AudioGenerationPipeline, Frame},
         synthesis::SynthesisTask,
     },
@@ -41,6 +41,7 @@ pub(super) const UNAVAILABLE: ExecutorError =
     ExecutorError::InvalidArgument("modality unavailable for this model");
 const PARAMETERS: ExecutorError = ExecutorError::InvalidArgument("invalid generation parameters");
 const FINALIZED: ExecutorError = ExecutorError::InvalidArgument("decoder stream is finalized");
+const MEDIA: Admission = Admission::Operation { private_growth: 0 };
 
 fn checked_end(start: u64, rows: u64, max: u64) -> Result<u64> {
     start
@@ -114,7 +115,7 @@ struct Endpoint<T> {
     waiting: bool,
 }
 
-impl<T: InferenceCompletion> Endpoint<T> {
+impl<T> Endpoint<T> {
     fn new(task: T, admission: Admission) -> Self {
         Self {
             task,
@@ -124,15 +125,22 @@ impl<T: InferenceCompletion> Endpoint<T> {
         }
     }
 
-    fn poll<B: EncoderOps>(&mut self, graph: &Graph<B>) -> Result<Option<T::Output>> {
+    fn reserve<B: EncoderOps>(&mut self, graph: &Graph<B>) -> Result<bool> {
         if self.permit.is_none()
             && let Some(pair) = graph.paired()
         {
             self.permit = pair.reserve_for(self.admission)?;
             self.waiting = self.permit.is_none();
-            if self.waiting {
-                return Ok(None);
-            }
+        }
+        Ok(!self.waiting)
+    }
+
+    fn poll<B: EncoderOps>(&mut self, graph: &Graph<B>) -> Result<Option<T::Output>>
+    where
+        T: InferenceCompletion,
+    {
+        if !self.reserve(graph)? {
+            return Ok(None);
         }
         poll_once(&mut self.task)
     }
@@ -234,7 +242,7 @@ impl<B: EncoderOps> Prefill<B> {
                 end,
             ));
         }
-        let stride = if encoder.downsampled() { 8 } else { 1 };
+        let stride = encoder.stride();
         let previous = state.mel.as_ref();
         let old = previous.map_or(0, |p| p.total);
         let total = old.checked_add(frames.len()).ok_or(CAPACITY)?;
@@ -331,8 +339,7 @@ impl<B: EncoderOps> Prefill<B> {
                 let encoder = graph.audio.as_ref().ok_or(UNAVAILABLE)?;
                 let previous = self.mel.as_ref().and_then(|m| m.audio_edge.as_ref());
                 let task = encoder.begin(previous, std::mem::take(frames), *skip)?;
-                let admission = Admission::Operation { private_growth: 0 };
-                self.source = Source::Encoding(Box::new(Endpoint::new(task, admission)));
+                self.source = Source::Encoding(Box::new(Endpoint::new(task, MEDIA)));
             }
             Source::Encoding(task) => {
                 if let Some(output) = task.poll(graph)? {
@@ -526,13 +533,45 @@ fn take<T>(source: &mut IntoIter<T>, count: usize) -> Vec<T> {
     }
 }
 
+// The media endpoint retires and releases its pair before feedback competes
+// for the same lanes. The frame remains private through the entire append.
+struct Prediction<B: EncoderOps> {
+    media: Option<Endpoint<AudioGenerationPipeline<B>>>,
+    frame: Option<Frame<B>>,
+    feedback: Option<RootForward<B>>,
+}
+
+impl<B: EncoderOps> Prediction<B> {
+    fn take_feedback(&mut self) -> Result<Vec<f32>> {
+        self.frame
+            .as_mut()
+            .and_then(|frame| frame.prediction.feedback.take())
+            .ok_or(CONDITIONING)
+    }
+
+    fn start_feedback(
+        &mut self,
+        graph: &Graph<B>,
+        prefix: Option<&RootPrefix<B>>,
+        row: Vec<f32>,
+    ) -> Result<()> {
+        self.feedback = Some(RootForward::begin(
+            graph,
+            prefix,
+            Input::Embeddings(row),
+            root_output(graph),
+        )?);
+        Ok(())
+    }
+}
+
 // Allocate the selected task slot once per request, not once per emitted step.
 // An empty slot marks the boundary immediately before starting another child.
 enum Child<B: EncoderOps> {
     Immediate,
     Token(Box<Option<(u32, RootForward<B>)>>),
-    Frame(Box<Option<AudioGenerationPipeline<B>>>),
-    Decode(Box<Option<DecodeTask<B>>>),
+    Frame(Box<Prediction<B>>),
+    Decode(Box<Endpoint<Option<DecodeTask<B>>>>),
 }
 
 struct Generate<B: EncoderOps> {
@@ -615,7 +654,7 @@ impl<B: EncoderOps> Generate<B> {
                     return Err(CONDITIONING);
                 }
                 decoder_capacity(decoder, state, queued)?;
-                (queued, Child::Decode(Box::default()))
+                (queued, Child::Decode(Box::new(Endpoint::new(None, MEDIA))))
             }
             OutputKind::Codes | OutputKind::Pcm => {
                 let predictor = graph.predictor.as_ref().ok_or(UNAVAILABLE)?;
@@ -642,7 +681,14 @@ impl<B: EncoderOps> Generate<B> {
                         "finish the PCM stream before predicting codes",
                     ));
                 }
-                (steps, Child::Frame(Box::default()))
+                (
+                    steps,
+                    Child::Frame(Box::new(Prediction {
+                        media: None,
+                        frame: None,
+                        feedback: None,
+                    })),
+                )
             }
         };
         Ok(Job::Generate(Self {
@@ -708,8 +754,13 @@ impl<B: EncoderOps> Generate<B> {
                 if self.remaining == 0 {
                     return finish_stream(state, decoder);
                 }
+                // Unlike predictor construction, decoder.begin records the
+                // first projection immediately.
+                if !slot.reserve(graph)? {
+                    return Ok(None);
+                }
                 let codes = state.payload.queue.get(state.cursor).ok_or(CONDITIONING)?;
-                **slot = Some(match &state.decoder {
+                slot.task = Some(match &state.decoder {
                     Some(previous) => decoder.begin(previous, codes),
                     None => decoder.begin(&decoder.initial_state(), codes),
                 }?);
@@ -725,7 +776,7 @@ impl<B: EncoderOps> Generate<B> {
                     sampling,
                     self.rng,
                 )?;
-                **slot = Some(AudioGenerationPipeline::new(task));
+                slot.media = Some(Endpoint::new(AudioGenerationPipeline::new(task), MEDIA));
             }
         }
         Ok(None)
@@ -810,35 +861,27 @@ impl<B: EncoderOps> Generate<B> {
                 **slot = None;
                 Some(self.finish_token(graph.sequence_config()?, state, id, result))
             }
-            Child::Decode(slot) if slot.is_some() => {
-                let task = slot.as_mut().as_mut().ok_or(CONDITIONING)?;
+            Child::Decode(slot) if slot.task.is_some() => {
+                let task = slot.task.as_mut().ok_or(CONDITIONING)?;
                 if let Some(waveform) = poll_once(task)? {
-                    **slot = None;
+                    slot.task = None;
+                    slot.permit = None;
                     self.audio(graph, committed, &mut staged, None, Some(waveform))?
                 } else {
                     None
                 }
             }
-            Child::Frame(slot) if slot.is_some() => {
-                let pipeline = slot.as_mut().as_mut().ok_or(CONDITIONING)?;
+            Child::Frame(slot) if slot.media.is_some() => {
+                let media = slot.media.as_mut().ok_or(CONDITIONING)?;
                 let decoder = if self.request.output == OutputKind::Pcm {
                     graph.decoder.as_ref()
                 } else {
                     None
                 };
-                let frame = if let Some((_, result)) = row {
-                    Some(pipeline.finish_feedback(result)?)
-                } else {
-                    pipeline.step(
-                        graph.root().ok_or(UNAVAILABLE)?,
-                        state.prefix.as_ref().map(RootPrefix::single).transpose()?,
-                        root_output(graph),
-                        decoder,
-                        state.decoder.as_ref(),
-                    )?
-                };
-                if let Some(mut frame) = frame {
-                    **slot = None;
+                if media.reserve(graph)?
+                    && let Some(frame) = media.task.step(decoder, state.decoder.as_ref())?
+                {
+                    slot.media = None;
                     if frame.prediction.eos {
                         let terminal = if let Some(decoder) = decoder {
                             finish_stream(state, decoder)?
@@ -852,9 +895,33 @@ impl<B: EncoderOps> Generate<B> {
                         Arc::make_mut(&mut state.payload).mel_frames = None;
                         terminal
                     } else {
-                        let waveform = frame.decoded.take();
-                        self.audio(graph, committed, &mut staged, Some(frame), waveform)?
+                        slot.frame = Some(frame);
+                        None
                     }
+                } else {
+                    None
+                }
+            }
+            Child::Frame(slot) if slot.frame.is_some() => {
+                let output = if let Some((_, result)) = row {
+                    Some(result.into())
+                } else if let Some(task) = &mut slot.feedback {
+                    task.poll()?
+                } else {
+                    let feedback = slot.take_feedback()?;
+                    slot.start_feedback(graph, state.prefix.as_ref(), feedback)?;
+                    None
+                };
+                if let Some(output) = output {
+                    slot.feedback = None;
+                    let frame = slot.frame.take().ok_or(CONDITIONING)?;
+                    self.audio(
+                        graph,
+                        committed,
+                        &mut staged,
+                        Some((frame.prediction, output)),
+                        frame.decoded,
+                    )?
                 } else {
                     None
                 }
@@ -876,7 +943,7 @@ impl<B: EncoderOps> Generate<B> {
         graph: &Graph<B>,
         committed: &mut State<B>,
         staged: &mut Option<Box<State<B>>>,
-        frame: Option<Frame<B>>,
+        frame: Option<(PredictedFrame, RootOutput<B>)>,
         decoded: Option<(DecoderState<B>, Vec<i16>)>,
     ) -> Result<Option<SessionStep>> {
         self.remaining -= 1;
@@ -903,14 +970,12 @@ impl<B: EncoderOps> Generate<B> {
             *staged = Some(Box::new(committed.checkpoint(graph, Transfer::Save)?));
         }
         let target = staged.as_deref_mut().unwrap_or(committed);
-        if let Some(frame) = frame {
-            let root = graph.root().ok_or(UNAVAILABLE)?;
-            let result = frame.root.ok_or(CONDITIONING)?;
-            let prediction = frame.prediction;
+        if let Some((prediction, result)) = frame {
+            let width = graph.sequence_config()?.hidden_size as usize;
             if self.request.output == OutputKind::Codes {
                 chunk = Some(OutputChunk::Codes(prediction.codes.clone()));
             }
-            target.set_root(result.into(), root.config().hidden_size as usize);
+            target.set_root(result, width);
             target.position += 1;
             self.rng = prediction.rng;
             target.rng = self.rng;
@@ -943,12 +1008,15 @@ impl<B: EncoderOps> Generate<B> {
                 .as_mut()
                 .as_mut()
                 .map_or(Ok(()), |(_, task)| task.cancel()),
-            Child::Frame(slot) => slot
-                .as_mut()
-                .as_mut()
-                .map_or(Ok(()), AudioGenerationPipeline::cancel),
+            Child::Frame(slot) => {
+                if let Some(media) = &mut slot.media {
+                    media.task.cancel()
+                } else {
+                    slot.feedback.as_mut().map_or(Ok(()), RootForward::cancel)
+                }
+            }
             Child::Decode(slot) => slot
-                .as_mut()
+                .task
                 .as_mut()
                 .map_or(Ok(()), InferenceCompletion::cancel),
         }
@@ -1025,6 +1093,7 @@ impl<B: EncoderOps> Operation<B> {
             }
             Job::Codes(rows) => {
                 state.position += rows.len() as u64;
+                state.code_rows += rows.len() as u64;
                 state.record = None;
                 state.mel = None;
                 let payload = Arc::make_mut(&mut state.payload);
@@ -1227,10 +1296,17 @@ impl<B: EncoderOps> Session<B> {
                 Source::Encoding(endpoint) => return endpoint.waiting,
                 _ => prefill.task.as_ref(),
             },
-            Some(Operation(Job::Generate(Generate {
-                child: Child::Token(slot),
-                ..
-            }))) => slot.as_ref().as_ref().map(|(_, task)| task),
+            Some(Operation(Job::Generate(generate))) => match &generate.child {
+                Child::Token(slot) => slot.as_ref().as_ref().map(|(_, task)| task),
+                Child::Decode(slot) => return slot.waiting,
+                Child::Frame(slot) => {
+                    if let Some(media) = &slot.media {
+                        return media.waiting;
+                    }
+                    slot.feedback.as_ref()
+                }
+                Child::Immediate => None,
+            },
             _ => None,
         };
         matches!(task, Some(RootForward::Paired(forward)) if forward.waiting_for_stage())

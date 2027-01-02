@@ -50,7 +50,7 @@ printf '%s\n' '[1,3]' | minifield-infer --model-dir "$BUNDLE" \
   --input tokens --output logits
 ```
 
-Use a SafeTensors directory with an independent vocabulary head. Set `ASSET` for the source file and `PER_DEVICE` for each device's weights, state and working storage, in bytes. Add `--continuation-max-runtime-bytes N` to give the second device a different limit. Only in paired mode can a runtime limit be smaller than the asset limit. Neither device can borrow the other's budget.
+Use a SafeTensors directory with a tied or independent vocabulary head. A tied model stores the token table once in the file and keeps a copy on each device. Set `ASSET` for the source file and `PER_DEVICE` for each device's weights, state and working storage, in bytes. Add `--continuation-max-runtime-bytes N` to give the second device a different limit. Only in paired mode can a runtime limit be smaller than the asset limit. Neither device can borrow the other's budget.
 
 Successful placement, replay from an immutable checkpoint and agreement between native hosts don't establish reference equivalence. When expert scores are nearly tied, streamed encoder drift can change which experts are selected and amplify downstream differences. Even identical supplied codes can yield different waveform samples if pitch or phase differs. Before release, [verify each bundle](docs/procedure.md#current-scores-and-paired-placement) against an independent reference using numerical tolerances agreed in advance.
 
@@ -114,7 +114,7 @@ Neither member accepts a single-device `Load`. Use version 2 for the pair, name 
 {"model_id":"split","device":"cuda:0","continuation_device":"cuda:1","path":"/data/bundle","max_tokens":4096}
 ```
 
-Use a SafeTensors directory, F32 KV and an independent vocabulary head. Admission checks each device separately, with a default free-memory floor of 384 MiB on each (`free_vram_reserve_bytes`). Paired sessions don't reuse other sessions' prefills or share decode turns. After successful `Load`, check both stage ranges, device counters and file hashes in version 2 `Inspect`.
+Use a SafeTensors directory, F32 KV and a tied or independent vocabulary head. Admission checks each device separately, with a default free-memory floor of 384 MiB on each (`free_vram_reserve_bytes`). Paired sessions don't reuse other sessions' prefills or share decode turns. After successful `Load`, check both stage ranges, device counters and file hashes in version 2 `Inspect`.
 
 For a long prefill, the first device can start the next chunk while the second finishes the previous one. The client still sends one request and receives one completion. Generation waits for the complete prefix.
 

@@ -269,11 +269,10 @@ impl BundlePlan {
         };
         if root.classes().is_some()
             || root.config().vocab_size == 0
-            || root.config().tie_embedding
             || root.config().layers.len() < 2
         {
             return Err(ExecutorError::Unsupported(
-                "placement requires at least two layers and an independent vocabulary head",
+                "placement requires at least two layers and a vocabulary head",
             ));
         }
         let merged = bundle.merged()?;

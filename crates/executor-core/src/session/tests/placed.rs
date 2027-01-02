@@ -14,6 +14,7 @@ use std::cell::RefCell;
 
 mod endpoints;
 mod pipeline;
+mod tied;
 
 type Lanes = [Rc<RefCell<CpuBackend>>; 2];
 const LIMITS: ResourceLimits = ResourceLimits {

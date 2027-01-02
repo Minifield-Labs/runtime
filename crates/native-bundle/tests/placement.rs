@@ -16,7 +16,7 @@ const CONFIG: &[u8] = br#"{
     "vocab_size":2,"tie_word_embeddings":false,"dtype":"float32","norm_eps":0.00001
 }"#;
 
-fn asset() -> Vec<u8> {
+fn asset(tied: bool) -> Vec<u8> {
     let mut header = json!({});
     let mut size = 0;
     let mut add = |role: &str, shape: &[usize]| {
@@ -27,7 +27,9 @@ fn asset() -> Vec<u8> {
         });
     };
     add("model.embed_tokens", &[2, 2]);
-    add("lm_head", &[2, 2]);
+    if !tied {
+        add("lm_head", &[2, 2]);
+    }
     add("model.embedding_norm", &[2]);
     for layer in 0..2 {
         let mut put = |role, shape: &[usize]| add(&format!("model.layers.{layer}.{role}"), shape);
@@ -147,8 +149,32 @@ fn bounded_prehash_rejects_bad_extent_before_upload() -> Result<(), Box<dyn Erro
 }
 
 #[test]
+fn tied_table_uses_one_physical_source_and_charges_both_devices() -> Result<(), Box<dyn Error>> {
+    let bytes = asset(true);
+    let bundle = Bundle::new("tied", &bytes)?;
+    let mut config: serde_json::Value = serde_json::from_slice(CONFIG)?;
+    config["tie_word_embeddings"] = true.into();
+    let config = serde_json::to_vec(&config)?;
+    fs::write(bundle.dir.join("config.json"), &config)?;
+    let cap = bytes.len() as u64;
+    let mut task = bundle.load(cap)?;
+    let model = finish(&mut task)?;
+    // One identity pass and one payload pass, independent of the number of destinations.
+    assert_eq!(task.source_progress(), config.len() as u64 + 2 * cap);
+    assert_eq!(
+        model.weights_hash(),
+        <[u8; 32]>::from(Sha256::digest(&bytes))
+    );
+    // 36 scalars per layer, a 4-scalar table per device, plus 2 terminal norm values.
+    assert_eq!(bundle.resident(), [40 * 4, 42 * 4]);
+    drop(model);
+    assert_eq!(bundle.resident(), [0, 0]);
+    Ok(())
+}
+
+#[test]
 fn late_replacement_rolls_back_both_stages_before_retry() -> Result<(), Box<dyn Error>> {
-    let bytes = asset();
+    let bytes = asset(false);
     let bundle = Bundle::new("replace", &bytes)?;
     let cap = bytes.len() as u64;
     let mut task = bundle.load(cap)?;

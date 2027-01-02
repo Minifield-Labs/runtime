@@ -10,6 +10,7 @@ use crate::WeightFormat;
 
 pub(crate) mod bitplane;
 pub mod gguf;
+mod paired;
 mod publication;
 pub mod safetensors;
 
@@ -179,6 +180,13 @@ pub struct WeightRequirement {
 }
 
 impl WeightRequirement {
+    fn same_storage(&self, other: &Self) -> bool {
+        self.tensor_name == other.tensor_name
+            && self.source_shape == other.source_shape
+            && self.storage_dtype == other.storage_dtype
+            && self.layout == other.layout
+    }
+
     pub(crate) fn resolve_upload_dtype(
         &self,
         supports_native: impl FnOnce(StorageDType, Shape) -> bool,

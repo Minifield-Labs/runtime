@@ -148,6 +148,29 @@ fn cuda_pair_ordered_inputs() -> Result {
 
 #[test]
 #[ignore = "requires Linux with CUDA ordinals 0 and 1 and NVRTC"]
+fn cuda_pair_tied_placement() -> Result {
+    let mut model = fixture();
+    model.config["tie_word_embeddings"] = true.into();
+    model.tensors.remove("lm_head.weight");
+    let path = PathBuf::from(format!("/tmp/mfrt-infer-tied-{}", process::id()));
+    model.save(&path)?;
+    let dir = Directory(path);
+    let input = PROMPT.repeat(15);
+    let scores = |pair| -> Result<Vec<f32>> {
+        Ok(serde_json::from_slice(
+            &dir.predict("logits", &input, pair)?,
+        )?)
+    };
+    compare(&scores(true)?, &scores(false)?);
+    assert_eq!(
+        dir.predict("tokens", &input, true)?,
+        dir.predict("tokens", &input, false)?
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux with CUDA ordinals 0 and 1 and NVRTC"]
 fn cuda_pair_placement() -> Result {
     let path = PathBuf::from(format!("/tmp/mfrt-infer-pair-{}", process::id()));
     fixture().save(&path)?;

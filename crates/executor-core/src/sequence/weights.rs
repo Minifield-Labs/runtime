@@ -31,6 +31,8 @@ pub(crate) use branches::Branches;
 
 const CONFIG_NAME: &str = "sequence";
 const TOKEN_EMBEDDING: &str = "model.embed_tokens";
+const EMBEDDING_ROLE: &str = "token_embedding";
+const TIED_HEAD_ROLE: &str = "tied_lm_head";
 
 /// Stored weight representation for a sequence asset.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -272,8 +274,8 @@ impl ModelWeightRole {
     /// Logical spelling is used only during planning, never in the recorder.
     fn logical_name(self, prefix: &str) -> String {
         let suffix = match self {
-            Self::TokenEmbedding => "token_embedding",
-            Self::TiedLmHead => "tied_lm_head",
+            Self::TokenEmbedding => EMBEDDING_ROLE,
+            Self::TiedLmHead => TIED_HEAD_ROLE,
             Self::UntiedLmHead => "untied_lm_head",
             Self::ClassificationHead => "classification_head",
             Self::EmbeddingNorm => "embedding_norm",

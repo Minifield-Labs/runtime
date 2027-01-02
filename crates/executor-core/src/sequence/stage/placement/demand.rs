@@ -35,6 +35,9 @@ impl Demand {
         let mut cost = Self::default();
         for plan in &extras.plans {
             for item in &plan.requirements {
+                if item.tied_to_role.is_some() {
+                    return Err(ExecutorError::InvalidTie);
+                }
                 cost.weight(item, window)?;
             }
         }
@@ -113,6 +116,8 @@ impl<'a> Inventory<'a> {
             ));
         }
         let mut groups: Vec<Group> = config.layers.iter().map(|_| Group::default()).collect();
+        // Charge by stage role, not source: a tied vocabulary matrix is
+        // gathered on entry and projected from an independent terminal copy.
         for (index, item) in model.stage_requirements()? {
             let group = &mut groups[index];
             group.cost.weight(item, window)?;

@@ -9,10 +9,11 @@ use minifield_engine_api::{
 };
 use sha2::{Digest, Sha256};
 
+use super::super::paired::PairedPublication;
 use super::{
     CheckedHeader, LoadRequest, LoadedTensor, LoaderError, LoaderLimits, LoaderPoll, LoaderStage,
-    ParsedAsset, ParsedTensor, Publication, StorageDType, TypedWeights, WeightLayout, WeightPlan,
-    at, decode_values, representation, validate_codes, validate_inventory, validate_pair,
+    ParsedAsset, ParsedTensor, Publication, StorageDType, TypedWeights, WeightPlan, at,
+    decode_values, representation, validate_codes, validate_inventory, validate_pair,
     validate_request,
 };
 
@@ -173,15 +174,15 @@ impl<Read: InferenceCompletion<Output = AssetBytes>> Input<Read> {
             .map_err(at(LoaderStage::Inventory))
     }
 
-    fn window_len(&self, storage: StorageDType, remaining: u64) -> Result<u64> {
+    fn window_len(&self, storage: StorageDType, remaining: u64, copies: u64) -> Result<u64> {
         let source = storage.byte_width();
         let upload = storage.uploaded_byte_width();
         // One provider result, the F32 decode (packed bytes borrow the
-        // result), and one private transfer copy with a four-byte minimum.
+        // result), and a private transfer per writer, each at least four bytes.
         let capacity = if storage == StorageDType::U8 {
-            (self.available / 2).min(self.available.saturating_sub(4))
+            (self.available / (1 + copies)).min(self.available.saturating_sub(4 * copies))
         } else {
-            self.available / (source + 2 * upload)
+            self.available / (source + (1 + copies) * upload)
         };
         let count = (remaining.min(self.window) / source).min(capacity);
         if count == 0 {
@@ -220,18 +221,18 @@ impl<B: RangedWeightOps> Drop for Transfer<B> {
     }
 }
 
-struct Payload<B: RangedWeightOps> {
+struct Payload<B: RangedWeightOps, const N: usize = 1> {
     tensors: Vec<ParsedTensor>,
     order: std::vec::IntoIter<usize>,
-    upload: Option<Upload<B>>,
+    uploads: [Option<Upload<B>>; N],
 }
 
-impl<B: RangedWeightOps> Payload<B> {
+impl<B: RangedWeightOps, const N: usize> Payload<B, N> {
     fn new(parsed: ParsedAsset) -> Self {
         Self {
             order: parsed.sorted_tensor_indexes().into_iter(),
             tensors: parsed.tensors,
-            upload: None,
+            uploads: [const { None }; N],
         }
     }
 
@@ -239,76 +240,134 @@ impl<B: RangedWeightOps> Payload<B> {
         self.order.as_slice().first().copied()
     }
 
-    // The physical index remains stable through every read and fence for this
-    // tensor. The caller supplies its checked layout and the bound destination.
+    // A completed lane must not be polled twice while the other is pending.
+    fn poll_transfers(&mut self) -> Result<bool> {
+        let mut pending = false;
+        for upload in self.uploads.iter_mut().flatten() {
+            if let Some(fence) = &mut upload.pending.fence {
+                match fence.poll_step() {
+                    CompletionPoll::Pending => pending = true,
+                    CompletionPoll::Ready(result) => {
+                        upload.pending.fence = None;
+                        result?;
+                    }
+                }
+            }
+        }
+        Ok(!pending)
+    }
+
+    fn finish_tensor(
+        &mut self,
+        index: usize,
+        backends: [&B; N],
+        publications: &mut [Publication<B::Fence, B::Buffer>; N],
+        targets: impl Iterator<Item = (usize, usize)>,
+    ) -> Step<()> {
+        let submit = LoaderStage::Upload;
+        let tensor = &mut self.tensors[index];
+        let mut targets = targets.peekable();
+        while let Some((lane, local)) = targets.next() {
+            let upload = self.uploads[lane]
+                .take()
+                .ok_or_else(|| at(submit)(ExecutorError::CompletionConsumed))?;
+            let buffer = backends[lane]
+                .finish_weight(upload.writer)
+                .map_err(at(submit))?;
+            let name = if targets.peek().is_some() {
+                tensor.name.clone()
+            } else {
+                core::mem::take(&mut tensor.name)
+            };
+            let shape = publications[lane]
+                .layout(local)
+                .output_shape(tensor.source_shape)
+                .map_err(at(LoaderStage::TensorDecode))?;
+            let loaded = LoadedTensor::new(
+                name,
+                tensor.storage_dtype,
+                tensor.source_shape,
+                shape,
+                tensor.storage_dtype.promoted_upload(),
+                buffer,
+            );
+            publications[lane]
+                .stage(local, loaded)
+                .map_err(at(submit))?;
+        }
+        self.order.next();
+        Ok(())
+    }
+
+    // The physical index and all local slots stay fixed through every read
+    // and transfer fence. A single-device load only carries one writer.
     fn poll_tensor<P: AssetProvider>(
         &mut self,
         input: &mut Input<P::Read>,
         provider: &mut P,
-        backend: &B,
-        layout: WeightLayout,
-    ) -> Step<Option<LoadedTensor<B::Buffer>>> {
+        backends: [&B; N],
+        publications: &mut [Publication<B::Fence, B::Buffer>; N],
+        slots: [Option<usize>; N],
+    ) -> Step<()> {
         let decode = LoaderStage::TensorDecode;
         let submit = LoaderStage::Upload;
         let index = self
             .next_index()
             .ok_or_else(|| at(decode)(ExecutorError::MissingRequiredTensor))?;
-        let tensor = &mut self.tensors[index];
+        let targets = slots
+            .into_iter()
+            .enumerate()
+            .filter_map(|(lane, slot)| slot.map(|slot| (lane, slot)));
+        if self
+            .uploads
+            .iter()
+            .flatten()
+            .any(|upload| upload.pending.fence.is_some())
+        {
+            if self.poll_transfers().map_err(at(submit))?
+                && input.offset == self.tensors[index].bytes.end().map_err(at(decode))?
+            {
+                self.finish_tensor(index, backends, publications, targets)?;
+            }
+            return Ok(());
+        }
+        let (first, slot) = targets
+            .clone()
+            .next()
+            .ok_or_else(|| at(submit)(ExecutorError::MissingRequiredTensor))?;
+        let layout = publications[first].layout(slot);
+        let copies = slots.iter().flatten().count() as u64;
+        let tensor = &self.tensors[index];
         let storage = tensor.storage_dtype;
         let dtype = storage.promoted_upload();
-        if let Some(upload) = &mut self.upload
-            && let Some(fence) = &mut upload.pending.fence
-        {
-            let CompletionPoll::Ready(result) = fence.poll_step() else {
-                return Ok(None);
-            };
-            upload.pending.fence = None;
-            result.map_err(at(submit))?;
-            if input.offset != tensor.bytes.end().map_err(at(decode))? {
-                return Ok(None);
-            }
-            let finished = self
-                .upload
-                .take()
-                .ok_or_else(|| at(submit)(ExecutorError::CompletionConsumed))?;
-            let buffer = backend.finish_weight(finished.writer).map_err(at(submit))?;
-            self.order.next();
-            return Ok(Some(LoadedTensor::new(
-                core::mem::take(&mut tensor.name),
-                storage,
-                tensor.source_shape,
-                layout
-                    .output_shape(tensor.source_shape)
-                    .map_err(at(decode))?,
-                dtype,
-                buffer,
-            )));
-        }
         let remaining = tensor.bytes.end().map_err(at(decode))? - input.offset;
-        let len = input.window_len(storage, remaining).map_err(at(decode))?;
+        let len = input
+            .window_len(storage, remaining, copies)
+            .map_err(at(decode))?;
         let offset = input.offset - tensor.bytes.offset;
-        let upload = if let Some(upload) = &mut self.upload {
-            upload
-        } else {
+        if self.uploads[first].is_none() {
             let shape = layout
                 .output_shape(tensor.source_shape)
                 .map_err(at(decode))?;
             tensor.uploaded_byte_len(dtype).map_err(at(decode))?;
-            self.upload.insert(Upload {
-                writer: backend
-                    .begin_weight(shape, dtype.as_dtype())
-                    .map_err(at(submit))?,
-                pending: Transfer {
-                    fence: None,
-                    retirement: backend.fence_retirement(),
-                },
-            })
-        };
+            for (lane, _) in targets {
+                let backend = backends[lane];
+                self.uploads[lane] = Some(Upload {
+                    writer: backend
+                        .begin_weight(shape, dtype.as_dtype())
+                        .map_err(at(submit))?,
+                    pending: Transfer {
+                        fence: None,
+                        retirement: backend.fence_retirement(),
+                    },
+                });
+            }
+        }
         let Some(bytes) = input
             .poll_read(provider, len)
             .map_err(at(LoaderStage::TensorRead))?
         else {
-            return Ok(None);
+            return Ok(());
         };
         let values;
         let chunk = if storage == StorageDType::U8 {
@@ -321,12 +380,16 @@ impl<B: RangedWeightOps> Payload<B> {
             WeightChunk::F32(&values)
         };
         let destination = offset / storage.byte_width() * dtype.byte_width();
-        upload.pending.fence = Some(
-            backend
-                .append_weight(&mut upload.writer, destination, chunk)
-                .map_err(at(submit))?,
-        );
-        Ok(None)
+        for (lane, upload) in self.uploads.iter_mut().enumerate() {
+            if let Some(upload) = upload {
+                upload.pending.fence = Some(
+                    backends[lane]
+                        .append_weight(&mut upload.writer, destination, chunk)
+                        .map_err(at(submit))?,
+                );
+            }
+        }
+        Ok(())
     }
 }
 
@@ -433,12 +496,13 @@ impl<Read: InferenceCompletion<Output = AssetBytes>, B: RangedWeightOps>
             return Ok(());
         };
         if let Some(index) = payload.next_index() {
-            let layout = self.publication.layout(index);
-            if let Some(tensor) = payload.poll_tensor(input, provider, backend, layout)? {
-                self.publication
-                    .stage(index, tensor)
-                    .map_err(at(LoaderStage::Upload))?;
-            }
+            payload.poll_tensor(
+                input,
+                provider,
+                [backend],
+                core::array::from_mut(&mut self.publication),
+                [Some(index)],
+            )?;
         } else {
             input
                 .verify(self.asset_hash)
@@ -490,10 +554,8 @@ pub(crate) struct PairedReader<B: RangedWeightOps, P: AssetProvider> {
     provider: P,
     config_hash: [u8; 32],
     asset_hash: [u8; 32],
-    payload: Option<Payload<B>>,
-    routes: Vec<(usize, usize)>,
-    publications: [Publication<B::Fence, B::Buffer>; 2],
-    first: Option<TypedWeights<B::Buffer>>,
+    payload: Option<Payload<B, 2>>,
+    publication: PairedPublication<B>,
 }
 
 type Pair<Buffer> = [TypedWeights<Buffer>; 2];
@@ -514,21 +576,12 @@ impl<B: RangedWeightOps, P: AssetProvider> PairedReader<B, P> {
             config_hash: Sha256::digest(config).into(),
             asset_hash,
             payload: None,
-            routes: Vec::new(),
-            publications: [Publication::new(), Publication::new()],
-            first: None,
+            publication: PairedPublication::new(),
         })
     }
 
     pub(crate) fn bind(&mut self, backends: [&B; 2]) -> Result<()> {
-        if let Some(first) = &self.first {
-            if !first.matches_backend_lease(&backends[0].lease()) {
-                return Err(ExecutorError::StaleBuffer);
-            }
-        } else {
-            self.publications[0].bind_backend(backends[0])?;
-        }
-        self.publications[1].bind_backend(backends[1])
+        self.publication.bind(backends)
     }
 
     pub(crate) fn poll_header(&mut self) -> Result<Option<super::StoredRepresentation>> {
@@ -556,44 +609,16 @@ impl<B: RangedWeightOps, P: AssetProvider> PairedReader<B, P> {
     ) -> Result<()> {
         merged.validate(self.input.limits)?;
         let bindings = parsed.bindings(merged, self.input.limits)?;
+        self.publication
+            .prepare(merged, bindings, parsed.tensors.len(), plans)?;
         // A late, wider stream must not fail staging admission only after
         // another lane has already allocated its entire share of the model.
-        for tensor in &parsed.tensors {
+        for (index, tensor) in parsed.tensors.iter().enumerate() {
+            let copies = self.publication.route(index)?.iter().flatten().count() as u64;
             self.input
-                .window_len(tensor.storage_dtype, tensor.bytes.len)?;
+                .window_len(tensor.storage_dtype, tensor.bytes.len, copies)?;
+            tensor.uploaded_byte_len(tensor.storage_dtype.promoted_upload())?;
         }
-        // Manifest validation emits one binding per requirement in plan order.
-        // Preserve the original physical index even if the header and payload
-        // orders differ from one another and from both stage inventories.
-        let mut global = HashMap::with_capacity(bindings.len());
-        for (binding, item) in bindings.into_iter().zip(&merged.requirements) {
-            if item.tied_to_role.is_some() {
-                return Err(ExecutorError::InvalidTie);
-            }
-            global.insert(item.role.as_str(), (binding, item));
-        }
-        let mut routes = vec![None; parsed.tensors.len()];
-        for (stage, plan) in plans.into_iter().enumerate() {
-            let mut local = Vec::with_capacity(plan.requirements.len());
-            for item in &plan.requirements {
-                let (mut binding, expected) = global
-                    .remove(item.role.as_str())
-                    .ok_or(ExecutorError::MissingRequiredTensor)?;
-                if item != expected || plan.config_name != merged.config_name {
-                    return Err(ExecutorError::InvalidLayout(
-                        "stage binding differs from the complete inventory",
-                    ));
-                }
-                routes[binding.tensor_index] = Some((stage, local.len()));
-                binding.tensor_index = local.len();
-                local.push(binding);
-            }
-            self.publications[stage].prepare_promoted(plan, local, plan.physical_count())?;
-        }
-        self.routes = routes
-            .into_iter()
-            .collect::<Option<_>>()
-            .ok_or(ExecutorError::UnexpectedTensor)?;
         self.payload = Some(Payload::new(parsed));
         Ok(())
     }
@@ -604,36 +629,25 @@ impl<B: RangedWeightOps, P: AssetProvider> PairedReader<B, P> {
     ) -> Result<Option<Pair<B::Buffer>>> {
         if let Some(payload) = &mut self.payload {
             if let Some(index) = payload.next_index() {
-                let (stage, local) = self.routes[index];
-                let publication = &mut self.publications[stage];
-                let layout = publication.layout(local);
-                if let Some(tensor) = payload
-                    .poll_tensor(&mut self.input, &mut self.provider, backends[stage], layout)
-                    .map_err(|e| e.cause)?
-                {
-                    publication.stage(local, tensor)?;
-                }
+                let slots = self.publication.route(index)?;
+                payload
+                    .poll_tensor(
+                        &mut self.input,
+                        &mut self.provider,
+                        backends.each_ref().map(|backend| &**backend),
+                        &mut self.publication.stages,
+                        slots,
+                    )
+                    .map_err(|e| e.cause)?;
             } else {
                 self.input.verify(self.asset_hash)?;
                 self.payload = None;
-                self.routes = Vec::new();
             }
             return Ok(None);
         }
 
-        let stage = usize::from(self.first.is_some());
-        let LoaderPoll::Ready(result) =
-            self.publications[stage].poll_step(backends[stage], self.config_hash, self.asset_hash)
-        else {
-            return Ok(None);
-        };
-        let weights = result.map_err(|e| e.cause)?;
-        if let Some(first) = self.first.take() {
-            Ok(Some([first, weights]))
-        } else {
-            self.first = Some(weights);
-            Ok(None)
-        }
+        self.publication
+            .poll_finish(backends, self.config_hash, self.asset_hash)
     }
 
     pub(crate) fn cancel(&mut self) -> Result<()> {

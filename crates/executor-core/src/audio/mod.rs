@@ -139,6 +139,10 @@ impl<B: EncoderOps> AudioEncoder<B> {
         self.downsampler.is_some()
     }
 
+    pub(crate) fn stride(&self) -> usize {
+        if self.downsampled() { STRIDE } else { 1 }
+    }
+
     pub(crate) fn complete(&self) -> bool {
         self.complete
     }
@@ -179,7 +183,7 @@ impl<B: EncoderOps> AudioEncoder<B> {
                 "audio input has no causal sequence cache",
             ));
         }
-        let stride = if self.downsampled() { STRIDE } else { 1 };
+        let stride = self.stride();
         let stable_rows = if self.complete {
             0
         } else {

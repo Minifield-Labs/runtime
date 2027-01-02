@@ -14,6 +14,84 @@ use crate::{Backend, CliError, CliOptions, InputKind, OutputFormat};
 pub(super) enum Request {
     Raw(Vec<u8>),
     Numeric(NumericRequest),
+    Media(Media),
+}
+
+pub(super) enum Media {
+    Mel(Vec<Vec<f32>>, Option<Vec<u32>>),
+    Codes(Vec<Vec<u32>>),
+}
+
+impl Media {
+    pub(super) fn decode(kind: InputKind, bytes: &[u8]) -> Result<Self, CliError> {
+        match kind {
+            InputKind::Mel => Ok(Self::Mel(serde_json::from_slice(bytes)?, None)),
+            InputKind::MelTokens => {
+                let (frames, ids): (Vec<Vec<f32>>, Vec<u32>) = serde_json::from_slice(bytes)?;
+                if ids.is_empty() {
+                    return Err(CliError::Prediction("empty decoder prompt"));
+                }
+                Ok(Self::Mel(frames, Some(ids)))
+            }
+            InputKind::Codes => Ok(Self::Codes(serde_json::from_slice(bytes)?)),
+            _ => Err(CliError::Prediction("expected mel or code frames")),
+        }
+    }
+
+    fn check(&self, options: &CliOptions) -> Result<(), CliError> {
+        match self {
+            Self::Mel(frames, suffix) => {
+                check_rows(frames, &mut None)?;
+                // Even the shortest valid segment consumes one root row.
+                check_context(1, suffix.as_deref(), options)?;
+            }
+            Self::Codes(rows) => {
+                if rows.first().is_none_or(Vec::is_empty)
+                    || rows.iter().any(|row| row.len() != rows[0].len())
+                {
+                    return Err(CliError::Prediction("invalid code frames"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn prepare<B: EncoderOps>(
+        self,
+        model: &ResidentModel<B>,
+        options: &CliOptions,
+        measurement: &mut Measurement,
+    ) -> Result<(InputChunk, Option<Vec<u32>>), CliError> {
+        match self {
+            Self::Mel(frames, suffix) => {
+                if matches!(options.backend, Backend::CudaPair(_)) {
+                    let bands = u32::try_from(frames[0].len())
+                        .map_err(|_| CliError::Limit("feature width exceeds u32".into()))?;
+                    let rows = model.mel_rows(frames.len() as u64, bands)?;
+                    check_context(rows, suffix.as_deref(), options)?;
+                }
+                measurement.input_tokens = suffix.as_ref().map(Vec::len);
+                Ok((InputChunk::Mel(frames), suffix))
+            }
+            Self::Codes(rows) => Ok((InputChunk::Codes(rows), None)),
+        }
+    }
+}
+
+fn check_context(rows: u64, suffix: Option<&[u32]>, options: &CliOptions) -> Result<(), CliError> {
+    rows.checked_add(suffix.map_or(0, <[u32]>::len) as u64)
+        .and_then(|n| n.checked_add(generated_rows(options) as u64))
+        .filter(|&n| n <= options.max_context_tokens as u64)
+        .ok_or_else(|| CliError::Limit("request exceeds context limit".into()))?;
+    Ok(())
+}
+
+fn generated_rows(options: &CliOptions) -> usize {
+    if options.mode() == minifield_runtime_telemetry::Mode::Autoregressive {
+        options.max_output_tokens
+    } else {
+        0
+    }
 }
 
 #[derive(Deserialize)]
@@ -94,10 +172,14 @@ fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, CliError> {
 
 impl Request {
     pub(super) fn parse(options: &CliOptions, bytes: Vec<u8>) -> Result<Self, CliError> {
+        let paired = matches!(options.backend, Backend::CudaPair(_));
         let (earlier, last) = match options.input {
-            InputKind::Tokens if matches!(options.backend, Backend::CudaPair(_)) => {
-                (Vec::new(), Chunk::Tokens(decode(&bytes)?))
+            InputKind::Mel | InputKind::MelTokens | InputKind::Codes if paired => {
+                let media = Media::decode(options.input, &bytes)?;
+                media.check(options)?;
+                return Ok(Self::Media(media));
             }
+            InputKind::Tokens if paired => (Vec::new(), Chunk::Tokens(decode(&bytes)?)),
             InputKind::Embeddings => (Vec::new(), Chunk::Embeddings(decode(&bytes)?)),
             InputKind::Chunks => {
                 let mut chunks: Vec<Chunk> = decode(&bytes)?;
@@ -108,11 +190,7 @@ impl Request {
             }
             _ => return Ok(Self::Raw(bytes)),
         };
-        let mut required = if options.output == OutputFormat::Tokens {
-            options.max_output_tokens
-        } else {
-            0
-        };
+        let mut required = generated_rows(options);
         let mut width = None;
         let mut bands = None;
         let mut selected = false;

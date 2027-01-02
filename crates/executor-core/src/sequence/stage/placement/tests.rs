@@ -284,6 +284,60 @@ fn stage_placement_bounds_private_pages_and_rejects_unindexable_gathers() -> Res
 }
 
 #[test]
+fn stage_placement_keeps_replay_and_generated_weights_on_their_own_lanes() -> Result<()> {
+    let model = model()?;
+    let lanes = [1, 2].map(|owner| Rc::new(RefCell::new(CpuBackend::new(owner, LIMITS))));
+    let mut policy = PlacementPolicy {
+        budgets: [StageBudget::new(LIMITS); 2],
+        max_context_tokens: 1024,
+        max_step_rows: 2,
+        cut: Some(2),
+    };
+    let select = |policy, replay, generated| {
+        let extra = |generated_weight_bytes| StageExtras {
+            generated_weight_bytes,
+            mel_replay_rows: replay,
+            ..StageExtras::default()
+        };
+        StagePlan::select(&model, &lanes, policy, 512, [extra(0), extra(generated)])
+    };
+    let edge = select(policy, 1, 0)?;
+    let complete = select(policy, 1024, 0)?;
+    let bytes = 1 << 20;
+    let plan = select(policy, 1024, bytes)?;
+    for lane in 0..2 {
+        let stage = plan.stages[lane];
+        assert!(complete.stages[lane].device_peak_bytes > edge.stages[lane].device_peak_bytes);
+        let extra = if lane == 1 { bytes } else { 0 };
+        assert_eq!(
+            stage.weight_bytes,
+            complete.stages[lane].weight_bytes + extra
+        );
+        assert_eq!(
+            stage.device_peak_bytes,
+            complete.stages[lane].device_peak_bytes + extra
+        );
+        policy.budgets[lane].limits.max_total_bytes = stage.accounted_peak_bytes;
+        policy.budgets[lane].limits.max_allocation_bytes = stage.largest_allocation_bytes;
+    }
+    select(policy, 1024, bytes)?;
+    for lane in 0..2 {
+        let mut short = policy;
+        short.budgets[lane].limits.max_total_bytes -= 1;
+        assert!(select(short, 1024, bytes).is_err());
+    }
+    policy.budgets[1].limits.max_allocation_bytes = bytes - 1;
+    assert!(select(policy, 1024, bytes).is_err());
+    assert_eq!(
+        lanes
+            .each_ref()
+            .map(|lane| lane.borrow().peak_accounted_bytes()),
+        [0; 2]
+    );
+    Ok(())
+}
+
+#[test]
 fn stage_placement_charges_tied_heads_like_independent_copies() -> Result<()> {
     let mut config = model()?.config().clone();
     let budgets = [StageBudget::new(LIMITS); 2];

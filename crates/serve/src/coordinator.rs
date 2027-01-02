@@ -734,6 +734,15 @@ impl Coordinator {
     }
 
     fn publish(&mut self, version: Version, name: &Rc<str>, info: Info) -> Result<(), Fault> {
+        // Paired Inspect in v2 has a narrower endpoint set than a local
+        // resident. Never publish a model that older clients can't describe.
+        if info.placement.is_some()
+            && (info.inputs.contains(&"mel")
+                || info.inputs.contains(&"codes")
+                || info.outputs.contains(&"codes"))
+        {
+            return Err(Fault::Unsupported);
+        }
         let model = self.models.get_mut(name).ok_or(Fault::NotFound)?;
         model.v2_only |= info.inputs.contains(&"mel_block")
             || info.inputs.contains(&"conditioned_tokens")

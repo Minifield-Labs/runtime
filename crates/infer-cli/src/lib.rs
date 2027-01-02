@@ -436,14 +436,11 @@ impl CliOptions {
                     "paired placement requires distinct CUDA ordinals and --model-dir".into(),
                 ));
             }
-            if !conditioned
-                && (!matches!(
-                    self.input,
-                    InputKind::Tokens | InputKind::Embeddings | InputKind::Chunks
-                ) || !matches!(self.output, OutputFormat::Logits | OutputFormat::Tokens))
+            if self.input == InputKind::Text
+                || matches!(self.output, OutputFormat::Text | OutputFormat::Classes)
             {
                 return Err(CliError::Usage(
-                    "paired placement requires numeric scores, tokens or conditioned audio".into(),
+                    "paired placement requires numeric input and logits, tokens, PCM or WAV".into(),
                 ));
             }
             let [entry, continuation] = self.paired_budgets();
@@ -539,7 +536,7 @@ a positive explicit --max-output-tokens N (acoustic draws) and selected token ro
 Byte defaults: stdin 4 MiB, assets 512 MiB, runtime 2 GiB. Single-device runtime must cover the asset limit.\n\
 Pair: distinct --backend cuda:N and --continuation-device cuda:M, --model-dir and explicit --max-context-tokens.\n\
 Runtime limit per device; --continuation-max-runtime-bytes overrides the second device only.\n\
-Pair accepts tokens, embeddings or chunks to tokens or current logits, and chunks to PCM/WAV.\n\
+Pair accepts numeric inputs to tokens or current logits, and tokens, mel, mel-tokens, codes or chunks to PCM/WAV.\n\
 Omit --bos for a pair; paired logits accept omitted or zero steps.\n\
 Failures return nonzero with diagnostics on stderr."
 }
@@ -1050,6 +1047,43 @@ mod tests {
             ])),
             Err(CliError::Usage(_))
         ));
+    }
+
+    #[test]
+    fn placement_counts_feedback_and_suffix_rows_but_not_supplied_codes() -> Result<(), CliError> {
+        let parse = |flags: &str, body: &str| {
+            let pair = "--model-dir b --backend cuda:0 --continuation-device cuda:1 --max-context-tokens 3";
+            let options = parse_args(
+                pair.split_whitespace()
+                    .chain(flags.split_whitespace())
+                    .map(OsString::from),
+            )?;
+            Request::parse(&options, body.as_bytes().to_vec())
+        };
+        let generate = "--input mel-tokens --output wav --max-output-tokens 1";
+        parse(generate, "[[[0.5]],[1]]")?;
+        assert!(matches!(
+            parse(generate, "[[[0.5]],[1,2]]"),
+            Err(CliError::Limit(_))
+        ));
+        assert!(matches!(
+            parse("--input tokens --output pcm --max-output-tokens 2", "[1,2]"),
+            Err(CliError::Limit(_))
+        ));
+        parse(
+            "--input codes --output pcm --max-output-tokens 8",
+            "[[0,1],[1,2]]",
+        )?;
+        for (flags, body) in [
+            (generate, "[[[1]],[]]"),
+            ("--input mel --output logits", "[]"),
+            ("--input mel --output logits", "[[1],[2,3]]"),
+            ("--input codes --output wav", "[[]]"),
+            ("--input codes --output pcm", "[[1],[2,3]]"),
+        ] {
+            assert!(matches!(parse(flags, body), Err(CliError::Prediction(_))));
+        }
+        Ok(())
     }
 
     #[test]

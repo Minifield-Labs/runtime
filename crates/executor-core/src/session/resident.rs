@@ -5,7 +5,8 @@ use super::{
     StagePlan,
     media::MediaWeights,
     schema::{
-        AudioConfig, BundlePlan, MediaPlan, RootPlan, placed::PlacedEnds, synthesis::SynthesisPlan,
+        AudioConfig, BundlePlan, CodecConfig, MediaPlan, PredictorConfig, RootPlan,
+        placed::PlacedEnds, synthesis::SynthesisPlan,
     },
     shared_prefix::Domains,
 };
@@ -254,6 +255,12 @@ impl<B: EncoderOps> Graph<B> {
         Ok(())
     }
 
+    fn predictor_scale_bytes(&self) -> u64 {
+        self.predictor
+            .as_ref()
+            .map_or(0, MaskedCodePredictor::unit_scale_bytes)
+    }
+
     fn owned_bytes(&self) -> Result<u64> {
         let primary = match &self.primary {
             Root::Sequence(_) => 0, // Counted in sequences() below.
@@ -264,15 +271,11 @@ impl<B: EncoderOps> Graph<B> {
             .iter()
             .flatten()
             .map(|w| w.owned_uploaded_bytes());
-        let predictor_scale = self
-            .predictor
-            .as_ref()
-            .map_or(0, MaskedCodePredictor::unit_scale_bytes);
         let base = self.synthesis.as_ref().map_or(Ok(0), |s| s.base_bytes())?;
         self.sequences()
             .map(|executor| executor.session_info().5)
             .chain(media)
-            .chain([predictor_scale, base])
+            .chain([self.predictor_scale_bytes(), base])
             .try_fold(primary, |sum, bytes| {
                 sum.checked_add(bytes)
                     .ok_or(ExecutorError::Overflow("resident weight bytes"))
@@ -333,6 +336,14 @@ fn bind_media<B: EncoderOps>(
     MediaWeights::bind(plan, part, Rc::clone(backend)).map(Rc::new)
 }
 
+struct OutputPlan<B: EncoderOps> {
+    predictor: Option<PredictorConfig>,
+    predictor_scale: Option<B::Buffer>,
+    codec: Option<CodecConfig>,
+    shared_decoder: Option<SequenceExecutor<B>>,
+    synthesis: Option<Box<SynthesisPlan>>,
+}
+
 impl<B: EncoderOps> Graph<B> {
     fn bind(
         backend: Rc<RefCell<B>>,
@@ -371,59 +382,20 @@ impl<B: EncoderOps> Graph<B> {
                     kv,
                 )?;
             }
-            let capabilities = Rc::make_mut(&mut graph.capabilities);
-            let max_tokens = capabilities.max_tokens;
-            let mut nested = |plan: &ModelWeightPlan, limit, causal| {
-                sequence(
-                    Rc::clone(&lane),
-                    &mut weights,
-                    plan,
-                    limit,
-                    options.execution,
-                    if causal {
-                        kv
-                    } else {
-                        crate::KvOptions::default()
-                    },
-                )
-            };
-            if let Some(config) = predictor {
-                // The predictor processes all books in one complete segment regardless
-                // of the caller's limit on how many causal frames can be generated.
-                let executor = nested(&config.sequence, u64::from(config.codebook_count), false)?;
-                graph.predictor = Some(MaskedCodePredictor::new(
-                    config,
-                    executor,
-                    Rc::clone(&operands),
-                    predictor_scale.ok_or(ExecutorError::MissingRequiredTensor)?,
-                )?);
-                capabilities.outputs.push("codes");
-            }
-            if let Some(mut config) = codec {
-                let executor = if let Some(plan) = config.sequence.take() {
-                    nested(
-                        &plan,
-                        spectral_capacity(max_tokens, config.frame_stack)?,
-                        true,
-                    )?
-                } else {
-                    graph.shared_decoder = true;
-                    shared_decoder.ok_or(ExecutorError::InvalidArgument(
-                        "decoder needs a causal sequence",
-                    ))?
-                };
-                capabilities.inputs.push("codes");
-                capabilities.outputs.push("pcm");
-                capabilities.sample_rate = Some(config.sample_rate);
-                graph.decoder = Some(FsqWaveformDecoder::new(
-                    config,
-                    executor,
-                    Rc::clone(&operands),
-                )?);
-            }
-            if let Some(plan) = synthesis {
-                graph.bind_synthesis(plan, &operands, lane, &mut weights, options.execution)?;
-            }
+            graph.bind_outputs(
+                OutputPlan {
+                    predictor,
+                    predictor_scale,
+                    codec,
+                    shared_decoder,
+                    synthesis,
+                },
+                &operands,
+                lane,
+                &mut weights,
+                options.execution,
+                kv,
+            )?;
             graph.media[0] = Some(operands);
         }
         if !weights.tensors().is_empty() {
@@ -469,6 +441,69 @@ impl<B: EncoderOps> Graph<B> {
         };
         Rc::make_mut(&mut self.capabilities).inputs.push(input);
         self.audio = Some(encoder);
+        Ok(())
+    }
+
+    fn bind_outputs(
+        &mut self,
+        outputs: OutputPlan<B>,
+        operands: &Rc<MediaWeights<B>>,
+        backend: Rc<RefCell<B>>,
+        weights: &mut TypedWeights<B::Buffer>,
+        options: SequenceExecutionOptions,
+        kv: crate::KvOptions,
+    ) -> Result<()> {
+        let capabilities = Rc::make_mut(&mut self.capabilities);
+        if let Some(config) = outputs.predictor {
+            // Each prediction covers all books, independently of the frame limit.
+            let executor = sequence(
+                Rc::clone(&backend),
+                weights,
+                &config.sequence,
+                u64::from(config.codebook_count),
+                options,
+                crate::KvOptions::default(),
+            )?;
+            self.predictor = Some(MaskedCodePredictor::new(
+                config,
+                executor,
+                Rc::clone(operands),
+                outputs
+                    .predictor_scale
+                    .ok_or(ExecutorError::MissingRequiredTensor)?,
+            )?);
+            capabilities.outputs.push("codes");
+        }
+        if let Some(mut config) = outputs.codec {
+            let executor = if let Some(plan) = config.sequence.take() {
+                sequence(
+                    Rc::clone(&backend),
+                    weights,
+                    &plan,
+                    spectral_capacity(capabilities.max_tokens, config.frame_stack)?,
+                    options,
+                    kv,
+                )?
+            } else {
+                self.shared_decoder = true;
+                outputs
+                    .shared_decoder
+                    .ok_or(ExecutorError::InvalidArgument(
+                        "decoder needs a causal sequence",
+                    ))?
+            };
+            capabilities.inputs.push("codes");
+            capabilities.outputs.push("pcm");
+            capabilities.sample_rate = Some(config.sample_rate);
+            self.decoder = Some(FsqWaveformDecoder::new(
+                config,
+                executor,
+                Rc::clone(operands),
+            )?);
+        }
+        if let Some(plan) = outputs.synthesis {
+            self.bind_synthesis(plan, operands, backend, weights, options)?;
+        }
         Ok(())
     }
 
@@ -552,18 +587,20 @@ impl<B: EncoderOps> ResidentModel<B> {
         ends: PlacedEnds,
         backends: &[Rc<RefCell<B>>; 2],
         weights: [TypedWeights<B::Buffer>; 2],
+        predictor_scale: Option<B::Buffer>,
     ) -> Result<Self> {
+        let mut generated = [0; 2];
         for (index, stage) in sequence.plan().stages.iter().enumerate() {
             if !Rc::ptr_eq(&sequence.backends()[index], &backends[index]) {
                 return Err(ExecutorError::WrongBackend);
             }
-            if stage.weight_bytes.checked_sub(stage.root_weight_bytes)
-                != Some(weights[index].owned_uploaded_bytes())
-            {
-                return Err(ExecutorError::InvalidLayout(
+            generated[index] = stage
+                .weight_bytes
+                .checked_sub(stage.root_weight_bytes)
+                .and_then(|n| n.checked_sub(weights[index].owned_uploaded_bytes()))
+                .ok_or(ExecutorError::InvalidLayout(
                     "placed auxiliary weight bytes",
-                ));
-            }
+                ))?;
         }
         let mut graph = Graph::new(Root::Paired(sequence));
         let [mut entry, mut exit] = weights;
@@ -580,16 +617,28 @@ impl<B: EncoderOps> ResidentModel<B> {
             )?;
             graph.media[0] = Some(operands);
         }
-        if let Some(plan) = ends.synthesis {
+        if ends.predictor.is_some() || ends.codec.is_some() || ends.synthesis.is_some() {
             let operands = bind_media(output, &mut exit, &backends[1])?;
-            graph.bind_synthesis(
-                plan,
+            graph.bind_outputs(
+                OutputPlan {
+                    predictor: ends.predictor,
+                    predictor_scale,
+                    codec: ends.codec,
+                    shared_decoder: None,
+                    synthesis: ends.synthesis,
+                },
                 &operands,
                 Rc::clone(&backends[1]),
                 &mut exit,
                 options.execution,
+                crate::KvOptions::default(),
             )?;
             graph.media[1] = Some(operands);
+        }
+        if generated != [0, graph.predictor_scale_bytes()] {
+            return Err(ExecutorError::InvalidLayout(
+                "placed auxiliary weight bytes",
+            ));
         }
         if !entry.tensors().is_empty() || !exit.tensors().is_empty() {
             return Err(ExecutorError::UnexpectedTensor);
@@ -659,6 +708,31 @@ impl<B: EncoderOps> ResidentModel<B> {
     #[must_use]
     pub fn capabilities(&self) -> &ModelCapabilities {
         self.graph.capabilities()
+    }
+
+    /// Return the logical rows for a fresh ordinary mel segment, checking the
+    /// encoder context. The caller must budget these rows and any later input
+    /// or generation against the session limit.
+    pub fn mel_rows(&self, frames: u64, bands: u32) -> Result<u64> {
+        let encoder = self.graph.audio.as_ref().ok_or(super::step::UNAVAILABLE)?;
+        if encoder.is_streamed() {
+            return Err(super::step::UNAVAILABLE);
+        }
+        if frames == 0 || bands != encoder.mel_bins() {
+            return Err(ExecutorError::InvalidShape(
+                "expected nonempty time-major mel rows",
+            ));
+        }
+        let rows = frames.div_ceil(encoder.stride() as u64);
+        if encoder
+            .sequence()
+            .is_some_and(|s| rows > s.limits().max_logical_tokens)
+        {
+            return Err(ExecutorError::ResourceLimit(
+                "audio sequence exceeds context",
+            ));
+        }
+        Ok(rows)
     }
 
     /// Check streamed feature geometry and return `(encoder_end, root_rows)`.

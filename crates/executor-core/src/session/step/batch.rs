@@ -1,8 +1,8 @@
 //! One lane-local completion. Each ticket owns only its own publication right.
 
 use super::{
-    CONDITIONING, Child, Generate, Graph, Input, Job, Operation, OutputKind, RootForward,
-    RootPrefix, Session, SessionStep, State, UNAVAILABLE, root_output,
+    Child, Generate, Graph, Input, Job, Operation, RootForward, RootPrefix, Session, SessionStep,
+    State, root_output,
 };
 use crate::{
     ForwardOutput,
@@ -101,9 +101,10 @@ impl<B: EncoderOps> Generate<B> {
                     && !state.token_eos
                     && (self.projected.is_some() || !state.payload.scores.is_empty())
             }
-            Child::Frame(slot) => slot.as_ref().as_ref().is_some_and(|pipeline| {
-                pipeline.feedback_ready(self.request.output == OutputKind::Pcm)
-            }),
+            Child::Frame(slot) => slot
+                .frame
+                .as_ref()
+                .is_some_and(|frame| frame.prediction.feedback.is_some()),
             Child::Immediate | Child::Decode(_) => false,
         }
     }
@@ -111,12 +112,7 @@ impl<B: EncoderOps> Generate<B> {
     fn prepare(&mut self, committed: &State<B>) -> Result<BatchInput> {
         match &mut self.child {
             Child::Token(_) => self.sample(committed).map(BatchInput::Token),
-            Child::Frame(slot) => slot
-                .as_mut()
-                .as_mut()
-                .ok_or(CONDITIONING)?
-                .take_feedback()
-                .map(BatchInput::Embedding),
+            Child::Frame(slot) => slot.take_feedback().map(BatchInput::Embedding),
             Child::Immediate | Child::Decode(_) => Err(INCOMPATIBLE),
         }
     }
@@ -142,13 +138,7 @@ impl<B: EncoderOps> Generate<B> {
                 **slot = Some((id, task));
             }
             (Child::Frame(slot), BatchInput::Embedding(row)) => {
-                let pipeline = slot.as_mut().as_mut().ok_or(CONDITIONING)?;
-                let root = graph.root().ok_or(UNAVAILABLE)?;
-                pipeline.start_feedback(root.forward_embeddings(
-                    prefix.map(RootPrefix::single).transpose()?,
-                    row,
-                    root_output(graph),
-                )?);
+                slot.start_feedback(graph, prefix, row)?;
             }
             _ => return Err(INCOMPATIBLE),
         }

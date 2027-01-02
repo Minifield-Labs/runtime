@@ -13,6 +13,7 @@ use super::{
 };
 use crate::{
     ModelWeightPlan, SequenceExecutionLimits, SequenceLut2Mode, SequenceModelConfig,
+    codec::MaskedCodePredictor,
     loaders::safetensors::ranged::PairedReader,
     sequence::stage::{
         StageWeights,
@@ -92,12 +93,16 @@ impl Candidate {
         )?;
         let inventory = BundleInventory::collect(&bundle, &merged)?;
         let (root, ends) = bundle.split_placed()?;
+        let max_tokens = request
+            .policy
+            .max_context_tokens
+            .min(root.config().max_position_embeddings.unwrap_or(u64::MAX));
         let placement = StagePlan::select(
             &root,
             backends,
             request.policy,
             request.window,
-            ends.extras(backends)?,
+            ends.extras(backends, max_tokens)?,
         )?;
         let plans = root.stages(placement.cut)?;
         for (plan, backend) in plans.iter().zip(borrow(backends)?) {
@@ -118,6 +123,7 @@ impl Candidate {
         self,
         backends: &Lanes<B>,
         mut weights: [TypedWeights<B::Buffer>; 2],
+        predictor_scale: Option<B::Buffer>,
         options: BundleOptions,
         permit: &StagePermit,
     ) -> Result<ResidentModel<B>> {
@@ -138,6 +144,7 @@ impl Candidate {
             self.ends,
             backends,
             weights,
+            predictor_scale,
         )
     }
 }
@@ -145,13 +152,14 @@ impl Candidate {
 struct Loading<B: RangedWeightOps, P: AssetProvider> {
     // Retire incomplete uploads before releasing the candidate's lane permit.
     reader: PairedReader<B, P>,
+    predictor_scale: Option<B::Buffer>,
     request: Request,
     header: Option<safetensors::StoredRepresentation>,
     candidate: Option<(Candidate, StagePermit)>,
     waiting_for_stage: bool,
 }
 
-impl<B: RangedWeightOps, P: AssetProvider> Loading<B, P> {
+impl<B: EncoderOps + RangedWeightOps, P: AssetProvider> Loading<B, P> {
     fn advance(
         &mut self,
         backends: &Lanes<B>,
@@ -175,6 +183,16 @@ impl<B: RangedWeightOps, P: AssetProvider> Loading<B, P> {
         self.waiting_for_stage = false;
         drop((first, second));
         let plan = Candidate::prepare(&mut self.reader, backends, &self.request, stored, limits)?;
+        if let Some(config) = &plan.ends.predictor {
+            // Recheck both leases under the upload borrow after preflight.
+            // The constant shares the exit publication fence with the file weights.
+            let [first, mut second] = borrow(backends)?;
+            self.reader.bind([&first, &second])?;
+            self.predictor_scale = Some(MaskedCodePredictor::upload_unit_scale(
+                &mut *second,
+                config,
+            )?);
+        }
         self.candidate = Some((plan, permit));
         self.request.config = Vec::new();
         Ok(None)
@@ -250,6 +268,7 @@ impl<B: EncoderOps + RangedWeightOps, P: AssetProvider> PlacedLoadTask<B, P> {
         Ok(Self {
             phase: Phase::Reading(Box::new(Loading {
                 reader,
+                predictor_scale: None,
                 request: Request {
                     config: source.config,
                     policy,
@@ -272,7 +291,7 @@ impl<B: EncoderOps + RangedWeightOps, P: AssetProvider> PlacedLoadTask<B, P> {
     }
 
     fn advance(&mut self) -> Result<Option<ResidentModel<B>>> {
-        let (plan, permit, weights) = match &mut self.phase {
+        let (plan, permit, weights, predictor_scale) = match &mut self.phase {
             Phase::Reading(load) => {
                 let Some(weights) = load.advance(&self.backends, self.options.loader)? else {
                     return Ok(None);
@@ -281,7 +300,7 @@ impl<B: EncoderOps + RangedWeightOps, P: AssetProvider> PlacedLoadTask<B, P> {
                     .candidate
                     .take()
                     .ok_or(ExecutorError::CompletionConsumed)?;
-                (plan, permit, weights)
+                (plan, permit, weights, load.predictor_scale.take())
             }
             Phase::Preparing { task, graph, .. } => {
                 // The prompt runs only on the exit lane. Check the entry lease too,
@@ -297,7 +316,13 @@ impl<B: EncoderOps + RangedWeightOps, P: AssetProvider> PlacedLoadTask<B, P> {
         };
         // Release the source before building device views, still under the joint permit.
         self.phase = Phase::Finished;
-        let model = plan.bind(&self.backends, weights, self.options, &permit)?;
+        let model = plan.bind(
+            &self.backends,
+            weights,
+            predictor_scale,
+            self.options,
+            &permit,
+        )?;
         let Some(component) = &model.graph.synthesis else {
             return Ok(Some(model));
         };

@@ -376,6 +376,35 @@ impl<B: EncoderOps> Prefill<B> {
         Ok(())
     }
 
+    // Pull one known group only after reserving both devices. Drain at a
+    // stable edge so the next prefill can use its exact matched prefix.
+    fn next_group(
+        graph: &Graph<B>,
+        source: &mut Source<B>,
+        stable: &mut usize,
+        save_edge: &mut bool,
+    ) -> Result<Group> {
+        let pair = graph.paired().ok_or(UNAVAILABLE)?;
+        let width = graph.sequence_config()?.hidden_size as usize;
+        let rows = source.known_rows(width).ok_or(UNAVAILABLE)?;
+        let mut count = rows.min(pair.max_rows()).min(QUANTUM);
+        if *stable > 0 {
+            count = count.min(*stable);
+            *stable -= count;
+            *save_edge = *stable == 0;
+        }
+        let output = if rows > count {
+            SequenceOutput::Hidden
+        } else {
+            root_output(graph)
+        };
+        Ok(Group {
+            input: source.group(count, width)?,
+            output,
+            more: rows > count && !*save_edge,
+        })
+    }
+
     fn step(&mut self, graph: &Graph<B>, state: &mut State<B>) -> Result<Option<SessionStep>> {
         let Some(task) = &mut self.task else {
             self.issue(graph)?;
@@ -418,27 +447,12 @@ impl<B: EncoderOps> Prefill<B> {
             return Ok(None);
         };
         let Some(result) = task.poll_with(|| {
-            // A wave may pull one known group after reserving both devices.
-            // Drain at a stable edge so we retain its exact matched prefix.
-            let pair = graph.paired().ok_or(UNAVAILABLE)?;
-            let width = graph.sequence_config()?.hidden_size as usize;
-            let rows = self.source.known_rows(width).ok_or(UNAVAILABLE)?;
-            let mut count = rows.min(pair.max_rows()).min(QUANTUM);
-            if self.stable > 0 {
-                count = count.min(self.stable);
-                self.stable -= count;
-                self.save_edge = self.stable == 0;
-            }
-            let output = if rows > count {
-                SequenceOutput::Hidden
-            } else {
-                root_output(graph)
-            };
-            Ok(Group {
-                input: self.source.group(count, width)?,
-                output,
-                more: rows > count && !self.save_edge,
-            })
+            Self::next_group(
+                graph,
+                &mut self.source,
+                &mut self.stable,
+                &mut self.save_edge,
+            )
         })?
         else {
             return Ok(None);

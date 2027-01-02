@@ -1661,7 +1661,12 @@ fn paired_model() -> Outcome {
 
 #[test]
 fn v2_retires_unrepresentable_paired_endpoints_without_publishing() {
-    for (input, output) in [("mel", "logits"), ("codes", "pcm"), ("tokens", "codes")] {
+    for (input, output) in [
+        ("mel", "logits"),
+        ("codes", "pcm"),
+        ("tokens", "codes"),
+        ("tokens", "pcm"),
+    ] {
         let (mut host, peer) = pair_host();
         let baseline = host.inspect_bytes;
         request_pair(&mut host, &peer, 1, "A");

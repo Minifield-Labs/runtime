@@ -739,7 +739,8 @@ impl Coordinator {
         if info.placement.is_some()
             && (info.inputs.contains(&"mel")
                 || info.inputs.contains(&"codes")
-                || info.outputs.contains(&"codes"))
+                || info.outputs.contains(&"codes")
+                || info.outputs.contains(&"pcm"))
         {
             return Err(Fault::Unsupported);
         }

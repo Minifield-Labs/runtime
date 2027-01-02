@@ -182,17 +182,15 @@ impl<'a> Work<'a> {
             // Direct mel uses only the root's bounded row upload.
             return Ok(0);
         }
-        let replay = if !audio.causal {
-            rows
+        let (replay, kept) = if audio.causal {
+            let halo = if stride > 1 {
+                frames.min(2 * stride - 1)
+            } else {
+                0
+            };
+            (u64::from(stride > 1), halo)
         } else {
-            u64::from(audio.downsampler.is_some())
-        };
-        let kept = if !audio.causal {
-            frames
-        } else if stride > 1 {
-            frames.min(2 * stride - 1)
-        } else {
-            0
+            (rows, frames)
         };
         // Committed and private frame lists survive the numerical work.
         self.retained_host = product(2 * kept, frame_bytes)?;

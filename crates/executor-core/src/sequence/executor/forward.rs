@@ -461,10 +461,11 @@ impl<B: InferenceOps> ForwardTask<B> {
         let Some(request) = self.request.as_mut() else {
             return Err(ExecutorError::CompletionConsumed);
         };
-        // Only the session's unpublished token append carries prefill_start.
-        // Keep the same row-layer bound per poll when joining two quanta.
-        let layers = if task.scratch.prefill_start.is_some()
-            && self.rows == (2 * super::PREFILL_QUANTUM) as u64
+        // Bound row-layers on both sides of a handoff without granting a
+        // stage the single-device prefill_start permission to repack pages.
+        let layers = if self.rows == (2 * super::PREFILL_QUANTUM) as u64
+            && (task.scratch.prefill_start.is_some()
+                || task.context.weights.global_layers() != task.context.config().layers.len())
         {
             LAYERS_PER_STEP / 2
         } else {

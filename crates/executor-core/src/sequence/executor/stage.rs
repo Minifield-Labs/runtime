@@ -15,7 +15,37 @@ pub(in crate::sequence) const SLAB_ROWS: u64 = super::pages::SLAB_ROWS;
 pub(crate) struct StageWeights<B: InferenceOps>(SequenceExecutor<B>);
 
 impl<B: InferenceOps> StageWeights<B> {
-    pub(crate) fn new(
+    pub(crate) fn pair(
+        backends: &[Rc<RefCell<B>>; 2],
+        [entry, terminal]: [ModelTypedWeights<B::Buffer>; 2],
+        limits: SequenceExecutionLimits,
+        max_step_rows: u64,
+    ) -> Result<[Self; 2]> {
+        let mut stages = [
+            Self::new(Rc::clone(&backends[0]), entry, limits)?,
+            Self::new(Rc::clone(&backends[1]), terminal, limits)?,
+        ];
+        // Only the unpublished pair can opt in. Limited views share the
+        // decision, while a partial executor constructed alone never does.
+        if max_step_rows >= (2 * super::PREFILL_QUANTUM) as u64
+            && stages[0].0.qualifies_stage_prefill()?
+            && stages[1].0.qualifies_stage_prefill()?
+        {
+            for stage in &mut stages {
+                let model = Rc::get_mut(&mut stage.0.context)
+                    .and_then(|ctx| Rc::get_mut(&mut ctx.model))
+                    .ok_or(ExecutorError::BackendFailure("shared unpublished stage"))?;
+                model.short_int8_ffn = true;
+            }
+        }
+        Ok(stages)
+    }
+
+    pub(in crate::sequence) fn joins_token_prefill(&self) -> bool {
+        self.0.context.short_int8_ffn
+    }
+
+    fn new(
         backend: Rc<RefCell<B>>,
         weights: ModelTypedWeights<B::Buffer>,
         limits: SequenceExecutionLimits,

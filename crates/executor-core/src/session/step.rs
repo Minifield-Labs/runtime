@@ -192,6 +192,28 @@ impl<B: EncoderOps> Source<B> {
     }
 }
 
+// Single-device joins need a fresh budget check. Paired joins are covered
+// by the placement's per-wave admission under both reservations.
+#[derive(Clone, Copy)]
+enum Merge {
+    Never,
+    Single(u64),
+    Paired,
+}
+
+// Leave the final quantum and its requested output unchanged. A pending
+// stable edge needs an exact prefix, even when it falls beyond this group.
+fn group_rows(rows: usize, max_rows: usize, stable: usize, join: bool) -> usize {
+    let bound = rows.min(max_rows);
+    if stable > 0 {
+        bound.min(QUANTUM).min(stable)
+    } else if join && max_rows >= 2 * QUANTUM && rows > 2 * QUANTUM {
+        2 * QUANTUM
+    } else {
+        bound.min(QUANTUM)
+    }
+}
+
 struct Prefill<B: EncoderOps> {
     source: Source<B>,
     prefix: Option<RootPrefix<B>>,
@@ -200,7 +222,7 @@ struct Prefill<B: EncoderOps> {
     retained_frames: Option<Arc<Vec<Vec<f32>>>>,
     stable: usize,
     save_edge: bool,
-    merged_bytes: Option<u64>,
+    merge: Merge,
     task: Option<RootForward<B>>,
 }
 
@@ -214,7 +236,7 @@ impl<B: EncoderOps> Prefill<B> {
             retained_frames: None,
             stable: 0,
             save_edge: false,
-            merged_bytes: None,
+            merge: Merge::Never,
             task: None,
         }
     }
@@ -349,17 +371,18 @@ impl<B: EncoderOps> Prefill<B> {
             }
             Source::Tokens(_) | Source::Rows(_) | Source::Embeddings { .. } => {
                 let rows = self.source.known_rows(width).ok_or(UNAVAILABLE)?;
-                // Only join two hidden-only passes. Recheck live headroom at
-                // each issue, before consuming input or staging any history.
-                let count = if rows > 2 * QUANTUM
-                    && let Some(bytes) = self.merged_bytes
-                    && let Some(root) = graph.root()
-                    && root.can_merge_prefill(bytes)?
+                let mut count = group_rows(
+                    rows,
+                    2 * QUANTUM,
+                    self.stable,
+                    matches!(self.merge, Merge::Single(_)),
+                );
+                if count > QUANTUM
+                    && let Merge::Single(bytes) = self.merge
+                    && !graph.root().ok_or(UNAVAILABLE)?.can_merge_prefill(bytes)?
                 {
-                    2 * QUANTUM
-                } else {
-                    bound.min(rows)
-                };
+                    count = QUANTUM;
+                }
                 self.save_edge = self.stable > 0 && count == self.stable;
                 self.stable = self.stable.saturating_sub(count);
                 self.task = Some(start(self.source.group(count, width)?, select(rows))?);
@@ -388,15 +411,20 @@ impl<B: EncoderOps> Prefill<B> {
     fn next_group(
         graph: &Graph<B>,
         source: &mut Source<B>,
+        merge: Merge,
         stable: &mut usize,
         save_edge: &mut bool,
     ) -> Result<Group> {
         let pair = graph.paired().ok_or(UNAVAILABLE)?;
         let width = graph.sequence_config()?.hidden_size as usize;
         let rows = source.known_rows(width).ok_or(UNAVAILABLE)?;
-        let mut count = rows.min(pair.max_rows()).min(QUANTUM);
+        let count = group_rows(
+            rows,
+            pair.max_rows(),
+            *stable,
+            matches!(merge, Merge::Paired),
+        );
         if *stable > 0 {
-            count = count.min(*stable);
             *stable -= count;
             *save_edge = *stable == 0;
         }
@@ -457,6 +485,7 @@ impl<B: EncoderOps> Prefill<B> {
             Self::next_group(
                 graph,
                 &mut self.source,
+                self.merge,
                 &mut self.stable,
                 &mut self.save_edge,
             )
@@ -1176,9 +1205,17 @@ impl<B: EncoderOps> Session<B> {
             if end - position > (2 * QUANTUM) as u64
                 && self.domain.is_none()
                 && self.state.block_prefix.is_none()
-                && let Some(root) = root
             {
-                prefill.merged_bytes = root.merged_prefill_bytes(end)?;
+                if let Some(root) = root {
+                    prefill.merge = root
+                        .merged_prefill_bytes(end)?
+                        .map_or(Merge::Never, Merge::Single);
+                } else if self.state.marks.is_none()
+                    && let Some(pair) = self.graph.paired()
+                    && pair.joins_token_prefill()
+                {
+                    prefill.merge = Merge::Paired;
+                }
             }
             Job::Root(Box::new(prefill))
         })
@@ -1334,6 +1371,43 @@ impl<B: EncoderOps> Session<B> {
                 self.pending = None;
                 CompletionPoll::Ready(Err(error))
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::group_rows;
+
+    #[test]
+    fn paired_token_prefill_keeps_the_terminal_quantum() {
+        let cases: &[(usize, &[usize])] = &[
+            (63, &[32, 31]),
+            (64, &[32, 32]),
+            (65, &[64, 1]),
+            (96, &[64, 32]),
+            (97, &[64, 32, 1]),
+            (128, &[64, 32, 32]),
+            (129, &[64, 64, 1]),
+        ];
+        for &(mut remaining, expected) in cases {
+            for &rows in expected {
+                assert_eq!(group_rows(remaining, 64, 0, true), rows);
+                remaining -= rows;
+            }
+            assert_eq!(remaining, 0);
+        }
+    }
+
+    #[test]
+    fn paired_token_prefill_respects_qualification_capacity_and_edges() {
+        assert_eq!(group_rows(129, 128, 0, true), 64);
+        assert_eq!(group_rows(129, 128, 0, false), 32);
+        for limit in [1, 17, 32, 33, 63] {
+            assert_eq!(group_rows(129, limit, 0, true), limit.min(32));
+        }
+        for stable in [1, 31, 32, 33, 64, 96] {
+            assert_eq!(group_rows(129, 64, stable, true), stable.min(32));
         }
     }
 }

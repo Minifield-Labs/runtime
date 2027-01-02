@@ -211,9 +211,14 @@ impl Candidate {
         let mut stage = |index: usize| {
             let plan = &self.plans[index];
             let root = weights[index].take_plan(plan.generic_plan())?;
-            StageWeights::new(Rc::clone(&backends[index]), plan.bind(root)?, limits)
+            plan.bind(root)
         };
-        let stages = [stage(0)?, stage(1)?];
+        let stages = StageWeights::pair(
+            backends,
+            [stage(0)?, stage(1)?],
+            limits,
+            self.placement.max_step_rows,
+        )?;
         let sequence = PairedSequence::new(stages, self.config, &self.placement, permit)?;
         ResidentModel::bind_placed(
             sequence,

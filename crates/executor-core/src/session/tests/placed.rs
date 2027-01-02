@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 
 mod endpoints;
+mod pipeline;
 
 type Lanes = [Rc<RefCell<CpuBackend>>; 2];
 const LIMITS: ResourceLimits = ResourceLimits {

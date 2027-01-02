@@ -1,13 +1,16 @@
 //! Adapt local and joint completions to the same prefill and emission boundaries.
 
-use super::{Graph, RootOutput, RootPrefix, SequenceOutput, UNAVAILABLE, poll_once};
-use crate::{ForwardTask, sequence::stage::continuation::PairedForward, session::media::Tensor};
-use minifield_engine_api::{EncoderOps, ExecutorError, InferenceCompletion, Result};
+use super::{Graph, Group, Input, RootOutput, RootPrefix, SequenceOutput, UNAVAILABLE, poll_once};
+use crate::{
+    ForwardTask,
+    sequence::stage::continuation::{PairedForward, PairedSequence},
+    session::media::Tensor,
+};
+use minifield_engine_api::{
+    CompletionPoll, EncoderOps, ExecutorError, InferenceCompletion, Result,
+};
 
-pub(super) enum Input {
-    Tokens(Vec<u32>),
-    Embeddings(Vec<f32>),
-}
+const EXPECTED_PAIR: ExecutorError = ExecutorError::InvalidArgument("expected paired prefix");
 
 pub(super) enum RootForward<B: EncoderOps> {
     Single(ForwardTask<B>),
@@ -15,6 +18,15 @@ pub(super) enum RootForward<B: EncoderOps> {
 }
 
 impl<B: EncoderOps> RootForward<B> {
+    pub(super) fn prefill(root: &PairedSequence<B>, prefix: Option<RootPrefix<B>>) -> Result<Self> {
+        let prefix = match prefix {
+            Some(RootPrefix::Paired(prefix)) => Some(prefix),
+            Some(RootPrefix::Single(_)) => return Err(EXPECTED_PAIR),
+            None => None,
+        };
+        Ok(Self::Paired(root.prefill(prefix)))
+    }
+
     pub(super) fn begin(
         graph: &Graph<B>,
         prefix: Option<&RootPrefix<B>>,
@@ -24,9 +36,7 @@ impl<B: EncoderOps> RootForward<B> {
         if let Some(root) = graph.paired() {
             let prefix = match prefix {
                 Some(RootPrefix::Paired(prefix)) => Some(prefix),
-                Some(RootPrefix::Single(_)) => {
-                    return Err(ExecutorError::InvalidArgument("expected paired prefix"));
-                }
+                Some(RootPrefix::Single(_)) => return Err(EXPECTED_PAIR),
                 None => None,
             };
             return Ok(Self::Paired(match input {
@@ -79,13 +89,25 @@ impl<B: EncoderOps> RootForward<B> {
     }
 
     pub(super) fn poll(&mut self) -> Result<Option<RootOutput<B>>> {
+        self.poll_with(|| Err(UNAVAILABLE))
+    }
+
+    pub(super) fn poll_with(
+        &mut self,
+        next: impl FnOnce() -> Result<Group>,
+    ) -> Result<Option<RootOutput<B>>> {
         match self {
             Self::Single(task) => Ok(poll_once(task)?.map(Into::into)),
-            Self::Paired(task) => Ok(poll_once(task)?.map(|output| RootOutput {
-                prefix: Some(RootPrefix::Paired(output.prefix)),
-                hidden: output.hidden,
-                scores: output.scores,
-            })),
+            Self::Paired(task) => match task.poll_with(next) {
+                CompletionPoll::Pending => Ok(None),
+                CompletionPoll::Ready(result) => result.map(|output| {
+                    Some(RootOutput {
+                        prefix: Some(RootPrefix::Paired(output.prefix)),
+                        hidden: output.hidden,
+                        scores: output.scores,
+                    })
+                }),
+            },
         }
     }
 

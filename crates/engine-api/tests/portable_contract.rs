@@ -149,6 +149,34 @@ fn shape_layout_and_offset_bounds_are_checked_without_wraparound() {
 }
 
 #[test]
+fn contention_belongs_to_one_reservation_of_one_actual_instance() {
+    use minifield_engine_api::BackendLease;
+
+    let id = BackendIdentity {
+        kind: BackendKind::Cpu,
+        owner: 1,
+        ordinal: 0,
+        generation: 1,
+    };
+    let lease = BackendLease::new(id);
+    let newer = lease.with_identity(BackendIdentity {
+        generation: 2,
+        ..id
+    });
+    let independent = BackendLease::new(id);
+    let owner = lease.try_reserve().expect("owner");
+    let other = independent.try_reserve().expect("independent");
+    assert!(newer.is_reserved());
+    assert!(!owner.is_contended());
+    assert!(newer.try_reserve().is_none());
+    assert!(owner.is_contended());
+    assert!(!other.is_contended());
+    drop(owner);
+    let next = newer.try_reserve().expect("next owner");
+    assert!(!next.is_contended());
+}
+
+#[test]
 fn capability_identity_and_resource_contracts_reject_wrong_combinations() {
     let identity = BackendIdentity {
         kind: BackendKind::Cpu,

@@ -120,6 +120,8 @@ Use a SafeTensors directory with an independent vocabulary projection and a vali
 
 Both stages and any synthesis prompt preparation must finish before the model is visible. Open, Prefill, Generate, Fork, Snapshot, Restore and Close address one session, not individual stages. A committed append covers both stages. Paired sessions don't use cross-session prefix lookup or grouped decode, even under `--prefix-sharing resident`.
 
+A single Prefill can run consecutive input chunks on the two devices at the same time. No intermediate prefix is visible to the client. On failure or cancellation before commit, both stages retain the last committed history.
+
 Every pair accepts `tokens` and `embeddings` and offers `tokens` and `logits`. The first device can also encode `mel_block`. Independently, the second can retain rows from `conditioned_tokens` and generate `conditioned_pcm`. These endpoints use the same payloads as on one device. Check Inspect before using them.
 
 #### Inspect

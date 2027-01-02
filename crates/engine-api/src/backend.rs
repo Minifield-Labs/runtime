@@ -23,6 +23,13 @@ pub struct BackendIdentity {
     pub generation: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Reservation {
+    Free,
+    Held,
+    Contended,
+}
+
 /// Opaque actual-instance lease returned only by a backend implementation.
 ///
 /// Public diagnostic identity fields may collide across independently created backends. The private
@@ -30,7 +37,7 @@ pub struct BackendIdentity {
 #[derive(Clone, Debug)]
 pub struct BackendLease {
     identity: BackendIdentity,
-    actual: Rc<Cell<bool>>,
+    actual: Rc<Cell<Reservation>>,
 }
 
 impl BackendLease {
@@ -38,7 +45,7 @@ impl BackendLease {
     pub fn new(identity: BackendIdentity) -> Self {
         Self {
             identity,
-            actual: Rc::new(Cell::new(false)),
+            actual: Rc::new(Cell::new(Reservation::Free)),
         }
     }
 
@@ -64,17 +71,20 @@ impl BackendLease {
     /// This scheduling hint neither acquires the guard nor indicates device completion.
     #[must_use]
     pub fn is_reserved(&self) -> bool {
-        self.actual.get()
+        self.actual.get() != Reservation::Free
     }
 
     /// Reserve the right to budget future allocations on this instance. Returns
-    /// `None` while another cooperative task holds the reservation. This does
-    /// not charge storage or replace lease validation and allocator checks.
+    /// `None` while another cooperative task holds the reservation and hints
+    /// that it should yield at a safe boundary. This does not charge storage
+    /// or replace lease validation and allocator checks.
     #[must_use]
     pub fn try_reserve(&self) -> Option<BackendReservation> {
-        if self.actual.replace(true) {
+        if self.is_reserved() {
+            self.actual.set(Reservation::Contended);
             return None;
         }
+        self.actual.set(Reservation::Held);
         Some(BackendReservation(Rc::clone(&self.actual)))
     }
 }
@@ -82,9 +92,16 @@ impl BackendLease {
 /// Exclusive admission guard shared by all leases of one actual backend.
 /// Dropping it releases the reservation, not any already allocated storage.
 #[derive(Debug)]
-pub struct BackendReservation(Rc<Cell<bool>>);
+pub struct BackendReservation(Rc<Cell<Reservation>>);
 
 impl BackendReservation {
+    /// Whether a competing acquisition failed during this reservation.
+    /// The hint lasts until release, even if the waiter has since cancelled.
+    #[must_use]
+    pub fn is_contended(&self) -> bool {
+        self.0.get() == Reservation::Contended
+    }
+
     /// Check the underlying instance, independently of generation.
     #[must_use]
     pub fn covers(&self, lease: &BackendLease) -> bool {
@@ -94,7 +111,7 @@ impl BackendReservation {
 
 impl Drop for BackendReservation {
     fn drop(&mut self) {
-        self.0.set(false);
+        self.0.set(Reservation::Free);
     }
 }
 

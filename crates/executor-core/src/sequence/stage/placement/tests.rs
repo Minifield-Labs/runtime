@@ -149,6 +149,20 @@ fn stage_placement_moves_cut_for_auxiliary_weights_and_separates_live_work() -> 
         .borrow_mut()
         .allocate_f32(Shape::new(&[occupied / 4])?)?;
     exact.admit(&lanes, Admission::Root { capture_bytes: 0 })?;
+    // A completed entry can yield a final handoff without capacity for
+    // another entry step. The continuation still needs its full allowance.
+    let mut drain = exact;
+    drain.stages[0].budget.limits.max_total_bytes = occupied;
+    assert!(
+        drain
+            .admit(&lanes, Admission::Root { capture_bytes: 0 })
+            .is_err()
+    );
+    drain.admit(&lanes, Admission::Continuation)?;
+    let last = &mut drain.stages[1];
+    last.budget.limits.max_total_bytes = last.root_step_bytes + last.root_transfer_bytes - 1;
+    assert!(drain.admit(&lanes, Admission::Continuation).is_err());
+
     let operation = Admission::Operation { private_growth: 0 };
     assert!(exact.admit(&lanes, operation).is_err());
     drop(live);

@@ -112,6 +112,16 @@ impl Source {
         Ok(())
     }
 
+    /// Append one window directly to an already reserved member.
+    pub(super) fn read_next(&self, bytes: &mut Vec<u8>) -> Result<u64> {
+        let start = bytes.len();
+        let count = (self.len() - start as u64).min(super::WINDOW);
+        let len = usize::try_from(count).map_err(|_| ExecutorError::Overflow("window"))?;
+        bytes.resize(start + len, 0);
+        self.read(start as u64, &mut bytes[start..])?;
+        Ok(count)
+    }
+
     pub(super) fn provider(self: &Rc<Self>, window: u64) -> Provider {
         let source = Rc::clone(self);
         Provider::new(

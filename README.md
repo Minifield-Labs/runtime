@@ -50,7 +50,7 @@ printf '%s\n' '[1,3]' | minifield-infer --model-dir "$BUNDLE" \
   --input tokens --output logits
 ```
 
-Use a SafeTensors directory with a tied or independent vocabulary head. A tied model stores the token table once in the file and keeps a copy on each device. Set `ASSET` for the source file and `PER_DEVICE` for each device's weights, state and working storage, in bytes. Add `--continuation-max-runtime-bytes N` to give the second device a different limit. Only in paired mode can a runtime limit be smaller than the asset limit. Neither device can borrow the other's budget.
+Use a SafeTensors directory or replace `--model-dir "$BUNDLE"` with `--gguf "$PRIMARY"` and any companion options above. Both sources support tied and independent vocabulary heads. A tied model stores the token table once in the file and keeps a copy on each device. Set `ASSET` for the source bytes and `PER_DEVICE` for each device's weights, state and working storage, in bytes. Add `--continuation-max-runtime-bytes N` to give the second device a different limit. Only in paired mode can a runtime limit be smaller than the asset limit. Neither device can borrow the other's budget.
 
 The [paired CLI](crates/infer-cli/README.md#two-cuda-devices) also accepts mel features, features followed by token IDs and supplied code frames when the bundle declares those inputs. The first device encodes features. The second predicts codes or decodes samples. A paired waveform decoder needs its own `codec.sequence`. Check the [server's paired endpoints](docs/serve-protocol.md#paired-placement-v2) separately.
 

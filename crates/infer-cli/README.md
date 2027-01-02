@@ -60,8 +60,9 @@ without reading stdin or sending telemetry, run `minifield-infer --clear-kernel-
 
 For a supported causal vocabulary model with at least two layers, give both CUDA ordinals
 explicitly in execution order. They must be distinct; `cuda` alone isn't an ordinal here.
-Use a SafeTensors directory, an explicit positive context that fits the model, and numeric
-input and output. For example, with byte limits chosen for the bundle and **each** device:
+Use a SafeTensors directory or GGUF, an explicit positive context that fits the model,
+and numeric input and output. For example, with byte limits chosen for the bundle and
+**each** device:
 
 ```sh
 printf '[1,3]' | minifield-infer --model-dir "$BUNDLE" \
@@ -73,12 +74,19 @@ printf '[1,3]' | minifield-infer --model-dir "$BUNDLE" \
 `--max-runtime-bytes` applies separately to each device. To give the second device a
 different positive byte limit, add `--continuation-max-runtime-bytes N`. Neither device
 can borrow from the other. Only in this mode may a device limit be smaller than
-`--max-asset-bytes`. The weights file including its header
-must fit both the asset limit and twice the combined runtime budgets plus 16 MiB. The
-configuration and weights header are each limited to 16 MiB. The loader hashes and reads
-the weights in bounded ranges instead of retaining the whole file. Admission leaves
-384 MiB free on each card and uses F32 caches and eager execution. With `--kernel-cache`,
-both devices share [one directory and cap](../../README.md#native-kernel-disk-cache).
+`--max-asset-bytes`. The source must fit both the asset limit and twice the combined
+runtime budgets plus 16 MiB. Admission leaves 384 MiB free on each card and uses F32
+caches and eager execution. With `--kernel-cache`, both devices share
+[one directory and cap](../../README.md#native-kernel-disk-cache).
+
+- For `--model-dir`, the configuration and weights header are each limited to 16 MiB.
+  Only the weights file counts against the asset limit. The loader re-reads the file
+  in bounded ranges after hashing it.
+- For `--gguf`, both containers and any supplemental JSON count toward the asset limit.
+  The aligned headers together must fit 16 MiB; the supplement must fit 1 MiB. The loader
+  keeps the original files in host memory during upload, with up to 256 MiB more for
+  indexing and staging. `--repack-int8 true` applies to both files. The split between
+  devices follows the layers, not the file boundary.
 
 Use `tokens`, `embeddings`, `chunks`, `mel` or `mel-tokens` input with `logits`
 or `tokens` output. For PCM or WAV, supply `codes` to a decoder, or `tokens`,
@@ -94,12 +102,13 @@ either device. It checks widths, root IDs and root context before prefill,
 including downsampled rows, trailing tokens and feedback from predicted frames.
 Supplied codes consume decoder positions, not root positions.
 Paired placement accepts tied and independent vocabulary heads. With a tied head
-each device needs room for the token table. GGUF, repacking, text, a classifier
-and single-device fallback aren't supported here.
+each device needs room for the token table. Text, classification and single-device
+fallback aren't supported here.
 Only the finished result goes to stdout. On success, stderr identifies each stage's
 actual device, half-open layer range, local weights, budget, post-session accounting
 while the model remains loaded, peak accounted bytes, free device bytes and dispatches.
-`source_staging_peak_bytes` is the largest individual weights read, not total host memory.
+`source_staging_peak_bytes` is the largest single read from the weights file or a GGUF
+bundle member, not total host memory.
 `transfers` and `transfer_bytes` count logical inter-stage handoffs and their F32 payload
 once per root forward pass, excluding local encoder and synthesis work. They don't
 measure bus traffic. Device peaks need not be simultaneous.

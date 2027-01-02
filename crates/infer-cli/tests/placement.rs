@@ -5,6 +5,8 @@
 mod bundle;
 #[path = "../../serve/tests/support/conditioned.rs"]
 mod conditioned;
+#[path = "prediction/gguf.rs"]
+mod gguf;
 #[path = "prediction/ordered.rs"]
 mod ordered;
 #[path = "../../serve/tests/support/paired.rs"]
@@ -187,6 +189,90 @@ fn cuda_pair_mel_suffix_and_supplied_codes() -> Result {
     assert_eq!(expected.len(), 16);
     assert!(expected.iter().any(|&byte| byte != 0));
     assert_eq!(samples(true)?, expected);
+    Ok(())
+}
+
+#[test]
+fn gguf_rejects_malformed_tokens_before_device_selection() -> Result {
+    let flags = "--gguf missing --companion absent --backend cuda:0 \
+                 --continuation-device cuda:2147483647 --max-context-tokens 8 \
+                 --input tokens --output logits";
+    let options = parse_args(flags.split_whitespace().map(OsString::from))?;
+    let mut stdout = Vec::new();
+    let mut diagnostics = Vec::new();
+    let mut reported = false;
+    let result = run_with_diagnostics(
+        &options,
+        &KernelCacheConfig::default(),
+        b"[1,-1]".as_slice(),
+        &mut stdout,
+        &mut diagnostics,
+        |_| reported = true,
+    );
+    assert!(matches!(
+        result,
+        Err(minifield_infer::CliError::Prediction(_))
+    ));
+    assert!(!reported);
+    assert!(stdout.is_empty());
+    assert!(diagnostics.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux with CUDA ordinals 0 and 1 and NVRTC"]
+fn cuda_pair_gguf_tied_and_split_media() -> Result {
+    let path = PathBuf::from(format!("/tmp/mfrt-infer-gguf-{}", process::id()));
+    fs::create_dir(&path)?;
+    let dir = Directory(path);
+    gguf::save(&dir.0)?;
+    let predict = |pair: bool, split: bool, flags: &str, input: &[u8]| -> Result<Vec<u8>> {
+        let path = |name| dir.0.join(name).into_os_string();
+        let mut args = vec![OsString::from("--gguf"), path("root")];
+        if split {
+            args.extend([
+                "--companion".into(),
+                path("media"),
+                "--companion-config".into(),
+                path("supplement"),
+            ]);
+        }
+        if pair {
+            args.extend(
+                ["--backend", "cuda:0", "--continuation-device", "cuda:1"].map(OsString::from),
+            );
+        }
+        args.extend(["--max-context-tokens", "128"].map(OsString::from));
+        args.extend(flags.split_whitespace().map(OsString::from));
+        dir.run(&parse_args(args)?, input)
+    };
+    let tokens = serde_json::to_vec(&PROMPT.repeat(15))?;
+    let frames = vec![vec![0.5_f32; bundle::WIDTH]; 33];
+    let suffix = serde_json::to_vec(&(frames, PROMPT))?;
+    for (split, flags, input) in [
+        (false, "--input tokens --output logits", &tokens),
+        (
+            true,
+            "--input mel-tokens --output logits --repack-int8 true",
+            &suffix,
+        ),
+    ] {
+        let scores = |pair| -> Result<Vec<f32>> {
+            Ok(serde_json::from_slice(&predict(
+                pair, split, flags, input,
+            )?)?)
+        };
+        compare(&scores(true)?, &scores(false)?);
+    }
+    let generate = "--input tokens --output tokens --max-output-tokens 3";
+    let expected = predict(false, false, generate, &tokens)?;
+    assert_eq!(serde_json::from_slice::<Vec<u32>>(&expected)?.len(), 3);
+    assert_eq!(predict(true, false, generate, &tokens)?, expected);
+    let decode = "--input codes --output pcm";
+    let pcm = predict(false, true, decode, gguf::CODES)?;
+    assert_eq!(pcm.len(), 16);
+    assert!(pcm.iter().any(|&byte| byte != 0));
+    assert_eq!(predict(true, true, decode, gguf::CODES)?, pcm);
     Ok(())
 }
 

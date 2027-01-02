@@ -141,6 +141,12 @@ For a tied table, allow one transfer copy per device. Repacking produces
 codes and scales once per window and submits them in order. Neither stage
 can publish its copy while the other still has an outstanding transfer.
 
+The native paired loader opens every named GGUF member and checks the
+combined file sizes before reserving payload memory. Each poll reads up to
+4 MiB into the final source buffers. It checks each open descriptor and
+its path after reading and again before returning the model. Replacing
+a file mid-load invalidates the whole pair, even at the same length.
+
 The entry device runs the optional feature encoder and projector, for
 ordinary mel segments or streamed blocks. The continuation device runs the
 optional code predictor and waveform decoder, or conditioned synthesis with

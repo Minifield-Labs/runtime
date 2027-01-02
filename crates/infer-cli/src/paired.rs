@@ -8,7 +8,7 @@ use minifield_engine_api::{
     ResourceLimits,
 };
 use minifield_executor_core::session::{PlacementPolicy, ResidentModel};
-use minifield_native_bundle::{PairAssets, cuda::CudaPair};
+use minifield_native_bundle::{GgufFiles, PairAssets, cuda::CudaPair};
 
 use crate::{
     BACKEND_OWNER, CliError, CliOptions, MAX_PENDING_POLLS, ModelSource, Prediction, Request,
@@ -24,11 +24,6 @@ pub(super) fn infer(
     diagnostics: &mut impl Write,
     report: impl FnMut(serde_json::Value),
 ) -> Result<Prediction, CliError> {
-    let ModelSource::Directory(directory) = &options.source else {
-        return Err(CliError::Usage(
-            "paired placement requires --model-dir".into(),
-        ));
-    };
     let pair = CudaPair::new([BACKEND_OWNER, BACKEND_OWNER + 1], ordinals, limits, cache)?;
     let policy = PlacementPolicy {
         budgets: pair.budgets(None)?,
@@ -37,12 +32,31 @@ pub(super) fn infer(
         max_step_rows: 32,
         cut: None,
     };
-    let mut task = PairAssets::new(
-        pair.backends(),
-        directory,
-        policy,
-        Some(options.max_asset_bytes),
-    )
+    let limit = Some(options.max_asset_bytes);
+    let gguf = |primary, companion, config| {
+        PairAssets::new_gguf(
+            pair.backends(),
+            GgufFiles {
+                primary,
+                companion,
+                config,
+                repack_int8: options.repack_int8,
+            },
+            policy,
+            limit,
+        )
+    };
+    let mut task = match &options.source {
+        ModelSource::Directory(directory) => {
+            PairAssets::new(pair.backends(), directory, policy, limit)
+        }
+        ModelSource::Gguf(primary) => gguf(primary, None, None),
+        ModelSource::GgufPair {
+            primary,
+            companion,
+            config,
+        } => gguf(primary, Some(companion), config.as_deref()),
+    }
     .map_err(ExecutorError::from)?;
     let loaded = complete_placement(&mut task, PairAssets::source_progress, MAX_PENDING_POLLS);
     let source_peak = task.source_peak_bytes();

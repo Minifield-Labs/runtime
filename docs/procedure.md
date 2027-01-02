@@ -172,8 +172,8 @@ Run these startup and CLI checks without hardware. Then run the ignored targets 
 ```sh
 cargo +1.89.0 test --locked -p minifield-native-bundle --test placement
 cargo +1.89.0 test --locked -p minifield-serve --bin minifield-serve cuda_pair
-cargo +1.89.0 test --locked -p minifield-executor-core --lib -- session::tests::placed duplex_wave
-cargo +1.89.0 test --locked -p minifield-infer --test prediction -- placement ordered_inputs
+cargo +1.89.0 test --locked -p minifield-executor-core --lib -- session::tests::placed duplex_wave placed_gguf ranged_weight_gguf
+cargo +1.89.0 test --locked -p minifield-infer --test prediction -- placement ordered_inputs gguf
 cargo +1.89.0 test --locked -p minifield-serve --test protocol --test socket
 # Linux with two CUDA devices
 MINIFIELD_REQUIRE_GPU=1 cargo +1.89.0 test --locked -p minifield-executor-core --lib paired_endpoint_cuda -- --ignored --test-threads=1
@@ -187,6 +187,8 @@ For a release comparison, run the [paired CLI](../README.md#run-a-prediction) fi
 Check tied and independent heads. For a tied head, verify one source table and one resident copy per device, including both streams for packed weights. Reject a deficit on either device before payload upload. Check that cancellation during an upload releases each copy after its own fence retires.
 
 For placed GGUF, compare the same single file and split bundle against an independent single-device load with matching repack settings. Check the two digests, logical parameters, each stage's actual weights, scores, predicted codes and samples. Exercise windows smaller than the largest matrix and reject one byte below the minimum block or transfer allowance. Change a late member, cancel during upload and invalidate one lease. Confirm neither stage publishes a partial model and both release retired work before retry.
+
+For the paired CLI, repeat with and without an explicit companion and supplemental settings. Check the combined byte cap and each individual header bound. Replace a file after its last read but before final publication. Require failure without a partial output or stale reservation. Repeat with the unchanged files and compare the result against the matching one-device load.
 
 For ordinary mel, check complete and causal encoders against an uninterrupted single-device run. Split inside a stride, restore, then append a different suffix. Compare scores, predicted codes, feedback positions and samples through the final drain. Repeat with supplied codes and no predictor. Check the paired CLI with a private decoder sequence. V2 must reject these paired endpoint sets without changing Inspect or either schema pin.
 

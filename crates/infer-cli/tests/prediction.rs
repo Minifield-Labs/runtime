@@ -312,7 +312,11 @@ fn placement_gguf_reference_exercises_tied_scores_and_private_decoder() {
         ..options
     };
     let (_, output, record) = run(&packed, TOKENS);
-    assert_eq!(record["model"]["weight_formats"], json!(["fp32", "int8"]));
+    // The inventory includes the packed scale type, not only the codes.
+    assert_eq!(
+        record["model"]["weight_formats"],
+        json!(["fp16", "fp32", "int8"])
+    );
     assert_ne!(scores(&output), dense);
     let codes = fixture.pair_options("--input codes --output pcm", true, 1 << 20);
     let pcm = run(&codes, gguf::CODES).1;

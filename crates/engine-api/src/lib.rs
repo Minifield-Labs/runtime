@@ -40,9 +40,9 @@ pub use encoder::{EncoderOps, EncoderSegments};
 pub use error::{ExecutorError, Result};
 pub use greedy::{GreedyDecision, GreedyStep};
 pub use inference::{
-    BankRef, DeltaStep, FilterStep, IndexedRows, InferenceOps, RangedWeightOps, RelativeAttention,
-    RelativeAttentionSpec, Routes, RoutesMut, RowModulation, SignalActivation, TokenIds,
-    WeightChunk,
+    BankRef, DeltaStep, FilterStep, IndexedRows, InferenceOps, PairedRect, RangedWeightOps,
+    RelativeAttention, RelativeAttentionSpec, Routes, RoutesMut, RowModulation, SignalActivation,
+    TokenIds, WeightChunk,
 };
 pub use kernel_cache::KernelCacheConfig;
 pub use kv::{

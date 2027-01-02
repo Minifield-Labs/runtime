@@ -4,6 +4,7 @@ mod delta;
 mod greedy;
 mod int8;
 mod precise;
+mod rect_gather;
 mod routing;
 
 use crate::{
@@ -16,8 +17,8 @@ use minifield_engine_api::{
     DecodeBatchOps, DecodeConvOps, DecodeDenseOps, DecodePackedOps, DeltaSpec, DeltaStep,
     ExecutorError, FenceRetirement, FilterStep, GatedShortConvSpec, GqaSpec, GreedyDecision,
     GreedyStep, HarmonicSource, HarmonicSpec, IndexedRows, InferenceOps, PackedHeadSpec,
-    PreciseTemporal, RangedWeightOps, RectCopy2d, RelativeAttention, ResourceReport, Result,
-    RotarySpec, RouterSpec, Routes, RoutesMut, RowModulation, Shape, SignalActivation,
+    PairedRect, PreciseTemporal, RangedWeightOps, RectCopy2d, RelativeAttention, ResourceReport,
+    Result, RotarySpec, RouterSpec, Routes, RoutesMut, RowModulation, Shape, SignalActivation,
     TemporalWindowSpec, TokenId, TokenIds, VerificationStatus, WeightChunk, validate_f32_span,
 };
 use std::rc::Rc;
@@ -1834,6 +1835,14 @@ impl InferenceOps for CudaBackend {
             ],
             product(r.rows(), r.columns())?,
         )
+    }
+
+    fn copy_rect_pairs(
+        &self,
+        outputs: [&mut CudaBuffer; 2],
+        pairs: &[PairedRect<'_, CudaBuffer>],
+    ) -> Result<()> {
+        self.dispatch_rect_pairs(outputs, pairs)
     }
 
     fn argmax(&self, output: &mut CudaBuffer, input: &CudaBuffer) -> Result<()> {

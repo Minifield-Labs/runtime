@@ -87,8 +87,9 @@ The streamed encoder runs on the first device, synthesis on the second. Omit
 steps are rejected. The CLI checks the numeric input structure before opening
 either device. It checks model-dependent widths, root IDs and root context
 (including projected input rows and generated token budget) before any prefill.
-Paired placement requires an independent vocabulary head and doesn't accept GGUF,
-repacking, text, a classifier or a single-device fallback.
+Paired placement accepts tied and independent vocabulary heads. With a tied head
+each device needs room for the token table. GGUF, repacking, text, a classifier
+and single-device fallback aren't supported here.
 Only the finished result goes to stdout. On success, stderr identifies each stage's
 actual device, half-open layer range, local weights, budget, post-session accounting
 while the model remains loaded, peak accounted bytes, free device bytes and dispatches.

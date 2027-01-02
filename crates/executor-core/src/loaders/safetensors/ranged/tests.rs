@@ -1,8 +1,8 @@
 use minifield_backend_cpu::{CpuBackend, CpuBuffer};
-use minifield_engine_api::{MemoryAssetProvider, ResourceLimits};
+use minifield_engine_api::{AssetProvider, ExecutorError, MemoryAssetProvider, ResourceLimits};
 use sha2::{Digest, Sha256};
 
-use super::RangedWeightLoadTask;
+use super::{Input, PairedPublication, RangedWeightLoadTask, StorageDType};
 use crate::loaders::{
     LoadRequest, LoaderError, LoaderLimits, LoaderPoll, LoaderStage, TypedWeights, WeightLayout,
     WeightPlan, WeightRequirement, parse_safetensors_header,
@@ -89,6 +89,84 @@ fn load(
         }
     }
     panic!("ranged upload did not finish");
+}
+
+#[test]
+fn ranged_weight_two_transfer_minimum() -> minifield_engine_api::Result<()> {
+    let (request, _, _) = fixture()?;
+    let mut input = Input::<<MemoryAssetProvider as AssetProvider>::Read>::new(
+        request.limits,
+        0,
+        request.declared_asset_bytes,
+        32,
+    )?;
+    // Packed bytes borrow the provider result, but each lane still needs at
+    // least four bytes. Dense half precision decodes to F32 only once.
+    for (dtype, minimum) in [
+        (StorageDType::U8, 9),
+        (StorageDType::F16, 14),
+        (StorageDType::F32, 16),
+    ] {
+        input.available = minimum - 1;
+        assert!(matches!(
+            input.window_len(dtype, 32, 2),
+            Err(ExecutorError::ResourceLimit(_))
+        ));
+        assert!(input.window_len(dtype, 32, 1).is_ok());
+        input.available = minimum;
+        assert_eq!(input.window_len(dtype, 32, 2)?, dtype.byte_width());
+    }
+    Ok(())
+}
+
+#[test]
+fn ranged_weight_paired_mapping_checks_both_streams() -> minifield_engine_api::Result<()> {
+    let (request, bytes, _) = fixture()?;
+    let parsed =
+        super::CheckedHeader::from_asset(&bytes, request.config_bytes.len(), request.limits)?
+            .parsed;
+    let entry = request.plan;
+    let mut exit = entry.clone();
+    exit.requirements.retain(|item| item.role != "conv");
+    exit.requirements.reverse();
+    let mut merged = entry.clone();
+    for item in &mut exit.requirements {
+        let target = item.role.clone();
+        item.role = format!("head.{target}");
+        merged.requirements.push(WeightRequirement {
+            tied_to_role: Some(target),
+            ..item.clone()
+        });
+    }
+    let mut bindings = parsed.bindings(&merged, request.limits)?;
+    bindings.reverse();
+    let prepare = |plans: [&WeightPlan; 2]| {
+        let mut publication = PairedPublication::<CpuBackend>::new();
+        publication.prepare(&merged, bindings.clone(), parsed.tensors.len(), plans)?;
+        Ok::<_, ExecutorError>(publication)
+    };
+    let publication = prepare([&entry, &exit])?;
+    for (slot, item) in exit.requirements.iter().enumerate() {
+        let index = bindings
+            .iter()
+            .find(|binding| binding.role == item.role)
+            .ok_or(ExecutorError::MissingRequiredTensor)?
+            .tensor_index;
+        assert_eq!(publication.route(index)?, [Some(index), Some(slot)]);
+    }
+    let mut bad = exit.clone();
+    bad.requirements[0].layout = WeightLayout::Dense16;
+    assert!(matches!(
+        prepare([&entry, &bad]),
+        Err(ExecutorError::InvalidLayout(_))
+    ));
+    let mut same_lane = entry.clone();
+    same_lane.requirements.push(exit.requirements.remove(0));
+    assert!(matches!(
+        prepare([&same_lane, &exit]),
+        Err(ExecutorError::InvalidTie)
+    ));
+    Ok(())
 }
 
 #[test]

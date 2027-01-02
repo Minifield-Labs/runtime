@@ -378,12 +378,7 @@ impl<Fence: InferenceCompletion<Output = ()>, Buffer> Publication<Fence, Buffer>
                 .ok_or(ExecutorError::MissingRequiredTensor)?;
             if let Some(target) = &item.tied_to_role {
                 let canonical = slot.ok_or(ExecutorError::InvalidTie)?;
-                if canonical.role != *target
-                    || canonical.tensor_name != item.tensor_name
-                    || canonical.source_shape != item.source_shape
-                    || canonical.storage_dtype != item.storage_dtype
-                    || canonical.layout != item.layout
-                {
+                if canonical.role != *target || !canonical.same_storage(item) {
                     return Err(ExecutorError::InvalidTie);
                 }
             } else if slot.replace(item).is_some() {

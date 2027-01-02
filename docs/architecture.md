@@ -96,7 +96,7 @@ Where accepted, `model.norm`, `o_proj`, `q_norm`, `k_norm`, `post_attention_norm
 
 ### SafeTensors storage
 
-Absent `__metadata__.format` or `pt` selects dense storage. `dtype` supports `float32`, `bfloat16`, `float16` and their short names `f32`, `bf16`, `f16`. Every dense tensor is checked for finite little-endian values. Binary16 and bfloat16 subnormals are valid; all-ones exponents reject. Ordinary CUDA uploads keep eligible rank-two projection and table weights in their source dtype. Other backends promote them to F32. Tied roles share one physical upload and its byte charge. Norms, biases, convolution parameters, mask rows, head norms, dense expert banks, recurrent and routing controls, synthesis weights and packed scales stay F32 on the device. Storage metadata records both source and upload dtype. Unknown format markers reject. For packed matrix `X` of shape `[N,K]`, `K` must be divisible by 128. Store `X.codes` as U8 and `X.scales` as F16 `[N,K/128]`, one scale per contiguous row-local group.
+Absent `__metadata__.format` or `pt` selects dense storage. `dtype` supports `float32`, `bfloat16`, `float16` and their short names `f32`, `bf16`, `f16`. Every dense tensor is checked for finite little-endian values. Binary16 and bfloat16 subnormals are valid; all-ones exponents reject. Ordinary CUDA uploads keep eligible rank-two projection and table weights in their source dtype. Other backends promote them to F32. Tied roles share one physical upload and its byte charge per device. Norms, biases, convolution parameters, mask rows, head norms, dense expert banks, recurrent and routing controls, synthesis weights and packed scales stay F32 on the device. Storage metadata records both source and upload dtype. Unknown format markers reject. For packed matrix `X` of shape `[N,K]`, `K` must be divisible by 128. Store `X.codes` as U8 and `X.scales` as F16 `[N,K/128]`, one scale per contiguous row-local group.
 
 | `format` | Code shape | Byte interpretation |
 | --- | --- | --- |
@@ -115,10 +115,15 @@ The window limits each source read, not the total asset, header or destination s
 ### Paired causal execution
 
 `PlacedLoadTask` admits one SafeTensors inventory on two independent backend
-instances. The entry stage owns the token table, the continuation owns the
-independent score head, and each contiguous layer range keeps its own cache.
-A tied head can't cross the cut. The planner checks per-device allocations,
-peak demand and free-memory headroom separately. Both stages use ranged
+instances. The entry stage looks up tokens and the continuation computes
+vocabulary scores. Each contiguous layer range keeps its own cache.
+For a tied head, supply only the embedding table. Each source window goes
+to both devices, including both codes and scales for a packed table.
+The parameter count includes the table once. Each device pays for its
+own copy and must confirm its upload before publication.
+
+The planner checks per-device allocations, peak demand and free-memory
+headroom separately. Both stages use ranged
 writers: admission, byte reports and actual residency count four bytes
 per element for dense weights, including F16 and BF16 sources. Both uploads
 and the whole-asset digest must succeed before a resident model becomes visible.

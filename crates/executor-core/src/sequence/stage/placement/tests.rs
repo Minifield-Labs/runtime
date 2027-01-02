@@ -264,7 +264,7 @@ fn stage_placement_reserves_cumulative_private_pages_before_endpoint_writes() ->
 }
 
 #[test]
-fn stage_placement_rejects_cross_cut_ties_and_unindexable_gathers() -> Result<()> {
+fn stage_placement_bounds_private_pages_and_rejects_unindexable_gathers() -> Result<()> {
     let model = model()?;
     let budgets = [StageBudget::new(LIMITS); 2];
     // A long prefill must fit without reserving three copies of every
@@ -280,8 +280,60 @@ fn stage_placement_rejects_cross_cut_ties_and_unindexable_gathers() -> Result<()
         place(&model, budgets, u64::from(u32::MAX)),
         Err(minifield_engine_api::ExecutorError::Overflow(_))
     ));
-    let mut config = model.config().clone();
-    config.tie_embedding = true;
-    assert!(place(&ModelWeightPlan::from_config(config)?, budgets, 16).is_err());
+    Ok(())
+}
+
+#[test]
+fn stage_placement_charges_tied_heads_like_independent_copies() -> Result<()> {
+    let mut config = model()?.config().clone();
+    let budgets = [StageBudget::new(LIMITS); 2];
+    for format in [WeightFormat::Dense, WeightFormat::Nf4V1] {
+        let mut overrides =
+            std::collections::HashMap::from([("model.embed_tokens.weight".into(), format)]);
+        config.tie_embedding = true;
+        let tied = ModelWeightPlan::from_config_with_quantization(
+            config.clone(),
+            WeightFormat::MixedV1,
+            &overrides,
+        )?;
+        let plan = place(&tied, budgets, 16)?;
+        overrides.insert("lm_head.weight".into(), format);
+        config.tie_embedding = false;
+        let independent = ModelWeightPlan::from_config_with_quantization(
+            config.clone(),
+            WeightFormat::MixedV1,
+            &overrides,
+        )?;
+        let control = place(&independent, budgets, 16)?;
+        assert_eq!(plan.cut, control.cut);
+        let streams = 1 + usize::from(format.is_packed());
+        assert_eq!(
+            tied.physical_tensor_count() + streams,
+            independent.physical_tensor_count()
+        );
+        let stages = tied.stages(plan.cut)?;
+        for ((local, report), expected) in stages.iter().zip(plan.stages).zip(control.stages) {
+            assert_eq!(report.weight_bytes, expected.weight_bytes);
+            assert_eq!(report.accounted_peak_bytes, expected.accounted_peak_bytes);
+            assert_eq!(report.device_peak_bytes, expected.device_peak_bytes);
+            assert!(
+                local
+                    .generic_plan()
+                    .requirements
+                    .iter()
+                    .all(|r| r.tied_to_role.is_none())
+            );
+        }
+        let merged = &tied.generic_plan().requirements;
+        for i in 0..streams {
+            let source = &merged[i];
+            let alias = &merged[i + streams];
+            assert_eq!(alias.tied_to_role.as_ref(), Some(&source.role));
+            assert_eq!(&stages[0].generic_plan().requirements[i], source);
+            let mut local = alias.clone();
+            local.tied_to_role = None;
+            assert_eq!(stages[1].generic_plan().requirements[i], local);
+        }
+    }
     Ok(())
 }

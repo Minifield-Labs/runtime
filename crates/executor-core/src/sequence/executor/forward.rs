@@ -453,22 +453,28 @@ impl<B: InferenceOps> ForwardTask<B> {
         self.submission.scratch.prefill_start = Some(start);
     }
 
+    // Bound row-layers on both sides of a handoff without granting a
+    // stage the single-device prefill_start permission to repack pages.
+    fn layers_per_step(&self) -> usize {
+        let task = &self.submission;
+        if self.rows == (2 * super::PREFILL_QUANTUM) as u64
+            && (task.scratch.prefill_start.is_some()
+                || task.context.weights.global_layers() != task.context.config().layers.len())
+        {
+            LAYERS_PER_STEP / 2
+        } else {
+            LAYERS_PER_STEP
+        }
+    }
+
     fn record(&mut self) -> Result<()> {
+        let layers = self.layers_per_step();
         let task = &mut self.submission;
         task.context.validate_backend()?;
         task.recording();
         let mut backend = task.context.borrow_backend()?;
         let Some(request) = self.request.as_mut() else {
             return Err(ExecutorError::CompletionConsumed);
-        };
-        // Only the session's unpublished token append carries prefill_start.
-        // Keep the same row-layer bound per poll when joining two quanta.
-        let layers = if task.scratch.prefill_start.is_some()
-            && self.rows == (2 * super::PREFILL_QUANTUM) as u64
-        {
-            LAYERS_PER_STEP / 2
-        } else {
-            LAYERS_PER_STEP
         };
         let memory = request.mixing.take_memory();
         let mut recorder = match &request.mixing {

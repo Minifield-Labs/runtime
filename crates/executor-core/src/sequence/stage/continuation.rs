@@ -166,6 +166,10 @@ impl<B: InferenceOps> PairedSequence<B> {
         self.placement.max_rows
     }
 
+    pub(crate) fn joins_token_prefill(&self) -> bool {
+        self.stages[0].joins_token_prefill()
+    }
+
     pub(crate) fn inference_work(&self) -> InferenceWork {
         let [a, b] = self.stages.each_ref().map(StageWeights::inference_work);
         InferenceWork {

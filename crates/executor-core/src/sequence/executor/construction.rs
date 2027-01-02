@@ -34,30 +34,23 @@ impl<B: InferenceOps> SequenceExecutor<B> {
         matches!(self.context.weights.branches, Branches::Cross { .. })
     }
 
+    fn supports_merged_prefill(&self) -> bool {
+        let ctx = &self.context;
+        ctx.kv.precision == crate::KvPrecision::F32
+            && signed_mixers(self.config(), |role| ctx.weights.role_quant(role))
+    }
+
+    pub(super) fn qualifies_stage_prefill(&self) -> Result<bool> {
+        let ctx = &self.context;
+        Ok(!ctx.composed
+            && self.inspect_backend(|backend| short_int8_ffn(backend, &ctx.weights))?
+            && self.supports_merged_prefill())
+    }
+
     pub(crate) fn merged_prefill_bytes(&self, end: u64) -> Result<Option<u64>> {
         let ctx = &self.context;
-        if !ctx.short_int8_ffn || ctx.kv.precision != crate::KvPrecision::F32 {
+        if !ctx.short_int8_ffn || !self.supports_merged_prefill() {
             return Ok(None);
-        }
-        // Changing the row count of a dense projection can change the
-        // reduction selected by a library GEMM. Qualify every mixer too.
-        let config = self.config();
-        for (index, kind) in config.layers.iter().enumerate() {
-            use LayerWeightRole as Role;
-            let signed =
-                |role| ctx.weights.role_quant(layer_role(index, role)) == WeightFormat::Int8V1;
-            let qualified = if kind.is_conv() {
-                signed(Role::ConvInProjection) && signed(Role::ConvOutProjection)
-            } else {
-                signed(Role::QueryProjection)
-                    && signed(Role::KeyProjection)
-                    && signed(Role::ValueProjection)
-                    && signed(Role::OutputProjection)
-                    && (!config.attention_gate || signed(Role::AttentionGate))
-            };
-            if !qualified {
-                return Ok(None);
-            }
         }
         // Round the last private page up, without charging unrelated unused
         // context. Overflow in the larger optional shape keeps the old schedule.
@@ -65,7 +58,7 @@ impl<B: InferenceOps> SequenceExecutor<B> {
             .saturating_add(super::pages::PAGE_ROWS - 1)
             .min(ctx.limits.max_logical_tokens);
         match crate::sequence::stage::placement::merged_prefill_bytes(
-            config,
+            self.config(),
             context,
             (2 * super::PREFILL_QUANTUM) as u64,
             ctx.borrow_backend()?.capabilities(),
@@ -172,7 +165,10 @@ impl<B: InferenceOps> SequenceExecutor<B> {
         }
         let routed = validate_kernels(&*device, &weights, Some(limits.max_logical_tokens), packed)?;
         let composed = weights.config().is_composed();
-        let short_int8_ffn = !composed && short_int8_ffn(&*device, &weights);
+        let short_int8_ffn = !composed
+            && weights.stage_start() == 0
+            && weights.is_terminal()
+            && short_int8_ffn(&*device, &weights);
         device.poll_retired_fences()?;
         let retirement = device.fence_retirement();
         let lut2 = repack_lut2(&mut *device, &weights, &*retirement, options)?;
@@ -579,13 +575,57 @@ pub(in crate::sequence) fn validate_backbone<B: InferenceOps>(
     validate_kernels(backend, weights, causal_capacity, false).map(|_| ())
 }
 
+// A different row count can change the reduction selected by a dense GEMM.
+// Stage plans rebase both layers and their roles to local indices.
+fn signed_mixers(
+    config: &SequenceModelConfig,
+    format: impl Fn(ModelWeightRole) -> WeightFormat,
+) -> bool {
+    config.layers.iter().enumerate().all(|(index, kind)| {
+        use LayerWeightRole as Role;
+        let signed = |role| format(layer_role(index, role)) == WeightFormat::Int8V1;
+        if kind.is_conv() {
+            signed(Role::ConvInProjection) && signed(Role::ConvOutProjection)
+        } else {
+            signed(Role::QueryProjection)
+                && signed(Role::KeyProjection)
+                && signed(Role::ValueProjection)
+                && signed(Role::OutputProjection)
+                && (!config.attention_gate || signed(Role::AttentionGate))
+        }
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn staged_mixer_check_includes_rebased_attention_gate() -> Result<()> {
+    let config = crate::parse_sequence_config(
+        br#"{
+            "hidden_size":128,"intermediate_size":128,"block_auto_adjust_ff_dim":false,
+            "num_hidden_layers":2,"layer_types":["full_attention","full_attention"],
+            "num_attention_heads":2,"num_key_value_heads":2,"head_dim":64,
+            "rope_theta":10000.0,"rope_dim":64,"attention_gate":true,
+            "vocab_size":7,"tie_word_embeddings":true,"norm_eps":1e-5,"dtype":"f32"
+        }"#,
+    )?;
+    let overrides = [(
+        "model.layers.1.self_attn.gate_proj.weight".to_owned(),
+        WeightFormat::Dense,
+    )]
+    .into();
+    let plan =
+        ModelWeightPlan::from_config_with_quantization(config, WeightFormat::Int8V1, &overrides)?;
+    let [entry, exit] = plan.stages(1)?;
+    assert!(signed_mixers(entry.config(), |role| entry.role_quant(role)));
+    assert!(!signed_mixers(exit.config(), |role| exit.role_quant(role)));
+    Ok(())
+}
+
 // Below the general tiled crossover the fused pair is optional. Never make
 // short contexts require a new operation just because the backend prefers it.
 fn short_int8_ffn<B: InferenceOps>(backend: &B, weights: &ModelTypedWeights<B::Buffer>) -> bool {
     if !backend.prefers_short_int8_ffn()
         || weights.branches != Branches::Standard
-        || weights.stage_start() != 0
-        || !weights.is_terminal()
         || weights.classes().is_some()
     {
         return false;

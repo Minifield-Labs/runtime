@@ -1,7 +1,8 @@
 //! Compare isolated token appends with the unmerged resident-prefix schedule.
 
 use super::{
-    BundleLoadTask, Fixture, InputChunk, backend, complete, json, open, options, peek, prefill,
+    BundleLoadTask, EncoderOps, Fixture, InputChunk, Session, backend, complete, dense, hybrid,
+    json, open, options, peek, prefill,
 };
 
 #[test]
@@ -47,77 +48,81 @@ fn ordinary_and_conditioned_prefills_keep_their_terminal_boundaries() {
     }
 }
 
+// Keep the coefficient grid identical when one projection stays dense.
+pub(super) fn signed_source(dense_role: Option<&str>) -> crate::session::BundleSource {
+    let mut f = Fixture {
+        config: json!(null),
+        tensors: std::collections::BTreeMap::new(),
+    };
+    f.config = hybrid(
+        &mut f,
+        "",
+        128,
+        &["conv", "sliding_attention", "full_attention"],
+    );
+    f.config["max_position_embeddings"] = json!(1024);
+    f.config["sliding_window"] = json!(37);
+    f.config["head_dim"] = json!(64);
+    f.config["num_attention_heads"] = json!(2);
+    f.config["num_key_value_heads"] = json!(1);
+    f.config["audio"] = json!({"mel_bins":128});
+    dense(&mut f, "model.embed_tokens", &[64, 128], 0.0625);
+    let mut names = Vec::new();
+    if let Some(role) = dense_role {
+        assert!(f.tensors.contains_key(role));
+    }
+    for (name, (shape, values)) in &mut f.tensors {
+        if name.ends_with("layernorm.weight") {
+            *shape = vec![64];
+            *values = vec![1.0; 64];
+        } else if name.ends_with("gate_proj.weight") {
+            shape[0] = 2;
+            values.truncate(2 * 128);
+        }
+        if shape.len() == 2 && name.starts_with("model.layers.") {
+            if Some(name.as_str()) != dense_role {
+                names.push(name.clone());
+            }
+            for (i, value) in values.iter_mut().enumerate() {
+                let code = i16::try_from((i * 7 + i / 29 + name.len()) % 11).expect("small code");
+                *value = f32::from(code - 5) / 64.0;
+            }
+        }
+    }
+    f.safe(
+        &names
+            .iter()
+            .map(|name| (name.as_str(), "int8-v1"))
+            .collect::<Vec<_>>(),
+    )
+}
+
+pub(super) fn ids(n: usize) -> InputChunk {
+    InputChunk::Tokens([2, 3, 1, 5, 0, 4, 1].into_iter().cycle().take(n).collect())
+}
+
+pub(super) fn bits<B: EncoderOps>(session: &mut Session<B>) -> Vec<u32> {
+    let scores = peek(session);
+    assert_eq!(scores.len(), 64);
+    assert!(scores.iter().all(|x| x.is_finite()));
+    assert!(scores.iter().any(|x| x.to_bits() != scores[0].to_bits()));
+    scores.into_iter().map(f32::to_bits).collect()
+}
+
 #[cfg(target_os = "linux")]
 mod native {
     use super::super::{
-        CompletionPoll, Rc, ResidentModel, Sampling, Session, SessionLimits, SessionStep, dense,
-        hybrid, step, token,
+        CompletionPoll, Rc, ResidentModel, Sampling, SessionLimits, SessionStep, step, token,
     };
     use super::{
-        BundleLoadTask, Fixture, InputChunk, complete, json, open, options, peek, prefill,
+        BundleLoadTask, InputChunk, bits, complete, ids, open, options, prefill, signed_source,
     };
-    use crate::session::{BundleSource, PrefixSharing};
+    use crate::session::PrefixSharing;
     use minifield_backend_cuda::CudaBackend;
     use minifield_engine_api::{AllocationClass, InferenceOps, ResourceLimits, Shape};
     use std::cell::RefCell;
 
     const BUDGET: u64 = 128 << 20;
-
-    fn source() -> BundleSource {
-        let mut f = Fixture {
-            config: json!(null),
-            tensors: std::collections::BTreeMap::new(),
-        };
-        f.config = hybrid(
-            &mut f,
-            "",
-            128,
-            &["conv", "sliding_attention", "full_attention"],
-        );
-        f.config["max_position_embeddings"] = json!(1024);
-        f.config["sliding_window"] = json!(37);
-        f.config["head_dim"] = json!(64);
-        f.config["num_attention_heads"] = json!(2);
-        f.config["num_key_value_heads"] = json!(1);
-        f.config["audio"] = json!({"mel_bins":128});
-        dense(&mut f, "model.embed_tokens", &[64, 128], 0.0625);
-        let mut names = Vec::new();
-        for (name, (shape, values)) in &mut f.tensors {
-            if name.ends_with("layernorm.weight") {
-                *shape = vec![64];
-                *values = vec![1.0; 64];
-            } else if name.ends_with("gate_proj.weight") {
-                shape[0] = 2;
-                values.truncate(2 * 128);
-            }
-            if shape.len() == 2 && name.starts_with("model.layers.") {
-                names.push(name.clone());
-                for (i, value) in values.iter_mut().enumerate() {
-                    let code =
-                        i16::try_from((i * 7 + i / 29 + name.len()) % 11).expect("small code");
-                    *value = f32::from(code - 5) / 64.0;
-                }
-            }
-        }
-        f.safe(
-            &names
-                .iter()
-                .map(|name| (name.as_str(), "int8-v1"))
-                .collect::<Vec<_>>(),
-        )
-    }
-
-    fn ids(n: usize) -> InputChunk {
-        InputChunk::Tokens([2, 3, 1, 5, 0, 4, 1].into_iter().cycle().take(n).collect())
-    }
-
-    fn bits(session: &mut Session<CudaBackend>) -> Vec<u32> {
-        let scores = peek(session);
-        assert_eq!(scores.len(), 64);
-        assert!(scores.iter().all(|x| x.is_finite()));
-        assert!(scores.iter().any(|x| x.to_bits() != scores[0].to_bits()));
-        scores.into_iter().map(f32::to_bits).collect()
-    }
 
     #[test]
     #[ignore = "requires native CUDA"]
@@ -134,8 +139,9 @@ mod native {
         let lane = Rc::new(RefCell::new(gpu));
         let mut opts = options();
         opts.max_tokens = 1024;
-        let model =
-            complete(BundleLoadTask::new(Rc::clone(&lane), source(), opts).expect("bundle"));
+        let model = complete(
+            BundleLoadTask::new(Rc::clone(&lane), signed_source(None), opts).expect("bundle"),
+        );
         let limits = SessionLimits { max_tokens: 1024 };
         for (n, merged) in [
             (63, 2),

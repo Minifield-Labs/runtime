@@ -1,4 +1,7 @@
-use crate::{api::Config, wire::Device};
+use crate::{
+    api::{Config, PairRoute},
+    wire::{Device, MAX_TOKENS},
+};
 use minifield_engine_api::KernelCacheConfig;
 use minifield_executor_core::session::PrefixSharing;
 use std::{collections::BTreeMap, ffi::OsString, io, path::PathBuf, sync::Arc};
@@ -43,10 +46,45 @@ fn parse_pair(value: &std::ffi::OsStr) -> io::Result<[Device; 2]> {
     }
 }
 
+fn pair_route(
+    pair: Option<[Device; 2]>,
+    sharing: PrefixSharing,
+    tokens: Option<u64>,
+    cut: Option<u64>,
+) -> io::Result<Option<PairRoute>> {
+    let Some(max_tokens) = tokens else {
+        return if cut.is_none() {
+            Ok(None)
+        } else {
+            Err(invalid("--pair-route-cut requires --pair-route-max-tokens"))
+        };
+    };
+    if pair.is_none() || sharing != PrefixSharing::Isolated {
+        return Err(invalid(
+            "pair routing requires --cuda-pair and isolated prefixes",
+        ));
+    }
+    if max_tokens > MAX_TOKENS {
+        return Err(invalid("pair route context exceeds protocol limit"));
+    }
+    let cut = cut
+        .map(usize::try_from)
+        .transpose()
+        .map_err(|_| invalid("pair route cut out of range"))?;
+    Ok(Some(PairRoute { max_tokens, cut }))
+}
+
+fn session_limit(limit: Option<u64>, missing: &'static str) -> io::Result<usize> {
+    usize::try_from(limit.ok_or_else(|| invalid(missing))?)
+        .map_err(|_| invalid("session limit out of range"))
+}
+
 pub(crate) fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
     let mut socket = None;
     let mut limits = BTreeMap::new();
     let mut cuda_pair = None;
+    let mut route_tokens = None;
+    let mut route_cut = None;
     let mut max_sessions = None;
     let mut max_sessions_per_model = None;
     let mut prefix_sharing = None;
@@ -103,23 +141,19 @@ pub(crate) fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result
                     return Err(invalid("duplicate --prefix-sharing"));
                 }
             }
-            Some("--max-sessions" | "--max-sessions-per-model") => {
-                let slot = if option == "--max-sessions" {
-                    &mut max_sessions
-                } else {
-                    &mut max_sessions_per_model
+            other => {
+                let slot = match other {
+                    Some("--max-sessions") => &mut max_sessions,
+                    Some("--max-sessions-per-model") => &mut max_sessions_per_model,
+                    Some("--pair-route-max-tokens") => &mut route_tokens,
+                    Some("--pair-route-cut") => &mut route_cut,
+                    _ => return Err(invalid("unknown host option")),
                 };
-                let n = positive(
-                    value
-                        .to_str()
-                        .ok_or_else(|| invalid("invalid session limit"))?,
-                )?;
-                let n = usize::try_from(n).map_err(|_| invalid("session limit out of range"))?;
+                let n = positive(value.to_str().ok_or_else(|| invalid("invalid limit"))?)?;
                 if slot.replace(n).is_some() {
-                    return Err(invalid("duplicate session limit"));
+                    return Err(invalid("duplicate host limit"));
                 }
             }
-            _ => return Err(invalid("unknown host option")),
         }
     }
     if let Some(bytes) = cache_limit {
@@ -129,16 +163,21 @@ pub(crate) fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result
         kernel_cache.max_bytes = bytes;
         kernel_cache.target_bytes_after_evict = bytes / 2;
     }
+    let prefix_sharing = prefix_sharing.unwrap_or_default();
+    let pair_route = pair_route(cuda_pair, prefix_sharing, route_tokens, route_cut)?;
     validate_limits(&limits, cuda_pair)?;
     Ok(Config {
         socket: socket.ok_or_else(|| invalid("missing --socket"))?,
         kernel_cache: Arc::new(kernel_cache),
         limits,
         cuda_pair,
-        max_sessions: max_sessions.ok_or_else(|| invalid("missing --max-sessions"))?,
-        max_sessions_per_model: max_sessions_per_model
-            .ok_or_else(|| invalid("missing --max-sessions-per-model"))?,
-        prefix_sharing: prefix_sharing.unwrap_or_default(),
+        pair_route,
+        max_sessions: session_limit(max_sessions, "missing --max-sessions")?,
+        max_sessions_per_model: session_limit(
+            max_sessions_per_model,
+            "missing --max-sessions-per-model",
+        )?,
+        prefix_sharing,
     })
 }
 
@@ -206,6 +245,48 @@ mod tests {
             "--cuda-pair cuda:0,cuda:1 --memory-limit cuda:0={bytes} --memory-limit cuda:1={bytes}"
         ));
         assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::InvalidInput));
+    }
+
+    #[test]
+    fn cuda_pair_route_is_explicit_and_bounded() -> io::Result<()> {
+        let flags = "--cuda-pair cuda:1,cuda:0 --memory-limit cuda:0=8 --memory-limit cuda:1=16";
+        assert!(parse("--pair-route-max-tokens 1").is_err());
+        for extra in [
+            "--pair-route-cut 1",
+            "--pair-route-max-tokens 0",
+            "--pair-route-max-tokens 131073",
+            "--pair-route-max-tokens 32 --prefix-sharing resident",
+            "--pair-route-max-tokens 32 --pair-route-max-tokens 64",
+            "--pair-route-max-tokens 32 --pair-route-cut 0",
+            "--pair-route-max-tokens 32 --pair-route-cut +1",
+            "--pair-route-cut 2 --pair-route-max-tokens 32 --pair-route-cut 1",
+        ] {
+            let result = parse(&format!("{flags} {extra}"));
+            assert!(
+                matches!(result, Err(e) if e.kind() == io::ErrorKind::InvalidInput),
+                "{extra}"
+            );
+        }
+        let args = format!("--pair-route-cut 7 {flags} --pair-route-max-tokens {MAX_TOKENS}");
+        let expected = Some(PairRoute {
+            max_tokens: MAX_TOKENS,
+            cut: Some(7),
+        });
+        if cfg!(all(feature = "cuda", target_os = "linux")) {
+            assert_eq!(parse(flags)?.pair_route, None);
+            assert_eq!(parse(&args)?.pair_route, expected);
+            let auto = parse(&format!("{flags} --pair-route-max-tokens 8"))?;
+            assert_eq!(
+                auto.pair_route,
+                Some(PairRoute {
+                    max_tokens: 8,
+                    cut: None
+                })
+            );
+        } else {
+            assert!(matches!(parse(&args), Err(e) if e.kind() == io::ErrorKind::Unsupported));
+        }
+        Ok(())
     }
 
     #[test]

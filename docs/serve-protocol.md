@@ -126,6 +126,16 @@ Every pair accepts `tokens` and `embeddings` and offers `tokens` and `logits`. T
 
 The v2 paired model description doesn't include ordinary `mel`, `codes` or `pcm`. A paired Load with these endpoints returns `unsupported` without publishing the model. Use the [paired CLI](../crates/infer-cli/README.md#two-cuda-devices) or a single-device Load for those inputs and outputs.
 
+#### Private endpoint replay
+
+To compare the same v1 requests on one device and two, run a separate test server. In addition to `--cuda-pair cuda:N,cuda:M` and both device budgets, set `--pair-route-max-tokens N` to a positive context limit up to 131,072. Keep prefix sharing isolated. Optionally set `--pair-route-cut K` to require exactly the first `K` root layers on the entry device. Without a cut the server balances memory pressure. Neither flag is a request field.
+
+Only in this mode does a v1 Load addressed to the entry device require **both** devices. Use the normal v1 body. Supply a SafeTensors directory or a GGUF file with the usual optional companion, supplemental JSON and repacking choice. Use F32 KV and omit `free_vram_reserve_bytes`. The pair has a 384 MiB free-memory floor per device. It must fit the full requested context and any required cut. Incompatible sources, endpoints, precision and capacity fail rather than silently changing execution. The other member still can't be addressed separately. Ordinary v2 placement and unrelated lanes are unchanged.
+
+The [paired native loader](architecture.md#paired-causal-execution) checks both stage budgets. For GGUF, the combined files, including any supplement, must fit twice the sum of the device budgets plus 16 MiB. Aligned GGUF headers together must fit 16 MiB. The loader retains the input bytes with a separate 256 MiB staging allowance. Ordinary mel, token, code and PCM endpoints are available if declared. A paired waveform decoder requires its own sequence.
+
+The model is visible only in v1. In v1 Inspect, `device` names the **routing endpoint**, not sole physical residency. The model's `resident_bytes` includes both stages and both physical copies of any tied weights. `devices` reports each ordinal's actual counters separately. No stage or hash fields are added to the wire. Use the [operator diagnostics](procedure.md#private-paired-replay) to verify actual placement. Neither the option nor its diagnostic format is a public placement API.
+
 #### Inspect
 
 A graph is published only after full validation, upload and admission. A failed load doesn't evict a resident model. Only idle models may be unloaded.
@@ -169,7 +179,7 @@ In v2, check each model's `inputs` and `outputs`, not its placement, for the ava
 {"model_id":"d","device":"cpu","inputs":["tokens","embeddings","mel_block","conditioned_tokens"],"outputs":["tokens","logits","conditioned_pcm"],"resident_bytes":65536,"active_sessions":0,"max_tokens":512,"sample_rate":24000}
 ```
 
-V1 Inspect retains the original counters for every device but omits paired models and any model exposing `mel_block` or `conditioned_tokens`, even on one device. V1 Open and Unload on these models return `not_found`. A v1 single-device Load of an otherwise valid graph requiring these endpoints returns `unsupported` without publication. Sending v2-only request fields in v1 returns `invalid_request`. Neither version exposes a pending model.
+V1 Inspect retains the original counters for every device but omits v2 paired models and any model exposing `mel_block` or `conditioned_tokens`, even on one device. V1 Open and Unload on these models return `not_found`. A v1 single-device Load of an otherwise valid graph requiring these endpoints returns `unsupported` without publication. Sending v2-only request fields in v1 returns `invalid_request`. Neither version exposes a pending model.
 
 An initialized `wgpu` device also reports the adapter selected by the backend serving that device. V1 example:
 

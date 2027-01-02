@@ -39,23 +39,66 @@ pub(super) fn options(bytes: u64, gguf: bool) -> Result<BundleOptions, Fault> {
     })
 }
 
-pub(super) fn read(
-    input: &LoadSource,
-    bytes: u64,
-) -> Result<(BundleSource, BundleOptions, KvOptions), Fault> {
+fn directory(input: &LoadSource) -> Result<bool, Fault> {
     // Known children require search permission, not permission to list the directory.
     let directory = fs::metadata(&input.path)
         .map_err(|error| file_fault(error.kind()))?
         .is_dir();
+    if directory && gguf_options(input) {
+        return Err(Fault::InvalidRequest);
+    }
+    Ok(directory)
+}
+
+fn gguf_options(input: &LoadSource) -> bool {
+    input.companion.is_some() || input.companion_config.is_some() || input.repack_int8.is_some()
+}
+
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+pub(super) fn pair_source(
+    input: &LoadSource,
+    route: Option<super::PairRoute>,
+    continuation: crate::wire::Device,
+) -> Result<(u64, Option<minifield_native_bundle::GgufFiles<'_>>), Fault> {
+    let max_tokens = match (input.placement, route) {
+        (Some(placement), None)
+            if placement.continuation_device == continuation && !gguf_options(input) =>
+        {
+            placement.max_tokens
+        }
+        (None, Some(route)) if route.cut != Some(0) => route.max_tokens,
+        _ => return Err(Fault::InvalidRequest),
+    };
+    if !(1..=MAX_TOKENS).contains(&max_tokens)
+        || input.kv_precision.unwrap_or_default() != minifield_engine_api::KvPrecision::F32
+        || (input.companion_config.is_some() && input.companion.is_none())
+    {
+        return Err(Fault::InvalidRequest);
+    }
+
+    // Explicit v2 placement always opens a directory. Only the operator
+    // route inherits v1's metadata-based choice of loader.
+    let files = if route.is_some() && !directory(input)? {
+        Some(minifield_native_bundle::GgufFiles {
+            primary: &input.path,
+            companion: input.companion.as_deref(),
+            config: input.companion_config.as_deref(),
+            repack_int8: input.repack_int8.unwrap_or(false),
+        })
+    } else {
+        None
+    };
+    Ok((max_tokens, files))
+}
+
+pub(super) fn read(
+    input: &LoadSource,
+    bytes: u64,
+) -> Result<(BundleSource, BundleOptions, KvOptions), Fault> {
+    let directory = directory(input)?;
     let options = options(bytes, !directory)?;
     let limit = options.loader.max_asset_bytes;
     let source = if directory {
-        if input.companion.is_some()
-            || input.companion_config.is_some()
-            || input.repack_int8.is_some()
-        {
-            return Err(Fault::InvalidRequest);
-        }
         BundleSource::Safetensors {
             config: regular(&input.path.join("config.json"), JSON_LIMIT)?,
             weights: regular(&input.path.join("model.safetensors"), limit)?,

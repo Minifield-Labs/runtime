@@ -8,7 +8,7 @@ mod tests;
 pub(crate) use tests::drive_mixed;
 
 use crate::{
-    api::{Action, Config, Event, Key, Outcome, Reply, Stats, WRITER_CAPACITY, Work},
+    api::{Action, Config, Event, Key, Outcome, PairRoute, Reply, Stats, WRITER_CAPACITY, Work},
     lane,
     wire::{
         self, Device, DeviceSummary, Fault, Frame, Header, Inspection, LoadSource, ModelPlacement,
@@ -16,7 +16,10 @@ use crate::{
     },
 };
 use minifield_engine_api::KernelCacheConfig;
-use minifield_executor_core::session::{InputChunk, PrefixSharing, SessionStep};
+use minifield_executor_core::{
+    KvPrecision,
+    session::{InputChunk, PrefixSharing, SessionStep},
+};
 use scheduler::{Control, LastTurn, Ready, Stream};
 use serde::Serialize;
 use std::{
@@ -48,6 +51,7 @@ struct Client {
 
 struct Continuation {
     device: Device,
+    route: Option<PairRoute>,
     owner: u64,
     bytes: u64,
     stats: Stats,
@@ -166,10 +170,27 @@ enum Kind {
     Close,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Access {
+    Public,
+    V2Only,
+    PrivateV1,
+}
+
+impl Access {
+    fn allows(self, version: Version) -> bool {
+        match self {
+            Self::Public => true,
+            Self::V2Only => version == Version::V2,
+            Self::PrivateV1 => version == Version::V1,
+        }
+    }
+}
+
 struct Model {
     device: Device,
     // Known for a pair at admission, otherwise determined by loaded capabilities.
-    v2_only: bool,
+    access: Access,
     // Absent until the real loaded capabilities fit an entire inspection.
     info: Option<Info>,
     // Includes pending paired candidates, not just visible models.
@@ -192,11 +213,48 @@ struct Info {
 }
 
 impl Info {
+    fn paired_access(&self, access: Access, member: &Continuation) -> Result<(), Fault> {
+        let private = access == Access::PrivateV1;
+        let (inputs, outputs) = pair_endpoints(private);
+        if self.inputs.iter().any(|input| !inputs.contains(input))
+            || self.outputs.iter().any(|output| !outputs.contains(output))
+        {
+            return Err(Fault::Unsupported);
+        }
+        if private {
+            let route = member.route.ok_or(Fault::BackendFailure)?;
+            if self.max_tokens != route.max_tokens {
+                return Err(Fault::ResourceLimit);
+            }
+            if let Some(cut) = route.cut
+                && self
+                    .placement
+                    .as_ref()
+                    .is_none_or(|p| p.stages[0].end != cut)
+            {
+                return Err(Fault::Unsupported);
+            }
+        } else {
+            let conditioned = self.inputs.contains(&"conditioned_tokens");
+            if !self.inputs.contains(&"tokens")
+                || !self.inputs.contains(&"embeddings")
+                || !self.outputs.contains(&"tokens")
+                || !self.outputs.contains(&"logits")
+                || conditioned != self.outputs.contains(&"conditioned_pcm")
+                || conditioned != self.sample_rate.is_some()
+            {
+                return Err(Fault::Unsupported);
+            }
+        }
+        Ok(())
+    }
+
     fn summary<'a>(
         &'a self,
         model_id: &'a str,
         device: Device,
         active_sessions: usize,
+        access: Access,
     ) -> ModelSummary<'a> {
         ModelSummary {
             model_id,
@@ -207,7 +265,11 @@ impl Info {
             active_sessions,
             max_tokens: self.max_tokens,
             sample_rate: self.sample_rate,
-            placement: self.placement.as_deref().copied(),
+            placement: self
+                .placement
+                .as_deref()
+                .filter(|_| access == Access::V2Only)
+                .copied(),
         }
     }
 }
@@ -247,8 +309,7 @@ struct Coordinator {
     lanes: BTreeMap<Device, Lane>,
     retiring: Vec<JoinHandle<()>>,
     models: BTreeMap<Rc<str>, Model>,
-    charged: usize,
-    inspect_bytes: usize,
+    inspections: Inspections,
     sessions: BTreeMap<u64, Session>,
     max_sessions: usize,
     per_model: usize,
@@ -277,23 +338,114 @@ impl Drop for Coordinator {
     }
 }
 
-fn baseline(config: &Config) -> io::Result<usize> {
-    let devices: Vec<_> = config
+// The two versions have different device reports and mutually hidden models.
+// Share the registry, but account for commas and the payload ceiling per view.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Budget {
+    bytes: usize,
+    charged: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Inspections {
+    v1: Budget,
+    v2: Budget,
+}
+
+impl Inspections {
+    fn visible(&mut self, access: Access) -> impl Iterator<Item = &mut Budget> {
+        [(Version::V1, &mut self.v1), (Version::V2, &mut self.v2)]
+            .into_iter()
+            .filter_map(move |(version, budget)| access.allows(version).then_some(budget))
+    }
+
+    fn reserve(&mut self, access: Access, charge: usize, previous: usize) -> Result<(), Fault> {
+        let mut next = *self;
+        for budget in next.visible(access) {
+            let separator = usize::from(previous == 0 && budget.charged != 0);
+            budget.bytes = budget
+                .bytes
+                .checked_sub(previous)
+                .and_then(|size| size.checked_add(charge))
+                .and_then(|size| size.checked_add(separator))
+                .filter(|&size| size <= wire::MAX_PAYLOAD)
+                .ok_or(Fault::ResourceLimit)?;
+            budget.charged += usize::from(previous == 0);
+        }
+        *self = next;
+        Ok(())
+    }
+
+    fn refund(&mut self, model: &Model) {
+        if model.charge != 0 {
+            for budget in self.visible(model.access) {
+                budget.charged -= 1;
+                budget.bytes -= model.charge + usize::from(budget.charged != 0);
+            }
+        }
+    }
+}
+
+fn baseline(config: &Config) -> io::Result<Inspections> {
+    if let Some(route) = config.pair_route {
+        let valid_pair = config.cuda_pair.is_some_and(|devices| {
+            devices[0] != devices[1]
+                && devices.iter().all(|d| {
+                    matches!(d, Device::Cuda(_)) && config.limits.get(d).is_some_and(|n| *n > 0)
+                })
+        });
+        if !valid_pair
+            || !(1..=wire::MAX_TOKENS).contains(&route.max_tokens)
+            || route.cut == Some(0)
+            || config.prefix_sharing != PrefixSharing::Isolated
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid pair route",
+            ));
+        }
+    }
+    let mut devices: Vec<_> = config
         .limits
         .keys()
         .copied()
         .map(DeviceSummary::maximum)
         .collect();
-    wire::encoded_len(&Inspection {
-        models: &[],
-        devices: &devices,
+    let budget = |devices: &[DeviceSummary]| {
+        wire::encoded_len(&Inspection {
+            models: &[],
+            devices,
+        })
+        .map(|bytes| Budget { bytes, charged: 0 })
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "configured devices exceed inspection capacity",
+            )
+        })
+    };
+    let v2 = budget(&devices)?;
+    for device in &mut devices {
+        device.telemetry = None;
+    }
+    Ok(Inspections {
+        v1: budget(&devices)?,
+        v2,
     })
-    .map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "configured devices exceed inspection capacity",
+}
+
+fn pair_endpoints(private: bool) -> (&'static [&'static str], &'static [&'static str]) {
+    if private {
+        (
+            &["tokens", "embeddings", "mel", "codes"],
+            &["tokens", "logits", "codes", "pcm"],
         )
-    })
+    } else {
+        (
+            &["tokens", "embeddings", "mel_block", "conditioned_tokens"],
+            &["tokens", "logits", "conditioned_pcm"],
+        )
+    }
 }
 
 // Before opening assets, charge the largest paired sequence capability set
@@ -302,36 +454,30 @@ fn pair_charge(
     model_id: &str,
     device: Device,
     continuation_device: Device,
+    route: Option<PairRoute>,
 ) -> Result<usize, Fault> {
-    let stages = [device, continuation_device].map(|device| wire::StageSummary {
-        device,
-        start: usize::MAX,
-        end: usize::MAX,
-        weight_bytes: u64::MAX,
-    });
+    let (inputs, outputs) = pair_endpoints(route.is_some());
     wire::encoded_len(&ModelSummary {
         model_id,
         device,
-        inputs: &["tokens", "embeddings", "mel_block", "conditioned_tokens"],
-        outputs: &["tokens", "logits", "conditioned_pcm"],
+        inputs,
+        outputs,
         resident_bytes: u64::MAX,
         active_sessions: usize::MAX,
-        max_tokens: wire::MAX_TOKENS,
+        max_tokens: route.map_or(wire::MAX_TOKENS, |r| r.max_tokens),
         sample_rate: Some(u32::MAX),
-        placement: Some(ModelPlacement {
+        placement: route.is_none().then(|| ModelPlacement {
             continuation_device,
-            stages,
+            stages: [device, continuation_device].map(|device| wire::StageSummary {
+                device,
+                start: usize::MAX,
+                end: usize::MAX,
+                weight_bytes: u64::MAX,
+            }),
             config_sha256: [0; 32],
             asset_sha256: [0; 32],
         }),
     })
-}
-
-fn refund(bytes: &mut usize, charged: &mut usize, charge: usize) {
-    if charge != 0 {
-        *charged -= 1;
-        *bytes -= charge + usize::from(*charged != 0);
-    }
 }
 
 pub(crate) fn check_config(config: &Config) -> io::Result<()> {
@@ -360,7 +506,7 @@ fn ack(result: Result<Outcome, Fault>) -> Result<(), Fault> {
 
 impl Coordinator {
     fn new(config: &Config) -> io::Result<Self> {
-        let inspect_bytes = baseline(config)?;
+        let inspections = baseline(config)?;
         let mut lanes = BTreeMap::new();
         let mut owner = 0;
         for (&device, &bytes) in &config.limits {
@@ -377,6 +523,7 @@ impl Coordinator {
             let lane = lanes.get_mut(&primary).ok_or_else(invalid)?;
             lane.continuation = Some(Continuation {
                 device: secondary,
+                route: config.pair_route,
                 owner: member.owner,
                 bytes: member.bytes,
                 stats: member.stats,
@@ -389,8 +536,7 @@ impl Coordinator {
             lanes,
             retiring: Vec::new(),
             models: BTreeMap::new(),
-            charged: 0,
-            inspect_bytes,
+            inspections,
             sessions: BTreeMap::new(),
             max_sessions: config.max_sessions,
             per_model: config.max_sessions_per_model,
@@ -505,7 +651,7 @@ impl Coordinator {
                         && self.models[name].reserved == 0
                     {
                         if let Some(model) = self.models.remove(name) {
-                            refund(&mut self.inspect_bytes, &mut self.charged, model.charge);
+                            self.inspections.refund(&model);
                         }
                         return false;
                     }
@@ -651,23 +797,45 @@ impl Coordinator {
         source: LoadSource,
     ) -> Result<(), Fault> {
         let lane = self.lanes.get(&device).ok_or(Fault::Unsupported)?;
-        let continuation = lane.continuation.as_ref().map(|member| member.device);
-        if source.placement.as_ref().map(|p| p.continuation_device) != continuation {
-            return Err(Fault::Unsupported);
-        }
+        let (access, route) = match (&lane.continuation, source.placement, version) {
+            (None, None, _) => (Access::Public, None),
+            (Some(member), None, Version::V1) => {
+                let route = member.route.ok_or(Fault::Unsupported)?;
+                if source.companion_config.is_some() && source.companion.is_none() {
+                    return Err(Fault::InvalidRequest);
+                }
+                if source.kv_precision.unwrap_or_default() != KvPrecision::F32
+                    || source.free_vram_reserve_bytes.is_some()
+                {
+                    return Err(Fault::Unsupported);
+                }
+                (Access::PrivateV1, Some(route))
+            }
+            (Some(member), Some(placement), Version::V2)
+                if placement.continuation_device == member.device =>
+            {
+                if !(1..=wire::MAX_TOKENS).contains(&placement.max_tokens)
+                    || source.companion.is_some()
+                    || source.companion_config.is_some()
+                    || source.repack_int8.is_some()
+                    || source.kv_precision.unwrap_or_default() != KvPrecision::F32
+                {
+                    return Err(Fault::InvalidRequest);
+                }
+                (Access::V2Only, None)
+            }
+            (_, Some(_), Version::V1) => return Err(Fault::UnsupportedVersion),
+            _ => return Err(Fault::Unsupported),
+        };
         if lane.failed {
             return Err(Fault::BackendFailure);
         }
         if self.models.contains_key(model_id.as_str()) {
             return Err(Fault::AlreadyExists);
         }
-        let charge = if let Some(member) = continuation {
-            if version != Version::V2 {
-                return Err(Fault::UnsupportedVersion);
-            }
-            let charge = pair_charge(&model_id, device, member)?;
-            self.inspect_bytes = self.project(charge, 0)?;
-            self.charged += 1;
+        let charge = if let Some(member) = &lane.continuation {
+            let charge = pair_charge(&model_id, device, member.device, route)?;
+            self.inspections.reserve(access, charge, 0)?;
             charge
         } else {
             0
@@ -678,7 +846,7 @@ impl Coordinator {
             Rc::clone(&name),
             Model {
                 device,
-                v2_only: continuation.is_some(),
+                access,
                 info: None,
                 charge,
                 reserved: 0,
@@ -692,7 +860,11 @@ impl Coordinator {
             key,
             0,
             Kind::Load(name, version),
-            Action::Load { model_id, source },
+            Action::Load {
+                model_id,
+                source,
+                route,
+            },
         );
         Ok(())
     }
@@ -701,10 +873,8 @@ impl Coordinator {
         self.models
             .get_key_value(id)
             .filter(|(_, model)| {
-                !model.v2_only
-                    || self
-                        .header(key)
-                        .is_some_and(|header| header.version == Version::V2)
+                self.header(key)
+                    .is_some_and(|header| model.access.allows(header.version))
             })
             .ok_or(Fault::NotFound)
     }
@@ -724,41 +894,25 @@ impl Coordinator {
         Ok(())
     }
 
-    fn project(&self, charge: usize, previous: usize) -> Result<usize, Fault> {
-        self.inspect_bytes
-            .checked_sub(previous)
-            .and_then(|size| size.checked_add(charge))
-            .and_then(|size| size.checked_add(usize::from(previous == 0 && self.charged != 0)))
-            .filter(|&size| size <= wire::MAX_PAYLOAD)
-            .ok_or(Fault::ResourceLimit)
-    }
-
     fn publish(&mut self, version: Version, name: &Rc<str>, info: Info) -> Result<(), Fault> {
-        // Paired Inspect in v2 has a narrower endpoint set than a local
-        // resident. Never publish a model that older clients can't describe.
-        if info.placement.is_some()
-            && (info.inputs.contains(&"mel")
-                || info.inputs.contains(&"codes")
-                || info.outputs.contains(&"codes")
-                || info.outputs.contains(&"pcm"))
-        {
-            return Err(Fault::Unsupported);
-        }
         let model = self.models.get_mut(name).ok_or(Fault::NotFound)?;
-        model.v2_only |= info.inputs.contains(&"mel_block")
+        let mut access = model.access;
+        if let Some(member) = &self.lanes[&model.device].continuation {
+            info.paired_access(access, member)?;
+        } else if info.inputs.contains(&"mel_block")
             || info.inputs.contains(&"conditioned_tokens")
-            || info.outputs.contains(&"conditioned_pcm");
-        if model.v2_only && version != Version::V2 {
+            || info.outputs.contains(&"conditioned_pcm")
+        {
+            access = Access::V2Only;
+        }
+        if !access.allows(version) {
             return Err(Fault::Unsupported);
         }
-        let charge = wire::encoded_len(&info.summary(name, model.device, usize::MAX))?;
-        let previous = model.charge;
-        let total = self.project(charge, previous)?;
-        let model = self.models.get_mut(name).ok_or(Fault::NotFound)?;
+        let charge = wire::encoded_len(&info.summary(name, model.device, usize::MAX, access))?;
+        self.inspections.reserve(access, charge, model.charge)?;
         model.info = Some(info);
+        model.access = access;
         model.charge = charge;
-        self.inspect_bytes = total;
-        self.charged += usize::from(previous == 0);
         Ok(())
     }
 
@@ -802,9 +956,27 @@ impl Coordinator {
                 return;
             }
         };
-        if info.placement.as_ref().map(|p| p.continuation_device)
-            != self.lanes[&device].continuation.as_ref().map(|c| c.device)
-        {
+        let matches_lane = match (&self.lanes[&device].continuation, &info.placement) {
+            (None, None) => true,
+            (Some(member), Some(placement)) => {
+                let [first, second] = placement.stages;
+                placement.continuation_device == member.device
+                    && first.device == device
+                    && second.device == member.device
+                    && first.start == 0
+                    && first.end > 0
+                    && first.end == second.start
+                    && second.start < second.end
+                    && first.weight_bytes > 0
+                    && second.weight_bytes > 0
+                    && first
+                        .weight_bytes
+                        .checked_add(second.weight_bytes)
+                        .is_some_and(|weights| weights <= info.resident_bytes)
+            }
+            _ => false,
+        };
+        if !matches_lane {
             self.lane_failed(device);
             return;
         }
@@ -930,7 +1102,7 @@ impl Coordinator {
         // An Open queued behind Load reserved its slot before capabilities were known.
         if self
             .header(key)
-            .is_none_or(|header| model.v2_only && header.version != Version::V2)
+            .is_none_or(|header| !model.access.allows(header.version))
         {
             self.remove_session(session);
             self.finish(key, Err(Fault::NotFound));
@@ -1223,7 +1395,7 @@ impl Coordinator {
 
     fn unpublish(&mut self, name: &Rc<str>) -> Option<Model> {
         let model = self.models.remove(name)?;
-        refund(&mut self.inspect_bytes, &mut self.charged, model.charge);
+        self.inspections.refund(&model);
         Some(model)
     }
 
@@ -1288,13 +1460,18 @@ impl Coordinator {
         // Registry publication and lane replies are serialized here. Snapshot
         // this point in receive order without polling or pausing any device.
         let v2 = header.version == Version::V2;
-        let mut models = Vec::with_capacity(self.charged);
+        let budget = if v2 {
+            self.inspections.v2
+        } else {
+            self.inspections.v1
+        };
+        let mut models = Vec::with_capacity(budget.charged);
         models.extend(self.models.iter().filter_map(|(name, model)| {
             model
                 .info
                 .as_ref()
-                .filter(|_| v2 || !model.v2_only)
-                .map(|info| info.summary(name, model.device, model.active))
+                .filter(|_| model.access.allows(header.version))
+                .map(|info| info.summary(name, model.device, model.active, model.access))
         }));
         let mut devices = Vec::with_capacity(self.lanes.len());
         for (&device, lane) in &self.lanes {

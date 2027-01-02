@@ -7,11 +7,20 @@ mod bundle;
 mod client;
 #[path = "support/conditioned.rs"]
 mod conditioned;
+#[path = "support/decoder.rs"]
+mod decoder;
+#[path = "support/gguf.rs"]
+mod gguf_writer;
 #[path = "support/paired.rs"]
 mod paired;
 #[path = "socket/playback.rs"]
 mod playback;
+#[path = "placement/route.rs"]
+mod route;
+#[path = "support/split.rs"]
+mod split;
 
+use bundle::{Bundle, WIDTH};
 use client::{
     Client, Directory, GENERATE, INSPECT, LOAD, OK, PREFILL, Process, Result, Stream, command,
     device, logits, model, number,

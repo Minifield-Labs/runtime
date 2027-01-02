@@ -53,7 +53,7 @@ fn coalesces_only_at_live_feedback_and_publishes_text_in_that_turn()
             let count = lane
                 .models
                 .values()
-                .map(|m| m.decode_batches())
+                .map(|m| m.model.decode_batches())
                 .sum::<u64>();
             match &reply.result {
                 Ok(Outcome::Backbone) => {
@@ -222,6 +222,6 @@ fn coalescing_failed_admission_keeps_survivor_serial_and_reusable() -> io::Resul
         run(&mut lane, 2, Action::Snapshot),
         Outcome::Snapshot(_)
     ));
-    assert_eq!(lane.models["root"].decode_batches(), 0);
+    assert_eq!(lane.models["root"].model.decode_batches(), 0);
     Ok(())
 }

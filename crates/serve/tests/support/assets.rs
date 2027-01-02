@@ -2,6 +2,10 @@
 
 #[path = "decoder.rs"]
 mod decoder;
+#[path = "gguf.rs"]
+mod gguf_writer;
+#[path = "split.rs"]
+mod split;
 
 use crate::support::{Bundle, CONTEXT, Result, VOCAB, WIDTH};
 use minifield_backend_cpu::CpuBackend;
@@ -65,11 +69,6 @@ impl Bundle {
     }
 }
 
-fn string(data: &mut Vec<u8>, value: &str) {
-    data.extend((value.len() as u64).to_le_bytes());
-    data.extend(value.as_bytes());
-}
-
 /// Write a full-attention model under an arbitrary metadata scope, with no identity key.
 pub fn gguf(path: &Path) -> Result {
     root_gguf(path, WIDTH, false)
@@ -129,63 +128,32 @@ pub fn companion(path: &Path, inline_rate: bool) -> Result {
 }
 
 fn write_gguf(path: &Path, bundle: Bundle, fields: &[(&str, u32, u32)]) -> Result {
-    let mut header = b"GGUF".to_vec();
-    header.extend(3_u32.to_le_bytes());
-    header.extend(u64::try_from(bundle.tensors.len())?.to_le_bytes());
-    header.extend(u64::try_from(fields.len())?.to_le_bytes());
-    for (key, kind, value) in fields {
-        string(&mut header, &format!("arbitrary.{key}"));
-        header.extend(kind.to_le_bytes());
-        header.extend(value.to_le_bytes());
-    }
-    let mut data = Vec::new();
-    for (name, (shape, values)) in bundle.tensors {
-        let name = match name.as_str() {
-            "model.embed_tokens.weight" => "token_embd",
-            "model.embedding_norm.weight" => "output_norm",
-            "model.layers.0.operator_norm.weight" => "blk.0.attn_norm",
-            "model.layers.0.ffn_norm.weight" => "blk.0.ffn_norm",
-            "model.layers.0.feed_forward.w1.weight" => "blk.0.ffn_gate",
-            "model.layers.0.feed_forward.w2.weight" => "blk.0.ffn_down",
-            "model.layers.0.feed_forward.w3.weight" => "blk.0.ffn_up",
-            "model.layers.0.self_attn.q_proj.weight" => "blk.0.attn_q",
-            "model.layers.0.self_attn.k_proj.weight" => "blk.0.attn_k",
-            "model.layers.0.self_attn.v_proj.weight" => "blk.0.attn_v",
-            "model.layers.0.self_attn.out_proj.weight" => "blk.0.attn_output",
-            "model.layers.0.self_attn.q_layernorm.weight" => "blk.0.attn_q_norm",
-            "model.layers.0.self_attn.k_layernorm.weight" => "blk.0.attn_k_norm",
-            "codec.input_proj.weight" => "codec.input_proj",
-            "codec.output_proj.weight" => "codec.output_proj",
-            _ => panic!("unexpected inventory role {name}"),
-        };
-        string(&mut header, &format!("{name}.weight"));
-        // The widened FFN down projection and codec input each have one
-        // complete INT8 group per row. All other matrices remain dense.
-        let q8 = shape == [WIDTH, 128];
-        header.extend(u32::try_from(shape.len())?.to_le_bytes());
-        for dim in shape.into_iter().rev() {
-            header.extend(u64::try_from(dim)?.to_le_bytes());
-        }
-        header.extend(if q8 { 8_u32 } else { 0 }.to_le_bytes());
-        data.resize(data.len().next_multiple_of(32), 0);
-        header.extend(u64::try_from(data.len())?.to_le_bytes());
-        if q8 {
-            let mut codes = (-127_i8..=127).cycle();
-            for block in 0..values.len() / 32 {
-                // Q8_0: an f16 scale (2^-10 or 2^-11) and 32 signed codes.
-                let scale = if block % 2 == 0 { 0x1400_u16 } else { 0x1000 };
-                data.extend(scale.to_le_bytes());
-                data.extend(codes.by_ref().take(32).flat_map(i8::to_le_bytes));
-            }
-        } else {
-            data.extend(values.into_iter().flat_map(f32::to_le_bytes));
-        }
-    }
-    header.resize(header.len().next_multiple_of(32), 0);
+    let (header, data) = gguf_writer::encode(bundle, fields)?;
     let mut file = fs::File::create(path)?;
     file.write_all(&header)?;
     file.write_all(&data)?;
     Ok(())
+}
+
+#[test]
+fn split_gguf_repacked_prediction_matches_supplied_frames_and_replays() -> Result {
+    use crate::support::{LOAD, Server, model, number};
+
+    let server = Server::start(&[("cpu", 64 << 20)], 2, 2)?;
+    let (mut request, _) = split::save(&server.path(""), "cpu")?;
+    let mut client = server.connect()?;
+    client.ack(LOAD, 0, &request)?;
+    let report = client.inspect()?;
+    let bytes = number(&model(&report, split::ID)?["resident_bytes"])?;
+    assert_eq!(bytes + split::TABLE, split::WEIGHTS.iter().sum::<u64>());
+    let packed = split::replay(&mut client)?;
+    client.unload(split::ID)?;
+
+    request["repack_int8"] = json!(false);
+    client.ack(LOAD, 0, &request)?;
+    assert!(number(&model(&client.inspect()?, split::ID)?["resident_bytes"])? > bytes);
+    assert_ne!(split::replay(&mut client)?.scores, packed.scores);
+    server.terminate()
 }
 
 pub struct Cpu(ResidentModel<CpuBackend>);

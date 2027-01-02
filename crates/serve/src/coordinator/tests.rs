@@ -21,6 +21,7 @@ fn configured(devices: &[Device], prefix_sharing: PrefixSharing) -> Coordinator 
     Coordinator::new(&Config {
         socket: "unused".into(),
         cuda_pair: None,
+        pair_route: None,
         kernel_cache: Arc::default(),
         limits: devices.iter().map(|&device| (device, 1 << 20)).collect(),
         max_sessions: 4,
@@ -53,6 +54,7 @@ fn kernel_cache_survives_lane_failure() {
     let config = Config {
         socket: "unused".into(),
         cuda_pair: None,
+        pair_route: None,
         kernel_cache: Arc::new(KernelCacheConfig {
             enabled: true,
             directory: "private".into(),
@@ -312,6 +314,7 @@ pub(crate) fn drive_mixed(path: &Path, output: OutputKind, mut execute: impl FnM
     let mut host = Coordinator::new(&Config {
         socket: "unused".into(),
         cuda_pair: None,
+        pair_route: None,
         kernel_cache: Arc::default(),
         limits: BTreeMap::from([(CPU, 64 << 20)]),
         max_sessions: 2,
@@ -1527,9 +1530,14 @@ fn stalled_load_does_not_block_inspection_prefill_or_generation_on_another_lane(
 const PRIMARY: Device = Device::Cuda(2);
 
 fn pair_host() -> (Coordinator, Peer) {
+    paired_host(None)
+}
+
+fn paired_host(pair_route: Option<PairRoute>) -> (Coordinator, Peer) {
     let mut host = Coordinator::new(&Config {
         socket: "unused".into(),
         cuda_pair: Some([PRIMARY, OTHER]),
+        pair_route,
         kernel_cache: Arc::default(),
         limits: BTreeMap::from([(CPU, 1024), (PRIMARY, 1024), (OTHER, 2048)]),
         max_sessions: 3,
@@ -1570,7 +1578,7 @@ fn request_pair(host: &mut Coordinator, peer: &Peer, request: u64, name: &str) {
 #[test]
 fn pair_reserves_both_members_and_retires_after_rejected_load() {
     let (mut host, peer) = pair_host();
-    let baseline = host.inspect_bytes;
+    let baseline = host.inspections.v2.bytes;
     let legacy = Peer::connect(&mut host, 1);
     for member in [PRIMARY, OTHER] {
         legacy.request_load(&mut host, 1, member, "A");
@@ -1579,7 +1587,7 @@ fn pair_reserves_both_members_and_retires_after_rejected_load() {
     request_pair(&mut host, &peer, 1, "A");
     let work = next(&mut host, PRIMARY);
     assert!(matches!(work.action, Action::Load { .. }));
-    assert!(host.inspect_bytes > baseline);
+    assert!(host.inspections.v2.bytes > baseline);
     legacy.request_open(&mut host, 2, "A");
     legacy.error(&mut host, 2, "not_found");
     let body = peer.inspect(&mut host, 2);
@@ -1617,7 +1625,7 @@ fn pair_reserves_both_members_and_retires_after_rejected_load() {
         })),
     });
     peer.error(&mut host, 1, "resource_limit");
-    assert_eq!(host.inspect_bytes, baseline);
+    assert_eq!(host.inspections.v2.bytes, baseline);
     assert!(matches!(next(&mut host, PRIMARY).action, Action::Retire));
     host.lane_failed(PRIMARY);
     let body = peer.inspect(&mut host, 4);
@@ -1643,7 +1651,19 @@ fn pair_reply(host: &mut Coordinator, key: Key, outcome: Outcome, reserved: bool
 
 fn paired_model() -> Outcome {
     let mut model = loaded();
-    if let Outcome::Loaded { placement, .. } = &mut model {
+    if let Outcome::Loaded {
+        inputs,
+        outputs,
+        max_tokens,
+        sample_rate,
+        placement,
+        ..
+    } = &mut model
+    {
+        inputs.push("embeddings");
+        outputs.push("logits");
+        *max_tokens = 32;
+        *sample_rate = None;
         *placement = Some(Box::new(ModelPlacement {
             continuation_device: OTHER,
             stages: [PRIMARY, OTHER].map(|device| wire::StageSummary {
@@ -1668,7 +1688,7 @@ fn v2_retires_unrepresentable_paired_endpoints_without_publishing() {
         ("tokens", "pcm"),
     ] {
         let (mut host, peer) = pair_host();
-        let baseline = host.inspect_bytes;
+        let baseline = host.inspections.v2.bytes;
         request_pair(&mut host, &peer, 1, "A");
         let load = next(&mut host, PRIMARY);
         let mut model = paired_model();
@@ -1676,8 +1696,12 @@ fn v2_retires_unrepresentable_paired_endpoints_without_publishing() {
             inputs, outputs, ..
         } = &mut model
         {
-            *inputs = vec![input];
-            *outputs = vec![output];
+            if !inputs.contains(&input) {
+                inputs.push(input);
+            }
+            if !outputs.contains(&output) {
+                outputs.push(output);
+            }
         }
         pair_reply(&mut host, load.key, model, false);
         assert_eq!(peer.inspect(&mut host, 2)["models"], serde_json::json!([]));
@@ -1685,7 +1709,7 @@ fn v2_retires_unrepresentable_paired_endpoints_without_publishing() {
         assert!(matches!(cleanup.action, Action::Unload(id) if id == "A"));
         pair_reply(&mut host, cleanup.key, Outcome::Ack, false);
         peer.error(&mut host, 1, "unsupported");
-        assert_eq!(host.inspect_bytes, baseline);
+        assert_eq!(host.inspections.v2.bytes, baseline);
         request_pair(&mut host, &peer, 3, "A");
         let retry = next(&mut host, PRIMARY);
         pair_reply(&mut host, retry.key, paired_model(), false);
@@ -1747,6 +1771,279 @@ fn permit_waiters_yield_to_holder_and_resume_by_priority_on_cancellation() {
     assert_eq!(host.clients[&2].slots, 0);
 }
 
+const ROUTE: PairRoute = PairRoute {
+    max_tokens: 32,
+    cut: Some(1),
+};
+
+fn routed_load(kv_precision: KvPrecision) -> Op {
+    Op::Load {
+        model_id: "A".into(),
+        device: PRIMARY,
+        source: LoadSource {
+            path: "root".into(),
+            companion: Some("media".into()),
+            companion_config: Some("settings".into()),
+            repack_int8: Some(true),
+            kv_precision: Some(kv_precision),
+            free_vram_reserve_bytes: None,
+            placement: None,
+        },
+    }
+}
+
+fn unload_a(peer: &Peer, host: &mut Coordinator, request: u64) {
+    peer.send(
+        host,
+        2,
+        request,
+        0,
+        Op::Unload {
+            model_id: "A".into(),
+        },
+    );
+}
+
+#[test]
+fn pair_route_keeps_v1_payload_and_session_ownership_across_pending_load() {
+    let (mut host, v2) = paired_host(Some(ROUTE));
+    let v1 = Peer::connect(&mut host, 1);
+    let baseline = host.inspections;
+    v1.send(&mut host, 1, 1, 0, routed_load(KvPrecision::F32));
+    let load = next(&mut host, PRIMARY);
+    let Action::Load { source, route, .. } = load.action else {
+        panic!("expected load")
+    };
+    assert_eq!(route, Some(ROUTE));
+    assert_eq!(source.path, Path::new("root"));
+    assert_eq!(source.companion.as_deref(), Some(Path::new("media")));
+    assert_eq!(
+        source.companion_config.as_deref(),
+        Some(Path::new("settings"))
+    );
+    assert_eq!(source.repack_int8, Some(true));
+    assert_eq!(source.kv_precision, Some(KvPrecision::F32));
+    assert_eq!(source.placement, None);
+    pair_reply(&mut host, load.key, Outcome::Pending, false);
+    let pending = host.inspections;
+    assert_eq!(pending.v2, baseline.v2);
+    v1.request_open(&mut host, 2, "A");
+    assert_eq!(v1.inspect(&mut host, 3)["models"], serde_json::json!([]));
+    v2.request_open(&mut host, 1, "A");
+    v2.error(&mut host, 1, "not_found");
+    request_pair(&mut host, &v2, 2, "A");
+    v2.error(&mut host, 2, "already_exists");
+    let resume = next(&mut host, PRIMARY);
+    assert!(matches!(resume.action, Action::Poll));
+    complete_media_load(&mut host, resume.key);
+    assert_eq!(&v1.frame(&mut host, 1, 1)[28..], b"{}");
+    let body = v1.inspect(&mut host, 4);
+    let expected = serde_json::json!({
+        "model_id": "A", "device": "cuda:2", "max_tokens": 32, "sample_rate": 8000,
+        "inputs": ["tokens", "embeddings", "mel", "codes"],
+        "outputs": ["tokens", "logits", "codes", "pcm"],
+        "resident_bytes": 321, "active_sessions": 0
+    });
+    assert_eq!(body["models"], serde_json::json!([expected]));
+    assert_eq!(body["devices"][1]["resident_bytes"], 161);
+    assert_eq!(body["devices"][1]["peak_bytes"], 700);
+    assert_eq!(body["devices"][2]["resident_bytes"], 160);
+    assert_eq!(body["devices"][2]["peak_bytes"], 600);
+    let charge = expected.to_string().len() + usize::MAX.to_string().len() - 1;
+    assert_eq!(host.inspections.v1.bytes, baseline.v1.bytes + charge);
+    assert!(host.inspections.v1.bytes <= pending.v1.bytes);
+    assert_eq!(v2.inspect(&mut host, 3)["models"], serde_json::json!([]));
+    unload_a(&v2, &mut host, 4);
+    v2.error(&mut host, 4, "not_found");
+    let open = next(&mut host, PRIMARY);
+    assert!(matches!(
+        open.action,
+        Action::Open {
+            sharing: PrefixSharing::Isolated,
+            max_tokens: 32,
+            ..
+        }
+    ));
+    pair_reply(&mut host, open.key, Outcome::Ack, false);
+    v1.frame(&mut host, 2, 1);
+    v2.fork(&mut host, 5, open.session, None);
+    v2.error(&mut host, 5, "not_found");
+    v1.generate(&mut host, 5, open.session, Priority::Live, 0);
+    assert!(poll(&mut host, PRIMARY).is_none());
+    v1.send(&mut host, 9, 6, 0, Op::Cancel { request_id: 5 });
+    v1.error(&mut host, 5, "cancelled");
+    v1.frame(&mut host, 6, 1);
+    v1.send(&mut host, 10, 7, open.session, Op::Close);
+    let close = next(&mut host, PRIMARY);
+    assert!(matches!(close.action, Action::Close));
+    pair_reply(&mut host, close.key, Outcome::Ack, false);
+    v1.frame(&mut host, 7, 1);
+    unload_a(&v1, &mut host, 8);
+    let unload = next(&mut host, PRIMARY);
+    pair_reply(&mut host, unload.key, Outcome::Ack, false);
+    v1.frame(&mut host, 8, 1);
+    assert_eq!(host.inspections, baseline);
+}
+
+fn complete_media_load(host: &mut Coordinator, key: Key) {
+    let mut model = paired_model();
+    if let Outcome::Loaded {
+        inputs,
+        outputs,
+        sample_rate,
+        ..
+    } = &mut model
+    {
+        inputs.extend(["mel", "codes"]);
+        outputs.extend(["codes", "pcm"]);
+        *sample_rate = Some(8000);
+    }
+    host.complete(Reply {
+        key,
+        device: PRIMARY,
+        result: Ok(model),
+        stats: Stats {
+            resident_bytes: 160,
+            peak_bytes: 600,
+            ..Stats::default()
+        },
+        pair: Some(Box::new(crate::api::PairStats {
+            continuation: Stats {
+                resident_bytes: 161,
+                peak_bytes: 700,
+                ..Stats::default()
+            },
+            reserved: false,
+            retire: false,
+        })),
+    });
+}
+
+#[test]
+fn pair_route_rejects_mismatched_loads_and_refunds_both_views() {
+    let (mut host, v2) = paired_host(Some(ROUTE));
+    let v1 = Peer::connect(&mut host, 1);
+    let baseline = host.inspections;
+    v1.request_load(&mut host, 1, OTHER, "A");
+    v1.error(&mut host, 1, "unsupported");
+    v2.request_load(&mut host, 1, PRIMARY, "A");
+    v2.error(&mut host, 1, "unsupported");
+    request_pair(&mut host, &v1, 1, "A");
+    v1.error(&mut host, 1, "unsupported_version");
+    v1.send(&mut host, 1, 1, 0, routed_load(KvPrecision::Int8G64));
+    v1.error(&mut host, 1, "unsupported");
+    let queued = Peer::connect(&mut host, 3);
+    queued.request_load(&mut host, 1, PRIMARY, "A");
+    host.handle(Event::Disconnected { client: queued.id })
+        .expect("withdraw");
+    assert_eq!(host.inspections, baseline);
+    assert!(poll(&mut host, PRIMARY).is_none());
+
+    for (context, cut, endpoint, code) in [
+        (31, 1, "mel", "resource_limit"),
+        (32, 2, "mel", "unsupported"),
+        (32, 1, "mel_block", "unsupported"),
+        (32, 1, "conditioned_tokens", "unsupported"),
+    ] {
+        let load = v1.start_load(&mut host, 1, PRIMARY, "A");
+        v1.request_open(&mut host, 2, "A");
+        let mut model = paired_model();
+        if let Outcome::Loaded {
+            inputs,
+            max_tokens,
+            placement: Some(p),
+            ..
+        } = &mut model
+        {
+            inputs.push(endpoint);
+            *max_tokens = context;
+            p.stages[0].end = cut;
+            p.stages[1].start = cut;
+            p.stages[1].end = cut + 1;
+        }
+        pair_reply(&mut host, load.key, model, false);
+        assert_eq!(v1.inspect(&mut host, 3)["models"], serde_json::json!([]));
+        request_pair(&mut host, &v2, 1, "A");
+        v2.error(&mut host, 1, "already_exists");
+        let cleanup = next(&mut host, PRIMARY);
+        assert!(matches!(cleanup.action, Action::Unload(id) if id == "A"));
+        pair_reply(&mut host, cleanup.key, Outcome::Ack, false);
+        v1.error(&mut host, 1, code);
+        v1.error(&mut host, 2, "not_found");
+        assert_eq!(host.inspections, baseline);
+        assert!(host.sessions.is_empty());
+    }
+
+    request_pair(&mut host, &v2, 1, "A");
+    let load = next(&mut host, PRIMARY);
+    assert!(matches!(load.action, Action::Load { route: None, .. }));
+    pair_reply(&mut host, load.key, paired_model(), false);
+    v2.frame(&mut host, 1, 1);
+    assert_eq!(host.inspections.v1, baseline.v1);
+    assert_eq!(
+        v2.inspect(&mut host, 2)["models"][0]["continuation_device"],
+        "cuda:1"
+    );
+    assert_eq!(v1.inspect(&mut host, 3)["models"], serde_json::json!([]));
+    unload_a(&v1, &mut host, 4);
+    v1.error(&mut host, 4, "not_found");
+    let private = v1.start_load(&mut host, 5, PRIMARY, "B");
+    v1.request_open(&mut host, 6, "B");
+    host.complete(Reply {
+        key: private.key,
+        device: PRIMARY,
+        result: Err(Fault::Cancelled),
+        stats: Stats::default(),
+        pair: None,
+    });
+    v1.error(&mut host, 5, "cancelled");
+    v1.error(&mut host, 6, "not_found");
+    assert_eq!(host.inspections.v1, baseline.v1);
+    let retry = v1.start_load(&mut host, 7, PRIMARY, "B");
+    pair_reply(&mut host, retry.key, loaded(), false);
+    v1.error(&mut host, 7, "backend_failure");
+    assert_eq!(host.inspections, baseline);
+}
+
+#[test]
+fn pair_route_reserves_escaped_name_in_only_the_matching_inspection_before_dispatch() {
+    let (mut host, v2) = paired_host(Some(ROUTE));
+    let v1 = Peer::connect(&mut host, 1);
+    let name = "\"\n\\\u{1}é";
+    let maximum = serde_json::json!({
+        "model_id": name, "device": "cuda:2", "max_tokens": 32, "sample_rate": u32::MAX,
+        "inputs": ["tokens", "embeddings", "mel", "codes"],
+        "outputs": ["tokens", "logits", "codes", "pcm"],
+        "resident_bytes": u64::MAX, "active_sessions": usize::MAX
+    });
+    // Leave room for one comma and exactly one maximum private entry.
+    host.inspections.v1 = Budget {
+        bytes: wire::MAX_PAYLOAD - maximum.to_string().len() - 1,
+        charged: 1,
+    };
+    let baseline = host.inspections;
+    v1.request_load(&mut host, 1, PRIMARY, &format!("{name}x"));
+    v1.error(&mut host, 1, "resource_limit");
+    assert!(poll(&mut host, PRIMARY).is_none());
+    assert_eq!(host.inspections, baseline);
+    v1.request_load(&mut host, 2, PRIMARY, name);
+    assert_eq!(host.inspections.v1.bytes, wire::MAX_PAYLOAD);
+    assert_eq!(host.inspections.v2, baseline.v2);
+    request_pair(&mut host, &v2, 1, "B");
+    let load = next(&mut host, PRIMARY);
+    assert_eq!(load.key.client, v1.id);
+    pair_reply(&mut host, load.key, paired_model(), false);
+    v1.frame(&mut host, 2, 1);
+    let load = next(&mut host, PRIMARY);
+    assert_eq!(load.key.client, v2.id);
+    pair_reply(&mut host, load.key, paired_model(), false);
+    v2.frame(&mut host, 1, 1);
+    assert_eq!(v1.inspect(&mut host, 3)["models"][0]["model_id"], name);
+    assert_eq!(v2.inspect(&mut host, 2)["models"][0]["model_id"], "B");
+    host.lane_failed(PRIMARY);
+    assert_eq!(host.inspections, baseline);
+}
+
 fn telemetry_charge(device: Device) -> usize {
     let mut maximum = DeviceSummary::maximum(device);
     let full = wire::encoded_len(&maximum).expect("maximum device");
@@ -1786,7 +2083,7 @@ fn inspect_reserves_adapter_details_before_device_initialization() {
     assert_eq!(adapter["device"], u32::MAX);
     assert_eq!(
         bytes.len() - 28,
-        host.inspect_bytes - telemetry_charge(device) - (usize::MAX.to_string().len() - 1)
+        host.inspections.v1.bytes - (usize::MAX.to_string().len() - 1)
     );
 }
 
@@ -1809,7 +2106,7 @@ fn concurrent_admission_reserves_worst_case_inspect_and_reclaims_exact_charge() 
         })
         .expect("entry charge")
     };
-    let baseline = host.inspect_bytes;
+    let baseline = host.inspections.v2.bytes;
     let remaining = wire::MAX_PAYLOAD - baseline - entry(first, CPU) - entry("", OTHER) - 1;
     let mut large = "a".repeat(remaining + 1);
     let a = peer.start_load(&mut host, 1, CPU, first);
@@ -1825,18 +2122,18 @@ fn concurrent_admission_reserves_worst_case_inspect_and_reclaims_exact_charge() 
     assert!(matches!(cleanup.action, Action::Unload(id) if id == large));
     peer.send(&mut host, 3, 8, 0, Op::Inspect);
     let bytes = peer.frame(&mut host, 8, 1);
-    assert!(bytes.len() - 28 <= host.inspect_bytes);
+    assert!(bytes.len() - 28 <= host.inspections.v1.bytes);
     let body: serde_json::Value = serde_json::from_slice(&bytes[28..]).expect("inspection");
     assert_eq!(body["models"].as_array().expect("models").len(), 1);
     assert_eq!(body["models"][0]["model_id"], first);
     reply(&mut host, OTHER, cleanup.key, Ok(Outcome::Ack));
     peer.error(&mut host, 2, "resource_limit");
-    assert_eq!(host.inspect_bytes, baseline + entry(first, CPU));
+    assert_eq!(host.inspections.v2.bytes, baseline + entry(first, CPU));
     large.truncate(remaining);
     let retry = peer.start_load(&mut host, 4, OTHER, &large);
     reply(&mut host, OTHER, retry.key, Ok(loaded()));
     peer.frame(&mut host, 4, 1);
-    assert_eq!(host.inspect_bytes, wire::MAX_PAYLOAD);
+    assert_eq!(host.inspections.v2.bytes, wire::MAX_PAYLOAD);
     peer.open(&mut host, 5, first);
     peer.send(&mut host, 3, 6, 0, Op::Inspect);
     let bytes = peer.frame(&mut host, 6, 1);
@@ -1851,5 +2148,5 @@ fn concurrent_admission_reserves_worst_case_inspect_and_reclaims_exact_charge() 
     let unload = next(&mut host, OTHER);
     reply(&mut host, OTHER, unload.key, Ok(Outcome::Ack));
     peer.frame(&mut host, 7, 1);
-    assert_eq!(host.inspect_bytes, baseline + entry(first, CPU));
+    assert_eq!(host.inspections.v2.bytes, baseline + entry(first, CPU));
 }

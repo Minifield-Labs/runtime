@@ -204,7 +204,7 @@ pub struct StageSummary {
     pub weight_bytes: u64,
 }
 
-fn digest<S: Serializer>(bytes: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error> {
+pub(crate) fn digest<S: Serializer>(bytes: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut text = [0; 64];
     for (pair, &byte) in text.chunks_exact_mut(2).zip(bytes) {
